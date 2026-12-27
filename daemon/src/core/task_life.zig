@@ -746,30 +746,18 @@ pub fn runCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: 
     defer arena.deinit();
     const t = try loadThread(arena.allocator(), d, thread_id);
     const spec = try threadCheckSpec(t, command);
-    const run_id = startJobLocked(d, spec) catch |e| switch (e) {
-        error.ThreadRunning => return queueCheckLocked(d, a, thread_id, command),
-        else => return e,
-    };
+    if (try d.advanceThreadQueueLocked(thread_id) == .busy) return queueCheckLocked(d, a, thread_id, command);
+    const run_id = try startJobLocked(d, spec);
     const raw = (try d.store.getRunJsonAlloc(&run_id)) orelse return error.NotFound;
     defer d.store.allocator.free(raw);
     return a.dupe(u8, raw);
 }
 
-/// Starts the queued run.check run run_id of thread_id. Called by the queue
-/// drain with actor_mu held. When the check cannot start, the run fails, so
-/// the caller can start the next queued run.
+/// The queue owns the failure transition and timeline entry if the check cannot start.
 pub fn startQueuedCheckLocked(d: *Daemon, thread_id: []const u8, run_id: []const u8, command: []const u8, created_at: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(d.allocator);
     defer arena.deinit();
-    const ar = arena.allocator();
-    startQueuedJobLocked(d, ar, thread_id, run_id, command, created_at) catch |e| {
-        failQueuedRunLocked(d, ar, run_id, e);
-        return e;
-    };
-}
-
-fn startQueuedJobLocked(d: *Daemon, ar: Allocator, thread_id: []const u8, run_id: []const u8, command: []const u8, created_at: []const u8) !void {
-    const t = try loadThread(ar, d, thread_id);
+    const t = try loadThread(arena.allocator(), d, thread_id);
     var spec = try threadCheckSpec(t, command);
     spec.run_id = run_id;
     spec.created_at = created_at;
@@ -812,24 +800,6 @@ fn queueCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: []
     d.event_cv.broadcast(gio());
     d.broadcastDelta(ev, .{ .runs = true, .threads = true }, thread_id, .run_upsert, rb.bytes());
     return a.dupe(u8, rb.bytes());
-}
-
-/// Marks a queued run as failed with the start error.
-fn failQueuedRunLocked(d: *Daemon, ar: Allocator, run_id: []const u8, err: anyerror) void {
-    const r = (loadRun(ar, d, run_id) catch return) orelse return;
-    var row = r;
-    var now_buf: [32]u8 = undefined;
-    const now = isoNow(&now_buf);
-    const detail = std.fmt.allocPrint(ar, "Could not start the verification command: {s}", .{@errorName(err)}) catch return;
-    putStr(&row, ar, "State", "failed") catch return;
-    putStr(&row, ar, "Detail", detail) catch return;
-    putStr(&row, ar, "FinishedAt", now) catch return;
-    const json = std.json.Stringify.valueAlloc(ar, std.json.Value{ .object = row }, .{}) catch return;
-    d.store.updateRunJson(run_id, "failed", json) catch return;
-    const thread_id = str(row, "ThreadID");
-    const ev = d.store.emitEvent("RunFinished", "host", thread_id, run_id, 0, null) catch return;
-    d.event_cv.broadcast(gio());
-    d.broadcastDelta(ev, .{ .runs = true, .threads = true }, thread_id, .run_upsert, json);
 }
 
 fn startReviewLocked(d: *Daemon, ar: Allocator, t: ObjectMap) ![24]u8 {

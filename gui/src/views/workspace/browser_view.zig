@@ -15,6 +15,9 @@ const rect = w.rect;
 const R = ui.gpu.Renderer;
 const Editor = core.editor_core.EditorCore;
 const shm = rich.browser_shm;
+const Handoff = @import("browser_handoff.zig");
+pub const library_ui = @import("browser_library.zig");
+const protocol = @import("app").protocol;
 const Record = shm.BrowserTabRecord;
 const A = std.mem.Allocator;
 const num = ui.scene.number;
@@ -59,6 +62,9 @@ pub const site_popover_id = id("site popover");
 pub const more_menu_id = id("more menu");
 pub const more_popover_id = id("more popover");
 pub const downloads_btn_id = id("downloads btn");
+pub const downloads_popover_id = id("downloads popover");
+pub const bookmark_btn_id = id("bookmark");
+pub const bookmark_popover_id = id("bookmark popover");
 pub const engine_action_id = id("engine action");
 pub const newtab_search_id = id("newtab search");
 pub const dialog_input_id = id("dialog input");
@@ -237,14 +243,27 @@ pub const State = struct {
     find: Editor,
     newtab_search: Editor,
     dialog_input: Editor,
+    library_search: Editor,
+    bookmark_title: Editor,
     dialog_guard: PromptGuard = .{},
+    handoff: Handoff.State = .{},
     permission_guard: PromptGuard = .{},
     /// Persistent media grants need a host that can forward the remember flag.
     remember_media: ?*const fn (?*anyopaque, ws.BrowserPermissionReply) void = null,
+    now_unix: i64 = 0,
     find_open: bool = false,
     drawer: ?Drawer = null,
+    history_range: library_ui.HistoryRange = .all,
+    download_filter: library_ui.DownloadFilter = .all,
+    bookmark_host_filter: u64 = 0,
+    clear_history_confirm: bool = false,
     site_info_open: bool = false,
     more_menu_open: bool = false,
+    downloads_popover_open: bool = false,
+    bookmark_popover_open: bool = false,
+    bookmark_newly_added: bool = false,
+    copied_key: u64 = 0,
+    copied_until: f64 = 0,
     ctx_menu_open: bool = false,
     ctx_menu_anchor: Rect = .{},
     /// The engine page menu that the GUI shows and has not answered, or 0.
@@ -286,12 +305,18 @@ pub const State = struct {
         errdefer find.deinit();
         var newtab_search = try Editor.init(a, .{ .multiline = false });
         errdefer newtab_search.deinit();
+        var dialog_input = try Editor.init(a, .{ .multiline = false });
+        errdefer dialog_input.deinit();
+        var library_search = try Editor.init(a, .{ .multiline = false });
+        errdefer library_search.deinit();
         return .{
             .a = a,
             .address = address,
             .find = find,
             .newtab_search = newtab_search,
-            .dialog_input = try Editor.init(a, .{ .multiline = false }),
+            .dialog_input = dialog_input,
+            .library_search = library_search,
+            .bookmark_title = try Editor.init(a, .{ .multiline = false }),
         };
     }
 
@@ -302,6 +327,8 @@ pub const State = struct {
         self.find.deinit();
         self.newtab_search.deinit();
         self.dialog_input.deinit();
+        self.library_search.deinit();
+        self.bookmark_title.deinit();
         self.* = undefined;
     }
 
@@ -326,7 +353,9 @@ pub const State = struct {
     pub fn leaveProject(self: *State, c: *C, sink: Sink) !void {
         var fresh = try State.init(self.a);
         fresh.engine = self.engine;
+        fresh.handoff.masks = self.handoff.masks;
         fresh.language = self.language;
+        fresh.now_unix = self.now_unix;
         fresh.bookmarks = self.bookmarks;
         fresh.history = self.history;
         fresh.downloads = self.downloads;
@@ -334,7 +363,8 @@ pub const State = struct {
         fresh.sent_visible_tab = self.sent_visible_tab;
         finishPageMenu(self, sink, "dismiss");
         if (c.layout.focused == page_id or c.layout.focused == address_id or c.layout.focused == find_id or
-            c.layout.focused == newtab_search_id or c.layout.focused == dialog_input_id) c.layout.focused = null;
+            c.layout.focused == newtab_search_id or c.layout.focused == dialog_input_id or
+            c.layout.focused == library_ui.search_id or c.layout.focused == library_ui.bookmark_title_id) c.layout.focused = null;
         self.deinit();
         self.* = fresh;
     }
@@ -551,7 +581,8 @@ fn isShortcut(code: u32, mods: w.Mods) bool {
     if (!mods.primary()) return false;
     return switch (code) {
         'R', 'T', 187, 189, 107, 109 => true,
-        'F', 'L', 'W', 'P', '0', 0xdb, 0xdd => !mods.shift,
+        'O' => mods.shift,
+        'D', 'F', 'H', 'J', 'L', 'W', 'P', '0', 0xdb, 0xdd => !mods.shift,
         else => false,
     };
 }
@@ -588,6 +619,44 @@ fn shortcut(c: *C, s: *State, tab: Record, key: w.Key, mods: w.Mods, sink: Sink)
         39, 0xdd => if (tab.snapshot.can_go_forward) sink.emit(.{ .browser_forward = tab_id }),
         'P' => if (tab_id != 0 and s.engine.cef) sink.emit(.{ .browser_command = .{ .tab_id = tab_id, .command = .print } }),
         'F' => try setFind(c, s, true, sink),
+        'H' => {
+            s.drawer = if (s.drawer == .history) null else .history;
+            s.library_offset = 0;
+            s.clear_history_confirm = false;
+            s.downloads_popover_open = false;
+            s.bookmark_popover_open = false;
+            c.requestFrame();
+        },
+        'J' => {
+            s.drawer = if (s.drawer == .downloads) null else .downloads;
+            s.library_offset = 0;
+            s.downloads_popover_open = false;
+            s.bookmark_popover_open = false;
+            c.requestFrame();
+        },
+        'O' => {
+            s.drawer = if (s.drawer == .bookmarks) null else .bookmarks;
+            s.library_offset = 0;
+            s.downloads_popover_open = false;
+            s.bookmark_popover_open = false;
+            c.requestFrame();
+        },
+        'D' => if (tab_id != 0 and !isNewTabUrl(tab.snapshot.url)) {
+            var existing_title: ?[]const u8 = null;
+            for (s.bookmarks) |bm| if (std.mem.eql(u8, bm.url, tab.snapshot.url)) {
+                existing_title = bm.title;
+                break;
+            };
+            const init_title = if (existing_title) |et| (if (et.len > 0) et else tab.snapshot.title) else tab.snapshot.title;
+            try s.bookmark_title.setText(if (init_title.len > 0) init_title else library_ui.extractHost(tab.snapshot.url));
+            s.bookmark_newly_added = existing_title == null;
+            if (existing_title == null) sink.emit(.{ .browser_bookmark = tab_id });
+            s.bookmark_popover_open = true;
+            s.downloads_popover_open = false;
+            s.site_info_open = false;
+            s.more_menu_open = false;
+            c.requestFrame();
+        },
         'L' => {
             _ = c.layout.setFocus(address_id);
             s.address.selectAll();
@@ -838,11 +907,19 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
     const t = tab.snapshot;
     const lang = s.language;
     const p = c.palette;
-    const inner = r.inset(.all(6));
+    const pad: f32 = 6;
+    const row_h: f32 = 34;
+    const row_gap: f32 = 2;
+    const sep_h: f32 = 11;
+    const row_rad: f32 = 16;
+    const row_px: f32 = 13;
+    const inner = r.inset(.all(pad));
     const MenuItem = struct {
         icon: w.IconId,
         label: []const u8,
-        cmd: ws.BrowserCommandKind,
+        cmd: ?ws.BrowserCommandKind = null,
+        drawer: ?Drawer = null,
+        sep: bool = false,
     };
     const is_ntp = isNewTabUrl(t.url);
     const items = [_]MenuItem{
@@ -850,29 +927,78 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
         .{ .icon = .pin, .label = if (tab.pinned) tr(lang, "Unpin Tab", "取消固定标签页") else tr(lang, "Pin Tab", "固定标签页"), .cmd = if (tab.pinned) .unpin else .pin },
         .{ .icon = .audio_waveform, .label = if (t.muted) tr(lang, "Unmute Tab", "取消静音") else tr(lang, "Mute Tab", "静音标签页"), .cmd = if (t.muted) .unmute else .mute },
         .{ .icon = .maximize, .label = tr(lang, "Toggle Fullscreen", "切换全屏"), .cmd = .fullscreen },
-        .{ .icon = .printer, .label = tr(lang, "Print Page", "打印页面"), .cmd = .print },
-        .{ .icon = .download, .label = tr(lang, "Save as PDF", "另存为 PDF"), .cmd = .save_pdf },
-        .{ .icon = .code, .label = tr(lang, "Inspect / DevTools", "开发者工具"), .cmd = .devtools },
+        .{ .icon = .star, .label = tr(lang, "Bookmarks Manager", "书签管理"), .drawer = .bookmarks, .sep = true },
+        .{ .icon = .history, .label = tr(lang, "Browsing History", "历史记录"), .drawer = .history },
+        .{ .icon = .download, .label = tr(lang, "Downloads Manager", "下载管理"), .drawer = .downloads },
+        .{ .icon = .printer, .label = tr(lang, "Print Page", "打印页面"), .cmd = .print, .sep = true },
+        .{ .icon = .save, .label = tr(lang, "Save as PDF", "另存为 PDF"), .cmd = .save_pdf },
+        .{ .icon = .code, .label = tr(lang, "Inspect / DevTools", "开发者工具"), .cmd = .devtools, .sep = true },
         .{ .icon = .external_link, .label = tr(lang, "Open Externally", "在系统浏览器打开"), .cmd = .open_external },
-        .{ .icon = .history, .label = tr(lang, "Reopen Closed Tab", "重新打开关闭的标签页"), .cmd = .reopen_tab },
+        .{ .icon = .rotate_ccw, .label = tr(lang, "Reopen Closed Tab", "重新打开关闭的标签页"), .cmd = .reopen_tab },
     };
+    var active_tile: ?Rect = null;
     var y = inner.y;
     for (items, 0..) |it, i| {
-        const page_only = it.cmd == .print or it.cmd == .save_pdf or it.cmd == .open_external or it.cmd == .mute or it.cmd == .unmute;
+        if (i > 0) y += if (it.sep) sep_h else row_gap;
+        const page_only = if (it.cmd) |cmd| (cmd == .print or cmd == .save_pdf or cmd == .open_external or cmd == .mute or cmd == .unmute) else false;
         const enabled = !page_only or !is_ntp;
-        const row = rect(inner.x, y, inner.w, 30);
-        const hit = try c.control(w.childId(more_popover_id, i), row, enabled);
-        if (enabled and hit.hovered) try c.box(row, 7, ui.glass.glassHoverBg(p));
-        const ink = if (!enabled) p.text_subtle else p.text;
-        try c.icon(it.icon, rect(row.x + 8, row.y + 8, 14, 14), if (!enabled) p.text_subtle else if (hit.hovered) p.text else p.icon_muted);
-        try c.label(rect(row.x + 28, row.y, row.w - 34, row.h), it.label, 12.5, ink, false);
+        const row_id = w.childId(more_popover_id, i);
+        const row = rect(inner.x, y, inner.w, row_h);
+        const hit = try c.control(row_id, row, enabled);
+        if (enabled and (hit.hovered or (c.focus_visible and hit.focused))) {
+            active_tile = rect(pad, y - r.y, inner.w, row_h);
+        }
         if (hit.clicked and enabled) {
-            env.sink.emit(.{ .browser_command = .{ .tab_id = t.tab_id, .command = it.cmd, .url = t.url } });
+            if (it.drawer) |dr| {
+                s.drawer = dr;
+                s.library_offset = 0;
+                s.clear_history_confirm = false;
+            } else if (it.cmd) |cmd| {
+                env.sink.emit(.{ .browser_command = .{ .tab_id = t.tab_id, .command = cmd, .url = t.url } });
+            }
             s.more_menu_open = false;
             c.requestFrame();
         }
-        y += 31;
+        y += row_h;
     }
+    const hl = try c.slidingHighlight(w.childId(more_popover_id, 0x41), active_tile, c.focus_visible);
+    if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
+        const hl_r = rect(r.x + hl.r.x, r.y + hl.r.y, hl.r.w, hl.r.h);
+        try ui.glass.paintLiquidMenuHighlight(c, hl_r, row_rad, 0, hl.alpha);
+        if (c.focus_visible) {
+            try c.border(hl_r, row_rad, @splat(0), ui.theme.withAlpha(p.focus, 0.75 * hl.alpha), 1 / c.scale);
+        }
+    }
+    const sep_inset = pad + row_px;
+    const sep_col = ui.theme.withAlpha(p.text, if (p.dark) 0.14 else 0.11);
+    y = inner.y;
+    for (items, 0..) |it, i| {
+        if (i > 0) {
+            if (it.sep) {
+                try c.box(rect(r.x + sep_inset, y + 5, @max(0, r.w - sep_inset * 2), 1), 0.5, sep_col);
+                y += sep_h;
+            } else {
+                y += row_gap;
+            }
+        }
+        const page_only = if (it.cmd) |cmd| (cmd == .print or cmd == .save_pdf or cmd == .open_external or cmd == .mute or cmd == .unmute) else false;
+        const enabled = !page_only or !is_ntp;
+        const row = rect(inner.x, y, inner.w, row_h);
+        const ink = if (enabled) p.text else ui.theme.withAlpha(p.text, p.text[3] * 0.40);
+        try c.icon(it.icon, rect(row.x + row_px, row.y + (row_h - 15) / 2, 15, 15), ink);
+        try c.labelWeight(rect(row.x + row_px + 25, row.y, @max(0, row.w - row_px * 2 - 25), row.h), it.label, 13, .medium, ink, false);
+        y += row_h;
+    }
+}
+
+fn paintDownloadsPopoverWrap(c: *C, r: Rect) !void {
+    const env: *PopoverEnv = @ptrCast(@alignCast(c.user_data.?));
+    try library_ui.paintDownloadsPopover(c, r, env.state, env.tab, env.sink);
+}
+
+fn paintBookmarkPopoverWrap(c: *C, r: Rect) !void {
+    const env: *PopoverEnv = @ptrCast(@alignCast(c.user_data.?));
+    try library_ui.paintBookmarkPopover(c, r, env.state, env.tab, env.sink);
 }
 
 fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
@@ -918,6 +1044,8 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
             sink.emit(.{ .browser_site_data = .{ .tab_id = t.tab_id } });
         }
         s.more_menu_open = false;
+        s.downloads_popover_open = false;
+        s.bookmark_popover_open = false;
         c.requestFrame();
     }
 
@@ -959,26 +1087,62 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
         }
     }
     var saved = false;
+    var saved_title: []const u8 = "";
     for (s.bookmarks) |bookmark| if (std.mem.eql(u8, bookmark.url, t.url)) {
         saved = true;
+        saved_title = bookmark.title;
         break;
     };
-    if (try iconButton(c, id("bookmark"), rect(end - 5 * bw, y, bw, h), .star, if (saved) tr(s.language, "Remove bookmark", "移除书签") else tr(s.language, "Bookmark page", "添加书签"), t.url.len != 0, saved)) sink.emit(.{ .browser_bookmark = t.tab_id });
-    if (try iconButton(c, find_button_id, rect(end - 4 * bw, y, bw, h), .search, tr(s.language, "Find in page", "在页面中查找"), present, s.find_open)) try setFind(c, s, !s.find_open, sink);
-    if (try iconButton(c, downloads_btn_id, rect(end - 3 * bw, y, bw, h), .download, tr(s.language, "Downloads", "下载"), true, s.drawer == .downloads)) {
-        s.drawer = if (s.drawer == .downloads) null else .downloads;
-        s.library_offset = 0;
+    const can_bookmark = !isNewTabUrl(t.url);
+    const bookmark_anchor = rect(end - 5 * bw, y, bw, h);
+    if (try iconButton(c, bookmark_btn_id, bookmark_anchor, if (saved) .star_filled else .star, if (saved) tr(s.language, "Edit bookmark (Ctrl+D)", "编辑书签 (Ctrl+D)") else tr(s.language, "Bookmark page (Ctrl+D)", "添加书签 (Ctrl+D)"), can_bookmark, saved or s.bookmark_popover_open)) {
+        if (!s.bookmark_popover_open) {
+            const init_title = if (saved and saved_title.len > 0) saved_title else if (t.title.len > 0) t.title else library_ui.extractHost(t.url);
+            try s.bookmark_title.setText(init_title);
+            s.bookmark_newly_added = !saved;
+            if (!saved) sink.emit(.{ .browser_bookmark = t.tab_id });
+            s.bookmark_popover_open = true;
+            s.downloads_popover_open = false;
+            s.site_info_open = false;
+            s.more_menu_open = false;
+        } else {
+            s.bookmark_popover_open = false;
+        }
         c.requestFrame();
     }
-    if (try iconButton(c, id("library"), rect(end - 2 * bw, y, bw, h), .book_open, tr(s.language, "Browser library", "浏览器资料库"), true, s.drawer == .bookmarks or s.drawer == .history)) {
-        s.drawer = if (s.drawer == .bookmarks or s.drawer == .history) null else .bookmarks;
+    if (try iconButton(c, find_button_id, rect(end - 4 * bw, y, bw, h), .search, tr(s.language, "Find in page (Ctrl+F)", "在页面中查找 (Ctrl+F)"), present, s.find_open)) try setFind(c, s, !s.find_open, sink);
+    const downloads = if (s.downloads.len > 0) s.downloads else tab.downloads orelse &.{};
+    const active_dls = library_ui.activeDownloadCount(downloads);
+    const downloads_anchor = rect(end - 3 * bw, y, bw, h);
+    if (try iconButton(c, downloads_btn_id, downloads_anchor, .download, tr(s.language, "Downloads (Ctrl+J)", "下载 (Ctrl+J)"), true, s.downloads_popover_open or s.drawer == .downloads)) {
+        if (s.drawer == .downloads) {
+            s.drawer = null;
+            s.downloads_popover_open = false;
+        } else {
+            s.downloads_popover_open = !s.downloads_popover_open;
+            s.bookmark_popover_open = false;
+            s.site_info_open = false;
+            s.more_menu_open = false;
+        }
+        c.requestFrame();
+    }
+    if (active_dls > 0 and downloads_anchor.w >= 18) {
+        try c.box(rect(downloads_anchor.right() - 7, downloads_anchor.y + 4, 6, 6), 3, c.palette.accent);
+    }
+    if (try iconButton(c, id("library"), rect(end - 2 * bw, y, bw, h), .book_open, tr(s.language, "Bookmarks & History (Ctrl+H)", "书签与历史记录 (Ctrl+H)"), true, s.drawer != null)) {
+        s.drawer = if (s.drawer != null) null else .bookmarks;
         s.library_offset = 0;
+        s.clear_history_confirm = false;
+        s.downloads_popover_open = false;
+        s.bookmark_popover_open = false;
         c.requestFrame();
     }
     const more_anchor = rect(end - bw, y, bw, h);
     if (try iconButton(c, more_menu_id, more_anchor, .ellipsis, tr(s.language, "More actions", "更多操作"), true, s.more_menu_open)) {
         s.more_menu_open = !s.more_menu_open;
         s.site_info_open = false;
+        s.downloads_popover_open = false;
+        s.bookmark_popover_open = false;
         c.requestFrame();
     }
 
@@ -989,8 +1153,14 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     if (s.site_info_open or w.popoverMounted(c, site_popover_id)) {
         _ = try w.popover(c, site_popover_id, site_anchor, .{ .w = 306, .h = 272 }, &s.site_info_open, paintSiteInfoPopover);
     }
+    if (s.bookmark_popover_open or w.popoverMounted(c, bookmark_popover_id)) {
+        _ = try w.popover(c, bookmark_popover_id, bookmark_anchor, .{ .w = 324, .h = 186, .align_end = true, .radius = 16 }, &s.bookmark_popover_open, paintBookmarkPopoverWrap);
+    }
+    if (s.downloads_popover_open or w.popoverMounted(c, downloads_popover_id)) {
+        _ = try w.popover(c, downloads_popover_id, downloads_anchor, .{ .w = 348, .h = library_ui.downloadsPopoverHeight(s, tab), .align_end = true, .radius = 16 }, &s.downloads_popover_open, paintDownloadsPopoverWrap);
+    }
     if (s.more_menu_open or w.popoverMounted(c, more_popover_id)) {
-        _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 264, .h = 293, .align_end = true }, &s.more_menu_open, paintMoreMenuPopover);
+        _ = try w.popover(c, more_popover_id, more_anchor, .{ .w = 264, .h = 468, .align_end = true, .radius = 22, .kind = .dropdown }, &s.more_menu_open, paintMoreMenuPopover);
     }
 }
 
@@ -1053,86 +1223,8 @@ fn findBar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     if (try iconButton(c, id("close find"), rect(x + 2 * bw, row.y, bw, row.h), .x, tr(s.language, "Close find", "关闭查找"), true, false)) try setFind(c, s, false, sink);
 }
 
-fn downloadStatus(language: ws.Language, state: []const u8) []const u8 {
-    if (language == .en) return state;
-    const names = std.StaticStringMap([]const u8).initComptime(.{
-        .{ "pending", "待处理" },
-        .{ "waiting", "等待中" },
-        .{ "paused", "已暂停" },
-        .{ "canceled", "已取消" },
-        .{ "completed", "已完成" },
-        .{ "failed", "失败" },
-    });
-    return names.get(state) orelse state;
-}
-
-fn library(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
-    const section = s.drawer orelse return;
-    const sections = [_]w.Tab{ .{ .label = tr(s.language, "Bookmarks", "书签") }, .{ .label = tr(s.language, "History", "历史记录") }, .{ .label = tr(s.language, "Downloads", "下载") } };
-    const row = rect(r.x + 4, r.y + 4, r.w - 30, 30);
-    const selection = try w.tabs(c, id("library tabs"), row, &sections, @backingInt(section), .horizontal);
-    if (selection.changed) {
-        s.drawer = @as(Drawer, @fromBackingInt(@intCast(selection.index)));
-        s.library_offset = 0;
-        c.requestFrame();
-    }
-    if (try iconButton(c, id("close library"), rect(row.right(), row.y, 26, row.h), .x, tr(s.language, "Close library", "关闭资料库"), true, false)) {
-        s.drawer = null;
-        c.requestFrame();
-        return;
-    }
-    const group = s.drawer.?;
-    const downloads = if (s.downloads.len > 0) s.downloads else tab.downloads orelse &.{};
-    const count = switch (group) {
-        .bookmarks => s.bookmarks.len,
-        .history => s.history.len,
-        .downloads => downloads.len,
-    };
-    const body = rect(r.x + 6, row.bottom() + 4, r.w - 12, r.bottom() - row.bottom() - 8);
-    if (body.isEmpty()) return;
-    if (count == 0) {
-        const message = switch (group) {
-            .bookmarks => tr(s.language, "No bookmarks yet", "暂无书签"),
-            .history => tr(s.language, "No browsing history", "暂无浏览记录"),
-            .downloads => tr(s.language, "No downloads yet", "暂无下载记录"),
-        };
-        try c.label(body, message, 13, c.palette.text_subtle, true);
-        return;
-    }
-    const owner = id("library rows");
-    const old_wheel = c.layer.wheel;
-    const old_clip = c.layer.clip;
-    c.layer.wheel = owner;
-    c.layer.clip = old_clip.intersect(body);
-    defer {
-        c.layer.clip = old_clip;
-        c.layer.wheel = old_wheel;
-    }
-    try c.region(owner, body, false, .default);
-    const height: f32 = 42;
-    const lres = try c.smoothScroll(owner, &s.library_offset, @max(0, num(count) * height - body.h), .{});
-    const snapped = lres.snapped;
-    const first: usize = @intFromFloat(@floor(snapped / height));
-    const last: usize = @min(count, @as(usize, @intFromFloat(@ceil((snapped + body.h) / height))));
-    try c.scene.pushClip(c.pixels(body), 0);
-    defer c.scene.popClip() catch unreachable;
-    for (first..last) |i| {
-        const tile = rect(body.x, body.y + num(i) * height - snapped, body.w, height - 2);
-        const title, const meta, const url = switch (group) {
-            .bookmarks => .{ s.bookmarks[i].title, s.bookmarks[i].url, s.bookmarks[i].url },
-            .history => .{ s.history[i].title, s.history[i].url, s.history[i].url },
-            .downloads => .{ downloads[i].name, downloadStatus(s.language, downloads[i].state), "" },
-        };
-        const interaction = try c.control(w.childId(owner, i), tile, url.len > 0);
-        if (interaction.hovered) try c.box(tile, 7, ui.glass.glassHoverBg(c.palette));
-        try c.label(rect(tile.x + 6, tile.y + 1, tile.w - 12, 20), if (title.len == 0) meta else title, 13, c.palette.text, false);
-        try c.label(rect(tile.x + 6, tile.y + 21, tile.w - 12, 17), meta, 11, c.palette.text_muted, false);
-        if (interaction.clicked) {
-            navigate(sink, s.active_tab, url);
-            s.drawer = null;
-            c.requestFrame();
-        }
-    }
+pub fn navigateFromLibrary(sink: Sink, tab: u64, url: []const u8) void {
+    navigate(sink, tab, url);
 }
 
 fn engineNeedsBanner(s: *const State) bool {
@@ -1211,22 +1303,36 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
         try s.dialog_input.setText(dialog.default_text);
     }
     const guarded = !s.dialog_guard.ready;
-    try c.border(bar.inset(.symmetric(6, 2)), 8, ui.glass.glassCardFill(p), ui.theme.withAlpha(p.accent, 0.45), 1);
-    const inner = bar.inset(.symmetric(12, 6));
+    try c.border(bar.inset(.symmetric(6, 2)), 12, ui.glass.glassCardFill(p), ui.theme.withAlpha(p.accent, 0.42), 1);
+    const inner = bar.inset(.symmetric(14, 6));
+    const badge_r = rect(inner.x, inner.y + 1, 18, 18);
+    try c.box(badge_r, 9, p.accent_surface);
+    try c.icon(if (is_alert) .info else .circle_help, badge_r.inset(.all(3.5)), p.accent);
     const head = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ if (dialog.origin.len > 0) dialog.origin else tr(lang, "Page says", "页面提示"), dialog.message });
-    try c.labelWeight(rect(inner.x, inner.y, inner.w, 20), head, 12.5, .medium, p.text, false);
+    try c.labelWeight(rect(badge_r.right() + 7, inner.y, @max(0, inner.right() - badge_r.right() - 7), 20), head, 12.5, .medium, p.text, false);
     const row_y = inner.y + 24;
-    const cancel_w: f32 = if (is_alert) 0 else 72;
-    const ok_w: f32 = 68;
+    const raw_cancel_w: f32 = if (is_alert) 0 else 72;
+    const raw_ok_w: f32 = 72;
+    const btn_gap: f32 = if (raw_cancel_w > 0) 6 else 0;
+    const max_btns_w = if (is_prompt) @max(0, inner.w - 68) else inner.w;
+    const btn_scale = if (raw_ok_w + raw_cancel_w + btn_gap > max_btns_w and raw_ok_w + raw_cancel_w > 0)
+        @max(0, max_btns_w - btn_gap) / (raw_ok_w + raw_cancel_w)
+    else
+        1.0;
+    const ok_w = raw_ok_w * btn_scale;
+    const cancel_w = raw_cancel_w * btn_scale;
+    const ok_x = inner.right() - ok_w - (if (cancel_w > 0) cancel_w + btn_gap else 0);
     if (is_prompt) {
-        const input_w = @max(60, inner.w - ok_w - cancel_w - 12);
-        const res = try w.textInput(c, dialog_input_id, rect(inner.x, row_y, input_w, 26), &s.dialog_input, .{ .placeholder = tr(lang, "Enter value…", "输入内容…"), .font = .{ .px = 12 } });
-        if (res.submitted and !guarded and was_ready) {
-            sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = s.dialog_input.text() } });
-            return;
+        const input_w = @max(0, ok_x - inner.x - 8);
+        if (input_w >= 24) {
+            const res = try w.textInput(c, dialog_input_id, rect(inner.x, row_y, input_w, 26), &s.dialog_input, .{ .placeholder = tr(lang, "Enter value…", "输入内容…"), .font = .{ .px = 12 } });
+            if (res.submitted and !guarded and was_ready) {
+                sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = s.dialog_input.text() } });
+                return;
+            }
         }
     }
-    if ((try w.button(c, if (guarded) w.childId(dialog_ok_id, 0) else dialog_ok_id, rect(inner.right() - ok_w - (if (cancel_w > 0) cancel_w + 6 else 0), row_y, ok_w, 26), .{ .variant = .primary, .disabled = guarded, .label = tr(lang, "Confirm", "确认") })).clicked) {
+    if ((try w.button(c, if (guarded) w.childId(dialog_ok_id, 0) else dialog_ok_id, rect(ok_x, row_y, ok_w, 26), .{ .variant = .primary, .disabled = guarded, .label = tr(lang, "Confirm", "确认") })).clicked) {
         sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = if (is_prompt) s.dialog_input.text() else "" } });
     }
     if (!is_alert) {
@@ -1245,16 +1351,31 @@ pub const file_pick_cancel_id = id("file pick cancel");
 fn filePickerBar(c: *C, bar: Rect, s: *State, tab: Record, fp: shm.BrowserFilePicker, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
-    try c.border(bar.inset(.symmetric(6, 2)), 8, p.panel_opaque, p.border_subtle, 1);
-    const inner = bar.inset(.symmetric(12, 4));
+    try c.border(bar.inset(.symmetric(6, 2)), 12, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
+    const inner = bar.inset(.symmetric(14, 5));
+    const stacked = bar.h > 44;
+    const msg_h: f32 = if (stacked) 22 else inner.h;
     const folder = std.mem.eql(u8, fp.mode, "folder");
     const save = std.mem.eql(u8, fp.mode, "save");
-    try c.icon(if (folder) .folder_open else if (save) .download else .paperclip, rect(inner.x, inner.y + (inner.h - 16) / 2, 16, 16), p.icon_muted);
+    const badge_r = rect(inner.x, inner.y + (msg_h - 18) * 0.5, 18, 18);
+    try c.box(badge_r, 9, p.accent_surface);
+    try c.icon(if (folder) .folder_open else if (save) .download else .paperclip, badge_r.inset(.all(3.5)), p.accent);
     const what = if (folder) tr(lang, "The page asks for a folder", "页面请求选择文件夹") else if (save) tr(lang, "The page asks where to save a file", "页面请求保存文件") else tr(lang, "The page asks for files", "页面请求选择文件");
     const msg = if (fp.name.len > 0) try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ what, fp.name }) else what;
-    const cancel_r = rect(inner.right() - 72, inner.y + (inner.h - 26) / 2, 72, 26);
-    const choose_r = rect(cancel_r.x - 96 - 6, cancel_r.y, 96, 26);
-    try c.label(rect(inner.x + 22, inner.y, @max(0, choose_r.x - inner.x - 28), inner.h), msg, 12, p.text, false);
+    const raw_cancel: f32 = 72;
+    const raw_choose: f32 = 100;
+    const btn_gap: f32 = 6;
+    const btn_scale = if (raw_cancel + raw_choose + btn_gap > inner.w)
+        @max(0, inner.w - btn_gap) / (raw_cancel + raw_choose)
+    else
+        1.0;
+    const cancel_w = raw_cancel * btn_scale;
+    const choose_w = raw_choose * btn_scale;
+    const btn_y = if (stacked) inner.bottom() - 26 else inner.y + (inner.h - 26) * 0.5;
+    const cancel_r = rect(inner.right() - cancel_w, btn_y, cancel_w, 26);
+    const choose_r = rect(cancel_r.x - choose_w - btn_gap, btn_y, choose_w, 26);
+    const msg_right = if (stacked) inner.right() else choose_r.x - 8;
+    try c.label(rect(badge_r.right() + 7, inner.y, @max(0, msg_right - badge_r.right() - 7), msg_h), msg, 12, p.text, false);
     const choose_label = if (folder) tr(lang, "Choose folder…", "选择文件夹…") else if (save) tr(lang, "Save as…", "另存为…") else tr(lang, "Choose…", "选择…");
     if ((try w.button(c, file_pick_choose_id, choose_r, .{ .variant = .primary, .label = choose_label })).clicked) {
         s.answered_picker_id = fp.id;
@@ -1272,11 +1393,13 @@ fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPerm
     const lang = s.language;
     _ = s.permission_guard.observe(c, tab, perm.id);
     const guarded = !s.permission_guard.ready;
-    try c.border(bar.inset(.symmetric(6, 2)), 8, p.warning_surface, ui.theme.withAlpha(p.warning, 0.42), 1);
-    const inner = bar.inset(.symmetric(12, 4));
-    const stacked = bar.h > 40;
-    const msg_h: f32 = if (stacked) 24 else inner.h;
-    try c.icon(.shield_alert, rect(inner.x, inner.y + (msg_h - 16) / 2, 16, 16), p.warning);
+    try c.border(bar.inset(.symmetric(6, 2)), 12, p.warning_surface, ui.theme.withAlpha(p.warning, 0.42), 1);
+    const inner = bar.inset(.symmetric(14, 5));
+    const stacked = bar.h > 44;
+    const msg_h: f32 = if (stacked) 22 else inner.h;
+    const badge_r = rect(inner.x, inner.y + (msg_h - 18) * 0.5, 18, 18);
+    try c.box(badge_r, 9, ui.theme.withAlpha(p.warning, if (p.dark) 0.22 else 0.16));
+    try c.icon(.shield_alert, badge_r.inset(.all(3.5)), p.warning);
     const kinds = perm.kinds orelse &.{};
     var kbuf: std.ArrayList(u8) = .empty;
     for (kinds, 0..) |k, i| {
@@ -1289,19 +1412,31 @@ fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPerm
         tr(lang, "requests permission", "请求权限"),
         kind_str,
     });
-    const deny_r = rect(inner.right() - 68, inner.bottom() - 27, 68, 24);
     const can_remember = perm.is_media and perm.origin.len > 0 and std.mem.eql(u8, perm.origin, perm.top_origin) and
         !tab.snapshot.agent_driven and !std.mem.eql(u8, tab.snapshot.context.kind, "private") and s.remember_media != null;
-    const persistent_w: f32 = if (can_remember) 112 else 0;
-    const allow_w: f32 = if (perm.is_media) 96 else 68;
-    const allow_r = rect(deny_r.x - persistent_w - allow_w - 6, deny_r.y, allow_w, deny_r.h);
-    const msg_right = if (stacked) inner.right() else allow_r.x;
-    try c.label(rect(inner.x + 22, inner.y, @max(0, msg_right - inner.x - 28), msg_h), msg, 12, p.text, false);
+    const raw_deny: f32 = 68;
+    const raw_persist: f32 = if (can_remember) 106 else 0;
+    const raw_allow: f32 = if (perm.is_media) 96 else 68;
+    const gaps_w: f32 = if (can_remember) 12 else 6;
+    const total_raw = raw_deny + raw_persist + raw_allow;
+    const btn_scale = if (total_raw + gaps_w > inner.w and total_raw > 0)
+        @max(0, inner.w - gaps_w) / total_raw
+    else
+        1.0;
+    const deny_w = raw_deny * btn_scale;
+    const persist_w = raw_persist * btn_scale;
+    const allow_w = raw_allow * btn_scale;
+    const btn_h: f32 = 26;
+    const btn_y = if (stacked) inner.bottom() - btn_h else inner.y + (inner.h - btn_h) * 0.5;
+    const deny_r = rect(inner.right() - deny_w, btn_y, deny_w, btn_h);
+    const remember_r = rect(deny_r.x - persist_w - (if (can_remember) @as(f32, 6) else 0), btn_y, persist_w, btn_h);
+    const allow_r = rect((if (can_remember) remember_r.x else deny_r.x) - allow_w - 6, btn_y, allow_w, btn_h);
+    const msg_right = if (stacked) inner.right() else allow_r.x - 8;
+    try c.label(rect(badge_r.right() + 7, inner.y, @max(0, msg_right - badge_r.right() - 7), msg_h), msg, 12, p.text, false);
     if ((try w.button(c, if (guarded) w.childId(perm_allow_id, 0) else perm_allow_id, allow_r, .{ .variant = .primary, .disabled = guarded, .label = if (perm.is_media) tr(lang, "Allow once", "允许一次") else tr(lang, "Allow", "允许") })).clicked) {
         sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = true } });
     }
     if (can_remember) {
-        const remember_r = rect(allow_r.right() + 6, allow_r.y, persistent_w - 6, allow_r.h);
         const remember = try w.button(c, if (guarded) w.childId(perm_remember_id, 0) else perm_remember_id, remember_r, .{
             .variant = .secondary,
             .disabled = guarded,
@@ -1380,20 +1515,51 @@ fn paintNewTabPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
 fn downloadsStrip(c: *C, bar: Rect, s: *State, tab: Record, downloads: []const shm.BrowserDownload, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
-    try c.box(bar, 0, p.toolbar);
-    try c.box(rect(bar.x, bar.y, bar.w, 1), 0, p.border);
+    try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.54, p.glass_level)));
+    try c.box(rect(bar.x, bar.y, bar.w, 1 / c.scale), 0, p.border_subtle);
+    const all_w: f32 = if (bar.w >= 340) 76 else 0;
+    const dismiss_r = rect(bar.right() - 28, bar.y + 6, 24, bar.h - 12);
+    const all_r = rect(dismiss_r.x - all_w - 6, bar.y + 6, all_w, bar.h - 12);
+    const avail_w = @max(0, (if (all_w > 0) all_r.x else dismiss_r.x) - bar.x - 10);
     const max_items = @min(downloads.len, 3);
-    const chip_w = @min(220, (bar.w - 40) / num(@max(1, max_items)));
+    const chip_w = @min(220, @max(0, (avail_w - num(@max(1, max_items) - 1) * 6) / num(@max(1, max_items))));
     for (downloads[0..max_items], 0..) |dl, i| {
+        if (chip_w < 70) break;
         const chip = rect(bar.x + 6 + num(i) * (chip_w + 6), bar.y + 4, chip_w, bar.h - 8);
         const hit = try c.control(w.childId(id("dl.chip"), i), chip, true);
-        try c.border(chip, 7, if (hit.hovered) p.surface_hover else p.surface, p.border_subtle, 1);
-        try c.icon(.download, rect(chip.x + 7, chip.y + 7, 14, 14), p.accent);
-        try c.label(rect(chip.x + 25, chip.y + 1, chip.w - 32, 15), if (dl.name.len > 0) dl.name else dl.id, 11.5, p.text, false);
-        try c.label(rect(chip.x + 25, chip.y + 15, chip.w - 32, 12), downloadStatus(lang, dl.state), 10, p.text_muted, false);
-        if (hit.clicked) sink.emit(.{ .browser_command = .{ .tab_id = tab.snapshot.tab_id, .command = .reveal_download, .extra = dl.path } });
+        const active = library_ui.isDownloadActive(dl.state);
+        const completed = library_ui.isDownloadCompleted(dl.state);
+        try c.border(chip, 8, if (hit.hovered) p.surface_hover else ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1 / c.scale);
+        const chip_icon: w.IconId = if (completed) .check_circle else if (active) .download else .ban;
+        const chip_tint = if (completed) p.success else if (active) p.accent else p.text_subtle;
+        try c.icon(chip_icon, rect(chip.x + 8, chip.y + (chip.h - 14) * 0.5, 14, 14), chip_tint);
+        try c.labelWeight(rect(chip.x + 27, chip.y + 2, @max(0, chip.w - 34), 15), if (dl.name.len > 0) dl.name else dl.id, 11.5, .medium, p.text, false);
+        var b1: [24]u8 = undefined;
+        const sub = if (active and dl.total > 0) blk: {
+            const pct: f64 = std.math.clamp(@as(f64, @floatFromInt(dl.bytes)) * 100.0 / @as(f64, @floatFromInt(dl.total)), 0, 100);
+            break :blk try std.fmt.allocPrint(c.temp(), "{s} · {d:.0}%", .{ library_ui.formatBytes(&b1, dl.bytes), pct });
+        } else if (dl.total > 0 or dl.bytes > 0)
+            try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{ library_ui.formatBytes(&b1, if (dl.total > 0) dl.total else dl.bytes), library_ui.downloadStatusLabel(lang, dl.state) })
+        else
+            library_ui.downloadStatusLabel(lang, dl.state);
+        try c.labelStyled(rect(chip.x + 27, chip.y + 16, @max(0, chip.w - 34), 12), sub, .{ .px = 10, .color = p.text_muted, .tnum = true, .ellipsis = true });
+        if (active) {
+            const frac: f32 = if (dl.total > 0) @floatCast(std.math.clamp(@as(f64, @floatFromInt(dl.bytes)) / @as(f64, @floatFromInt(dl.total)), 0, 1)) else 0.25;
+            try w.progressBar(c, rect(chip.x + 8, chip.bottom() - 3, @max(0, chip.w - 16), 2), frac, .accent);
+        }
+        if (hit.clicked) {
+            const cmd: ws.BrowserCommandKind = if (completed) .open_download else .reveal_download;
+            sink.emit(.{ .browser_command = .{ .tab_id = tab.snapshot.tab_id, .command = cmd, .extra = dl.id } });
+        }
     }
-    if (try iconButton(c, id("dl.dismiss"), rect(bar.right() - 28, bar.y + 4, 24, bar.h - 8), .x, tr(lang, "Hide downloads bar", "隐藏下载栏"), true, false)) {
+    if (all_w > 0) {
+        if ((try w.button(c, id("dl.strip.all"), all_r, .{ .variant = .subtle, .label = tr(lang, "Show all", "全部下载") })).clicked) {
+            s.drawer = .downloads;
+            s.library_offset = 0;
+            c.requestFrame();
+        }
+    }
+    if (try iconButton(c, id("dl.dismiss"), dismiss_r, .x, tr(lang, "Hide downloads bar", "隐藏下载栏"), true, false)) {
         s.dismissed_downloads_strip = true;
         c.requestFrame();
     }
@@ -1476,6 +1642,7 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
 pub const MenuRow = struct {
     label: []const u8,
     shortcut: []const u8 = "",
+    icon: ?w.IconId = null,
     enabled: bool = true,
     separator_before: bool = false,
     act: union(enum) {
@@ -1524,15 +1691,15 @@ pub fn pageMenuRows(buf: []MenuRow, lang: ws.Language, cm: shm.BrowserContextMen
         }
     };
     if (isWebDestination(cm.link)) {
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open link in new tab", "在新标签页打开链接"), .act = .{ .command = "open_link" } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy link", "复制链接"), .act = .{ .copy = cm.link } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save link as…", "链接另存为…"), .act = .{ .command = "save_link" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open link in new tab", "在新标签页打开链接"), .icon = .external_link, .act = .{ .command = "open_link" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy link", "复制链接"), .icon = .copy, .act = .{ .copy = cm.link } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save link as…", "链接另存为…"), .icon = .download, .act = .{ .command = "save_link" } });
         group_start = true;
     }
     if (isWebDestination(cm.image)) {
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open image in new tab", "在新标签页打开图片"), .act = .{ .command = "open_image" } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy image address", "复制图片地址"), .act = .{ .copy = cm.image } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save image as…", "图片另存为…"), .act = .{ .command = "save_image" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Open image in new tab", "在新标签页打开图片"), .icon = .image, .act = .{ .command = "open_image" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy image address", "复制图片地址"), .icon = .copy, .act = .{ .copy = cm.image } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save image as…", "图片另存为…"), .icon = .download, .act = .{ .command = "save_image" } });
         group_start = true;
     }
     if (cm.edit) {
@@ -1542,27 +1709,27 @@ pub fn pageMenuRows(buf: []MenuRow, lang: ws.Language, cm: shm.BrowserContextMen
                 return if (fl) |v| v & bit != 0 else true;
             }
         }.f;
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Undo", "撤销"), .shortcut = "Ctrl+Z", .enabled = can(flags, edit_can_undo), .act = .{ .command = "undo" } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Redo", "重做"), .shortcut = "Ctrl+Shift+Z", .enabled = can(flags, edit_can_redo), .act = .{ .command = "redo" } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Cut", "剪切"), .shortcut = "Ctrl+X", .enabled = can(flags, edit_can_cut) and cm.text.len > 0, .act = .{ .command = "cut" } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .shortcut = "Ctrl+C", .enabled = can(flags, edit_can_copy) and cm.text.len > 0, .act = .{ .copy = cm.text } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Paste", "粘贴"), .shortcut = "Ctrl+V", .enabled = can(flags, edit_can_paste), .act = .{ .command = "paste" } });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Select all", "全选"), .shortcut = "Ctrl+A", .enabled = can(flags, edit_can_select_all), .act = .{ .command = "selectAll" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Undo", "撤销"), .icon = .undo_2, .shortcut = "Ctrl+Z", .enabled = can(flags, edit_can_undo), .act = .{ .command = "undo" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Redo", "重做"), .icon = .rotate_cw, .shortcut = "Ctrl+Shift+Z", .enabled = can(flags, edit_can_redo), .act = .{ .command = "redo" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Cut", "剪切"), .icon = .scissors, .shortcut = "Ctrl+X", .enabled = can(flags, edit_can_cut) and cm.text.len > 0, .act = .{ .command = "cut" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .icon = .copy, .shortcut = "Ctrl+C", .enabled = can(flags, edit_can_copy) and cm.text.len > 0, .act = .{ .copy = cm.text } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Paste", "粘贴"), .icon = .clipboard, .shortcut = "Ctrl+V", .enabled = can(flags, edit_can_paste), .act = .{ .command = "paste" } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Select all", "全选"), .icon = .list_checks, .shortcut = "Ctrl+A", .enabled = can(flags, edit_can_select_all), .act = .{ .command = "selectAll" } });
         group_start = true;
     } else if (cm.text.len > 0) {
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .shortcut = "Ctrl+C", .act = .{ .copy = cm.text } });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Copy", "复制"), .icon = .copy, .shortcut = "Ctrl+C", .act = .{ .copy = cm.text } });
         group_start = true;
     }
     if (n == 0) {
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Back", "后退"), .enabled = t.can_go_back, .act = .back });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Forward", "前进"), .enabled = t.can_go_forward, .act = .forward });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Reload", "重新加载"), .shortcut = "Ctrl+R", .act = .reload });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Back", "后退"), .icon = .arrow_left, .enabled = t.can_go_back, .act = .back });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Forward", "前进"), .icon = .arrow_right, .enabled = t.can_go_forward, .act = .forward });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Reload", "重新加载"), .icon = .refresh_cw, .shortcut = "Ctrl+R", .act = .reload });
         group_start = true;
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Print page", "打印页面"), .shortcut = "Ctrl+P", .enabled = cef, .act = .print });
-        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save page as PDF", "将页面另存为 PDF"), .act = .save_pdf });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Print page", "打印页面"), .icon = .printer, .shortcut = "Ctrl+P", .enabled = cef, .act = .print });
+        Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Save page as PDF", "将页面另存为 PDF"), .icon = .download, .act = .save_pdf });
         group_start = true;
     }
-    Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Inspect element", "检查元素"), .act = .{ .command = "inspect" } });
+    Add.row(buf, &n, &group_start, .{ .label = tr(lang, "Inspect element", "检查元素"), .icon = .code, .act = .{ .command = "inspect" } });
     return buf[0..n];
 }
 
@@ -1624,7 +1791,7 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
         var buf: [16]MenuRow = undefined;
         const rows = pageMenuRows(&buf, lang, cm, t, s.engine.cef);
         var items: [16]w.RichMenuItem = undefined;
-        for (rows, 0..) |r, i| items[i] = .{ .label = r.label, .shortcut = r.shortcut, .enabled = r.enabled, .separator_before = r.separator_before };
+        for (rows, 0..) |r, i| items[i] = .{ .label = r.label, .icon = r.icon, .shortcut = r.shortcut, .enabled = r.enabled, .separator_before = r.separator_before };
         const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, items[0..rows.len], &s.ctx_menu_open, .{ .min_width = 236, .opened_this_frame = opened_now, .stagger_rows = false });
         if (pick.changed and pick.index < rows.len) switch (rows[pick.index].act) {
             .command => |cmd| finishPageMenu(s, sink, cmd),
@@ -1643,15 +1810,15 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
     }
     // Only engines without page menu support use the local menu.
     if (s.engine.cef) return;
-    const base_labels = [_][]const u8{
-        tr(lang, "Back", "后退"),
-        tr(lang, "Forward", "前进"),
-        tr(lang, "Reload", "重新加载"),
-        tr(lang, "Copy URL", "复制网址"),
-        tr(lang, "Open Externally", "外部打开"),
-        tr(lang, "Inspect / DevTools", "检查元素 / 开发者工具"),
+    const base_items = [_]w.RichMenuItem{
+        .{ .label = tr(lang, "Back", "后退"), .icon = .arrow_left, .enabled = t.can_go_back },
+        .{ .label = tr(lang, "Forward", "前进"), .icon = .arrow_right, .enabled = t.can_go_forward },
+        .{ .label = tr(lang, "Reload", "重新加载"), .icon = .refresh_cw },
+        .{ .label = tr(lang, "Copy URL", "复制网址"), .icon = .copy, .separator_before = true },
+        .{ .label = tr(lang, "Open Externally", "外部打开"), .icon = .external_link },
+        .{ .label = tr(lang, "Inspect / DevTools", "检查元素 / 开发者工具"), .icon = .code, .separator_before = true },
     };
-    const pick = try w.contextMenu(c, ctx_menu_id, s.ctx_menu_anchor, &base_labels, base_labels.len, &s.ctx_menu_open);
+    const pick = try w.richContextMenu(c, ctx_menu_id, s.ctx_menu_anchor, &base_items, &s.ctx_menu_open, .{ .min_width = 210 });
     if (pick.changed) {
         switch (pick.index) {
             0 => sink.emit(.{ .browser_back = t.tab_id }),
@@ -1666,7 +1833,25 @@ fn paintContextMenu(c: *C, s: *State, tab: Record, sink: Sink) !void {
 }
 
 pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
+    return paintDocked(c, r, s, sink, &.{}, &.{});
+}
+
+pub fn paintDocked(c: *C, r: Rect, s: *State, sink: Sink, runs: []const protocol.Run, threads: []const protocol.Thread) !void {
     if (r.isEmpty()) return;
+    const page = try paintBrowser(c, r, s, sink);
+    const tab = s.active();
+    if (tab.handoff != null or tab.agent_control != null) {
+        // Keep browser effects below workspace tabs and inside the pane's
+        // edge. The page content and its hit regions keep their full size.
+        const frame = Handoff.innerFrame(r);
+        try c.scene.pushClip(c.pixels(frame), 9 * c.scale);
+        defer c.scene.popClip() catch unreachable;
+        try s.handoff.paint(c, frame, page, s.language, tab, runs, threads, sink);
+    } else s.handoff.reset();
+    try paintContextMenu(c, s, tab, sink);
+}
+
+fn paintBrowser(c: *C, r: Rect, s: *State, sink: Sink) !Rect {
     try routeEvents(c, s, sink);
     s.renderer = c.renderer;
     s.prune();
@@ -1687,27 +1872,28 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
         top += 64;
     } else s.dialog_guard.key = null;
     if (tab.pending_permission) |perm| {
-        const permission_h: f32 = if (r.w < 560) 64 else 38;
+        const permission_h: f32 = if (r.w < 560) 64 else 40;
         try permissionBar(c, rect(r.x, top, r.w, permission_h), s, tab, perm, sink);
         top += permission_h;
     } else s.permission_guard.key = null;
     if (tab.file_picker) |fp| if (fp.id != 0 and fp.id != s.answered_picker_id) {
-        try filePickerBar(c, rect(r.x, top, r.w, 38), s, tab, fp, sink);
-        top += 38;
+        const picker_h: f32 = if (r.w < 420) 64 else 40;
+        try filePickerBar(c, rect(r.x, top, r.w, picker_h), s, tab, fp, sink);
+        top += picker_h;
     };
     if (s.zoom_open) {
         try zoomBar(c, rect(r.x, top, r.w, 32), s, tab, sink);
         top += 32;
     }
     const downloads = if (s.downloads.len > 0) s.downloads else tab.downloads orelse &.{};
-    const show_dl_bar = downloads.len > 0 and !s.dismissed_downloads_strip;
-    const dl_h: f32 = if (show_dl_bar) 38 else 0;
+    const show_dl_bar = downloads.len > 0 and !s.dismissed_downloads_strip and s.drawer == null;
+    const dl_h: f32 = if (show_dl_bar) 40 else 0;
     const page = rect(r.x, top, r.w, @max(0, r.bottom() - top - dl_h));
     if (s.drawer != null or engineNeedsBanner(s)) {
         s.viewport = .{};
         s.presented_tab = 0;
         s.pointer_inside = false;
-        if (s.drawer != null) try library(c, page, s, tab, sink) else try engineBanner(c, page, s, sink);
+        if (s.drawer != null) try library_ui.paintLibrary(c, page, s, tab, sink) else try engineBanner(c, page, s, sink);
     } else {
         try drawPage(c, page, s, tab, sink);
         if (s.find_open) {
@@ -1716,11 +1902,16 @@ pub fn paint(c: *C, r: Rect, s: *State, sink: Sink) !void {
         }
     }
     if (show_dl_bar) try downloadsStrip(c, rect(r.x, r.bottom() - dl_h, r.w, dl_h), s, tab, downloads, sink);
-    try paintContextMenu(c, s, tab, sink);
+    return page;
 }
 
 const MenuTest = struct {
     state: *State,
+    runs: []const protocol.Run = &.{},
+    returned: ?protocol.BrowserReturnControl = null,
+    taken: ?protocol.BrowserTakeControl = null,
+    stopped: ?protocol.BrowserStopTask = null,
+    cancelled: ?[]const u8 = null,
     down: usize = 0,
     up: usize = 0,
     replies: usize = 0,
@@ -1735,6 +1926,10 @@ const MenuTest = struct {
     fn dispatch(ctx: ?*anyopaque, action: ws.WorkspaceAction) void {
         const self: *MenuTest = @ptrCast(@alignCast(ctx.?));
         switch (action) {
+            .browser_return_control => |v| self.returned = v,
+            .browser_take_control => |v| self.taken = v,
+            .browser_stop_task => |v| self.stopped = v,
+            .cancel_run => |v| self.cancelled = v,
             .browser_pointer => |ev| if (ev.button == .right) {
                 self.down += @intFromBool(ev.kind == .down);
                 self.up += @intFromBool(ev.kind == .up);
@@ -1769,13 +1964,95 @@ const MenuTest = struct {
 
     fn draw(c: *C, r: Rect) !void {
         const self: *MenuTest = @ptrCast(@alignCast(c.user_data.?));
-        try paint(c, r, self.state, self.sink());
+        try paintDocked(c, r, self.state, self.sink(), self.runs, &.{});
     }
 
     fn send(self: *MenuTest, c: *C, ev: ui.platform.Event) !void {
         if (!self.state.forwardNative(c, ev, self.sink())) try c.platformEvent(ev);
     }
 };
+
+test "native handoff guards stale clicks and stops the browser without cancelling the run" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 490, 640, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    var tabs = [_]Record{.{
+        .thread_id = "thread",
+        .snapshot = .{ .tab_id = 7, .url = "https://example.org/" },
+        .handoff = .{ .id = "first", .tab_id = 7, .run_id = "owner", .reason = "Please choose a file." },
+    }};
+    state.tabs = &tabs;
+    state.engine.cef = true;
+    var runs = [_]protocol.Run{
+        .{ .ID = "other", .ThreadID = "thread", .State = "running" },
+        .{ .ID = "owner", .ThreadID = "thread", .State = "running" },
+    };
+    var host = MenuTest{ .state = &state, .runs = &runs };
+    tester.setView(MenuTest.draw, &host);
+    try tester.frame();
+    const page = state.viewport;
+    try t.expectEqual(page_id, tester.hitIdAt(246, 320).?);
+    try t.expectEqual(page_id, tester.hitIdAt(8, 320).?);
+    try t.expect(tester.hitIdAt(298, 570).? != page_id);
+    try tester.click(298, 570);
+    try tester.advance(16);
+    try t.expect(host.returned == null);
+
+    // Moving to a new document between pointer-down and pointer-up
+    // invalidates the old action even if the dock stayed in place.
+    try tester.advance(510);
+    try tester.mouseDown(298, 570);
+    tabs[0].snapshot.document += 1;
+    try tester.advance(16);
+    try tester.mouseUp(298, 570);
+    try tester.advance(16);
+    try t.expect(host.returned == null);
+    try tester.advance(510);
+    try tester.click(298, 570);
+    try tester.advance(16);
+    try t.expectEqualStrings("first", host.returned.?.handoff_id);
+    try t.expectEqual(7, host.returned.?.tab_id);
+    try t.expect(state.handoff.human);
+    tabs[0].handoff = null;
+    tabs[0].agent_control = .{ .id = "first", .run_id = "owner", .tab_id = 7 };
+    try tester.advance(16);
+    try t.expect(!state.handoff.human);
+    try t.expectEqual(page, state.viewport);
+    try tester.click(298, 570);
+    try tester.advance(16);
+    try t.expect(host.taken == null);
+    try tester.advance(510);
+    try tester.click(298, 570);
+    try tester.advance(16);
+    try t.expectEqualStrings("first", host.taken.?.handoff_id);
+
+    tabs[0].agent_control = null;
+    tabs[0].handoff = .{ .id = "second", .run_id = "owner", .tab_id = 7, .reason = "", .taken_over = true };
+    try tester.advance(16);
+    try tester.advance(510);
+    try tester.click(395, 570);
+    try tester.advance(16);
+    try t.expect(host.cancelled == null);
+    try t.expectEqualStrings("second", host.stopped.?.handoff_id);
+    try t.expectEqualStrings("thread", host.stopped.?.thread_id);
+    try t.expectEqual(7, host.stopped.?.tab_id);
+    try t.expectEqualStrings("first", host.returned.?.handoff_id);
+    tabs[0].handoff = null;
+    try tester.advance(16);
+    try t.expect(state.handoff.key == null and host.cancelled == null);
+    try t.expectEqual(page_id, tester.hitIdAt(395, 570).?);
+
+    // A receipt from an ended task must not re-open its controls.
+    runs[1].State = "cancelled";
+    tabs[0].agent_control = .{ .id = "second", .run_id = "owner", .tab_id = 7 };
+    try tester.advance(16);
+    try t.expect(state.handoff.key == null);
+    try t.expectEqual(page_id, tester.hitIdAt(298, 570).?);
+    try t.expectEqual(page, state.viewport);
+}
 
 test "browser right release after the CEF menu opens cannot synthesize a second click" {
     const t = std.testing;
@@ -1981,4 +2258,133 @@ test "browser switching and hard reload stay within the visible tab list" {
     try tester.advance(16);
     try t.expectEqual(7, state.active_tab);
     try t.expectEqual(0, host.raw_keys);
+}
+
+test "browser library popovers, shortcuts, confirmation, download id actions, and 0 FPS settle" {
+    _ = library_ui;
+    const t = std.testing;
+    const LibHost = struct {
+        state: *State,
+        last_cmd: ?ws.BrowserCommand = null,
+        cmd_count: usize = 0,
+        bookmark_toggles: usize = 0,
+        fn dispatch(ctx: ?*anyopaque, act: ws.WorkspaceAction) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (act) {
+                .browser_command => |cmd| {
+                    self.last_cmd = cmd;
+                    self.cmd_count += 1;
+                },
+                .browser_bookmark => self.bookmark_toggles += 1,
+                else => {},
+            }
+        }
+        fn sink(self: *@This()) Sink {
+            return .{ .context = self, .dispatch = dispatch };
+        }
+        fn draw(c: *C, r: Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paintDocked(c, r, self.state, self.sink(), &.{}, &.{});
+        }
+        fn regionOf(c: *C, target: u64) ?Rect {
+            for (c.layout.regions.items) |reg| if (reg.id == target) return reg.rect;
+            return null;
+        }
+    };
+
+    const tester = try ui.tester.Tester.init(t.allocator, 960, 680, false);
+    defer tester.deinit();
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    state.language = .zh_CN;
+    state.now_unix = 1798362000;
+    state.tabs = &.{.{ .snapshot = .{ .tab_id = 11, .url = "https://github.com/akivili", .title = "Akivili Repo" } }};
+    state.history = &.{
+        .{ .url = "https://github.com/akivili", .title = "Akivili Repo", .visited_at = "2026-12-27T08:40:00Z", .visits = 3 },
+        .{ .url = "http://127.0.0.1:49329/", .title = "Kephal Local", .visited_at = "2026-12-26T18:10:00Z", .visits = 1 },
+    };
+    state.downloads = &.{
+        .{ .id = "dl-42", .name = "Kephal-Setup.exe", .bytes = 12 * 1024 * 1024, .total = 48 * 1024 * 1024, .state = "in_progress", .source_url = "https://github.com/releases/Kephal-Setup.exe" },
+        .{ .id = "dl-99", .name = "report.pdf", .bytes = 2 * 1024 * 1024, .total = 2 * 1024 * 1024, .state = "completed", .path = "C:/Users/demo/Downloads/report.pdf", .source_url = "https://example.org/report.pdf" },
+    };
+
+    var host = LibHost{ .state = &state };
+    tester.setView(LibHost.draw, &host);
+    try tester.frame();
+    for (0..30) |_| try tester.advance(16);
+    try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+
+    // 1. Clicking Downloads icon opens Downloads popover WITHOUT hiding the webpage viewport.
+    const dl_btn = LibHost.regionOf(tester.ctx, downloads_btn_id) orelse return error.MissingDownloadsBtn;
+    try tester.click(dl_btn.x + dl_btn.w * 0.5, dl_btn.y + dl_btn.h * 0.5);
+    try tester.advance(16);
+    for (0..25) |_| try tester.advance(16);
+    try t.expect(state.downloads_popover_open);
+    try t.expect(state.drawer == null);
+    try t.expect(!state.viewport.isEmpty());
+
+    // Clicking "Show all" inside Downloads popover opens full Downloads Manager and closes popover.
+    const all_btn = LibHost.regionOf(tester.ctx, library_ui.dl_pop_open_all_id) orelse return error.MissingShowAll;
+    try tester.click(all_btn.x + all_btn.w * 0.5, all_btn.y + all_btn.h * 0.5);
+    try tester.advance(16);
+    for (0..30) |_| try tester.advance(16);
+    try t.expect(!state.downloads_popover_open);
+    try t.expectEqual(@as(?Drawer, .downloads), state.drawer);
+
+    // 2. Clicking Cancel on active download emits .cancel_download with dl.id ("dl-42").
+    const dl0_cancel = LibHost.regionOf(tester.ctx, w.childId(w.childId(std.hash.Wyhash.hash(0, "workspace.browser.lib.dl.card"), 0), 1)) orelse return error.MissingCancelBtn;
+    try tester.click(dl0_cancel.x + dl0_cancel.w * 0.5, dl0_cancel.y + dl0_cancel.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqual(ws.BrowserCommandKind.cancel_download, host.last_cmd.?.command);
+    try t.expectEqualStrings("dl-42", host.last_cmd.?.extra);
+
+    // Clicking Open on completed download emits .open_download with dl.id ("dl-99").
+    const dl1_open = LibHost.regionOf(tester.ctx, w.childId(w.childId(std.hash.Wyhash.hash(0, "workspace.browser.lib.dl.card"), 1), 3)) orelse return error.MissingOpenBtn;
+    try tester.click(dl1_open.x + dl1_open.w * 0.5, dl1_open.y + dl1_open.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqual(ws.BrowserCommandKind.open_download, host.last_cmd.?.command);
+    try t.expectEqualStrings("dl-99", host.last_cmd.?.extra);
+
+    // 3. Switch to History via left rail and verify Clear History requires explicit confirmation.
+    const hist_nav = LibHost.regionOf(tester.ctx, w.childId(std.hash.Wyhash.hash(0, "workspace.browser.lib.nav.item"), 1)) orelse return error.MissingHistNav;
+    try tester.click(hist_nav.x + hist_nav.w * 0.5, hist_nav.y + hist_nav.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqual(@as(?Drawer, .history), state.drawer);
+
+    const before_clear_cmds = host.cmd_count;
+    const clear_trig = LibHost.regionOf(tester.ctx, library_ui.clear_history_trigger_id) orelse return error.MissingClearTrigger;
+    try tester.click(clear_trig.x + clear_trig.w * 0.5, clear_trig.y + clear_trig.h * 0.5);
+    try tester.advance(16);
+    try t.expect(state.clear_history_confirm);
+    try t.expectEqual(before_clear_cmds, host.cmd_count);
+
+    const clear_ok = LibHost.regionOf(tester.ctx, library_ui.clear_history_confirm_id) orelse return error.MissingClearConfirm;
+    try tester.click(clear_ok.x + clear_ok.w * 0.5, clear_ok.y + clear_ok.h * 0.5);
+    try tester.advance(16);
+    try t.expect(!state.clear_history_confirm);
+    try t.expectEqual(ws.BrowserCommandKind.clear_history, host.last_cmd.?.command);
+
+    // 4. Esc closes Library back to webpage and settles to 0 FPS.
+    try tester.keyDown(.escape, .{});
+    try tester.advance(16);
+    try t.expect(state.drawer == null);
+
+    // 5. Clicking toolbar star bookmarks current page and opens editable Bookmark popover.
+    const star_btn = LibHost.regionOf(tester.ctx, bookmark_btn_id) orelse return error.MissingStarBtn;
+    try tester.click(star_btn.x + star_btn.w * 0.5, star_btn.y + star_btn.h * 0.5);
+    try tester.advance(16);
+    for (0..25) |_| try tester.advance(16);
+    try t.expectEqual(@as(usize, 1), host.bookmark_toggles);
+    try t.expect(state.bookmark_popover_open);
+    try t.expect(state.bookmark_newly_added);
+    try t.expectEqualStrings("Akivili Repo", state.bookmark_title.text());
+
+    const rm_btn = LibHost.regionOf(tester.ctx, library_ui.bookmark_remove_id) orelse return error.MissingBmRemove;
+    try tester.click(rm_btn.x + rm_btn.w * 0.5, rm_btn.y + rm_btn.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqual(ws.BrowserCommandKind.delete_bookmark, host.last_cmd.?.command);
+    try t.expect(!state.bookmark_popover_open);
+
+    for (0..80) |_| try tester.advance(16);
+    try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
 }

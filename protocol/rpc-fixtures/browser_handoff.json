@@ -1,0 +1,29 @@
+{
+  "status": { "thread_id": "thread-browser", "handoff_only": true },
+  "handoff": {
+    "id": "83881d7d8fb24289a0181136194cff07",
+    "tab_id": 7,
+    "run_id": "run-browser",
+    "reason": "Please sign in on this page."
+  },
+  "return_control": {
+    "thread_id": "thread-browser",
+    "handoff_id": "83881d7d8fb24289a0181136194cff07",
+    "tab_id": 9
+  },
+  "agent_control": {
+    "id": "83881d7d8fb24289a0181136194cff07",
+    "tab_id": 9,
+    "run_id": "run-browser"
+  },
+  "take_control": {
+    "thread_id": "thread-browser",
+    "handoff_id": "83881d7d8fb24289a0181136194cff07",
+    "tab_id": 9
+  },
+  "stop_task": {
+    "thread_id": "thread-browser",
+    "handoff_id": "83881d7d8fb24289a0181136194cff07",
+    "tab_id": 9
+  }
+}

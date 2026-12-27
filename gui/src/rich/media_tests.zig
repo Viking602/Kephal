@@ -389,6 +389,74 @@ test "native codecs decode a baseline JPEG to exact opaque gray" {
     try t.expectError(error.InvalidImage, image.decode(a, jpeg[0 .. jpeg.len - 1]));
 }
 
+// 16x16 4:4:4 baseline color JPEG with constant Y=128, Cb=198 (+70), Cr=58 (-70)
+// -> vivid cyan-blue RGB ~(30, 154, 252). Exercises channel ordering across
+// unscaled and downscaled native previews (e.g. Windows WIC IWICBitmapScaler).
+fn makeBlueJpeg16(storage: []u8) ![]const u8 {
+    var w = std.Io.Writer.fixed(storage);
+    // SOI + DQT (table 0, qt[0] = 8 so DC coeff * 8 / 8 == dc_pred, rest = 1)
+    try w.writeAll(&.{ 0xff, 0xd8, 0xff, 0xdb, 0, 67, 0, 8 });
+    try w.splatByteAll(1, 63);
+    // SOF0: 8-bit, 16x16, 3 components (Y, Cb, Cr) 1x1 sampling, qt 0
+    try w.writeAll(&.{ 0xff, 0xc0, 0, 17, 8, 0, 16, 0, 16, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0 });
+    // DHT: DC table 0 has 1-bit code 0 -> cat 0 and 2-bit code 10 -> cat 7;
+    // AC table 0 has 1-bit code 0 -> EOB (0x00).
+    try w.writeAll(&.{ 0xff, 0xc4, 0, 39 });
+    try w.writeAll(&.{ 0x00, 1, 1 });
+    try w.splatByteAll(0, 14);
+    try w.writeAll(&.{ 0x00, 0x07 });
+    try w.writeAll(&.{ 0x10, 1 });
+    try w.splatByteAll(0, 16);
+    // SOS: 3 components, all using DC0/AC0, spectral 0..63
+    try w.writeAll(&.{ 0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0 });
+    // MCU 0: Y(0,EOB)=00, Cb(+70,EOB)=10_1000110_0, Cr(-70,EOB)=10_0111001_0;
+    // MCUs 1..3: 18 zero bits (dc_diff=0, EOB for each component). Total = 40 bits.
+    try w.writeAll(&.{ 0x28, 0xc9, 0xc8, 0x00, 0x00, 0xff, 0xd9 });
+    return w.buffered();
+}
+
+test "downscaled color JPEG and BMP previews preserve RGBA channel order" {
+    var jpg_buf: [256]u8 = undefined;
+    const jpeg = try makeBlueJpeg16(&jpg_buf);
+    var full_jpg = try image.decode(a, jpeg);
+    defer full_jpg.deinit(a);
+    try t.expectEqual(@as(u32, 16), full_jpg.width);
+    try t.expectEqual(@as(u32, 16), full_jpg.height);
+
+    var portable_jpg = try image.decodePortable(a, jpeg);
+    defer portable_jpg.deinit(a);
+    try t.expectEqual(@as(u32, 16), portable_jpg.width);
+    try t.expectEqual(@as(u32, 16), portable_jpg.height);
+
+    var orig_jpg: [2]u32 = undefined;
+    var scaled_jpg = try image.decodeToFit(a, jpeg, 8, 8, &orig_jpg);
+    defer scaled_jpg.deinit(a);
+    try t.expectEqual([2]u32{ 16, 16 }, orig_jpg);
+    try t.expectEqual(@as(u32, 8), scaled_jpg.width);
+    try t.expectEqual(@as(u32, 8), scaled_jpg.height);
+
+    for ([_]image.DecodedImage{ full_jpg, portable_jpg, scaled_jpg }) |img| {
+        for (0..img.width * img.height) |i| {
+            const p = img.pixels[i * 4 ..][0..4];
+            try t.expect(p[0] >= 20 and p[0] <= 45);
+            try t.expect(p[1] >= 140 and p[1] <= 170);
+            try t.expect(p[2] >= 235);
+            try t.expectEqual(@as(u8, 255), p[3]);
+        }
+    }
+
+    // 2x2 solid blue 24-bit BMP (R=10, G=20, B=240) downscaled to 1x1.
+    var bmp_buf: [70]u8 = undefined;
+    const bmp = try makeBmp(&bmp_buf);
+    // Overwrite pixel rows (bottom-up 24-bit BGR) with (B=240, G=20, R=10).
+    bmp_buf[54..70].* = .{ 240, 20, 10, 240, 20, 10, 0, 0, 240, 20, 10, 240, 20, 10, 0, 0 };
+    var orig_bmp: [2]u32 = undefined;
+    var scaled_bmp = try image.decodeToFit(a, bmp, 1, 1, &orig_bmp);
+    defer scaled_bmp.deinit(a);
+    try t.expectEqual([2]u32{ 2, 2 }, orig_bmp);
+    try expectImage(scaled_bmp, 1, 1, &.{ 10, 20, 240, 255 });
+}
+
 test "Windows GIF and WebP system codecs decode one opaque black pixel" {
     if (builtin.os.tag != .windows and builtin.os.tag != .macos) return error.SkipZigTest;
     const gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff" ++

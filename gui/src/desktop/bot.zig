@@ -452,7 +452,9 @@ fn failureText(d: *Desktop, code: Str, fallback: Str) Str {
     if (same(code, "BotProjectRemoved")) return s.tr("Choose a new project in Bot settings.", "原项目已不可用，请在 Bot 设置中重新选择项目。");
     if (same(code, "ModelUnavailable") or same(code, "BotModelRequired")) return s.tr("Select an available model in Bot settings.", "请在 Bot 设置中选择可用的模型。");
     if (same(code, "BotBusy")) return s.tr("Wait for the current task to finish or stop it first.", "请等待当前任务完成，或先停止任务。");
-    if (same(code, "BotQueueFull")) return s.tr("The queue is full. Try again after the current turn.", "队列已满，请等当前对话完成后再发送。");
+    if (same(code, "BotQueueFull")) return s.tr("Too many routines are waiting. Try again later.", "等待执行的例行任务过多，请稍后再试。");
+    if (same(code, "BotTurnChanged")) return s.tr("The task has changed. Your message is still in the composer.", "任务状态已变化，消息已保留在输入框中。");
+    if (same(code, "BotSteerLimit")) return s.tr("Too many updates at once. Your draft is saved. Try again later.", "补充消息过多，已保留草稿，请稍后再发。");
     if (same(code, "ApprovalExpired")) return s.tr("This request is no longer active.", "这次确认请求已失效。");
     if (same(code, "BotUnauthorized")) return s.tr("Check the provider credentials.", "请检查模型供应商的授权。");
     if (same(code, "CommandConflict") or same(code, "BotChanged")) return s.tr("This Bot changed. Check its settings before retrying.", "Bot 配置已更新，请核对设置后重试。");
@@ -487,7 +489,7 @@ pub fn complete(d: *Desktop, node: *const Item) !void {
     if (result.response.value.@"error") |err| {
         var buf: [384]u8 = undefined;
         b.failed(failureText(d, err.message, err.noticeText(&buf)));
-        if (same(node.method, "bot.decide") or same(err.message, "BotChanged") or same(err.message, "BotRoutineChanged")) b.dirty = true;
+        if (same(node.method, "bot.decide") or same(err.message, "BotTurnChanged") or same(err.message, "BotChanged") or same(err.message, "BotRoutineChanged")) b.dirty = true;
         if (!b.view.open) d.notice(b.failure[0..b.failure_len]);
         return;
     }
@@ -823,9 +825,12 @@ test "Bot retry covers identical input only and favorites keep provider identiti
     const t = std.testing;
     var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
     defer d.deinit();
-    const req = p.BotRequest{ .bot_id = "x", .text = "hello" };
+    const req = p.BotRequest{ .bot_id = "x", .conversation_id = "chat", .text = "hello" };
     const original = (try d.bots.clientId(t.io, "bot.send", req))[0..32].*;
     try t.expectEqualStrings(&original, try d.bots.clientId(t.io, "bot.send", req));
+    var other = req;
+    other.conversation_id = "changed";
+    try t.expect(!same(&original, try d.bots.clientId(t.io, "bot.send", other)));
     try t.expect(!same(&original, try d.bots.clientId(t.io, "bot.dispatch", req)));
     const a = p.BotModelRef{ .provider_id = "a", .model_id = "shared/name" };
     const b = p.BotModelRef{ .provider_id = "b", .model_id = "shared/name" };
@@ -1172,9 +1177,11 @@ test "Chat and Bot headers render translucent Liquid Glass with divider over scr
             now += 0.016;
             try t.expect(d.c.cache.scroll_blit_valid);
         }
-        // Verify glass lens count: only 2 retained lenses (composer + header), zero prefix blurs!
-        try t.expect(d.c.cache.glass_count == 2);
-        try t.expect(max_scroll_blurs <= 4);
+        // Verify glass lens count: only retained foreground lenses (composer + header, plus the
+        // floating "Scroll to bottom" frosted Liquid Glass pill when scrolled away from bottom)
+        // with zero prefix blurs and bounded separable blur passes!
+        try t.expect(d.c.cache.glass_count >= 2 and d.c.cache.glass_count <= 3);
+        try t.expect(max_scroll_blurs <= 6);
 
         // First stationary frame transitions cleanly out of scroll_blit; subsequent stationary
         // frames (e.g., composer cursor blink / hover) must incur 0 blur passes!

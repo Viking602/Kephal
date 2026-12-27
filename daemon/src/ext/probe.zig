@@ -123,7 +123,7 @@ const LineReader = struct {
 };
 
 const init_request = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"" ++ protocol_version ++
-        "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"kephal-probe\",\"version\":\"0.1.0\"}}}";
+    "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"kephal-probe\",\"version\":\"0.1.0\"}}}";
 const initialized_note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
 const tools_request = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}";
 

@@ -102,6 +102,8 @@ const ClientConn = struct {
     }
 
     fn writeLoop(self: *ClientConn) void {
+        const hub = self.hub;
+        defer hub.writerDone();
         defer self.release();
         var batch: std.ArrayList(u8) = .empty;
         defer batch.deinit(self.a);
@@ -111,7 +113,7 @@ const ClientConn = struct {
             while (!self.closed and self.queue.items.len == 0) {
                 self.cv.waitUncancelable(self.io, &self.mu);
             }
-            if (self.queue.items.len == 0 and self.closed) {
+            if (self.closed) {
                 self.mu.unlock(self.io);
                 return;
             }
@@ -128,7 +130,10 @@ const ClientConn = struct {
             while (idx < drained.items.len) {
                 batch.clearRetainingCapacity();
                 while (idx < drained.items.len and (batch.items.len == 0 or batch.items.len + drained.items[idx].len <= max_batch_bytes)) : (idx += 1) {
-                    batch.appendSlice(self.a, drained.items[idx]) catch return;
+                    batch.appendSlice(self.a, drained.items[idx]) catch {
+                        hub.removePtr(self);
+                        return;
+                    };
                 }
                 self.ch.conn.writeAll(batch.items) catch {
                     self.hub.removePtr(self);
@@ -156,23 +161,36 @@ pub const Hub = struct {
     io: std.Io,
     mu: std.Io.Mutex = .init,
     clients: std.AutoHashMapUnmanaged(u64, *ClientConn) = .empty,
+    writers: usize = 0,
+    drained: std.Io.Condition = .init,
 
     pub fn init(a: Allocator, io: std.Io) Hub {
         return .{ .a = a, .io = io };
     }
 
-    pub fn deinit(self: *Hub) void {
+    fn writerDone(self: *Hub) void {
         self.mu.lockUncancelable(self.io);
-        var list: std.ArrayList(*ClientConn) = .empty;
-        var it = self.clients.valueIterator();
-        while (it.next()) |cp| list.append(self.a, cp.*) catch {};
-        self.clients.clearAndFree(self.a);
+        defer self.mu.unlock(self.io);
+        self.writers -= 1;
+        if (self.writers == 0) self.drained.signal(self.io);
+    }
+
+    pub fn deinit(self: *Hub) void {
+        // Detach without allocating. A writer can still report an I/O error
+        // through removePtr until its last reference has been dropped.
+        self.mu.lockUncancelable(self.io);
+        var clients = self.clients;
+        self.clients = .empty;
         self.mu.unlock(self.io);
-        for (list.items) |c| {
-            c.close();
-            c.release();
+        var it = clients.valueIterator();
+        while (it.next()) |cp| {
+            cp.*.close();
+            cp.*.release();
         }
-        list.deinit(self.a);
+        clients.deinit(self.a);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        while (self.writers != 0) self.drained.waitUncancelable(self.io, &self.mu);
     }
 
     /// Takes ownership of one reference on `ch` on success.
@@ -186,6 +204,7 @@ pub const Hub = struct {
             // Once the writer owns a reference, publishing the client must be infallible.
             try self.clients.ensureUnusedCapacity(self.a, 1);
             const th = try std.Thread.spawn(shared.worker_thread, ClientConn.writeLoop, .{c});
+            self.writers += 1;
             th.detach();
             break :blk self.clients.fetchPutAssumeCapacity(id, c);
         };
@@ -225,6 +244,13 @@ pub const Hub = struct {
         self.mu.unlock(self.io);
     }
 
+    pub fn hasRole(self: *Hub, id: u64, role: Role) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        const client = self.clients.get(id) orelse return false;
+        return client.role == role;
+    }
+
     pub fn hasClients(self: *Hub) bool {
         self.mu.lockUncancelable(self.io);
         const n = self.clients.count();
@@ -245,40 +271,27 @@ pub const Hub = struct {
         }
     }
 
-    /// Deliver control-plane events to Daemon (`control` or `unknown`) clients.
     pub fn sendControl(self: *Hub, line: []const u8) void {
-        var targets: [16]*ClientConn = undefined;
-        var count: usize = 0;
-
-        self.mu.lockUncancelable(self.io);
-        var it = self.clients.valueIterator();
-        while (it.next()) |cp| {
-            if (cp.*.role == .control or cp.*.role == .unknown) {
-                if (count < targets.len) {
-                    cp.*.acquire();
-                    targets[count] = cp.*;
-                    count += 1;
-                }
-            }
-        }
-        self.mu.unlock(self.io);
-
-        for (targets[0..count]) |cc| {
-            defer cc.release();
-            const copy = self.a.dupe(u8, line) catch continue;
-            if (!cc.enqueueOwned(copy)) self.removePtr(cc);
-        }
+        self.broadcast(line, false);
     }
 
-    /// Deliver SHM pool/frame/cursor events directly to GUI (`surface`) clients,
-    /// falling back to `control`/`unknown` clients when no surface client is attached.
     pub fn sendFrame(self: *Hub, line: []const u8) void {
-        var targets: [16]*ClientConn = undefined;
-        var count: usize = 0;
+        self.broadcast(line, true);
+    }
 
+    // Frames prefer GUI surfaces and fall back to the daemon if none exist.
+    // Keep the common case on the stack, without capping the number of clients.
+    fn broadcast(self: *Hub, line: []const u8, frame: bool) void {
+        var local: [16]*ClientConn = undefined;
         self.mu.lockUncancelable(self.io);
+        const capacity = self.clients.count();
+        const targets: []*ClientConn = if (capacity <= local.len) &local else self.a.alloc(*ClientConn, capacity) catch {
+            self.mu.unlock(self.io);
+            return;
+        };
+        defer if (capacity > local.len) self.a.free(targets);
         var has_surface = false;
-        {
+        if (frame) {
             var it = self.clients.valueIterator();
             while (it.next()) |cp| {
                 if (cp.*.role == .surface) {
@@ -287,14 +300,13 @@ pub const Hub = struct {
                 }
             }
         }
+        var count: usize = 0;
         var it = self.clients.valueIterator();
         while (it.next()) |cp| {
-            const match = if (has_surface) (cp.*.role == .surface) else (cp.*.role == .control or cp.*.role == .unknown);
-            if (match and count < targets.len) {
-                cp.*.acquire();
-                targets[count] = cp.*;
-                count += 1;
-            }
+            if ((cp.*.role == .surface) != has_surface) continue;
+            cp.*.acquire();
+            targets[count] = cp.*;
+            count += 1;
         }
         self.mu.unlock(self.io);
 
@@ -305,3 +317,27 @@ pub const Hub = struct {
         }
     }
 };
+
+test "control and frame broadcasts include every matching client after the first sixteen" {
+    const t = std.testing;
+    var hub = Hub.init(t.allocator, t.io);
+    defer hub.clients.deinit(t.allocator);
+    var clients: [18]ClientConn = undefined;
+    for (&clients, 0..) |*client, i| {
+        client.* = .{ .a = t.allocator, .io = t.io, .hub = &hub, .id = i, .role = .control, .ch = undefined };
+    }
+    defer for (&clients) |*client| {
+        for (client.queue.items) |line| t.allocator.free(line);
+        client.queue.deinit(t.allocator);
+    };
+    for (&clients) |*client| try hub.clients.put(t.allocator, client.id, client);
+    hub.sendControl("ready\n");
+    hub.sendFrame("fallback\n");
+    clients[0].role = .surface;
+    hub.sendFrame("surface\n");
+    for (&clients, 0..) |*client, i| {
+        try t.expectEqual(@as(usize, if (i == 0) 3 else 2), client.queue.items.len);
+        try t.expectEqualStrings("ready\n", client.queue.items[0]);
+        try t.expectEqualStrings("fallback\n", client.queue.items[1]);
+    }
+}

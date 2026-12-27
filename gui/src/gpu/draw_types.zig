@@ -173,6 +173,7 @@ pub const partial_sample: u32 = 64;
 pub const fast_ui_batch: u32 = 128;
 pub const fast_grad_batch: u32 = 256;
 pub const fast_shadow_batch: u32 = 512;
+pub const liquid_button_batch: u32 = 1024;
 
 pub fn sampleRegion(bk: *const Backdrop, b: *const DrawBatch) SampleRegion {
     if (b.flags & partial_sample == 0) return SampleRegion.compute(bk, null);

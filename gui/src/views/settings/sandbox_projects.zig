@@ -148,10 +148,12 @@ fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
                 const cell = l.column(sym_row, col_i, 6, 4);
                 const sel = std.ascii.eqlIgnoreCase(m.fallback(cur.name, "folder"), sym.key);
                 const act = try c.control(w.childId(id("proj.icon.sym"), idx), cell, true);
-                if (sel or act.hovered) {
-                    try ui.glass.paintGlassRowHighlight(c, cell, 8, if (sel) 1 else 0, 1);
+                const ht = try c.tweenInteractive(w.childId(id("proj.icon.sym.hv"), idx), if (!sel and act.hovered and c.pressed == null) 1.0 else 0.0, 0.12, .disclosureOpen);
+                if (sel) {
+                    try ui.glass.paintGlassRowHighlight(c, cell, 8, 1, 1);
                 } else {
                     try c.border(cell, 8, ui.glass.glassControlBg(c.palette, false), c.palette.border_subtle, 1 / c.scale);
+                    if (ht > 0.005) try l.hoverGlassAlpha(c, cell, 8, ht);
                 }
                 try c.icon(sym.icon, l.centered(cell, 16, 16), if (sel) c.palette.accent else c.palette.icon_muted);
                 if (act.clicked) {
@@ -187,7 +189,7 @@ fn projectIconPopoverBody(c: *w.UiContext, r: w.Rect) !void {
     }
 }
 
-fn projectKey(pr: pcol.Project) u64 {
+pub fn projectKey(pr: pcol.Project) u64 {
     return m.keyed(id("project"), pr.ID);
 }
 
@@ -230,7 +232,7 @@ pub fn syncSelection(f: *m.Frame) void {
     // snapshot strings or delayed RPCs are retained across frames.
     if (archived) |key| {
         if (!f.c.scheduler.reduce_motion and !f.c.instant_transition)
-            s.project_exit = .{ .key = key, .frame = f.c.serial, .tween = .init(0, 1, 0.38, .linear) };
+            s.project_exit = .{ .key = key, .frame = f.c.serial, .tween = .init(0, 1, 0.36, .disclosureOpen) };
     }
 }
 
@@ -250,6 +252,8 @@ fn projectScopes(c: *w.UiContext, r: w.Rect) !void {
     }
     var list = try Pane.begin(f, inner, inner.w, id("project.scope.list"), &s.project_scope_scroll);
     defer list.restore();
+    const rows_first = c.scene.items.items.len;
+    var hover_rel: ?w.Rect = null;
     for (s.data.projects) |pr| {
         if (pr.Archived or (!matches(pr.Name, q) and !matches(pr.Path, q))) continue;
         const key = projectKey(pr);
@@ -257,7 +261,11 @@ fn projectScopes(c: *w.UiContext, r: w.Rect) !void {
         if (row.intersect(inner).isEmpty()) continue;
         const hit = try c.control(w.childId(key, 10), row, true);
         const sel = s.selected_project == key;
-        if (hit.hovered or sel) try ui.glass.paintGlassRowHighlight(c, row, 8, if (sel) 1 else 0, 1);
+        if (sel) {
+            try ui.glass.paintGlassRowHighlight(c, row, 8, 1, 1);
+        } else if (hit.hovered or (hit.focused and c.focus_visible)) {
+            hover_rel = rect(row.x - inner.x, row.y - inner.y, row.w, row.h);
+        }
         try paintProjectBadge(c, rect(row.x + 6, row.y + 9, 24, 24), pr);
         const txt_r = row.inset(.{ .left = 38, .right = if (sel) 26 else 8 });
         try c.labelWeight(rect(txt_r.x, row.y + 4, txt_r.w, 18), m.fallback(pr.Name, pr.Path), 12.5, .medium, c.palette.text, false);
@@ -267,6 +275,14 @@ fn projectScopes(c: *w.UiContext, r: w.Rect) !void {
             selectProject(s, key);
             c.requestFrame();
         }
+    }
+    const hl = try c.slidingHighlight(id("project.scope.hl"), hover_rel, c.focus_visible);
+    if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
+        const before_hl = c.scene.items.items.len;
+        const hl_r = rect(inner.x + hl.r.x, inner.y + hl.r.y, hl.r.w, hl.r.h);
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 0, hl.alpha);
+        const slice = c.scene.items.items[rows_first..];
+        std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
     }
     if (list.y == list.start) try c.label(inner, s.local("No matching projects", "没有匹配的项目"), 12, c.palette.text_muted, true);
     try list.finish();
@@ -325,14 +341,15 @@ fn identity(p: *Pane, r: w.Rect, pr: pcol.Project) !void {
     const left = badge.right() + 16;
     const scope = rect(left - 6, r.y - 2, @min(@ceil(size.width / c.scale) + 34, r.right() - left - 26), 29);
     const switcher = try l.shellButton(c, id("project.scope"), scope);
-    try c.labelWeight(scope.inset(.{ .left = 6, .right = 24 }), name, 17, .semibold, c.palette.text, false);
-    try c.icon(.chevron_down, rect(scope.right() - 19, scope.y + 7.5, 14, 14), c.palette.icon_muted);
     if (switcher.clicked) {
         s.project_scope_open = !s.project_scope_open;
         s.project_scope_scroll = .{};
         try (try s.editor(id("project.scope.query"), "", false)).setText("");
         c.requestFrame();
     }
+    const scope_chev = try c.tweenInteractive(id("project.scope.chev"), if (s.project_scope_open) 1 else 0, if (s.project_scope_open) 0.18 else 0.14, if (s.project_scope_open) .disclosureOpen else .softEase);
+    try c.labelWeight(scope.inset(.{ .left = 6, .right = 24 }), name, 17, .semibold, c.palette.text, false);
+    try l.rotatedIcon(c, .chevron_down, rect(scope.right() - 19, scope.y + 7.5, 14, 14), c.palette.icon_muted, scope_chev * std.math.pi);
     const edit = rect(scope.right() + 2, scope.y + 1, 26, 26);
     const edit_key = w.childId(key, 18);
     if ((try w.iconButton(c, edit_key, edit, .pencil, .{ .tooltip = s.local("Rename project", "重命名项目") })).clicked) {
@@ -395,21 +412,8 @@ fn projectHeader(p: *Pane, pr: pcol.Project) !void {
             s.project_archive_target = key;
         }
         if ((try w.iconButton(c, w.childId(key, 2), rect(actions.right() - 30, actions.y, 30, 30), .trash, .{ .tooltip = s.local("Remove project", "移除项目"), .active = s.project_confirm_delete == key })).clicked) {
-            s.project_confirm_delete = if (s.project_confirm_delete == key) null else key;
+            s.project_confirm_delete = key;
             c.requestFrame();
-        }
-    }
-    if (s.project_confirm_delete == key) {
-        try p.cardDivider();
-        const cancel = s.tr(.cancel);
-        const remove = s.local("Confirm removal", "确认移除");
-        const cw = try l.buttonWidth(c, cancel, null);
-        const rw = try l.buttonWidth(c, remove, .trash);
-        const area = try p.flatRow(s.local("Remove this project?", "移除此项目？"), s.local("Local files will be kept.", "本地文件会保留。"), cw + rw + 8, 28, false);
-        if (try l.glassButton(c, w.childId(key, 3), rect(area.x, area.y, cw, 28), cancel, null, true)) s.project_confirm_delete = null;
-        if (try l.dangerGlassButton(c, w.childId(key, 4), rect(area.right() - rw, area.y, rw, 28), remove, .trash, true)) {
-            s.project_confirm_delete = null;
-            try f.emit(.{ .project_remove = pr.ID });
         }
     }
 }
@@ -515,12 +519,13 @@ fn archiveTransition(p: *Pane, pr: pcol.Project, progress: f32) !void {
     }
     const first = c.scene.items.items.len;
     const clips = c.scene.clips.items.len;
-    const show = std.math.clamp((progress - 0.46) / 0.54, 0, 1);
-    const rise = (1 - show) * (1 - show);
+    const show = std.math.clamp((progress - 0.36) / 0.64, 0, 1);
+    const remain = 1 - show;
+    const in_alpha = std.math.clamp(show * 1.35, 0, 1);
     try details(p);
-    c.scene.applyPoseAndOpacity(first, clips, 0, 14 * rise * c.scale, 1, 1, 0, 0, 1 - rise);
+    c.scene.applyPoseAndOpacity(first, clips, 0, 12 * remain * c.scale, 1, 1, 0, 0, in_alpha);
 
-    const t = @min(1, progress / 0.65);
+    const t = @min(1, progress / 0.62);
     if (t >= 1) return;
     const start = c.scene.items.items.len;
     const clip_start = c.scene.clips.items.len;
@@ -530,16 +535,17 @@ fn archiveTransition(p: *Pane, pr: pcol.Project, progress: f32) !void {
     try c.labelWeight(card.inset(.{ .left = 80, .right = 156 }), m.fallback(pr.Name, pr.Path), 17, .semibold, c.palette.text, false);
     const target = rect(card.right() - 132, card.y + 25, 112, 34);
     try c.box(target, 10, c.palette.accent_surface);
-    try c.icon(.archive, rect(target.x + 12, target.y + 9 + 3 * @sin(t * std.math.pi), 16, 16), c.palette.accent);
+    try c.icon(.archive, rect(target.x + 12, target.y + 9 + 2.5 * @sin(t * std.math.pi), 16, 16), c.palette.accent);
     try c.labelWeight(target.inset(.{ .left = 34, .right = 6 }), s.local("Archived", "已归档"), 12.5, .semibold, c.palette.accent, true);
     if (git.isRepository(pr)) try git.paint(&outgoing, pr);
     try outgoing.endSection();
-    const scale = 1 - 0.22 * t * t;
-    c.scene.applyPoseAndOpacity(start, clip_start, 0, 0, scale, scale, (target.x + 20) * c.scale, (target.y + 17) * c.scale, 1 - t * t);
+    // Pure translation + crystal fade keeps outgoing card text razor-sharp (no 0.78x text blur).
+    const out_alpha = (1 - t) * (1 - t);
+    c.scene.applyPoseAndOpacity(start, clip_start, 0, -14 * t * c.scale, 1, 1, 0, 0, out_alpha);
     const form = c.scene.items.items.len;
     const form_clips = c.scene.clips.items.len;
     try defaults(&outgoing, pr);
-    c.scene.applyPoseAndOpacity(form, form_clips, 0, -12 * t * c.scale, 1, 1, 0, 0, (1 - t) * (1 - t));
+    c.scene.applyPoseAndOpacity(form, form_clips, 0, -10 * t * c.scale, 1, 1, 0, 0, out_alpha);
 }
 
 const Backend = pcol.SandboxBackendOption;
@@ -782,7 +788,10 @@ pub fn paintSandbox(p: *Pane) !void {
         const label = if (status.len > 0) status else if (!s.data.connected) s.local("Backend disconnected", "后端未连接") else s.local("Loading isolation backends…", "正在加载隔离后端…");
         try l.banner(p, label, if (status.len > 0) .warning else .info);
         const restart_lbl = if (s.data.restarting) s.tr(.restarting) else s.tr(.restart_backend);
-        if (unsupported and try l.settingsGlassButtonState(c, id("sandbox.restart"), p.row(28), restart_lbl, .refresh, !s.data.restarting, s.data.restarting)) try f.emit(.restart_backend_daemon);
+        if (unsupported and try l.settingsGlassButtonState(c, id("sandbox.restart"), p.row(28), restart_lbl, .refresh, !s.data.restarting, s.data.restarting)) {
+            s.confirm_restart = true;
+            c.requestFrame();
+        }
         if (unsupported and s.data.restarting) try l.indeterminateBar(c, p.spacedRow(3, 6), c.palette.accent);
         p.pad(6);
         return;
@@ -800,70 +809,84 @@ pub fn paintSandbox(p: *Pane) !void {
         break;
     };
 
-    // Two-pass backend card grid: resolve clicks first, paint unselected surfaces + elastic liquid pill, then foregrounds.
+    // Two-pass backend card grid with Liquid Glass traveling refraction lens.
     const cols: usize = if (c.viewport.w < 840) 1 else 2;
     const card_rects = try c.temp().alloc(w.Rect, options.len);
     const card_inputs = try c.temp().alloc(w.Interaction, options.len);
+    @memset(card_inputs, .{});
+    const en_tiles = try c.temp().alloc(w.Rect, options.len);
+    const en_ids = try c.temp().alloc(u64, options.len);
+    const en_hits = try c.temp().alloc(w.Interaction, options.len);
+    const en_map = try c.temp().alloc(usize, options.len);
+    var en_len: usize = 0;
+    var active_en: usize = 0;
     var grid_row: w.Rect = undefined;
     for (options, 0..) |opt, i| {
         if (i % cols == 0) grid_row = p.spacedRow(108, 10);
         const r = l.column(grid_row, i % cols, cols, 10);
         card_rects[i] = r;
         const selectable = backendSelectable(opt);
-        if (!r.intersect(p.view).isEmpty()) {
-            card_inputs[i] = try c.control(m.keyed(id("sandbox.mode"), opt.id), r, selectable);
-            if (card_inputs[i].clicked and selectable and !m.equal(cfg.backend, opt.id)) {
-                s.sandbox_mode = id(opt.id);
-                cfg.backend = opt.id;
-                should_save = true;
-                c.requestFrame();
-            }
-        } else {
-            card_inputs[i] = .{};
+        if (selectable) {
+            if (m.equal(opt.id, cfg.backend)) active_en = en_len;
+            en_tiles[en_len] = r;
+            en_ids[en_len] = m.keyed(id("sandbox.mode"), opt.id);
+            en_map[en_len] = i;
+            en_len += 1;
+        } else if (!r.intersect(p.view).isEmpty()) {
+            card_inputs[i] = try c.control(m.keyed(id("sandbox.mode"), opt.id), r, false);
         }
     }
 
-    var active_rel: ?w.Rect = null;
-    var active_key: u64 = id(cfg.backend);
-    for (options, card_rects, card_inputs) |opt, r, input| {
-        const is_sel = m.equal(opt.id, cfg.backend);
-        if (is_sel) {
-            active_rel = rect(r.x - p.body.x, r.y - p.start, r.w, r.h);
-            active_key = id(opt.id);
-            continue;
-        }
+    const choice = try ui.liquid.choose(c, id("sandbox.mode.strip"), en_tiles[0..en_len], active_en, .{
+        .bar = true,
+        .ids = en_ids[0..en_len],
+        .hits = en_hits[0..en_len],
+    });
+    for (0..en_len) |ei| card_inputs[en_map[ei]] = en_hits[ei];
+    if (choice.activated and choice.changed and en_len > 0) {
+        const opt = options[en_map[choice.index]];
+        s.sandbox_mode = id(opt.id);
+        cfg.backend = opt.id;
+        should_save = true;
+        c.requestFrame();
+    }
+    const sel_idx: ?usize = if (en_len > 0) en_map[choice.index] else null;
+    var lens = choice.lens;
+    lens.track_bounds = null;
+    const raised = lens.raised(c);
+    const rest_k = 1 - raised;
+    for (options, card_rects, card_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
-        const dimmed = !backendSelectable(opt);
-        if (dimmed) {
-            const bg_first = c.scene.items.items.len;
-            const bg_clips = c.scene.clips.items.len;
-            try c.border(r, 12, l.glassTint(pal, 0.34, 0.28), pal.border_subtle, 1 / c.scale);
-            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56);
+        const is_sel = sel_idx == i or (sel_idx == null and m.equal(opt.id, cfg.backend));
+        const face = if (en_len > 0) 1 - lens.coverage(r) * rest_k else @as(f32, 1);
+        if (face <= 0.005) continue;
+        const bg_first = c.scene.items.items.len;
+        const bg_clips = c.scene.clips.items.len;
+        if (!backendSelectable(opt)) {
+            try c.border(r, 12, l.glassTint(pal, 0.34, 0.28), pal.border, 1 / c.scale);
+            c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56 * face);
         } else {
-            const ht = try c.tween(w.childId(m.keyed(id("sandbox.mode"), opt.id), 777), if (input.hovered) 1.0 else 0.0, 0.15, .softEase);
-            const rest_bg = l.glassTint(pal, 0.34, 0.28);
-            const hov_bg = ui.glass.glassHoverBg(pal);
-            const bg = ui.theme.mix(rest_bg, hov_bg, ht);
-            const edge = ui.theme.mix(pal.border_subtle, ui.glass.glassHoverBorder(pal), ht);
+            const ht = try c.tweenInteractive(w.childId(m.keyed(id("sandbox.mode"), opt.id), 777), if (input.hovered and !is_sel and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+            const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
+            const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(r, 12, bg, edge, 1 / c.scale);
+            if (face < 1) c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, face);
         }
     }
 
-    if (active_rel) |rel| {
-        const pill_motion = try c.liquidPill(id("sandbox.mode.pill"), active_key, rel, true, 0.05, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) {
-            try pill_motion.paint(c, pill, 12, 1);
-        }
+    if (en_len > 0 and rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
+        try lens.paintRest(c, lens.bounds, 12, 1);
+        try c.border(lens.bounds, 12, ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.10) else 0.06) * rest_k), ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.32) * rest_k), 1 / c.scale);
     }
 
-    for (options, card_rects, card_inputs) |opt, r, input| {
+    for (options, card_rects, card_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
-        const is_sel = m.equal(opt.id, cfg.backend);
+        const is_sel = sel_idx == i or (sel_idx == null and m.equal(opt.id, cfg.backend));
         const dimmed = !backendSelectable(opt) and !is_sel;
         try backendCardContent(f, r, opt, is_sel, dimmed, input.focused);
+    }
+    if (en_len > 0 and !lens.bounds.intersect(p.view).isEmpty()) {
+        try lens.paintTravelOverlay(c, lens.bounds, 12, 1);
     }
 
     const img_key = id("sandbox.image");
@@ -903,7 +926,7 @@ pub fn paintSandbox(p: *Pane) !void {
                 "Off isolates the network namespace: agents then cannot reach model APIs, so use it for DAG shell nodes and offline tools.",
                 "关闭后隔离网络命名空间：Agent 将无法访问模型 API，适合 DAG Shell 节点与离线工具。",
             ),
-            44,
+            w.ControlMetrics.switch_w,
             24,
             true,
         ),
@@ -923,7 +946,7 @@ pub fn paintSandbox(p: *Pane) !void {
         try p.flatRow(
             s.local("Expose SSH agent", "暴露 SSH agent"),
             s.local("Bind $SSH_AUTH_SOCK so git over SSH works inside the sandbox.", "挂载 $SSH_AUTH_SOCK，使沙箱内可以通过 SSH 使用 git。"),
-            44,
+            w.ControlMetrics.switch_w,
             24,
             true,
         ),
@@ -946,7 +969,7 @@ pub fn paintSandbox(p: *Pane) !void {
                 "Pass /dev/dri and NVIDIA devices to every launch (DAG nodes with gpu: true always get them).",
                 "为每次启动直通 /dev/dri 与 NVIDIA 设备（gpu: true 的 DAG 节点始终获得）。",
             ),
-            44,
+            w.ControlMetrics.switch_w,
             24,
             false,
         ),
@@ -990,15 +1013,16 @@ pub fn paintSandbox(p: *Pane) !void {
     const ro_lbl_w = @ceil((try c.text.measure(ro_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 6;
     for (original.map.keys(), original.map.values()) |path, setting| {
         const key = m.keyed(id("sandbox.override"), path);
-        const stacked = p.body.w < proj_seg_w + ro_lbl_w + 250;
+        const sw_w = w.ControlMetrics.switch_w;
+        const stacked = p.body.w < proj_seg_w + ro_lbl_w + 272;
         const row = p.spacedRow(if (stacked) 72 else 36, 6);
         if (row.intersect(p.view).isEmpty()) continue;
         try c.border(row, 8, l.glassTint(pal, 0.30, 0.24), pal.border_subtle, 1 / c.scale);
         const y = if (stacked) row.y + 36 else row.y + 2.5;
         const rm_r = rect(row.right() - 32, y + 1.5, 28, 28);
-        const ro_r = rect(rm_r.x - 42, y + 0.5, 36, 30);
-        const ro_txt_r = rect(ro_r.x - ro_lbl_w - 2, y + 0.5, ro_lbl_w, 30);
-        const seg_r = rect(ro_txt_r.x - 8 - proj_seg_w, y, proj_seg_w, 31);
+        const ro_r = rect(rm_r.x - sw_w - 10, y + 0.5, sw_w, 30);
+        const ro_txt_r = rect(ro_r.x - ro_lbl_w - 8, y + 0.5, ro_lbl_w, 30);
+        const seg_r = rect(ro_txt_r.x - 10 - proj_seg_w, y, proj_seg_w, 31);
         const path_w = if (stacked) row.w - 24 else @max(0, seg_r.x - row.x - 18);
         try c.labelStyled(rect(row.x + 12, row.y, path_w, 34), path, .{ .px = 11.5, .mono = true });
         try c.labelStyled(ro_txt_r, ro_lbl, .{ .px = 11.5, .weight = .medium, .align_x = .right, .color = pal.text_muted });

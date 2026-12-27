@@ -28,13 +28,16 @@ test "Bot bubbles filter live streaming previews and preserve completed replies,
         .{ .id = "a/live", .role = "assistant", .status = "running", .content = "Partial" },
         .{ .id = "d", .role = "assistant", .content = source },
         .{ .id = "e", .role = "assistant", .tool = "pi", .status = "queued" },
+        .{ .id = "s", .turn_id = "a", .role = "steer", .content = "only Zig" },
     });
-    try t.expectEqual(4, timeline.len);
+    try t.expectEqual(5, timeline.len);
     try t.expectEqualStrings("2026-01-01T13:00:00Z", timeline[0].StartedAt);
     try t.expectEqualStrings(source, timeline[2].Text);
     try t.expectEqualStrings("Alpha proof.txt", try preview(a, timeline[2].Text));
     try t.expectEqualStrings("pi", timeline[3].Title);
     try t.expect(!b.chat.hiddenEntry(timeline[3]));
+    try t.expectEqualStrings("user", timeline[4].Kind);
+    try t.expectEqualStrings("a", timeline[4].RunID);
 }
 
 pub const View = struct {
@@ -76,7 +79,7 @@ pub fn entries(a: std.mem.Allocator, messages: []const b.p.BotMessage) ![]b.p.En
             .Seq = @intCast(n + 1),
             .RunID = msg.turn_id,
             .Runtime = "bot",
-            .Kind = msg.role,
+            .Kind = if (b.same(msg.role, "steer")) "user" else msg.role,
             .Title = b.fallback(msg.routine_name, msg.tool),
             .StartedAt = msg.created_at,
             .Text = b.fallback(msg.content, msg.tool),
@@ -90,6 +93,7 @@ pub fn entries(a: std.mem.Allocator, messages: []const b.p.BotMessage) ![]b.p.En
 pub fn taskStatus(s: *const b.WorkbenchState, status: Str) Str {
     if (b.same(status, "completed")) return s.tr("Done", "已完成");
     if (b.same(status, "queued")) return s.tr("Queued", "排队中");
+    if (b.same(status, "skipped")) return s.tr("Skipped", "已跳过");
     if (b.same(status, "running") or b.same(status, "dispatching")) return s.tr("Running", "进行中");
     if (b.same(status, "failed")) return s.tr("Failed", "执行失败");
     if (b.same(status, "cancelling")) return s.tr("Stopping", "取消中");
@@ -274,6 +278,7 @@ pub const Activity = struct {
     start: *const b.p.BotMessage,
     step: ?*const b.p.BotMessage = null,
     answer: ?*const b.p.BotMessage = null,
+    steering: bool = false,
     failed: bool = false,
     declined: bool = false,
 
@@ -282,6 +287,7 @@ pub const Activity = struct {
         const ar = f.c.temp();
         if (b.same(a.start.id, s.bots.state.active_message)) {
             if (s.bots.state.approval) |edit| return std.fmt.allocPrint(ar, "{s} {s}", .{ s.tr("Approve changes to", "等待确认修改"), edit.path });
+            if (a.steering) return s.tr("Reading your update", "正在处理补充说明");
             if (a.step) |step| {
                 if (b.same(step.status, "completed")) return s.tr("Preparing a reply", "正在整理结果");
                 if (b.same(step.status, "failed")) return s.tr("Reviewing a failed step", "正在检查未完成的步骤");
@@ -308,7 +314,7 @@ pub const Activity = struct {
         }
         if (a.failed) return s.tr("Could not finish. Open the conversation for details.", "未能完成，点击查看对话");
         if (a.step) |step| return taskStatus(s, step.status);
-        return s.tr("Queued", "排队中");
+        return s.tr("Waiting for a reply", "等待回复");
     }
 };
 
@@ -328,7 +334,7 @@ fn activities(ar: std.mem.Allocator, state: b.p.BotState) ![]const Activity {
         while (i > 0 and !b.same(state.messages[i].role, "user")) i -= 1;
         const user = &state.messages[i];
         if (!b.same(user.role, "user")) break;
-        var activity = Activity{ .start = user };
+        var activity = Activity{ .start = user, .steering = b.same(state.messages[end - 1].role, "steer") };
         for (state.messages[i + 1 .. end]) |*msg| {
             if (!b.same(msg.turn_id, user.id)) continue;
             if (b.same(msg.role, "tool")) {
@@ -423,16 +429,22 @@ pub fn details(f: *b.Frame, r: b.R) !void {
     try c.label(rect(name.x, name.bottom() + 2, name.w, 20), s.bots.scope(f), 12, p.text_muted, true);
     const y = name.bottom() + 36;
     const tw: f32 = if (s.language == .en) 81 else 68;
-    const tabs = [_]b.R{ rect(x - tw - 2, y, tw, 28), rect(x + 2, y, tw, 28) };
+    const tabs = [_]b.R{ rect(x - tw - 1, y, tw, 28), rect(x + 1, y, tw, 28) };
+    const track_r = tabs[0].united(tabs[1]).outset(.all(2.5));
     var hits: [2]w.Interaction = undefined;
-    const choice = try w.liquid.choose(c, b.id("bot.sections"), &tabs, @intFromBool(s.bot_library), .{ .ids = &.{ b.id("bot.activity"), b.id("bot.library") }, .hits = &hits });
+    const choice = try w.liquid.choose(c, b.id("bot.sections"), &tabs, @intFromBool(s.bot_library), .{ .bar = true, .ids = &.{ b.id("bot.activity"), b.id("bot.library") }, .hits = &hits });
+    try choice.paintTrack(c, track_r, track_r.h / 2);
     try choice.lens.paint(c, choice.lens.bounds, 14, 1);
+    const hov_bg = b.ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
     for (tabs, hits, 0..) |tab, hit, index| {
         const lib = index == 1;
         const active = index == choice.index;
-        if (!active and hit.hovered) try c.box(tab, 14, p.surface_hover);
+        if (!active and hit.hovered and c.pressed == null) try c.box(tab, 14, hov_bg);
         if (hit.focused and c.focus_visible) try c.border(tab, 14, @splat(0), p.focus, 1.5);
-        try c.labelWeight(tab, if (lib) s.tr("Library", "资料库") else s.tr("Activity", "动态"), 13, if (active) .semibold else .regular, if (active) p.text else p.text_muted, true);
+        const content_mark = c.scene.items.items.len;
+        const content_clip = c.scene.clips.items.len;
+        try c.labelWeight(tab, if (lib) s.tr("Library", "资料库") else s.tr("Activity", "动态"), 13, if (active) .semibold else .medium, if (active or hit.hovered) p.text else p.text_muted, true);
+        choice.lens.magnify(c, tab, content_mark, content_clip);
         if (active and choice.changed) {
             s.bot_library = lib;
             s.bot_list.scrollTo(0);
@@ -472,7 +484,7 @@ pub fn details(f: *b.Frame, r: b.R) !void {
         f.bot_activity = try activities(c.temp(), s.bots.state);
     }
     const section = rect(content.x + 6, section_y, content.w - 12, 30);
-    const caption = if (s.bot_library) s.tr("Project threads", "项目线程") else if (s.bots.state.queued == 0) s.tr("Recent activity", "最近动态") else try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ s.tr("Activity", "动态"), s.bots.state.queued, s.tr("queued", "项排队中") });
+    const caption = if (s.bot_library) s.tr("Project threads", "项目线程") else s.tr("Recent activity", "最近动态");
     try c.labelWeight(section.inset(.{ .right = 72 }), caption, 12, .medium, p.text_muted, false);
     const panel: Panel = if (s.bot_library) .threads else .tasks;
     if ((try w.button(c, b.id("bot.open.tasks"), rect(section.right() - 70, section.y, 76, 30), .{
@@ -504,10 +516,13 @@ test "Activity groups related steps, preserves outcomes and distinguishes a sche
         .{ .id = "c", .role = "user" },
         .{ .turn_id = "c", .role = "error", .content = "Forbidden" },
         .{ .id = "d", .role = "user" },
+        .{ .turn_id = "d", .role = "tool", .tool = "edit_file", .status = "skipped" },
+        .{ .turn_id = "d", .role = "steer", .content = "Just review it." },
     } };
     const recent = try activities(ar, state);
     try t.expectEqual(3, recent.len);
     try t.expectEqualStrings("d", recent[0].start.id);
+    try t.expect(recent[0].steering and !recent[0].failed);
     try t.expect(recent[1].failed);
     try t.expectEqualStrings("Passed\nSee details", try summaryText(ar, recent[2].answer.?.content));
     const timeline = try entries(ar, state.messages);

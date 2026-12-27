@@ -144,18 +144,20 @@ pub fn paint(p: *Pane) !void {
     const status_tone: w.Tone = if (installing) .accent else if (!drv.installed) .neutral else if (perm.required and !m.equal(perm.status, "granted")) .warning else if (comp.config.enabled) .success else .neutral;
 
     const status_pw = try pillWidth(c, status_lbl, 11, 8);
+    const sw_w = w.ControlMetrics.switch_w;
+    const sw_gap = w.ControlMetrics.switch_gap;
     const master_r = try p.flatRow(
         s.local("Enable desktop automation", "启用桌面自动化"),
         if (builtin.os.tag == .macos)
             s.local("Agents work in the background. Each foreground action needs your approval.", "智能体默认在后台操作，每次切到前台都需要你单独允许。")
         else
             s.local("Allow connected agents to view windows, click, type, and verify native desktop apps.", "允许已接入的智能体查看窗口画面、点击按钮、输入内容并验证桌面应用状态。"),
-        status_pw + 10 + 32,
+        status_pw + sw_gap + sw_w,
         28,
         true,
     );
     if (!master_r.intersect(p.view).isEmpty()) {
-        try statusPill(c, rect(master_r.right() - 32 - 10 - status_pw, master_r.y + 3, status_pw, 22), status_lbl, status_tone, 11);
+        try statusPill(c, rect(master_r.right() - sw_w - sw_gap - status_pw, master_r.y + 3, status_pw, 22), status_lbl, status_tone, 11);
         if (!installing) {
             if (try p.toggleAt(id("cua.enabled"), master_r, comp.config.enabled)) |next| {
                 try f.emit(.{ .computer_set_enabled = next });
@@ -251,7 +253,7 @@ pub fn paint(p: *Pane) !void {
     const auto_r = try p.flatRow(
         s.local("Auto-check driver updates", "自动检查驱动更新"),
         s.local("Automatically check GitHub for newer cua-driver releases at startup and when opening Automation.", "启动 Kephal 或打开自动化设置时自动静默检查 GitHub 上的桌面控制驱动更新。"),
-        32,
+        w.ControlMetrics.switch_w,
         24,
         true,
     );
@@ -264,8 +266,8 @@ pub fn paint(p: *Pane) !void {
     // Row 4: OS Permissions (inside the same card, hairline-separated)
     const show_perms = builtin.os.tag == .macos or perm.required or std.ascii.eqlIgnoreCase(perm.platform, "darwin") or perm.accessibility.len > 0 or perm.screen_recording.len > 0;
     if (show_perms) {
-        p.y += 12;
-        const perm_hdr = p.spacedRow(20, 10);
+        p.y += 14;
+        const perm_hdr = p.spacedRow(20, 12);
         if (!perm_hdr.intersect(p.view).isEmpty()) {
             try c.icon(.shield_check, rect(perm_hdr.x, perm_hdr.y + 3, 14, 14), c.palette.accent);
             try c.labelWeight(perm_hdr.inset(.{ .left = 20 }), platformPermsTitle(s, perm.platform), 13, .medium, c.palette.text, false);
@@ -291,13 +293,15 @@ pub fn paint(p: *Pane) !void {
             },
         };
         const subcard_fill = l.glassTint(c.palette, 0.36, 0.30);
+        const open_lbl = s.local("Open System Settings", "打开系统设置");
+        const open_bw = try l.buttonWidth(c, open_lbl, .external_link);
         var prow: w.Rect = undefined;
         for (perm_items, 0..) |item, i| {
-            if (i % perm_cols == 0) prow = p.row(112);
-            const card = l.column(prow, i % perm_cols, perm_cols, 10);
+            if (i % perm_cols == 0) prow = p.spacedRow(118, 12);
+            const card = l.column(prow, i % perm_cols, perm_cols, 12);
             if (card.intersect(p.view).isEmpty()) continue;
             try c.border(card, 10, subcard_fill, c.palette.border_subtle, 1 / c.scale);
-            const inner = card.inset(.symmetric(13, 11));
+            const inner = card.inset(.symmetric(14, 13));
             const plbl = permLabel(s, item.state, item.stale);
             const pw = @min(inner.w * 0.48, try pillWidth(c, plbl, 10.5, 7));
             try c.labelWeight(rect(inner.x, inner.y, @max(1, inner.w - pw - 8), 20), item.title, 12.5, .medium, c.palette.text, false);
@@ -307,7 +311,7 @@ pub fn paint(p: *Pane) !void {
             dlines.line_height = 11.5 * 1.45 * c.scale;
             try dlines.emitGlyphs(c.scene, inner.x * c.scale, (inner.y + 26) * c.scale, c.palette.text_muted);
             if (item.stale or !m.equal(item.state, "granted")) {
-                if (try l.glassButton(c, w.childId(id("cua.grant_perms"), i), rect(inner.x, inner.bottom() - 28, @min(inner.w, 168), 28), s.local("Open System Settings", "打开系统设置"), .external_link, true)) try f.emit(.computer_grant_permissions);
+                if (try l.glassButton(c, w.childId(id("cua.grant_perms"), i), rect(inner.x, inner.bottom() - 28, @min(inner.w, open_bw), 28), open_lbl, .external_link, true)) try f.emit(.computer_grant_permissions);
             }
         }
 
@@ -317,7 +321,7 @@ pub fn paint(p: *Pane) !void {
             try l.wrapNote(p, perm.guidance, c.palette.text_muted);
         }
 
-        const pbtn_r = p.spacedRow(28, 12);
+        const pbtn_r = p.spacedRow(28, 14);
         if (!pbtn_r.intersect(p.view).isEmpty()) {
             const ref_lbl = s.local("Recheck permissions", "重新检查权限");
             const rw = @min(pbtn_r.w, try l.buttonWidth(c, ref_lbl, .refresh));
@@ -325,8 +329,8 @@ pub fn paint(p: *Pane) !void {
                 try f.emit(.computer_refresh);
             }
             const guide_lbl = s.local("Open CuaDriver permission guide", "打开 CuaDriver 权限指南");
-            const gw = @min(@max(0, pbtn_r.w - rw - 8), try l.buttonWidth(c, guide_lbl, .external_link));
-            if (gw >= 80 and try l.glassButton(c, id("cua.perm_guide"), rect(pbtn_r.x + rw + 8, pbtn_r.y, gw, 28), guide_lbl, .external_link, true)) {
+            const gw = @min(@max(0, pbtn_r.w - rw - 10), try l.buttonWidth(c, guide_lbl, .external_link));
+            if (gw >= 80 and try l.glassButton(c, id("cua.perm_guide"), rect(pbtn_r.x + rw + 10, pbtn_r.y, gw, 28), guide_lbl, .external_link, true)) {
                 try f.emit(.{ .open_url = "https://github.com/trycua/cua" });
             }
         }
@@ -336,13 +340,18 @@ pub fn paint(p: *Pane) !void {
 
     // Row 5: Collapsible Technical Details footer row (inside the same card)
     const auto_open_details = installing or (m.equal(job.status, "failed") and has_logs);
-    const details_open = s.cua_details_open or auto_open_details;
+    var details_open = s.cua_details_open or auto_open_details;
     p.y += 4;
     const det_r = p.spacedRow(32, if (details_open) 4 else 6);
     if (!det_r.intersect(p.view).isEmpty()) {
         const det_in = try c.control(id("cua.details.toggle"), det_r, true);
+        if (det_in.clicked) {
+            s.cua_details_open = !s.cua_details_open;
+            details_open = s.cua_details_open or auto_open_details;
+            c.requestFrame();
+        }
         const ink = if (det_in.hovered) c.palette.text else c.palette.text_muted;
-        const rotation = try c.tween(id("cua.details.chevron"), if (details_open) 1 else 0, 0.15, .easeInOut);
+        const rotation = try c.tweenInteractive(id("cua.details.chevron"), if (details_open) 1 else 0, if (details_open) 0.22 else 0.16, if (details_open) .disclosureOpen else .softEase);
         try l.rotatedIcon(c, .chevron_right, rect(det_r.x, det_r.y + (det_r.h - 12.5) / 2, 12.5, 12.5), c.palette.text_subtle, rotation * std.math.pi / 2);
         const default_tag: m.Str = if (builtin.os.tag == .macos or std.ascii.eqlIgnoreCase(perm.platform, "darwin")) "CuaDriver.app" else "cua-driver";
         const right_tag: m.Str = if (!details_open)
@@ -360,13 +369,9 @@ pub fn paint(p: *Pane) !void {
         if (right_tag.len > 0) {
             try c.labelStyled(rect(det_r.right() - tag_w, det_r.y, tag_w, det_r.h), right_tag, .{ .px = 11, .mono = true, .color = c.palette.text_subtle, .align_x = .right });
         }
-        if (det_in.clicked) {
-            s.cua_details_open = !s.cua_details_open;
-            c.requestFrame();
-        }
     }
 
-    if (details_open) {
+    if (try l.Disclosure.begin(p, id("cua.details.disclosure"), details_open)) |disc| {
         // Metadata box
         const KvItem = struct { k: m.Str, v: m.Str };
         var kvs: [5]KvItem = undefined;
@@ -445,6 +450,7 @@ pub fn paint(p: *Pane) !void {
             }
         }
         p.pad(4);
+        try disc.finish();
     }
 
     // 2. Built-in safety guardrails card (4 hairline-divided rows matching Screenshot 4 verbatim)

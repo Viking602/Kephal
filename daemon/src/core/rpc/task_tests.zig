@@ -144,10 +144,20 @@ const Env = struct {
         try env.d.store.upsertRun("run-review", env.source, "completed", 2, "{}", "{}");
         try env.d.store.insertArtifact("ev-1", "run-check", art);
         const task_json = try std.json.Stringify.valueAlloc(a, .{
-            .ID = "task-1",          .Title = "Fix",                   .Request = "Fix it",         .Contract = "c",
-            .SourceThreadID = env.source, .TargetThreadID = env.source, .WorkerThreadID = env.worker, .ReviewerThreadID = env.source,
-            .SnapshotID = "snap-1",  .EvidenceID = "ev-1",             .ReviewID = "rev-1",         .Attempt = 1,
-            .State = "ready",        .Detail = "",
+            .ID = "task-1",
+            .Title = "Fix",
+            .Request = "Fix it",
+            .Contract = "c",
+            .SourceThreadID = env.source,
+            .TargetThreadID = env.source,
+            .WorkerThreadID = env.worker,
+            .ReviewerThreadID = env.source,
+            .SnapshotID = "snap-1",
+            .EvidenceID = "ev-1",
+            .ReviewID = "rev-1",
+            .Attempt = 1,
+            .State = "ready",
+            .Detail = "",
         }, .{});
         defer a.free(task_json);
         const sql = try std.fmt.allocPrint(a, "INSERT INTO tasks(id,source_thread_id,target_thread_id,worker_thread_id,ordinal,data) VALUES('task-1','{s}','{s}','{s}',1,'{s}')", .{ env.source, env.source, env.worker, task_json });

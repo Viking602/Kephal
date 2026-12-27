@@ -155,9 +155,9 @@ pub const LightFx = struct {
             self.glow_small = r.w <= r.h * 2.2;
             self.glow_brief = false;
             self.glow_select = is_select;
-            self.glow_hold_until = now + (if (is_select) @as(f64, 0.12) else 0.20);
-            const cap: f32 = if (is_select) 0.45 else 3.0;
-            const add: f32 = if (is_select) 0.45 else 1.0;
+            self.glow_hold_until = now + (if (is_select) @as(f64, 0.12) else 0.16);
+            const cap: f32 = if (is_select) 0.45 else 1.15;
+            const add: f32 = if (is_select) 0.45 else 0.85;
             self.glow_target = @min(cap, self.glow.x + add);
             self.glow_spread.snap(0);
         }
@@ -214,13 +214,14 @@ pub const LightFx = struct {
 
     pub fn sample(self: LightFx, r: Rect, dark: bool) LightSample {
         const long_side = @max(r.w, r.h);
-        const l_rad = std.math.clamp(0.9 * long_side, 36, 180);
-        const l_strength: f32 = if (dark) 0.16 else 0.30;
-        const l_alpha = std.math.clamp(self.light.x, 0, 1.12) * l_strength;
-        const base_reach: f32 = if (self.glow_select) 1.6 else if (self.glow_small) 0.7 else 1.65;
-        const spread_mult: f32 = if (self.glow_select) 1.2 else if (self.glow_small) 0.7 else 3.0;
+        const l_rad = std.math.clamp(0.48 * long_side, 24, 92);
+        const l_strength: f32 = if (dark) 0.12 else 0.10;
+        const l_alpha = std.math.clamp(self.light.x, 0, 1.05) * l_strength;
+        const base_reach: f32 = if (self.glow_select) 1.15 else if (self.glow_small) 0.55 else 0.90;
+        const spread_mult: f32 = if (self.glow_select) 0.85 else if (self.glow_small) 0.55 else 1.35;
         const g_rad = @max(12, r.h * (base_reach + spread_mult * std.math.clamp(self.glow_spread.x, 0, 1)));
-        const g_alpha = std.math.clamp(self.glow.x, 0, 1.5) * (if (dark) @as(f32, 0.24) else 0.38);
+        const g_alpha = std.math.clamp(self.glow.x, 0, 1.15) * (if (dark) @as(f32, 0.11) else 0.12);
+        const g_power = std.math.clamp(self.glow.x, 0, 1.15);
         return .{
             .light_x = r.x + std.math.clamp(self.light_x, 0, r.w),
             .light_y = r.y + std.math.clamp(self.light_y, 0, r.h),
@@ -230,6 +231,7 @@ pub const LightFx = struct {
             .glow_y = r.y + std.math.clamp(self.glow_y, 0, r.h),
             .glow_radius = g_rad,
             .glow_alpha = g_alpha,
+            .glow_power = g_power,
         };
     }
 };
@@ -243,9 +245,11 @@ pub const LightSample = struct {
     glow_y: f32 = 0,
     glow_radius: f32 = 0,
     glow_alpha: f32 = 0,
+    /// Normalized optical press-glow intensity (`0..1.15`) fed into headroom-safe shader lift.
+    glow_power: f32 = 0,
 
     pub fn active(self: LightSample) bool {
-        return self.light_alpha > 0.002 or self.glow_alpha > 0.002;
+        return self.light_alpha > 0.002 or self.glow_alpha > 0.002 or self.glow_power > 0.002;
     }
 };
 
@@ -367,11 +371,11 @@ pub const Pose = struct {
     lean: f32 = 0,
     sheen: f32 = 0,
     zoom: f32 = 1.075,
-    /// True only for interactive tab bars / actively held or dragged segmented lenses.
-    /// Navigation and list rows (`c.liquidPill`, `latch`, `iconButton`) use Dinggao's
-    /// fluid ambient-aura + diagonal-sheen + dual-Fresnel liquid pill without rainbow
-    /// text distortion or overflowing neighboring rows.
+    /// True for interactive tab bars / held or dragged segmented lenses (larger overhang).
     lens_optics: bool = false,
+    /// True for traveling selection pills (`liquid.travel` / `c.liquidPill`): glides as a
+    /// crystal-transparent edge-refracting Liquid Glass droplet across list/sidebar/rail rows.
+    travel_glass: bool = false,
     track_bounds: ?Rect = null,
     track_radius: f32 = 0,
     glow: LightSample = .{},
@@ -383,39 +387,69 @@ pub const Pose = struct {
         if (area.isEmpty() or opacity < 0.01) return;
         const clarity = @max(p.clear, p.lift);
         const effective_op = opacity * p.rest_alpha;
-        if (!p.lens_optics or clarity < 0.005 or !optics(c)) {
+        if (!p.lens_optics) {
+            if (!p.travel_glass or clarity < 0.005 or !optics(c)) {
+                if (effective_op >= 0.01) {
+                    const motion = if (optics(c)) std.math.clamp(clarity, 0, 1) else 0;
+                    try glass.paintLiquidActivePillMotion(c, area, radius, effective_op, motion, if (motion > 0.01) p.lean else 0, p.sheen);
+                }
+                if (p.glow.active() and optics(c)) try glass.paintPressLight(c, area, radius, p.glow);
+            } else {
+                // Traveling sidebar / rail / list selection lens: dissolves the resting cushion
+                // smoothly into a crystal-transparent Liquid Glass droplet with curved-edge
+                // dome refraction & rainbow chromatic dispersion while keeping horizontal width
+                // cleanly inside the sidebar walls.
+                const cl = std.math.clamp(clarity, 0, 1);
+                const u_vis = cl * (2 - cl);
+                const u_geom = if (p.lift > 0) std.math.clamp(p.lift, 0, 1.06) else 0;
+                const dx = @min(@as(f32, 2.5), area.w * 0.025) * u_geom;
+                const dy = @min(@as(f32, 4.0), area.h * 0.14) * u_geom;
+                const q = rect(area.x - dx, area.y - dy, area.w + 2 * dx, area.h + 2 * dy);
+                const rad = @min(radius + dy * 0.45, @min(q.w, q.h) * 0.5);
+                if (u_vis < 0.99 and effective_op >= 0.01) {
+                    try glass.paintLiquidActivePillMotion(c, area, radius, effective_op * (1 - u_vis), 0, 0, 0);
+                }
+                try glass.paintRaisedPillShadow(c, q, rad, u_vis, effective_op);
+                c.refraction.tabLens(c, q, rad, u_vis, effective_op, p.lean, p.glow);
+            }
+        } else if (clarity < 0.005 or !optics(c)) {
             if (effective_op >= 0.01) {
-                const motion = if (optics(c)) std.math.clamp(clarity, 0, 1) else 0;
-                try glass.paintLiquidActivePillMotion(c, area, radius, effective_op, motion, if (motion > 0.01) p.lean else 0, p.sheen);
+                try glass.paintTabRestPill(c, area, radius, effective_op);
             }
             if (p.glow.active() and optics(c)) try glass.paintPressLight(c, area, radius, p.glow);
         } else {
-            // Raised crystal lens for interactive tab bars and dragged segmented pills.
+            // Overhanging clear crystal Liquid Glass tab lens: 100% transparent interior,
+            // circular-dome curved edge refraction + rainbow chromatic dispersion over the live framebuffer.
             const rise = std.math.clamp(p.lift, 0, 1.08);
             const cl = std.math.clamp(clarity, 0, 1);
             const u_geom = if (rise > 0) std.math.clamp(rise, 0, 1.06) else 0;
             const u_vis = cl * (2 - cl);
             const capsule = radius >= @min(area.h, area.w) / 2 - 0.5;
-            const dx = @min(3.5, area.w * 0.045) * u_geom;
-            const dy = @min(if (capsule) @as(f32, 4.0) else 2.2, area.h * 0.14) * u_geom;
+            const dx = @min(6.5, @max(3.8, area.w * 0.075)) * u_geom;
+            const dy = @min(if (capsule) @as(f32, 5.5) else 4.2, @max(3.5, area.h * 0.22)) * u_geom;
             const q = rect(area.x - dx, area.y - dy, area.w + 2 * dx, area.h + 2 * dy);
             const rad = if (capsule) @min(q.h, q.w) / 2 else radius + dy * 0.5;
             try glass.paintRaisedPill(c, q, rad, u_vis, p.lean, effective_op);
-            if (p.glow.active()) try glass.paintPressLight(c, q, rad, p.glow);
-            c.refraction.labelLensEx(c, q, rad, u_vis * 0.72, effective_op, p.zoom, p.track_bounds, p.track_radius, p.glow);
+            c.refraction.tabLens(c, q, rad, u_vis, effective_op, p.lean, p.glow);
         }
-        // Hold-to-bud-apart lens under an unselected segment (`GlassLens` HOLD=100ms).
+        // Hold-to-bud-apart lens under an unselected segment or vertical list row (`HOLD = 100ms`).
         if (p.bud_bounds) |bud_r| if (p.bud_amount > 0.01 and optics(c)) {
             const b = std.math.clamp(p.bud_amount, 0, 1.06);
             const bc = std.math.clamp(p.bud_amount, 0, 1);
             const capsule = radius >= @min(bud_r.h, bud_r.w) / 2 - 0.5;
             const scale = 0.78 + 0.22 * b;
-            const bw = bud_r.w * scale + @min(3.5, bud_r.w * 0.04) * bc;
-            const bh = bud_r.h * scale + @min(3.0, bud_r.h * 0.12) * bc;
+            const bdx = if (p.lens_optics) @min(6.0, @max(3.5, bud_r.w * 0.07)) else @min(@as(f32, 2.5), bud_r.w * 0.025);
+            const bdy = if (p.lens_optics) @min(if (capsule) @as(f32, 5.5) else 3.8, @max(3.5, bud_r.h * 0.20)) else @min(@as(f32, 3.8), bud_r.h * 0.14);
+            const bw = bud_r.w * scale + 2 * bdx * bc;
+            const bh = bud_r.h * scale + 2 * bdy * bc;
             const bq = rect(bud_r.x + (bud_r.w - bw) / 2, bud_r.y + (bud_r.h - bh) / 2, bw, bh);
-            const brad = if (capsule) @min(bq.h, bq.w) / 2 else radius;
-            try glass.paintRaisedPill(c, bq, brad, bc, 0, bc * opacity);
-            c.refraction.labelLensEx(c, bq, brad, bc * 0.70, bc * opacity, 1.06, p.track_bounds, p.track_radius, .{});
+            const brad = if (capsule) @min(bq.h, bq.w) / 2 else @min(radius + bdy * 0.45 * bc, @min(bq.w, bq.h) * 0.5);
+            if (p.lens_optics) {
+                try glass.paintRaisedPill(c, bq, brad, bc, 0, bc * opacity);
+            } else {
+                try glass.paintRaisedPillShadow(c, bq, brad, bc, bc * opacity);
+            }
+            c.refraction.tabLens(c, bq, brad, bc, bc * opacity, 0, .{});
         };
     }
 
@@ -424,17 +458,61 @@ pub const Pose = struct {
         return std.math.clamp(part.w * part.h / @max(1, tile.w * tile.h), 0, 1);
     }
 
-    /// Magnify only the label/icon drawn since the mark. Never transform
-    /// regions, focus bounds, or the parent row's clip.
-    pub fn magnify(p: Pose, c: *C, tile: Rect, first: usize, clip: usize) void {
+    /// Optical lift factor in `[0, 1]` for separated card/capsule strips (`track_bounds == null`).
+    pub fn raised(p: Pose, c: *const C) f32 {
+        if (!p.lens_optics or !optics(c)) return 0;
+        return std.math.clamp(@max(p.lift, p.clear), 0, 1);
+    }
+
+    /// Paint ONLY the calm resting selection cushion for separated card/capsule strips
+    /// (called *before* card content). Dissolves smoothly to zero as the crystal travel lens lifts,
+    /// leaving individual card faces, borders, and separation gaps completely intact.
+    pub fn paintRest(p: Pose, c: *C, area: Rect, radius: f32, opacity: f32) !void {
+        if (area.isEmpty() or opacity < 0.01) return;
+        const rest_k = 1 - p.raised(c);
+        const effective_op = opacity * p.rest_alpha * rest_k;
+        if (effective_op >= 0.01) {
+            try glass.paintTabRestPill(c, area, radius, effective_op);
+        }
+        if (rest_k >= 0.99 and p.glow.active() and optics(c)) {
+            try glass.paintPressLight(c, area, radius, p.glow);
+        }
+    }
+
+    /// Paint the real transparent GPU crystal-clear overhanging refraction lens for separated
+    /// card/capsule strips (called *after* all card faces, borders, icons, and text):
+    /// - At rest (`raised <= 0.01`): emits zero backdrop passes (`0 FPS`).
+    /// - During click-to-travel or drag (`raised > 0.01`): refracts the live framebuffer
+    ///   (preserving every card edge, separation gap, brand square, and glyph with zero opaque erasure).
+    pub fn paintTravelOverlay(p: Pose, c: *C, area: Rect, radius: f32, opacity: f32) !void {
+        if (opacity < 0.01 or !optics(c)) return;
+        const u = p.raised(c) * std.math.clamp(opacity * p.rest_alpha, 0, 1);
+        if (u > 0.01 and !area.isEmpty()) {
+            try glass.paintCardTravelLens(c, area, radius, u, p.lean);
+            if (p.glow.active()) try glass.paintPressLight(c, area, radius, p.glow);
+        }
+        if (p.bud_bounds) |bud_r| if (p.bud_amount > 0.01 and !bud_r.isEmpty()) {
+            const bc = std.math.clamp(p.bud_amount, 0, 1) * std.math.clamp(opacity, 0, 1);
+            if (bc > 0.01) {
+                const b = std.math.clamp(p.bud_amount, 0, 1.06);
+                const scale = 0.78 + 0.22 * b;
+                const bw = bud_r.w * scale;
+                const bh = bud_r.h * scale;
+                const bq = rect(bud_r.x + (bud_r.w - bw) / 2, bud_r.y + (bud_r.h - bh) / 2, bw, bh);
+                try glass.paintCardTravelLens(c, bq, radius, bc, 0);
+            }
+        };
+    }
+
+    /// Mark foreground tab labels/icons for the deferred crystal GPU edge-refraction
+    /// overlay (`c.refraction.resolve`) so the lens splices cleanly right on top of the
+    /// tab bar without flat-interior text magnification.
+    pub fn magnify(p: Pose, c: *C, _: Rect, first: usize, _: usize) void {
         const clarity = @max(p.clear, p.lift);
-        if (!p.lens_optics or clarity < 0.005 or !optics(c) or c.refraction.markInk(c.scene, first)) return;
-        const coverage_at_tile = p.coverage(tile);
-        const s = 1 + (p.zoom - 1) * 0.75 * coverage_at_tile * clarity;
-        if (s <= 1.001) return;
-        const px = tile.x + tile.w / 2;
-        const delta = std.math.clamp(p.bounds.x + p.bounds.w / 2 - px, -8, 8);
-        c.scene.applyPoseAndOpacity(first, clip, delta * (s - 1) * c.scale, 0, s, s, px * c.scale, (tile.y + tile.h / 2) * c.scale, 1);
+        const has_main = p.lens_optics and clarity >= 0.005;
+        const has_bud = p.bud_bounds != null and p.bud_amount > 0.01;
+        if ((!has_main and !has_bud) or !optics(c)) return;
+        _ = c.refraction.markInk(c.scene, first);
     }
 };
 
@@ -449,6 +527,10 @@ pub const Travel = struct {
     held: bool = false,
     dragging: bool = false,
     bar: bool = false,
+    /// Vertical list / sidebar / rail selection capsule: preserves resting
+    /// `paintLiquidActivePill` card styling and width-safe overhang while delivering
+    /// full crystal-refracting Liquid Glass press-hold lift and drag elasticity.
+    list_pill: bool = false,
 };
 
 fn distance(a: Rect, b: Rect) f32 {
@@ -467,15 +549,17 @@ pub fn travel(c: *C, id: u64, key: ?u64, target: Rect, o: Travel) !Pose {
     const settled = std.meta.eql(a.from, a.to) and std.meta.eql(a.velocity, Rect{}) and
         a.rise == 0 and a.rise_v == 0 and a.clear == 0 and a.clear_v == 0 and
         a.flex_x == 0 and a.flex_vx == 0 and a.flex_y == 0 and a.flex_vy == 0;
-    const is_lens = o.bar or o.held or o.dragging;
+    const elastic_lens = o.bar or o.held or o.dragging;
+    const is_lens = !o.list_pill and elastic_lens;
     if (!a.initialized or snap or (!changed and !o.held and !a.was_active and (settled or dt >= 0.35))) {
         a.* = .{ .initialized = true, .last_key = key orelse 0, .from = target, .to = target, .start = c.now };
         mem.stamp = 0;
-        return .{ .bounds = target, .zoom = if (o.bar) 1.07 else 1.05, .lens_optics = is_lens };
+        return .{ .bounds = target, .zoom = if (o.bar) 1.13 else 1.07, .lens_optics = is_lens, .travel_glass = true };
     }
+    const just_held = o.held and !a.was_active;
     if (changed or o.held or o.dragging) {
-        if (changed and !o.keyboard) mem.stamp = c.now + (if (o.bar) @as(f64, 0.18) else 0.14);
-        if (o.held and !a.was_active) mem.stamp = c.now + (if (o.bar) @as(f64, 0.22) else 0.12);
+        if (changed and !o.keyboard) mem.stamp = c.now + (if (o.bar) @as(f64, 0.18) else 0.17);
+        if (just_held) mem.stamp = c.now + (if (o.bar) @as(f64, 0.22) else 0.12);
         a.last_key = key orelse 0;
     } else if (!a.was_active and key != null) {
         a.from.x += target.x - a.to.x;
@@ -484,7 +568,7 @@ pub fn travel(c: *C, id: u64, key: ?u64, target: Rect, o: Travel) !Pose {
         a.from.h += target.h - a.to.h;
     }
     const moving = distance(a.from, a.to) > 0 or !std.meta.eql(a.velocity, Rect{});
-    const step = if ((changed and !o.dragging) or (!a.was_active and o.held and !moving)) @as(f64, 0) else @min(dt, 0.4);
+    const step = if ((changed and !o.dragging) or (just_held and !moving)) @as(f64, 0) else @min(dt, 0.4);
     a.start = c.now;
     a.to = target;
     a.was_active = o.held;
@@ -551,26 +635,26 @@ pub fn travel(c: *C, id: u64, key: ?u64, target: Rect, o: Travel) !Pose {
     const lift_active = a.rise_v != 0 or a.rise != @as(f32, @floatFromInt(@intFromBool(up)));
     const clear_active = a.clear_v != 0 or a.clear != @as(f32, @floatFromInt(@intFromBool(up)));
     if (spatial or lift_active or clear_active or flex_active or (up and !o.held)) {
-        c.animateVelocity(if (changed) 450 else @max(@abs(speed), @max(@abs(a.rise_v), @abs(a.clear_v)) * 24));
+        c.animateVelocity(if (changed or just_held) 450 else @max(@abs(speed), @max(@abs(a.rise_v), @abs(a.clear_v)) * 24));
     }
 
     const shape = a.from;
     const size = @max(1, if (o.horizontal) shape.w else shape.h);
     const vel_strain = @abs(speed) / (@abs(speed) + size * 10);
     const flex_axis = if (o.horizontal) a.flex_x else a.flex_y;
-    const flex_k: f32 = if (is_lens) 0.36 else 0.22;
-    const flex_strain = std.math.clamp(flex_axis * flex_k, -0.05, if (is_lens) @as(f32, 0.11) else 0.06);
+    const flex_k: f32 = if (elastic_lens) 0.36 else 0.22;
+    const flex_strain = std.math.clamp(flex_axis * flex_k, -0.05, if (elastic_lens) @as(f32, 0.11) else 0.06);
     // Volume-conserving Dinggao fluid deformation (`motion-segmented-capsule`):
     // elongates along travel while gently compressing inward perpendicular to travel.
-    const stretch_k: f32 = if (is_lens) 0.18 else 0.11;
-    const max_stretch: f32 = if (is_lens) 0.18 else 0.11;
+    const stretch_k: f32 = if (elastic_lens) 0.18 else 0.11;
+    const max_stretch: f32 = if (elastic_lens) 0.18 else 0.11;
     const stretch = size * std.math.clamp(stretch_k * vel_strain + flex_strain, -0.04, max_stretch);
-    const perp_sq: f32 = if (is_lens) @max(o.squeeze, 0.05) else @min(o.squeeze, 0.032);
-    const min_narrow: f32 = if (is_lens) 0.94 else 0.972;
+    const perp_sq: f32 = if (elastic_lens) @max(o.squeeze, 0.05) else @min(o.squeeze, 0.032);
+    const min_narrow: f32 = if (elastic_lens) 0.94 else 0.972;
     const narrow = std.math.clamp(1 - perp_sq * vel_strain - @max(0, flex_strain) * 0.28, min_narrow, 1.0);
     const w = @max(1, if (o.horizontal) shape.w + stretch else shape.w * narrow);
     const h = @max(1, if (o.horizontal) shape.h * narrow else shape.h + stretch);
-    const drift = std.math.clamp(-speed * (if (is_lens) @as(f32, 0.003) else 0.002), -2.5, 2.5);
+    const drift = std.math.clamp(-speed * (if (elastic_lens) @as(f32, 0.003) else 0.002), -2.5, 2.5);
     const dx_drift = if (o.horizontal and spatial) drift else 0;
     const dy_drift = if (!o.horizontal and spatial) drift else 0;
     return .{
@@ -579,8 +663,9 @@ pub fn travel(c: *C, id: u64, key: ?u64, target: Rect, o: Travel) !Pose {
         .clear = std.math.clamp(a.clear, 0, 1),
         .lean = std.math.clamp(speed / 480, -1, 1),
         .sheen = std.math.clamp(speed / 340, -1, 1),
-        .zoom = if (o.bar) 1.075 else 1.055,
+        .zoom = if (o.bar) 1.13 else 1.07,
         .lens_optics = is_lens,
+        .travel_glass = true,
         .glow = glow_sample,
     };
 }
@@ -808,8 +893,266 @@ pub fn choose(c: *C, id: u64, tiles: []const Rect, active: usize, o: Options) !G
 }
 
 pub fn track(c: *C, area: Rect, radius: f32) !void {
-    const trk = glass.choiceTrackColors(c.palette);
-    try c.border(area, radius, trk.bg, if (ctx.theme.system_high_contrast) c.palette.border_strong else trk.rim, 1);
+    try glass.paintTabTrack(c, area, radius);
+}
+
+pub const ScrubItem = struct {
+    id: u64,
+    key: u64,
+    index: usize,
+    doc_y: f32,
+    h: f32,
+};
+
+pub const ScrubSpec = struct {
+    viewport: Rect,
+    scroll_y: f32 = 0,
+    max_scroll: f32 = 0,
+    active_index: ?usize = null,
+    allow_edge_scroll: bool = true,
+    pad_x: f32 = 48,
+    pad_y: f32 = 48,
+};
+
+pub const ScrubState = struct {
+    /// True while pressing the active row OR dragging (> 3 DIP) from any selectable row.
+    held: bool = false,
+    /// True while dragging (> 3 DIP): lens follows pointer smoothly across rows without premature commits.
+    dragging: bool = false,
+    /// True on the release frame of a drag gesture (commit or cancel) so row `hit.clicked` is suppressed.
+    consumed_click: bool = false,
+    /// Row index to commit once on pointer release inside tolerance.
+    commit_index: ?usize = null,
+    /// Live preview row index nearest the pointer while held/dragging.
+    preview_index: ?usize = null,
+    /// Document-space target top Y for the dragged crystal lens.
+    drag_doc_y: ?f32 = null,
+    /// Target pill height matching the hovered row while dragging.
+    drag_h: f32 = 0,
+    /// Smooth edge auto-scroll delta (logical DIPs) when dragging near the top/bottom of a scrollable list.
+    auto_scroll_dy: f32 = 0,
+    /// Hold-to-bud on an unselected row (`HOLD = 100ms` without moving > 3 DIP yet).
+    bud_index: ?usize = null,
+    bud_doc_y: f32 = 0,
+    bud_h: f32 = 0,
+    bud_amount: f32 = 0,
+    rest_alpha: f32 = 1,
+
+    pub fn active(s: ScrubState) bool {
+        return s.held or s.dragging or s.bud_amount > 0.01;
+    }
+};
+
+fn nearestScrubItem(items: []const ScrubItem, doc_y: f32) ScrubItem {
+    var best = items[0];
+    var best_edge: f32 = std.math.inf(f32);
+    var best_center: f32 = std.math.inf(f32);
+    for (items) |item| {
+        const clamped = std.math.clamp(doc_y, item.doc_y, item.doc_y + item.h);
+        const edge = @abs(doc_y - clamped);
+        const center = @abs(doc_y - (item.doc_y + item.h * 0.5));
+        if (edge < best_edge - 0.001 or (@abs(edge - best_edge) <= 0.001 and center < best_center)) {
+            best = item;
+            best_edge = edge;
+            best_center = center;
+        }
+    }
+    return best;
+}
+
+pub fn scrubActive(c: *C, id: u64) bool {
+    if (c.state.getPtr(child(id, 0x5c2b))) |m| {
+        if (m.scrub_id != 0 or m.flag) return true;
+    }
+    return c.fxGet(child(id, 0x5c7a)) != null;
+}
+
+/// Press-and-hold + vertical drag scrubbing for scrollable/virtualized Liquid Glass
+/// selection lists (sidebar thread list, CLI tabs, Settings rail, provider rails, file lists).
+/// - Holding the active row lifts the crystal lens immediately (`0 ms`).
+/// - Dragging (> 3 DIP) from any selectable row glides the crystal-transparent refracting
+///   lens smoothly with the pointer, supports gentle edge auto-scroll, previews without
+///   premature switching, and commits once on release inside tolerance (or springs back on cancel).
+/// - Holding an unselected row >= 100 ms without dragging buds a crystal droplet under it.
+/// - Zero allocations, zero overhead when idle (`0 FPS` at rest), respects `ReduceMotion`.
+pub fn scrubList(c: *C, id: u64, items: []const ScrubItem, spec: ScrubSpec) !ScrubState {
+    const cap_id = child(id, 0x5c2b);
+    const fx_key = child(id, 0x5c7a);
+    var out = ScrubState{};
+    if (items.len == 0) {
+        if (c.state.getPtr(cap_id)) |m| {
+            m.flag = false;
+            m.scrub_id = 0;
+        }
+        if (c.fxGet(fx_key) != null) c.removeFx(fx_key);
+        return out;
+    }
+
+    const existing = c.state.getPtr(cap_id);
+    const had_state = existing != null and (existing.?.scrub_id != 0 or existing.?.flag);
+    const had_fx = c.fxGet(fx_key) != null;
+    var relevant_event = false;
+    for (c.events.items) |ev| {
+        switch (ev.input) {
+            .down, .move, .up, .blur => {
+                relevant_event = true;
+                break;
+            },
+            else => {},
+        }
+    }
+    if (!had_state and !had_fx and c.pressed == null and !relevant_event) return out;
+
+    const capture = try c.memory(cap_id);
+    for (c.events.items) |ev| {
+        switch (ev.input) {
+            .down => |p| {
+                const src = ev.target orelse continue;
+                for (items) |item| {
+                    if (item.id != src) continue;
+                    capture.scrub_id = item.id;
+                    capture.scroll_x = p.x;
+                    capture.scalar = p.y;
+                    capture.stamp = c.now;
+                    capture.flag = false;
+                    const row_screen_y = spec.viewport.y + item.doc_y - spec.scroll_y;
+                    capture.scrub_grab_y = std.math.clamp(p.y - row_screen_y, 0, @max(1, item.h));
+                    break;
+                }
+            },
+            .move => |p| {
+                if (capture.scrub_id != 0 and ev.target == capture.scrub_id and ev.dragging) {
+                    if (@max(@abs(p.x - capture.scroll_x), @abs(p.y - capture.scalar)) > 3) {
+                        capture.flag = true;
+                    }
+                }
+            },
+            .up => |p| {
+                if (capture.scrub_id != 0 and ev.target == capture.scrub_id) {
+                    if (capture.flag) {
+                        out.consumed_click = true;
+                        if (spec.viewport.outset(.symmetric(spec.pad_x, spec.pad_y)).contains(p)) {
+                            const doc_y = (p.y - spec.viewport.y) + spec.scroll_y;
+                            const best = nearestScrubItem(items, doc_y);
+                            out.commit_index = best.index;
+                            _ = c.layout.setFocus(best.id);
+                        }
+                    }
+                    capture.flag = false;
+                    capture.scrub_id = 0;
+                }
+            },
+            .blur => {
+                if (capture.scrub_id != 0 and (ev.target == null or ev.target == capture.scrub_id)) {
+                    capture.flag = false;
+                    capture.scrub_id = 0;
+                }
+            },
+            else => {},
+        }
+    }
+    if (capture.scrub_id != 0 and c.pressed != capture.scrub_id) {
+        capture.flag = false;
+        capture.scrub_id = 0;
+    }
+
+    var budding = false;
+    var bud_row: ?ScrubItem = null;
+    if (capture.scrub_id != 0 and c.pressed == capture.scrub_id) {
+        var pressed_item: ?ScrubItem = null;
+        for (items) |item| {
+            if (item.id == capture.scrub_id) {
+                pressed_item = item;
+                break;
+            }
+        }
+        if (pressed_item) |pi| {
+            if (capture.flag) {
+                out.dragging = true;
+                out.held = true;
+                if (spec.allow_edge_scroll and spec.max_scroll > 0.5 and !c.scheduler.reduce_motion) {
+                    const edge = @min(@as(f32, 28.0), spec.viewport.h * 0.18);
+                    const in_x = c.pointer.x >= spec.viewport.x - spec.pad_x and c.pointer.x <= spec.viewport.right() + spec.pad_x;
+                    if (in_x and edge > 2) {
+                        const dt_s: f32 = @floatCast(@min(@max(c.dt, 0.008), 0.05));
+                        if (c.pointer.y < spec.viewport.y + edge and spec.scroll_y > 0.5) {
+                            const k = std.math.clamp((spec.viewport.y + edge - c.pointer.y) / edge, 0, 1.5);
+                            out.auto_scroll_dy = -k * k * 240.0 * dt_s;
+                            c.animateScroll();
+                        } else if (c.pointer.y > spec.viewport.bottom() - edge and spec.scroll_y < spec.max_scroll - 0.5) {
+                            const k = std.math.clamp((c.pointer.y - (spec.viewport.bottom() - edge)) / edge, 0, 1.5);
+                            out.auto_scroll_dy = k * k * 240.0 * dt_s;
+                            c.animateScroll();
+                        }
+                    }
+                }
+                const eff_scroll = std.math.clamp(spec.scroll_y + out.auto_scroll_dy, 0, @max(0, spec.max_scroll));
+                const ptr_doc_y = (c.pointer.y - spec.viewport.y) + eff_scroll;
+                const target_item = nearestScrubItem(items, ptr_doc_y);
+                out.preview_index = target_item.index;
+                out.drag_h = target_item.h;
+                var min_y = items[0].doc_y;
+                var max_bot = items[0].doc_y + items[0].h;
+                for (items[1..]) |it| {
+                    min_y = @min(min_y, it.doc_y);
+                    max_bot = @max(max_bot, it.doc_y + it.h);
+                }
+                out.drag_doc_y = std.math.clamp(ptr_doc_y - capture.scrub_grab_y, min_y, @max(min_y, max_bot - target_item.h));
+            } else if (spec.active_index != null and pi.index == spec.active_index.?) {
+                out.held = true;
+                out.preview_index = pi.index;
+            } else if (c.now - capture.stamp >= 0.1) {
+                budding = true;
+                bud_row = pi;
+            } else {
+                c.scheduleRefresh(0.1 - (c.now - capture.stamp));
+            }
+        } else {
+            capture.flag = false;
+            capture.scrub_id = 0;
+        }
+    }
+
+    const want_fx = !c.scheduler.reduce_motion and !c.paused() and (budding or c.fxGet(fx_key) != null);
+    if (want_fx) {
+        const slot = try c.fx(fx_key, .{ .tab = .{} });
+        const fdt = slot.stepDelta(c.now, false);
+        const tf = &slot.payload.tab;
+        if (budding) {
+            tf.bud_index = bud_row.?.index;
+            tf.bud_active = true;
+        } else if (tf.bud_active and (out.dragging or out.consumed_click or capture.scrub_id == 0)) {
+            tf.bud_active = false;
+        }
+        const bud_target: f32 = if (tf.bud_active) 1 else 0;
+        const bud_moving = tf.bud.step(bud_target, press, fdt, 0.012);
+        if (!tf.bud_active and tf.bud.x < 0.01) tf.bud.snap(0);
+        const fade_target: f32 = if (tf.bud_active) 0 else 1;
+        const fade_step: f32 = @floatCast(@min(1.0, fdt / 0.14));
+        if (tf.highlight_fade != fade_target) {
+            if (fade_target < tf.highlight_fade) tf.highlight_fade = @max(0, tf.highlight_fade - fade_step) else tf.highlight_fade = @min(1, tf.highlight_fade + fade_step);
+        }
+        out.bud_amount = std.math.clamp(tf.bud.x, 0, 1.12);
+        out.rest_alpha = tf.highlight_fade;
+        if (out.bud_amount > 0.01) {
+            for (items) |it| {
+                if (it.index == tf.bud_index) {
+                    out.bud_index = it.index;
+                    out.bud_doc_y = it.doc_y;
+                    out.bud_h = it.h;
+                    break;
+                }
+            }
+        }
+        const fx_active = bud_moving or tf.highlight_fade != fade_target;
+        slot.active = fx_active;
+        if (fx_active) {
+            c.animateVelocity(220);
+        } else if (!tf.bud_active and tf.bud.x == 0 and tf.highlight_fade == 1) {
+            c.removeFx(fx_key);
+        }
+    }
+    return out;
 }
 
 /// Virtualized lists can blit again as soon as their selection comes to rest.
@@ -1108,7 +1451,7 @@ test "iconMorph cross-scales with halo pulse and retires to 0 FPS" {
     try t.expect(view.ctx.fxGet(child(901, 0x1c04)) == null);
 }
 
-test "list-row travel glides cleanly without ballooning or chromatic lens refraction" {
+test "list-row travel glides with crystal liquid glass optics without ballooning walls and retires at rest" {
     const t = std.testing;
     const c = try C.init(t.allocator, null);
     defer c.deinit();
@@ -1120,8 +1463,151 @@ test "list-row travel glides cleanly without ballooning or chromatic lens refrac
     c.now += 0.048;
     const mid = try travel(c, 88, 2, r1, .{ .horizontal = false, .squeeze = 0.05 });
     try t.expect(!mid.lens_optics);
+    try t.expect(mid.travel_glass);
     try t.expect(mid.bounds.h <= r1.h * 1.13);
     try t.expect(mid.bounds.w <= r1.w + 0.01);
     try mid.paint(c, mid.bounds, 8.5, 1);
+    _ = try c.finishFrame(false);
     try t.expectEqual(@as(usize, 0), c.refraction.used);
+    var crystal_lenses: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.effect == 1 and it.blur == 0 and it.i.border[2] > 0.5 and it.i.border[3] > 0 and it.i.color[3] == 0) {
+            crystal_lenses += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 1), crystal_lenses);
+
+    // Settled state emits zero backdrop glass lenses (0 FPS at rest).
+    for (0..80) |_| {
+        try c.beginFrame(320, 240, 2, c.now + 0.016);
+        const settled = try travel(c, 88, 2, r1, .{ .horizontal = false, .squeeze = 0.05 });
+        try settled.paint(c, settled.bounds, 8.5, 1);
+        _ = try c.finishFrame(false);
+    }
+    var settled_lenses: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.effect == 1) settled_lenses += 1;
+    }
+    try t.expectEqual(@as(usize, 0), settled_lenses);
+}
+
+test "scrubList press-hold lifts crystal droplet, drags to commit once, cancels outside, buds on hold, and settles to 0 FPS" {
+    const t = std.testing;
+    const ListSample = struct {
+        active: usize = 0,
+        commits: usize = 0,
+        last_scrub: ScrubState = .{},
+        last_pose: Pose = .{ .bounds = .{} },
+        fn draw(c: *C, _: Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const view = rect(10, 20, 220, 180);
+            var items: [4]ScrubItem = undefined;
+            for (0..4) |i| {
+                const y = @as(f32, @floatFromInt(i)) * 40;
+                const row_id = child(991, i);
+                items[i] = .{ .id = row_id, .key = row_id, .index = i, .doc_y = y, .h = 36 };
+            }
+            const scrub = try scrubList(c, 990, &items, .{
+                .viewport = view,
+                .active_index = self.active,
+                .allow_edge_scroll = false,
+            });
+            self.last_scrub = scrub;
+            if (scrub.commit_index) |ci| {
+                self.active = ci;
+                self.commits += 1;
+            }
+            const target = if (scrub.dragging)
+                rect(0, scrub.drag_doc_y.?, view.w, scrub.drag_h)
+            else
+                rect(0, items[self.active].doc_y, view.w, items[self.active].h);
+            const target_key = if (scrub.dragging)
+                items[scrub.preview_index orelse self.active].key
+            else
+                items[self.active].key;
+            var pose = try travel(c, 992, target_key, target, .{
+                .horizontal = false,
+                .squeeze = 0.05,
+                .held = scrub.held,
+                .dragging = scrub.dragging,
+                .list_pill = true,
+            });
+            pose.rest_alpha = scrub.rest_alpha;
+            if (scrub.bud_amount > 0.01 and scrub.bud_index != null and !scrub.dragging) {
+                pose.bud_bounds = rect(view.x, view.y + scrub.bud_doc_y, view.w, scrub.bud_h);
+                pose.bud_amount = scrub.bud_amount;
+            }
+            self.last_pose = pose;
+            try pose.paint(c, rect(view.x + pose.bounds.x, view.y + pose.bounds.y, pose.bounds.w, pose.bounds.h), 8.5, 1);
+            const lens_start = c.scene.items.items.len;
+            for (items) |it| {
+                const hit = try c.control(it.id, rect(view.x, view.y + it.doc_y, view.w, it.h), true);
+                if (hit.clicked and !scrub.consumed_click) {
+                    self.active = it.index;
+                    self.commits += 1;
+                }
+            }
+            _ = c.refraction.markInk(c.scene, lens_start);
+        }
+    };
+
+    const view = try Sample.TestClient.init(t.allocator, 320, 240, false);
+    defer view.deinit();
+    var s = ListSample{};
+    view.setView(ListSample.draw, &s);
+    try view.frame();
+    try t.expectEqual(@as(u32, 0), view.ctx.animationRate());
+
+    // 1. Press & hold on active row 0 -> immediately lifts crystal droplet (list_pill keeps lens_optics=false).
+    try view.mouseDown(80, 38);
+    try view.advance(16);
+    try view.advance(32);
+    try view.advance(32);
+    try t.expect(s.last_scrub.held);
+    try t.expect(!s.last_scrub.dragging);
+    try t.expect(!s.last_pose.lens_optics);
+    try t.expect(s.last_pose.lift > 0.15);
+
+    // 2. Drag down to row 2 -> previews row 2 without premature commit, then commits once on release.
+    try view.moveMouse(80, 118);
+    try view.advance(16);
+    try view.advance(32);
+    try t.expect(s.last_scrub.dragging);
+    try t.expectEqual(@as(?usize, 2), s.last_scrub.preview_index);
+    try t.expectEqual(@as(usize, 0), s.active);
+    try t.expectEqual(@as(usize, 0), s.commits);
+
+    try view.mouseUp(80, 118);
+    try view.advance(16);
+    try t.expectEqual(@as(usize, 2), s.active);
+    try t.expectEqual(@as(usize, 1), s.commits);
+    for (0..80) |_| try view.advance(16);
+    try t.expectEqual(@as(u32, 0), view.ctx.animationRate());
+
+    // 3. Drag far outside release tolerance -> cancels cleanly without switching active row.
+    try view.mouseDown(80, 118);
+    try view.advance(16);
+    try view.moveMouse(300, 38);
+    try view.advance(16);
+    try t.expect(s.last_scrub.dragging);
+    try view.mouseUp(300, 38);
+    try view.advance(16);
+    try t.expectEqual(@as(usize, 2), s.active);
+    try t.expectEqual(@as(usize, 1), s.commits);
+    for (0..80) |_| try view.advance(16);
+    try t.expectEqual(@as(u32, 0), view.ctx.animationRate());
+
+    // 4. Hold unselected row 0 >= 100ms -> buds a crystal droplet under row 0, then settles cleanly to 0 FPS.
+    try view.mouseDown(80, 38);
+    try view.advance(16);
+    try t.expectEqual(@as(f32, 0), s.last_scrub.bud_amount);
+    try view.advance(120);
+    for (0..6) |_| try view.advance(16);
+    try t.expectEqual(@as(?usize, 0), s.last_scrub.bud_index);
+    try t.expect(s.last_scrub.bud_amount > 0.4);
+    try view.mouseUp(80, 38);
+    for (0..80) |_| try view.advance(16);
+    try t.expectEqual(@as(usize, 0), s.active);
+    try t.expectEqual(@as(f32, 0), s.last_scrub.bud_amount);
+    try t.expectEqual(@as(u32, 0), view.ctx.animationRate());
 }

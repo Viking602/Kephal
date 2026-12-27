@@ -19,5 +19,6 @@ DIR="$(cd "$(dirname "$0")/../gui/src/gpu/shaders" && pwd)"
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/fast_ui.frag" -o "$DIR/fast_ui.frag.spv"
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/fast_grad.frag" -o "$DIR/fast_grad.spv"
 "$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/fast_shadow.frag" -o "$DIR/fast_shadow.spv"
+"$GLSLANG" -V --target-env vulkan1.1 -O -g0 "$DIR/liquid_button.frag" -o "$DIR/liquid_button.spv"
 
 echo "Compiled all GPU shaders into $DIR"

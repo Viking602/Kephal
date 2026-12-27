@@ -729,12 +729,7 @@ fn railFilterButton(ctx: *MenuCtx, key: u64, r: Rect, icon: ?w.IconId, label: St
         c.requestFrame();
     }
     const sel = ps.filter == key;
-    const ht = try c.tween(w.childId(key, 777), if (!sel and v.hovered) 1.0 else 0.0, 0.14, .softEase);
-    if (!sel and ht > 0.005) {
-        const pal = c.palette;
-        const hfill = if (pal.dark) ui.theme.rgba(255, 255, 255, 0.07 * ht) else ui.theme.withAlpha(ui.theme.mix(pal.surface_raised, pal.surface_hover, 0.30), 0.85 * ht);
-        try c.border(r, 8, hfill, ui.theme.withAlpha(pal.border_subtle, ht), 1);
-    }
+    if (!sel) _ = try l.hoverGlassTween(c, w.childId(key, 777), r, 8, v.hovered and c.pressed == null);
     if (v.focused and c.focus_visible) try c.border(r, 8, @splat(0), c.palette.focus, 1);
     const side: f32 = if (group != null) 19 else if (icon == .star_filled) 14 else 11;
     const mark = rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
@@ -1200,7 +1195,7 @@ pub fn trigger(c: *w.UiContext, key: u64, anchor: Rect, caption: Str, mark: Mark
     defer press.apply(c, anchor);
     press.trackPointer(c, anchor);
     const pal = c.palette;
-    const active = try c.tweenInteractive(w.childId(key, 779), if (open) 1 else 0, 0.18, .softEase);
+    const active = try c.tweenInteractive(w.childId(key, 779), if (open) 1 else 0, if (open) 0.18 else 0.14, if (open) .disclosureOpen else .softEase);
     try ui.glass.paintSelectPill(
         c,
         anchor,

@@ -45,6 +45,8 @@ pub const ids = struct {
     pub const preview_prev = tree + 22;
     pub const preview_next = tree + 23;
     pub const tree_refresh = tree + 24;
+    pub const delete_modal = tree + 25;
+    pub const unsaved_modal = tree + 26;
 };
 
 pub fn isMarkdownPath(path: []const u8) bool {
@@ -486,6 +488,8 @@ pub const State = struct {
     painted_md_scroll: ?f32 = null,
     md_content_h: f32 = 0,
     md_content_w: f32 = 0,
+    save_ticket: ?u64 = null,
+    switch_after_save: bool = false,
     pending_open_path: ?[]u8 = null,
     pending_first: usize = 0,
     pending_last: usize = 0,
@@ -496,6 +500,11 @@ pub const State = struct {
     tree_ctx_is_dir: bool = false,
     pending_delete_path: ?[]u8 = null,
     pending_delete_is_dir: bool = false,
+    /// Relative workspace path highlighted & scrolled into view in the right-side file tree
+    /// (e.g. when clicking a built artifact or binary link in chat).
+    locate_target: ?[]u8 = null,
+    locate_scroll_pending: bool = false,
+    locate_flash_start: f64 = -1,
     /// Optional raw encoded image bytes supplied by host for image preview.
     image_bytes: []const u8 = "",
     image_owned: []u8 = &.{},
@@ -520,6 +529,7 @@ pub const State = struct {
     pub fn clearPendingOpen(self: *State) void {
         if (self.pending_open_path) |p| self.allocator.free(p);
         self.pending_open_path = null;
+        self.switch_after_save = false;
         self.pending_first = 0;
         self.pending_last = 0;
     }
@@ -557,6 +567,57 @@ pub const State = struct {
         self.pending_delete_path = copy;
         self.pending_delete_is_dir = is_dir;
     }
+    fn sameTreePath(a: []const u8, b: []const u8) bool {
+        if (a.len != b.len) return false;
+        const win = @import("builtin").os.tag == .windows;
+        for (a, b) |ca, cb| {
+            const na = if (ca == '\\') '/' else ca;
+            const nb = if (cb == '\\') '/' else cb;
+            if (win) {
+                if (std.ascii.toLower(na) != std.ascii.toLower(nb)) return false;
+            } else if (na != nb) return false;
+        }
+        return true;
+    }
+    pub fn clearLocate(self: *State) void {
+        if (self.locate_target) |p| self.allocator.free(p);
+        self.locate_target = null;
+        self.locate_scroll_pending = false;
+        self.locate_flash_start = -1;
+    }
+    /// Expand ancestor directories of `locate_target` so the target remains visible
+    /// across async directory refreshes.
+    pub fn ensureLocateAncestorsExpanded(self: *State) !void {
+        const target = self.locate_target orelse return;
+        if (std.mem.lastIndexOfScalar(u8, target, '/')) |slash| {
+            if (slash > 0) try self.markDirBranchExpanded(target[0..slash]);
+        }
+    }
+    /// Switch the files view to the file tree, clear any active filter, expand all
+    /// ancestor folders of `raw_rel`, and scroll/highlight `raw_rel` once present.
+    pub fn locateInTree(self: *State, raw_rel: []const u8) !void {
+        var trimmed = std.mem.trim(u8, raw_rel, " \t\r\n");
+        while (std.mem.startsWith(u8, trimmed, "./") or std.mem.startsWith(u8, trimmed, ".\\")) {
+            trimmed = trimmed[2..];
+        }
+        trimmed = std.mem.trim(u8, trimmed, "/\\");
+        if (trimmed.len == 0) {
+            self.clearLocate();
+            return;
+        }
+        const norm = try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(norm);
+        for (norm) |*ch| {
+            if (ch.* == '\\') ch.* = '/';
+        }
+        self.clearLocate();
+        self.locate_target = norm;
+        self.locate_scroll_pending = true;
+        self.locate_flash_start = -1;
+        self.file_list_visible = true;
+        if (self.filter.text().len > 0) try self.filter.setText("");
+        try self.ensureLocateAncestorsExpanded();
+    }
     pub fn hasAnyExpandedDir(self: *const State) bool {
         var it = self.loaded_dirs.keyIterator();
         while (it.next()) |k| {
@@ -589,6 +650,7 @@ pub const State = struct {
         self.clearPendingOpen();
         self.clearTreeCtx();
         self.clearPendingDelete();
+        self.clearLocate();
         self.clearCodeLineCache();
         self.code_lines.deinit(a);
         self.tree_visible.deinit(a);
@@ -624,7 +686,9 @@ pub const State = struct {
         errdefer if (owned_img.len > 0) a.free(owned_img);
         self.editor.deinit();
         self.dropImageTexture();
+        self.save_ticket = null;
         self.clearPendingOpen();
+        self.clearLocate();
         if (self.image_owned.len > 0) a.free(self.image_owned);
         a.free(self.path);
         a.free(self.digest);
@@ -765,7 +829,11 @@ pub const State = struct {
         defer stale.deinit(self.allocator);
         var lit = self.loaded_dirs.keyIterator();
         while (lit.next()) |k| {
-            if (!live_dirs.contains(k.*)) stale.append(self.allocator, k.*) catch {};
+            if (live_dirs.contains(k.*)) continue;
+            if (self.locate_target) |target| {
+                if (pathInSubtree(target, k.*)) continue;
+            }
+            stale.append(self.allocator, k.*) catch {};
         }
         for (stale.items) |k| {
             if (self.loaded_dirs.fetchRemove(k)) |old| {
@@ -899,6 +967,7 @@ pub const State = struct {
         h.update(std.mem.asBytes(&self.collapsed_version));
         h.update(std.mem.asBytes(&self.loaded_dirs_version));
         h.update(self.path);
+        h.update(self.locate_target orelse "");
         const sig = h.final();
         if (self.tree_cache_sig == sig and self.tree_has_children.items.len == self.nodes.len) return;
 
@@ -919,12 +988,13 @@ pub const State = struct {
                 }
             }
         }
+        const active_path = self.locate_target orelse self.path;
         for (self.nodes, 0..) |node, idx| {
             if (node.Directory) {
                 self.tree_has_children.items[idx] = parents.contains(node.Path);
             }
             if (self.visible(node.Path)) {
-                if (self.path.len > 0 and std.mem.eql(u8, node.Path, self.path)) {
+                if (active_path.len > 0 and sameTreePath(node.Path, active_path)) {
                     self.tree_selected_row = self.tree_visible.items.len;
                 }
                 try self.tree_visible.append(self.allocator, idx);
@@ -1104,39 +1174,66 @@ fn copyTextToClipboard(c: *C, text: []const u8) void {
     if (c.clipboard) |cb| cb.write(cb.context, text) catch {} else if (c.window) |win| win.clipboardWrite(text) catch {};
 }
 
-fn paintDeleteConfirmBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
+const DeleteModalCtx = struct {
+    s: *State,
+    sink: Sink,
+};
+
+fn paintDeleteConfirmContent(c: *C, r: Rect) !void {
+    const ctx: *DeleteModalCtx = @ptrCast(@alignCast(c.user_data.?));
+    const s = ctx.s;
+    const sink = ctx.sink;
     const target = s.pending_delete_path orelse return;
     const p = c.palette;
-    try c.box(bar, 0, p.danger_surface);
-    try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(p.danger, 0.35));
-    try c.icon(.trash_2, rect(bar.x + 10, bar.y + 11, 15, 15), p.danger);
-    const msg = try std.fmt.allocPrint(c.temp(), "{s} {s}?", .{
-        if (s.pending_delete_is_dir)
-            tr(s.ui_language, "Delete folder", "确认删除文件夹")
-        else
-            tr(s.ui_language, "Delete", "确认删除"),
+    const inner = r.inset(.all(20));
+    const badge = rect(inner.x, inner.y, 28, 28);
+    try c.border(badge, 8, ui.theme.withAlpha(p.danger, if (p.dark) 0.18 else 0.12), ui.theme.withAlpha(p.danger, 0.32), 1 / c.scale);
+    try c.icon(.trash_2, rect(badge.x + 6.5, badge.y + 6.5, 15, 15), p.danger);
+    const title = if (s.pending_delete_is_dir)
+        tr(s.ui_language, "Delete folder?", "确认删除文件夹？")
+    else
+        tr(s.ui_language, "Delete file?", "确认删除文件？");
+    try c.labelWeight(rect(badge.right() + 10, inner.y, @max(0, inner.right() - badge.right() - 10), 28), title, 15, w.numericWeight(640), p.text, false);
+    const detail = try std.fmt.allocPrint(c.temp(), "{s} · {s}", .{
         basename(target),
+        tr(s.ui_language, "This permanently removes it from disk.", "此操作将从磁盘中永久删除。"),
     });
-    const cancel_w: f32 = if (s.ui_language == .zh_CN) 52 else 60;
-    const del_w: f32 = if (s.ui_language == .zh_CN) 56 else 64;
-    const cancel_r = rect(bar.right() - cancel_w - 6, bar.y + 5, cancel_w, 28);
-    const del_r = rect(cancel_r.x - del_w - 4, bar.y + 5, del_w, 28);
-    const label_w = @max(0, del_r.x - (bar.x + 32) - 6);
-    try c.labelStyled(rect(bar.x + 32, bar.y, label_w, bar.h), msg, .{ .px = 12, .weight = .medium, .color = p.danger, .ellipsis = true });
-    if ((try w.button(c, ids.delete_confirm, del_r, .{ .variant = .danger, .label = tr(s.ui_language, "Delete", "删除") })).clicked) {
+    try c.labelStyled(rect(inner.x, inner.y + 38, inner.w, 36), detail, .{ .px = 12.5, .color = p.text_muted, .ellipsis = true });
+    const actions_y = inner.bottom() - w.ControlMetrics.regular;
+    const half_w = @max(0, (inner.w - 8) / 2);
+    const cancel_r = rect(inner.x, actions_y, half_w, w.ControlMetrics.regular);
+    const del_r = rect(inner.x + half_w + 8, actions_y, half_w, w.ControlMetrics.regular);
+    if ((try w.button(c, ids.delete_cancel, cancel_r, .{ .variant = .secondary, .label = tr(s.ui_language, "Cancel", "取消") })).clicked) {
+        s.clearPendingDelete();
+        c.requestFrame();
+    } else if ((try w.button(c, ids.delete_confirm, del_r, .{ .variant = .danger, .leading = .trash_2, .label = tr(s.ui_language, "Delete", "删除") })).clicked) {
         const path_copy = try c.temp().dupe(u8, target);
         s.clearPendingDelete();
         sink.emit(.{ .delete_file = path_copy });
         c.requestFrame();
-    } else if ((try w.button(c, ids.delete_cancel, cancel_r, .{ .variant = .ghost, .label = tr(s.ui_language, "Cancel", "取消") })).clicked) {
-        s.clearPendingDelete();
-        c.requestFrame();
     }
-    for (c.events.items) |ev| {
-        if (ev.input == .key and ev.input.key.code == .escape) {
+}
+
+fn paintDeleteConfirmModal(c: *C, s: *State, sink: Sink) !void {
+    var open = s.pending_delete_path != null;
+    const mw = @min(@as(f32, 420), @max(260, c.viewport.w - 24));
+    const mh: f32 = 166;
+    const modal_r = rect(c.viewport.x + (c.viewport.w - mw) / 2, c.viewport.y + (c.viewport.h - mh) / 2, mw, mh);
+    var ctx = DeleteModalCtx{ .s = s, .sink = sink };
+    const old_ud = c.user_data;
+    c.user_data = &ctx;
+    defer c.user_data = old_ud;
+    const res = try w.glassModal(c, c.viewport, modal_r, .{
+        .id = ids.delete_modal,
+        .open = &open,
+        .radius = 14,
+        .dialog_material = true,
+        .content = paintDeleteConfirmContent,
+    });
+    if (res.dismissed or !open) {
+        if (s.pending_delete_path != null) {
             s.clearPendingDelete();
             c.requestFrame();
-            break;
         }
     }
 }
@@ -1266,7 +1363,7 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         s.tree_scroll = 0;
         s.tree_scroll_anim.reset(0);
     }
-    var list_top = filter_rect.bottom() + 5;
+    const list_top = filter_rect.bottom() + 5;
     const progress_first = c.scene.items.items.len;
     if (s.files_refreshing) {
         // Use the existing gap. A transient refresh must not move the
@@ -1293,14 +1390,10 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         }
     }
     c.scene.markFileRefresh(refresh_first, progress_first);
-    if (s.pending_delete_path != null) {
-        const del_bar = rect(r.x, list_top, r.w, 38);
-        try paintDeleteConfirmBar(c, del_bar, s, sink);
-        list_top = del_bar.bottom();
-    }
     const list = rect(r.x, list_top, r.w, @max(0, r.bottom() - list_top));
     if (list.isEmpty()) {
         try paintTreeContextMenu(c, s, sink);
+        try paintDeleteConfirmModal(c, s, sink);
         return;
     }
     {
@@ -1326,12 +1419,87 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
             try c.label(list, empty_label, 12, p.text_subtle, true);
         } else {
             const row_pitch: f32 = 30;
+            if (s.locate_target != null and s.locate_scroll_pending) {
+                if (s.tree_selected_row) |row_i| {
+                    const max_s = @max(@as(f32, 0), n(nodes.len) * row_pitch - @max(0, list.h));
+                    const centered = std.math.clamp(n(row_i) * row_pitch - @max(0, list.h - row_pitch) * 0.5, 0, max_s);
+                    s.tree_scroll = centered;
+                    s.tree_scroll_anim.reset(centered);
+                    s.locate_scroll_pending = false;
+                    s.locate_flash_start = if (c.scheduler.reduce_motion or c.instant_transition or c.paused()) -1 else c.now;
+                    c.requestFrame();
+                }
+            }
+            var locate_pulse: f32 = 0;
+            if (s.locate_target != null and s.locate_flash_start >= 0) {
+                const elapsed = c.now - s.locate_flash_start;
+                if (elapsed >= 0 and elapsed < 0.95 and !c.scheduler.reduce_motion and !c.paused()) {
+                    const u: f32 = @floatCast(1.0 - elapsed / 0.95);
+                    locate_pulse = u * u;
+                    c.animate();
+                } else {
+                    s.locate_flash_start = -1;
+                }
+            }
             const range = visibleRowsSmooth(c, list, ids.tree, nodes.len, row_pitch, &s.tree_scroll, &s.tree_scroll_anim);
             const scroll_changed = s.painted_tree_scroll != null and s.painted_tree_scroll.? != range.snapped;
             s.painted_tree_scroll = range.snapped;
-            const suppress_hover = range.active and c.pressed == null;
+            const tree_scrub_id = w.childId(ids.tree, 902);
+            var tree_scrub = ui.liquid.ScrubState{};
+            if (!s.tree_ctx_open and s.pending_delete_path == null and c.layout.focus_trap == null) {
+                var want_tree_scrub = c.pressed != null or ui.liquid.scrubActive(c, tree_scrub_id);
+                if (!want_tree_scrub) {
+                    for (c.events.items) |ev| {
+                        switch (ev.input) {
+                            .down, .move, .up, .blur => {
+                                want_tree_scrub = true;
+                                break;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+                if (want_tree_scrub) {
+                    var tree_items: std.ArrayList(ui.liquid.ScrubItem) = .empty;
+                    for (nodes, 0..) |node_idx, row_i| {
+                        const nd = s.nodes[node_idx];
+                        if (nd.Directory) continue;
+                        const rid = std.hash.Wyhash.hash(ids.tree, nd.Path);
+                        try tree_items.append(c.temp(), .{
+                            .id = rid,
+                            .key = rid,
+                            .index = row_i,
+                            .doc_y = n(row_i) * row_pitch,
+                            .h = row_pitch - 1,
+                        });
+                    }
+                    const max_tree_scroll = @max(@as(f32, 0), n(nodes.len) * row_pitch - list.h);
+                    tree_scrub = try ui.liquid.scrubList(c, tree_scrub_id, tree_items.items, .{
+                        .viewport = list,
+                        .scroll_y = range.snapped,
+                        .max_scroll = max_tree_scroll,
+                        .active_index = s.tree_selected_row,
+                    });
+                    if (tree_scrub.auto_scroll_dy != 0) {
+                        s.tree_scroll = std.math.clamp(s.tree_scroll + tree_scrub.auto_scroll_dy, 0, max_tree_scroll);
+                    }
+                    if (tree_scrub.commit_index) |ci| {
+                        if (ci < nodes.len) {
+                            const nd = s.nodes[nodes[ci]];
+                            if (!nd.Directory) {
+                                s.tree_selected_row = ci;
+                                s.clearLocate();
+                                sink.emit(.{ .open_file = nd.Path });
+                                c.requestFrame();
+                            }
+                        }
+                    }
+                }
+            }
+            const suppress_hover = (range.active and c.pressed == null) or tree_scrub.active();
             const tree_first = c.scene.items.items.len;
             const vis_slice = nodes[range.first..range.last];
+            const active_path = s.locate_target orelse s.path;
 
             const IconTask = struct {
                 path: []const u8,
@@ -1353,13 +1521,18 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                 const row_id = std.hash.Wyhash.hash(ids.tree, node.Path);
                 const cp_id = w.childId(row_id, 77);
                 const hit = try c.control(row_id, item, true);
-                const selected = std.mem.eql(u8, node.Path, s.path);
+                const selected = active_path.len > 0 and State.sameTreePath(node.Path, active_path);
+                const is_located = s.locate_target != null and State.sameTreePath(node.Path, s.locate_target.?);
                 const ctx_target = s.tree_ctx_open and s.tree_ctx_path != null and std.mem.eql(u8, s.tree_ctx_path.?, node.Path);
                 const row_hot = !suppress_hover and (hit.hovered or c.hovered == cp_id);
                 if (row_hot) row_hovered = row_id;
                 if (hit.focused) row_focused = row_id;
                 if (ctx_target) {
                     try c.border(item, 7, ui.glass.glassHoverBg(p), ui.theme.withAlpha(p.accent, 0.45), 1);
+                } else if (is_located and locate_pulse > 0.005) {
+                    const fill_a: f32 = (if (p.dark) @as(f32, 0.22) else 0.16) * locate_pulse;
+                    const edge_a: f32 = (if (p.dark) @as(f32, 0.68) else 0.52) * locate_pulse;
+                    try c.border(item, 7, ui.theme.withAlpha(p.accent, fill_a), ui.theme.withAlpha(p.accent, edge_a), 1 / c.scale);
                 } else if (!selected and row_hot) {
                     const hover_start = c.scene.items.items.len;
                     try c.box(item, 7, ui.glass.glassHoverBg(p));
@@ -1372,7 +1545,7 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                     s.tree_ctx_opened_serial = c.serial;
                     c.requestFrame();
                 }
-                if (hit.clicked) {
+                if (hit.clicked and !tree_scrub.consumed_click) {
                     if (node.Directory) {
                         if (!s.tree_has_children.items[index] and !s.loaded_dirs.contains(node.Path)) {
                             if (s.collapsed.fetchRemove(node.Path)) |old| {
@@ -1388,15 +1561,8 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                             _ = try s.toggleFolder(node.Path);
                         }
                     } else {
-                        if (selected) {
-                            s.file_list_visible = false;
-                        } else if (s.dirty() and !selected) {
-                            s.file_list_visible = false;
-                            try s.setPendingOpen(node.Path);
-                        } else {
-                            s.clearPendingOpen();
-                            sink.emit(.{ .open_file = node.Path });
-                        }
+                        s.clearLocate();
+                        sink.emit(.{ .open_file = node.Path });
                     }
                     c.requestFrame();
                 }
@@ -1426,12 +1592,23 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                     try c.fileIcon(task.path, task.mark);
                 }
             }
-            var pill_animating = false;
-            if (s.tree_selected_row) |row_i| {
-                const target_pill = rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1);
-                const pill_motion = try c.liquidPill(w.childId(ids.tree, 901), std.hash.Wyhash.hash(ids.tree, s.path), target_pill, false, 0.06, c.focus_visible);
+            var pill_animating = tree_scrub.active();
+            const tree_has_bud = tree_scrub.bud_amount > 0.01 and tree_scrub.bud_index != null and !tree_scrub.dragging;
+            if (tree_scrub.dragging) {
+                const drag_key: u64 = if (tree_scrub.preview_index) |pi|
+                    (if (pi < nodes.len) std.hash.Wyhash.hash(ids.tree, s.nodes[nodes[pi]].Path) else std.hash.Wyhash.hash(ids.tree, active_path))
+                else
+                    std.hash.Wyhash.hash(ids.tree, active_path);
+                const target_pill = rect(4, tree_scrub.drag_doc_y.?, list.w - 8, @max(10, tree_scrub.drag_h));
+                var pill_motion = try ui.liquid.travel(c, w.childId(ids.tree, 901), drag_key, target_pill, .{
+                    .horizontal = false,
+                    .squeeze = 0.06,
+                    .held = true,
+                    .dragging = true,
+                    .list_pill = true,
+                });
+                pill_motion.rest_alpha = tree_scrub.rest_alpha;
                 var pill = pill_motion.bounds;
-                if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
                 pill.x += list.x;
                 pill.y += list.y - range.snapped;
                 if (!pill.intersect(list).isEmpty()) {
@@ -1439,10 +1616,38 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                     try pill_motion.paint(c, pill, 7, 1);
                     const slice = c.scene.items.items[tree_first..];
                     std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
+                    _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
+                }
+            } else if (s.tree_selected_row) |row_i| {
+                const target_pill = rect(4, n(row_i) * row_pitch, list.w - 8, row_pitch - 1);
+                const target_key = if (row_i < nodes.len) std.hash.Wyhash.hash(ids.tree, s.nodes[nodes[row_i]].Path) else std.hash.Wyhash.hash(ids.tree, active_path);
+                var pill_motion = try ui.liquid.travel(c, w.childId(ids.tree, 901), target_key, target_pill, .{
+                    .horizontal = false,
+                    .squeeze = 0.06,
+                    .keyboard = c.focus_visible,
+                    .held = tree_scrub.held,
+                    .dragging = false,
+                    .list_pill = true,
+                });
+                pill_motion.rest_alpha = tree_scrub.rest_alpha;
+                if (tree_has_bud) {
+                    pill_motion.bud_bounds = rect(list.x + 4, list.y + tree_scrub.bud_doc_y - range.snapped, list.w - 8, tree_scrub.bud_h);
+                    pill_motion.bud_amount = tree_scrub.bud_amount;
+                }
+                var pill = pill_motion.bounds;
+                if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
+                pill.x += list.x;
+                pill.y += list.y - range.snapped;
+                if (!pill.intersect(list).isEmpty() or tree_has_bud) {
+                    const before_pill = c.scene.items.items.len;
+                    try pill_motion.paint(c, pill, 7, 1);
+                    const slice = c.scene.items.items[tree_first..];
+                    std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - tree_first);
+                    _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
                 }
             }
             const tree_end = c.scene.items.items.len;
-            if ((range.active or scroll_changed) and nav_settled and !pill_animating) {
+            if ((range.active or scroll_changed) and nav_settled and !pill_animating and locate_pulse <= 0.005) {
                 var kh = std.hash.Wyhash.init(0x7472626c);
                 kh.update(std.mem.asBytes(&s.tree_cache_sig));
                 kh.update(std.mem.asBytes(&c.scale));
@@ -1456,6 +1661,7 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
         }
     }
     try paintTreeContextMenu(c, s, sink);
+    try paintDeleteConfirmModal(c, s, sink);
 }
 
 pub fn syntaxInk(p: ui.theme.Palette, kind: rich.syntax.TokenKind) Color {
@@ -1511,7 +1717,7 @@ fn coloredLine(c: *C, l: ui.text.Layout, x: f32, top: f32, tokens: []const rich.
 }
 
 fn requestSave(s: *State, sink: Sink) void {
-    if (s.preview_page == null and s.dirty()) sink.emit(.{ .save_file = .{ .path = s.path, .text = s.editor.text(), .digest = s.digest } });
+    if (s.preview_page == null and s.save_ticket == null and s.dirty()) sink.emit(.{ .save_file = .{ .path = s.path, .text = s.editor.text(), .digest = s.digest } });
 }
 fn clipboard(c: *C, e: *Editor, k: w.Key) !bool {
     if (k == .v) {
@@ -1981,7 +2187,7 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
         const name = rect(tag.right() + 8, bar.y, @max(0, right_edge - tag.right() - 10), bar.h);
         if (!name.isEmpty()) {
             try c.labelWeight(name, basename(s.path), 13, .medium, p.text, false);
-            if (name.contains(c.pointer)) try w.tooltip(c, name, s.path);
+            if (c.layout.focus_trap == null and name.contains(c.pointer)) try w.tooltip(c, name, s.path);
         }
         return;
     }
@@ -2047,52 +2253,99 @@ fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool)
     }
 }
 
-fn paintUnsavedBar(c: *C, bar: Rect, s: *State, sink: Sink) !void {
+fn paintUnsavedContent(c: *C, r: Rect) !void {
+    const ctx: *DeleteModalCtx = @ptrCast(@alignCast(c.user_data.?));
+    const s = ctx.s;
+    const sink = ctx.sink;
     const target = s.pending_open_path orelse return;
     const p = c.palette;
-    try c.box(bar, 0, p.warning_surface);
-    try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(p.warning, 0.35));
-    try c.icon(.alert_triangle, rect(bar.x + 10, bar.y + 11, 16, 16), p.warning);
+    const inner = r.inset(.all(20));
+    const badge = rect(inner.x, inner.y, 28, 28);
+    try c.border(badge, 8, ui.theme.withAlpha(p.warning, if (p.dark) 0.18 else 0.12), ui.theme.withAlpha(p.warning, 0.34), 1 / c.scale);
+    try c.icon(.alert_triangle, rect(badge.x + 6.5, badge.y + 6.5, 15, 15), p.warning);
+    try c.labelWeight(rect(badge.right() + 10, inner.y, @max(0, inner.right() - badge.right() - 10), 28), tr(s.ui_language, "Unsaved changes", "存在未保存的更改"), 15, w.numericWeight(640), p.text, false);
     const msg = try std.fmt.allocPrint(c.temp(), "{s} {s}", .{
-        tr(s.ui_language, "Unsaved changes in", "有未保存的更改:"),
+        tr(s.ui_language, "Save changes before leaving", "切换文件前是否保存当前更改："),
         basename(s.path),
     });
-    const cancel_w: f32 = if (s.ui_language == .zh_CN) 56 else 64;
-    const discard_w: f32 = if (s.ui_language == .zh_CN) 64 else 72;
-    const save_w: f32 = if (s.ui_language == .zh_CN) 96 else 110;
-    const cancel_r = rect(bar.right() - cancel_w - 6, bar.y + 5, cancel_w, 28);
-    const discard_r = rect(cancel_r.x - discard_w - 4, bar.y + 5, discard_w, 28);
-    const save_r = rect(discard_r.x - save_w - 4, bar.y + 5, save_w, 28);
-    try c.label(rect(bar.x + 32, bar.y, @max(0, save_r.x - bar.x - 38), bar.h), msg, 12, p.text, false);
-    const save = (try w.button(c, ids.unsaved_save, save_r, .{ .variant = .primary, .label = tr(s.ui_language, "Save & Switch", "保存并切换") })).clicked;
-    const discard = (try w.button(c, ids.unsaved_discard, discard_r, .{ .variant = .danger, .label = tr(s.ui_language, "Discard", "放弃") })).clicked;
-    if (save or discard) {
-        if (save) requestSave(s, sink);
-        const path = try c.temp().dupe(u8, target);
-        const action: ws.WorkspaceAction = if (s.pending_first > 0) .{ .open_file_line = .{
-            .path = path,
+    try c.labelStyled(rect(inner.x, inner.y + 38, inner.w, 38), msg, .{ .px = 12.5, .color = p.text_muted, .ellipsis = true });
+    const actions_y = inner.bottom() - w.ControlMetrics.regular;
+    const col_w = @max(0, (inner.w - 16) / 3);
+    const cancel_r = rect(inner.x, actions_y, col_w, w.ControlMetrics.regular);
+    const discard_r = rect(cancel_r.right() + 8, actions_y, col_w, w.ControlMetrics.regular);
+    const save_r = rect(discard_r.right() + 8, actions_y, @max(0, inner.right() - discard_r.right() - 8), w.ControlMetrics.regular);
+    const cancel = (try w.button(c, ids.unsaved_cancel, cancel_r, .{ .variant = .secondary, .label = tr(s.ui_language, "Cancel", "取消") })).clicked;
+    const saving = s.save_ticket != null;
+    const discard = (try w.button(c, ids.unsaved_discard, discard_r, .{ .variant = .danger, .label = tr(s.ui_language, "Discard", "放弃"), .disabled = saving })).clicked;
+    const label = if (saving) tr(s.ui_language, "Saving…", "保存中…") else tr(s.ui_language, "Save & Switch", "保存并切换");
+    const save = (try w.button(c, ids.unsaved_save, save_r, .{ .variant = .primary, .label = label, .disabled = saving })).clicked;
+    if (save and !saving) {
+        sink.emit(.{ .save_file = .{ .path = s.path, .text = s.editor.text(), .digest = s.digest, .switch_after = true } });
+        c.requestFrame();
+    } else if (discard and !saving) {
+        const action: ws.WorkspaceAction = .{ .discard_and_open = .{
+            .path = try c.temp().dupe(u8, target),
             .line = @intCast(s.pending_first),
             .last = @intCast(s.pending_last),
-        } } else .{ .open_file = path };
+        } };
         s.clearPendingOpen();
         sink.emit(action);
         c.requestFrame();
-    } else if ((try w.button(c, ids.unsaved_cancel, cancel_r, .{ .variant = .ghost, .label = tr(s.ui_language, "Cancel", "取消") })).clicked) {
+    } else if (cancel) {
         s.clearPendingOpen();
         c.requestFrame();
     }
 }
 
-fn pagePose(c: *C, first: usize, clips: usize, progress: f32, detail: bool) void {
-    if (progress >= 1 or detail) return;
-    const alpha = 0.22 + 0.78 * progress;
-    c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, alpha);
+fn paintUnsavedModal(c: *C, s: *State, sink: Sink) !void {
+    const show_unsaved = s.pending_open_path != null and s.dirty();
+    if (!show_unsaved and s.pending_open_path != null) s.clearPendingOpen();
+    var open = show_unsaved;
+    const mw = @min(@as(f32, 460), @max(280, c.viewport.w - 24));
+    const mh: f32 = 172;
+    const modal_r = rect(c.viewport.x + (c.viewport.w - mw) / 2, c.viewport.y + (c.viewport.h - mh) / 2, mw, mh);
+    var ctx = DeleteModalCtx{ .s = s, .sink = sink };
+    const old_ud = c.user_data;
+    c.user_data = &ctx;
+    defer c.user_data = old_ud;
+    const res = try w.glassModal(c, c.viewport, modal_r, .{
+        .id = ids.unsaved_modal,
+        .open = &open,
+        .radius = 14,
+        .dialog_material = true,
+        .content = paintUnsavedContent,
+    });
+    if (res.dismissed or !open) {
+        if (s.pending_open_path != null) {
+            s.clearPendingOpen();
+            c.requestFrame();
+        }
+    }
 }
-fn detailPose(c: *C, first: usize, clips: usize, progress: f32, header: bool) void {
+
+fn pagePose(c: *C, bounds: Rect, first: usize, clips: usize, progress: f32, detail: bool) void {
+    if (progress >= 1 or detail) return;
+    const alpha = std.math.clamp(0.22 + 0.78 * (progress / 0.65), 0, 1);
+    if (c.scheduler.reduce_motion) {
+        c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, alpha);
+        return;
+    }
+    const sc: f32 = 0.976 + 0.024 * progress;
+    c.scene.applyPoseAndOpacity(first, clips, 0, 0, sc, sc, (bounds.x + bounds.w * 0.5) * c.scale, (bounds.y + bounds.h * 0.46) * c.scale, alpha);
+}
+fn detailPose(c: *C, bounds: Rect, first: usize, clips: usize, progress: f32, header: bool) void {
     if (progress >= 1) return;
-    const dx = (1 - progress) * (if (header) @as(f32, -10) else 10) * c.scale;
-    const alpha = std.math.clamp(if (header) progress * 1.65 else (progress - 0.45) / 0.55, 0, 1);
-    c.scene.applyPoseAndOpacity(first, clips, dx, 0, 1, 1, 0, 0, alpha);
+    const local_p = std.math.clamp(if (header) progress * 1.45 else (progress - 0.14) / 0.86, 0, 1);
+    const alpha = std.math.clamp(local_p / 0.58, 0, 1);
+    if (c.scheduler.reduce_motion) {
+        c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, alpha);
+        return;
+    }
+    const sc: f32 = if (header) 0.985 + 0.015 * local_p else 0.972 + 0.028 * local_p;
+    const dy: f32 = if (header) 0 else (1.0 - local_p) * 4.5 * c.scale;
+    const px: f32 = (bounds.x + bounds.w * (if (header) @as(f32, 0.25) else 0.5)) * c.scale;
+    const py: f32 = (bounds.y + bounds.h * (if (header) @as(f32, 0.5) else 0.44)) * c.scale;
+    c.scene.applyPoseAndOpacity(first, clips, 0, dy, sc, sc, px, py, alpha);
 }
 pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     if (r.isEmpty()) return;
@@ -2101,7 +2354,7 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const progress = s.files_nav.sample(c, r, detail);
     const first = c.scene.items.items.len;
     const clips = c.scene.clips.items.len;
-    defer pagePose(c, first, clips, progress, detail);
+    defer pagePose(c, r, first, clips, progress, detail);
     const nav_settled = progress >= 1;
     const right = r;
     if (!detail) {
@@ -2120,13 +2373,7 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try c.label(row.inset(.symmetric(34, 0)), try std.fmt.allocPrint(c.temp(), "{d} / {d}", .{ page.index + 1, page.count }), 12, p.text_muted, true);
         body_top = row.bottom();
     };
-    const show_unsaved = s.pending_open_path != null and s.dirty();
-    if (!show_unsaved and s.pending_open_path != null) s.clearPendingOpen();
-    if (show_unsaved) {
-        const warn_r = rect(right.x, body_top, right.w, 38);
-        try paintUnsavedBar(c, warn_r, s, sink);
-        body_top = warn_r.bottom();
-    }
+    try paintUnsavedModal(c, s, sink);
     const body = rect(right.x, body_top, right.w, @max(0, right.bottom() - body_top));
     const content_first = c.scene.items.items.len;
     const content_clips = c.scene.clips.items.len;
@@ -2139,11 +2386,11 @@ pub fn paintFiles(c: *C, r: Rect, s: *State, sink: Sink) !void {
     } else {
         try codePane(c, body, s, sink, nav_settled);
     }
-    detailPose(c, content_first, content_clips, progress, false);
+    detailPose(c, body, content_first, content_clips, progress, false);
     const header_first = c.scene.items.items.len;
     const header_clips = c.scene.clips.items.len;
     try paintBreadcrumbHeader(c, header_r, s, sink, true);
-    detailPose(c, header_first, header_clips, progress, true);
+    detailPose(c, header_r, header_first, header_clips, progress, true);
     if (target_page) |index| sink.emit(.{ .preview_page = index });
 }
 
@@ -2357,7 +2604,56 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.dif
     const rows = visibleRowsSmooth(c, r, ids.changes, row_count, 43, &s.changes_scroll, &s.changes_scroll_anim);
     const scroll_changed = s.painted_changes_scroll != null and s.painted_changes_scroll.? != rows.snapped;
     s.painted_changes_scroll = rows.snapped;
-    const suppress_hover = c.pressed == null and rows.active;
+    const chg_scrub_id = w.childId(ids.changes, 902);
+    var chg_scrub = ui.liquid.ScrubState{};
+    if (row_count > 0 and c.layout.focus_trap == null) {
+        var want_chg_scrub = c.pressed != null or ui.liquid.scrubActive(c, chg_scrub_id);
+        if (!want_chg_scrub) {
+            for (c.events.items) |ev| {
+                switch (ev.input) {
+                    .down, .move, .up, .blur => {
+                        want_chg_scrub = true;
+                        break;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (want_chg_scrub) {
+            var chg_items: std.ArrayList(ui.liquid.ScrubItem) = .empty;
+            for (0..row_count) |i| {
+                const ch = if (lazy) s.changes[i] else parsedChange(s, files[i], i);
+                try chg_items.append(c.temp(), .{
+                    .id = std.hash.Wyhash.hash(ids.changes, ch.Path),
+                    .key = i,
+                    .index = i,
+                    .doc_y = n(i) * 43,
+                    .h = 42,
+                });
+            }
+            const max_chg_scroll = @max(@as(f32, 0), n(row_count) * 43 - r.h);
+            chg_scrub = try ui.liquid.scrubList(c, chg_scrub_id, chg_items.items, .{
+                .viewport = r,
+                .scroll_y = rows.snapped,
+                .max_scroll = max_chg_scroll,
+                .active_index = if (s.selected_change < row_count) s.selected_change else null,
+            });
+            if (chg_scrub.auto_scroll_dy != 0) {
+                s.changes_scroll = std.math.clamp(s.changes_scroll + chg_scrub.auto_scroll_dy, 0, max_chg_scroll);
+            }
+            if (chg_scrub.commit_index) |ci| {
+                if (ci < row_count) {
+                    const ch = if (lazy) s.changes[ci] else parsedChange(s, files[ci], ci);
+                    s.change_detail = true;
+                    s.selected_change = ci;
+                    s.diff.scroll = 0;
+                    if (lazy) sink.emit(.{ .select_change = ch.Path });
+                    c.requestFrame();
+                }
+            }
+        }
+    }
+    const suppress_hover = (c.pressed == null and rows.active) or chg_scrub.active();
     const list_first = c.scene.items.items.len;
     var row_hovered: u64 = 0;
     var row_focused: u64 = 0;
@@ -2367,7 +2663,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.dif
         const bounds = rect(r.x + 4, r.y + rows.offset + n(i - rows.first) * 43, r.w - 8, 42);
         const row_id = std.hash.Wyhash.hash(ids.changes, path);
         const hit = try c.control(row_id, bounds, true);
-        if (hit.clicked) {
+        if (hit.clicked and !chg_scrub.consumed_click) {
             s.change_detail = true;
             s.selected_change = i;
             s.diff.scroll = 0;
@@ -2408,12 +2704,20 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.dif
             if (dir_end > 1) try c.label(rect(cx + 2, bounds.y + 21, @max(0, bounds.right() - cx - 6), 17), path[0 .. dir_end - 1], 11, p.text_subtle, false);
         }
     }
-    var pill_animating = false;
-    if (s.selected_change < row_count) {
-        const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
-        const pill_motion = try c.liquidPill(w.childId(ids.changes, 901), s.selected_change, target_pill, false, 0.06, c.focus_visible);
+    var pill_animating = chg_scrub.active();
+    const chg_has_bud = chg_scrub.bud_amount > 0.01 and chg_scrub.bud_index != null and !chg_scrub.dragging;
+    if (chg_scrub.dragging) {
+        const drag_key: u64 = chg_scrub.preview_index orelse s.selected_change;
+        const target_pill = rect(4, chg_scrub.drag_doc_y.?, r.w - 8, @max(10, chg_scrub.drag_h));
+        var pill_motion = try ui.liquid.travel(c, w.childId(ids.changes, 901), drag_key, target_pill, .{
+            .horizontal = false,
+            .squeeze = 0.06,
+            .held = true,
+            .dragging = true,
+            .list_pill = true,
+        });
+        pill_motion.rest_alpha = chg_scrub.rest_alpha;
         var pill = pill_motion.bounds;
-        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
         pill.x += r.x;
         pill.y += r.y - rows.snapped;
         if (!pill.intersect(r).isEmpty()) {
@@ -2421,6 +2725,33 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.dif
             try pill_motion.paint(c, pill, 8, 1);
             const slice = c.scene.items.items[list_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
+            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
+        }
+    } else if (s.selected_change < row_count) {
+        const target_pill = rect(4, n(s.selected_change) * 43, r.w - 8, 42);
+        var pill_motion = try ui.liquid.travel(c, w.childId(ids.changes, 901), s.selected_change, target_pill, .{
+            .horizontal = false,
+            .squeeze = 0.06,
+            .keyboard = c.focus_visible,
+            .held = chg_scrub.held,
+            .dragging = false,
+            .list_pill = true,
+        });
+        pill_motion.rest_alpha = chg_scrub.rest_alpha;
+        if (chg_has_bud) {
+            pill_motion.bud_bounds = rect(r.x + 4, r.y + chg_scrub.bud_doc_y - rows.snapped, r.w - 8, chg_scrub.bud_h);
+            pill_motion.bud_amount = chg_scrub.bud_amount;
+        }
+        var pill = pill_motion.bounds;
+        if (@abs(pill.y - target_pill.y) > 0.5 or @abs(pill.h - target_pill.h) > 0.5) pill_animating = true;
+        pill.x += r.x;
+        pill.y += r.y - rows.snapped;
+        if (!pill.intersect(r).isEmpty() or chg_has_bud) {
+            const before_pill = c.scene.items.items.len;
+            try pill_motion.paint(c, pill, 8, 1);
+            const slice = c.scene.items.items[list_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - list_first);
+            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
         }
     }
     const list_end = c.scene.items.items.len;
@@ -2458,7 +2789,7 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const progress = s.changes_nav.sample(c, r, detail);
     const first = c.scene.items.items.len;
     const clips = c.scene.clips.items.len;
-    defer pagePose(c, first, clips, progress, detail);
+    defer pagePose(c, r, first, clips, progress, detail);
     const main = r;
     if (!detail) {
         var added: i64 = 0;
@@ -2530,8 +2861,8 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
     } else null else s.selected_change;
     const body_first = c.scene.items.items.len;
     const body_clips = c.scene.clips.items.len;
-    detailPose(c, first, clips, progress, true);
-    defer detailPose(c, body_first, body_clips, progress, false);
+    detailPose(c, rect(main.x, main.y, main.w, 40), first, clips, progress, true);
+    defer detailPose(c, body, body_first, body_clips, progress, false);
     if (index) |i| {
         try paintDiff(c, body, &s.diff, i, s.split, ids.diff, s.ui_language);
     } else if (lazy and s.changes[s.selected_change].Binary) {
@@ -2855,4 +3186,55 @@ test "DiffView setPatch defers syntax tokenization per file until requested" {
     const patch = view.patch.?;
     const file1 = patch.files[1];
     try t.expect(view.syntax[file1.unified.start + 1].before.len > 0);
+}
+
+test "locateInTree clears filter, expands ancestor dirs, scrolls to target, pulses, and settles to 0 FPS" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 320, 180, false);
+    defer tester.deinit();
+
+    var st = try State.init(t.allocator);
+    defer st.deinit();
+    try st.filter.setText("nonmatching");
+    const dist_k = try t.allocator.dupe(u8, "dist");
+    try st.collapsed.put(t.allocator, dist_k, {});
+
+    var node_list: std.ArrayList(protocol.FileNode) = .empty;
+    defer node_list.deinit(t.allocator);
+    const names = [_][]const u8{
+        "a0.txt", "a1.txt", "a2.txt", "a3.txt", "a4.txt",
+        "a5.txt", "a6.txt", "a7.txt", "a8.txt", "a9.txt",
+    };
+    for (names) |nm| try node_list.append(t.allocator, .{ .Name = nm, .Path = nm, .Directory = false });
+    try node_list.append(t.allocator, .{ .Name = "dist", .Path = "dist", .Directory = true });
+    try node_list.append(t.allocator, .{ .Name = "Kephal-Setup-windows-amd64.exe", .Path = "dist/Kephal-Setup-windows-amd64.exe", .Directory = false });
+    st.nodes = node_list.items;
+
+    try st.locateInTree("dist\\Kephal-Setup-windows-amd64.exe");
+    try t.expect(st.file_list_visible);
+    try t.expectEqualStrings("", st.filter.text());
+    try t.expect(st.isDirExpanded("dist"));
+    try t.expectEqualStrings("dist/Kephal-Setup-windows-amd64.exe", st.locate_target.?);
+
+    const Host = struct {
+        s: *State,
+        fn paint(c: *C, r: Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paintFiles(c, r, h.s, .{ .context = h, .dispatch = dispatch });
+        }
+        fn dispatch(_: ?*anyopaque, _: ws.WorkspaceAction) void {}
+    };
+    var host = Host{ .s = &st };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.advance(16);
+    try t.expect(!st.locate_scroll_pending);
+    try t.expectEqual(@as(?usize, 11), st.tree_selected_row);
+    try t.expect(st.tree_scroll > 0);
+    try t.expect(tester.ctx.animationRate() > 0);
+
+    // Pulse settles cleanly back to 0 FPS.
+    for (0..70) |_| try tester.advance(16);
+    try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+    try t.expect(st.locate_flash_start < 0);
 }

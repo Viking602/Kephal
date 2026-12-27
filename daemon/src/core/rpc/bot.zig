@@ -44,6 +44,13 @@ fn snapshot(ctx: *const Ctx, requested: Str, tested: bool, summary_only: bool) !
         if (summary_only) break;
         const live = ctx.subs.bots.status(&result);
         result.queued = try store.queued(ar, &d.store, bot);
+        if (!result.busy and result.queued != 0) {
+            if (try store.waitingChat(ar, &d.store, bot)) |chat| {
+                result.busy = true;
+                result.active_message = chat;
+                result.queued -= 1;
+            }
+        }
         result.threads = try store.threads(ar, &d.store, bot);
         try store.messages(ar, &d.store, bot, "", live, &result);
         result.dispatches = try store.dispatches(ar, &d.store, bot, "");
@@ -177,31 +184,32 @@ fn submit(ctx: *const Ctx, is_manual: bool) ![]u8 {
     const bot = try store.load(ar, &d.store, p.bot_id);
     try store.requireScope(&d.store, bot);
     if (p.conversation_id.len != 0 and !eq(p.conversation_id, bot.conversation_id)) return error.BotChanged;
-    const payload = try std.json.Stringify.valueAlloc(ar, .{ text, p.project_id, p.thread_id, p.agent }, .{});
-    const fp = try std.mem.concat(ar, u8, &.{ if (is_manual) "manual/" else "send/", &hash(payload) });
+    // Fingerprint the client request, never the worker that happens to be
+    // running. A retry can arrive after the Bot has finished replying.
+    const targeted = !is_manual and p.run_id.len > 0;
+    const payload = if (targeted)
+        try std.json.Stringify.valueAlloc(ar, .{ text, p.run_id }, .{})
+    else
+        try std.json.Stringify.valueAlloc(ar, .{ text, p.project_id, p.thread_id, p.agent }, .{});
+    const fp = try std.mem.concat(ar, u8, &.{ if (targeted) "steer/" else if (is_manual) "manual/" else "send/", &hash(payload) });
     if (try store.previouslySent(ar, &d.store, bot, key, fp)) return snapshot(ctx, bot.id, false, false);
     if (is_manual) {
-        if (ctx.subs.bots.busy(bot.id)) return error.BotBusy;
-    } else {
-        try engine.verify(ar, d, bot);
-        if (try store.queued(ar, &d.store, bot) >= 32) return error.BotQueueFull;
-    }
-    const message = try store.id(ar);
-    {
+        if (ctx.subs.bots.busy(bot.id) or try store.waitingChat(ar, &d.store, bot) != null) return error.BotBusy;
+        const message = try store.id(ar);
         try store.send(&d.store, bot, message, key, text, fp);
         errdefer store.abortSend(&d.store, message);
-        if (is_manual) {
-            _ = try dispatch.submitLocked(d, ar, .{
-                .bot_id = bot.id,
-                .message_id = message,
-                .step = 0,
-                .scope_project_id = bot.project_id,
-                .project_id = if (p.project_id.len > 0) p.project_id else bot.project_id,
-                .thread_id = p.thread_id,
-                .agent = p.agent,
-                .task = text,
-            });
-        } else try ctx.subs.bots.start(d, bot.id);
+        _ = try dispatch.submitLocked(d, ar, .{
+            .bot_id = bot.id,
+            .message_id = message,
+            .step = 0,
+            .scope_project_id = bot.project_id,
+            .project_id = if (p.project_id.len > 0) p.project_id else bot.project_id,
+            .thread_id = p.thread_id,
+            .agent = p.agent,
+            .task = text,
+        });
+    } else {
+        try ctx.subs.bots.receive(ar, d, bot, p.run_id, key, text, fp);
     }
     engine.notify(d);
     return snapshot(ctx, bot.id, false, false);

@@ -269,11 +269,13 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
             const active = avail and selected_id.len > 0 and m.equal(card.id, selected_id);
             const row_r = pane.spacedRow(58, 5);
             if (row_r.intersect(list).isEmpty()) continue;
-            const row_in = try c.control(w.childId(id("usage.reset.card"), i), row_r, avail);
-            if (active or (row_in.hovered and avail)) {
-                try ui.glass.paintGlassRowHighlight(c, row_r, 9, if (active) 1 else 0, 1);
+            const row_id = w.childId(id("usage.reset.card"), i);
+            const row_in = try c.control(row_id, row_r, avail);
+            if (active) {
+                try ui.glass.paintGlassRowHighlight(c, row_r, 9, 1, 1);
             } else {
                 try c.border(row_r, 9, ui.glass.glassControlBg(pal, false), pal.border_subtle, 1 / c.scale);
+                if (avail) _ = try l.hoverGlassTween(c, w.childId(row_id, 777), row_r, 9, row_in.hovered and c.pressed == null);
             }
             const title = m.fallback(card.title, s.local("Codex Reset Card", "Codex 重置卡"));
             try c.labelWeight(rect(row_r.x + 12, row_r.y + 6, row_r.w - 110, 18), title, 13, .semibold, if (avail) pal.text else pal.text_subtle, false);
@@ -683,29 +685,35 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
         try c.labelStyled(avg_r, avg_lbl, .{ .px = 9.5, .mono = true, .weight = .medium, .align_x = .right, .color = alpha(pal.accent, 0.85) });
     }
 
-    // Paint bars
+    // Paint bars with staggered entrance + smooth period/unit height transitions
     for (window, 0..) |d, idx| {
         const raw_v = @max(0, if (s.trend_tokens) d.total_tokens else d.turns);
         const frac: f32 = if (summary.max_val > 0) @floatCast(@as(f64, @floatFromInt(raw_v)) / max_den) else 0;
         const item_id = m.keyed(id("usage.trend.bar"), d.date);
+        const bar_key = w.childId(item_id, 1);
         const entry = try c.memory(item_id);
+        var stamp = entry.stamp;
         if (!entry.flag) {
             entry.flag = true;
-            entry.stamp = c.now + l.num(idx) * 0.012;
+            stamp = c.now + l.num(idx) * 0.012;
+            entry.stamp = stamp;
+            if (!c.scheduler.reduce_motion and !c.instant_transition) {
+                (try c.memory(bar_key)).tween = .init(0, 0, 0, .disclosureOpen);
+            }
         }
-        const age = std.math.clamp((c.now - entry.stamp) / 0.28, 0, 1);
-        const reveal: f32 = if (c.scheduler.reduce_motion or c.instant_transition) 1 else @floatCast(1 - std.math.pow(f64, 1 - age, 3));
-        if (reveal < 1 and !c.paused()) {
-            if (c.now < entry.stamp) c.scheduleWake(entry.stamp - c.now) else c.animate();
-        }
+        const delayed = !c.scheduler.reduce_motion and !c.instant_transition and c.now < stamp;
+        const target_frac: f64 = if (delayed) 0 else frac;
+        const anim_frac = try c.tweenInteractive(bar_key, target_frac, 0.26, .disclosureOpen);
+        if (delayed and !c.paused()) c.scheduleWake(stamp - c.now);
         const sx = bar_area.x + l.num(idx) * (slot_w + gap);
         const bx = sx + (slot_w - bw) / 2;
         const is_hov = hovered_day == idx;
         const is_today = idx + 1 == count;
-        if (is_hov) {
-            try c.box(rect(sx, bar_area.y, slot_w, bar_area.h), 4, alpha(pal.accent, 0.09));
+        const hov_t = try c.tweenInteractive(w.childId(item_id, 2), if (is_hov) 1.0 else 0.0, 0.12, .disclosureOpen);
+        if (hov_t > 0.005) {
+            try c.box(rect(sx, bar_area.y, slot_w, bar_area.h), 4, alpha(pal.accent, 0.09 * hov_t));
         }
-        const bh: f32 = if (raw_v > 0) @max(4, bar_area.h * frac * reveal) else 2.5;
+        const bh: f32 = if (raw_v > 0) @max(4, bar_area.h * anim_frac) else 2.5;
         const col = if (raw_v <= 0)
             alpha(pal.border_strong, 0.32)
         else if (is_hov or is_today)
@@ -1485,9 +1493,21 @@ const Pill = struct {
     fn paint(v: Pill, c: *w.UiContext, r: w.Rect) !bool {
         if (r.intersect(c.layer.clip).isEmpty()) return false;
         const hit = if (v.key) |key| try c.control(key, r, v.enabled) else w.Interaction{};
+        const ht: f32 = if (v.key) |key|
+            try c.tweenInteractive(w.childId(key, 777), if (v.enabled and hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen)
+        else
+            0;
         const fg = if (v.enabled) v.tint orelse c.palette.text_muted else c.palette.text_subtle;
-        const bg = if (v.tint != null) alpha(fg, if (hit.hovered) 0.19 else 0.10) else if (hit.hovered) ui.glass.glassHoverBg(c.palette) else l.glassTint(c.palette, 0.44, 0.34);
-        const edge = if (hit.focused and c.focus_visible) c.palette.focus else if (v.tint != null) alpha(fg, 0.24) else if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else c.palette.border_subtle;
+        const bg = if (v.tint != null)
+            alpha(fg, 0.10 + 0.09 * ht)
+        else
+            ui.theme.mix(l.glassTint(c.palette, 0.44, 0.34), ui.glass.glassHoverBg(c.palette), ht);
+        const edge = if (hit.focused and c.focus_visible)
+            c.palette.focus
+        else if (v.tint != null)
+            alpha(fg, 0.24 + 0.10 * ht)
+        else
+            ui.theme.mix(c.palette.border_subtle, ui.glass.glassHoverBorder(c.palette), ht);
         try c.border(r, r.h / 2, bg, edge, 1 / c.scale);
         var label_r = r.inset(.symmetric(5, 0));
         if (v.dot) {
@@ -1575,8 +1595,6 @@ fn segmentWithIcons(c: *w.UiContext, key: u64, r: w.Rect, options: []const m.Str
 fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassChoice, value: usize) !usize {
     if (choices.len == 0 or r.intersect(c.layer.clip).isEmpty()) return value;
     const track = rect(r.x, r.y + (r.h - glass_seg_height) / 2, r.w, glass_seg_height);
-    const trk = ui.glass.choiceTrackColors(c.palette);
-    try c.border(track, track.h / 2, trk.bg, trk.rim, 1);
 
     const inner = track.inset(.all(glass_seg_pad));
     const total_gap = glass_seg_gap * l.num(choices.len - 1);
@@ -1601,16 +1619,17 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
         ids[i] = ch.item_id orelse w.childId(key, i);
         x = tile.right() + glass_seg_gap;
     }
-    const choice = try ui.liquid.choose(c, key, tiles, value, .{ .ids = ids, .hits = hits });
+    const choice = try ui.liquid.choose(c, key, tiles, value, .{ .bar = true, .ids = ids, .hits = hits });
     const selected = choice.index;
     if (choice.changed) c.requestFrame();
+    try choice.paintTrack(c, track, track.h / 2);
     try choice.lens.paint(c, choice.lens.bounds, inner.h / 2, 1);
 
     const pal = c.palette;
-    const hov_bg = ui.glass.glassHoverBg(pal);
+    const hov_bg = ui.theme.withAlpha(pal.text, if (pal.dark) 0.06 else 0.045);
     for (choices, tiles, hits, 0..) |ch, tile, hit, i| {
         const active = i == selected;
-        if (!active and hit.hovered) {
+        if (!active and hit.hovered and c.pressed == null) {
             try c.box(tile, tile.h / 2, hov_bg);
         }
         if (hit.focused and c.focus_visible) {
@@ -1619,8 +1638,9 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
         const content_mark = c.scene.items.items.len;
         const content_clip = c.scene.clips.items.len;
         const fg = if (active or hit.hovered) pal.text else pal.text_muted;
+        const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
         if (ch.brand != null or ch.icon != null) {
-            const tw = try textWidth(c, ch.label, 12, w.numericWeight(540));
+            const tw = try textWidth(c, ch.label, 12, weight);
             const media: f32 = 13;
             const mgap: f32 = 5;
             const content_w = media + mgap + tw;
@@ -1631,9 +1651,9 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
             } else if (ch.icon) |ic| {
                 try c.icon(ic, media_r, if (active) pal.text else pal.icon_muted);
             }
-            try c.labelWeight(rect(start_x + media + mgap, tile.y, @max(0, tile.right() - (start_x + media + mgap) - 4), tile.h), ch.label, 12, w.numericWeight(540), fg, false);
+            try c.labelWeight(rect(start_x + media + mgap, tile.y, @max(0, tile.right() - (start_x + media + mgap) - 4), tile.h), ch.label, 12, weight, fg, false);
         } else {
-            try c.labelWeight(tile, ch.label, 12, w.numericWeight(540), fg, true);
+            try c.labelWeight(tile, ch.label, 12, weight, fg, true);
         }
         choice.lens.magnify(c, tile, content_mark, content_clip);
     }
@@ -1763,9 +1783,17 @@ fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, cols: 
 
     const target = remaining(b);
     const mem = try c.memory(key);
-    if (mem.tween == null) mem.tween = .init(0, target, 0.42, .easeOutCubic) else if (mem.tween.?.to != target) mem.tween.?.retarget(target, 0.36, .easeInOut);
+    var gauge_starting = false;
+    if (mem.tween == null) {
+        mem.tween = .init(0, target, 0.38, .disclosureOpen);
+        gauge_starting = true;
+    } else if (mem.tween.?.to != target) {
+        mem.tween.?.retarget(target, 0.28, .disclosureOpen);
+        gauge_starting = true;
+    }
     const tw = &mem.tween.?;
-    if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(c.dt)) c.animate();
+    const gauge_dt: f64 = if (gauge_starting) @min(c.dt, 1.0 / 60.0) else c.dt;
+    if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(gauge_dt)) c.animate();
     const pct: f32 = @floatCast(tw.value);
     const ink = quotaInk(pal, pct);
     const arc_fg: w.Color = if (pct <= 0.4) @splat(0) else ink;
@@ -2206,11 +2234,10 @@ fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: L
     try c.region(row_id, r, false, .default);
     const hovered = c.hovered == row_id;
 
-    if (hovered) {
-        try l.hoverGlass(c, r, 10);
-    } else if (is_first) {
+    if (is_first) {
         try c.border(r, 10, l.glassTint(pal, 0.34, 0.28), alpha(pal.border_subtle, 0.65), 1 / c.scale);
     }
+    _ = try l.hoverGlassTween(c, w.childId(row_id, 777), r, 10, hovered and c.pressed == null);
 
     const inner = r.inset(.symmetric(9, 6));
     const narrow = inner.w < 460;
@@ -2343,14 +2370,23 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
 
     const queue = if (s.usage_selected_day) |day| days[day].items else filtered.items;
     const can_collapse = s.usage_selected_day == null and queue.len > 6;
-    const shown_len = if (can_collapse and !s.usage_schedule_expanded) 6 else queue.len;
-    for (queue[0..shown_len], 0..) |ev, idx| {
+    const head_len = if (can_collapse) 6 else queue.len;
+    for (queue[0..head_len], 0..) |ev, idx| {
         const row = p.spacedRow(if (p.body.w < 460) 54 else 38, 3);
         if (!row.intersect(p.view).isEmpty()) {
             try agendaRow(f, row, ev, cards[ev.index], today, now, idx == 0 and s.usage_selected_day == null, idx);
         }
     }
     if (can_collapse) {
+        if (try l.Disclosure.begin(p, id("usage.schedule.disclosure"), s.usage_schedule_expanded)) |disc| {
+            for (queue[6..], 6..) |ev, idx| {
+                const row = p.spacedRow(if (p.body.w < 460) 54 else 38, 3);
+                if (!row.intersect(p.view).isEmpty()) {
+                    try agendaRow(f, row, ev, cards[ev.index], today, now, false, idx);
+                }
+            }
+            try disc.finish();
+        }
         const toggle_row = p.spacedRow(30, 4);
         if (!toggle_row.intersect(p.view).isEmpty()) {
             const lbl = if (s.usage_schedule_expanded)
@@ -2362,15 +2398,17 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
             const bw = @min(toggle_row.w, try textWidth(c, lbl, 11, .medium) + 34);
             const br = l.centered(toggle_row, bw, 26);
             const hit = try c.control(id("usage.schedule.expand"), br, true);
-            const bg = if (hit.hovered) ui.glass.glassHoverBg(c.palette) else l.glassTint(c.palette, 0.44, 0.34);
-            const edge = if (hit.focused and c.focus_visible) c.palette.focus else if (hit.hovered) ui.glass.glassHoverBorder(c.palette) else c.palette.border_subtle;
-            try c.border(br, 13, bg, edge, 1 / c.scale);
-            try c.labelWeight(rect(br.x + 12, br.y, br.w - 30, br.h), lbl, 11, .medium, c.palette.text_muted, false);
-            try c.icon(if (s.usage_schedule_expanded) .chevron_up else .chevron_down, rect(br.right() - 20, br.y + 7.5, 11, 11), c.palette.text_subtle);
             if (hit.clicked) {
                 s.usage_schedule_expanded = !s.usage_schedule_expanded;
                 c.requestFrame();
             }
+            const ht = try c.tweenInteractive(w.childId(id("usage.schedule.expand"), 777), if (hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+            const bg = ui.theme.mix(l.glassTint(c.palette, 0.44, 0.34), ui.glass.glassHoverBg(c.palette), ht);
+            const edge = if (hit.focused and c.focus_visible) c.palette.focus else ui.theme.mix(c.palette.border_subtle, ui.glass.glassHoverBorder(c.palette), ht);
+            try c.border(br, 13, bg, edge, 1 / c.scale);
+            try c.labelWeight(rect(br.x + 12, br.y, br.w - 30, br.h), lbl, 11, .medium, ui.theme.mix(c.palette.text_muted, c.palette.text, ht), false);
+            const chev_rot = try c.tweenInteractive(id("usage.schedule.chev"), if (s.usage_schedule_expanded) 1.0 else 0.0, if (s.usage_schedule_expanded) 0.22 else 0.16, if (s.usage_schedule_expanded) .disclosureOpen else .softEase);
+            try l.rotatedIcon(c, .chevron_down, rect(br.right() - 20, br.y + 7.5, 11, 11), c.palette.text_subtle, chev_rot * std.math.pi);
         }
     }
     p.y += 10;
@@ -2380,6 +2418,7 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
         try l.glassCardRadius(c, card, 14);
         const items = c.scene.items.items[first_item..];
         std.mem.rotate(@TypeOf(items[0]), items, count);
+        c.refraction.shift(c.scene, first_item, items.len - count);
     }
     p.body.x = card_outer_x;
     p.body.w = card_outer_w;

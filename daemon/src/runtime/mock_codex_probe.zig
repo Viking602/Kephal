@@ -12,6 +12,16 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     const stdout = std.Io.File.stdout();
     if (args.len < 2) return error.MissingCommand;
+    if (std.mem.eql(u8, args[1], "auth") and args.len == 3 and std.mem.eql(u8, args[2], "logout")) {
+        const dir = init.environ_map.get("CLAUDE_CONFIG_DIR") orelse return error.MissingProfile;
+        if (!std.mem.eql(u8, dir, "selected claude profile")) return error.WrongProfile;
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "logout")) {
+        const dir = init.environ_map.get("DIMCODE_HOME") orelse return error.MissingProfile;
+        if (!std.mem.eql(u8, dir, "selected dim profile")) return error.WrongProfile;
+        return;
+    }
     if (std.mem.eql(u8, args[1], "login")) return stdout.writeStreamingAll(init.io, "Logged in using ChatGPT\n");
     if (!std.mem.eql(u8, args[1], "app-server")) return error.UnexpectedCommand;
     const expected = init.environ_map.get("KEPHAL_TEST_PROBE_HOME") orelse return error.MissingTestHome;

@@ -35,6 +35,7 @@ pub const partial_sample = draw.partial_sample;
 pub const fast_ui_batch = draw.fast_ui_batch;
 pub const fast_grad_batch = draw.fast_grad_batch;
 pub const fast_shadow_batch = draw.fast_shadow_batch;
+pub const liquid_button_batch = draw.liquid_button_batch;
 
 pub fn translatedClass(base: u32) u32 {
     return switch (base) {

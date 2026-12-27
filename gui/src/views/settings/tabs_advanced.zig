@@ -136,19 +136,31 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
     }
     const page_key = w.childId(key, 1);
     const page_size = 10;
-    const limit = if (expanded and threads.len > page_size) @max(page_size, (try c.memory(page_key)).index) else page_size;
-    const shown = if (expanded) @min(threads.len, limit) else 0;
-    const paginated = expanded and threads.len > page_size;
-    const card = p.spacedRow(header.h + l.num(shown) * 42 + @as(f32, if (paginated) 40 else 0), 10);
+    const expand_t = if (threads.len > 0)
+        try c.tweenInteractive(
+            w.childId(key, 0xD15C),
+            if (expanded) 1 else 0,
+            if (expanded) 0.24 else 0.18,
+            if (expanded) .disclosureOpen else .softEase,
+        )
+    else
+        @as(f32, 0);
+    const show_body = expand_t > 0.002;
+    const limit = if (show_body and threads.len > page_size) @max(page_size, (try c.memory(page_key)).index) else page_size;
+    const shown = if (show_body) @min(threads.len, limit) else 0;
+    const paginated = show_body and threads.len > page_size;
+    const body_natural = l.num(shown) * 42 + @as(f32, if (paginated) 40 else 0);
+    const body_h = body_natural * expand_t;
+    const card = p.spacedRow(header.h + body_h, 10);
     if (card.intersect(p.view).isEmpty()) return;
     try l.glassCard(c, card);
     if (!header.intersect(p.view).isEmpty()) {
-        if (input.hovered) try l.hoverGlass(c, header_hit.inset(.all(1)), 11);
+        _ = try l.hoverGlassTween(c, w.childId(key, 777), header_hit.inset(.all(1)), 11, input.hovered and c.pressed == null);
         if (input.focused and c.focus_visible) try c.border(header_hit, 11, @splat(0), c.palette.focus, 1 / c.scale);
         if (can_restore and try l.glassButton(c, w.childId(key, 3), rect(header.right() - restore_w - 12, header.y + 11, restore_w, 28), restore, .rotate_ccw, true)) {
             try p.f.emit(.{ .project_archive = .{ .id = project.?.ID, .enabled = false } });
         }
-        if (threads.len > 0) try c.icon(if (expanded) .chevron_down else .chevron_right, rect(header.x + 12, header.y + 18, 14, 14), c.palette.icon_muted);
+        if (threads.len > 0) try l.rotatedIcon(c, .chevron_right, rect(header.x + 12, header.y + 18, 14, 14), c.palette.icon_muted, expand_t * std.math.pi / 2);
         const badge = rect(header.x + 32, header.y + 12, 26, 26);
         if (project) |pr| try sandbox_projects.paintProjectBadge(c, badge, pr) else try c.icon(.folder, l.centered(badge, 16, 16), c.palette.icon_muted);
         var body = header_hit.inset(.{ .left = 68, .right = 12 });
@@ -163,8 +175,16 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
         try c.labelWeight(if (path.len > 0) rect(body.x, body.y + 4, body.w, 20) else body, title, 13.5, .semibold, c.palette.text, false);
         if (path.len > 0) try c.label(rect(body.x, body.y + 24, body.w, 16), path, 11.5, c.palette.text_muted, false);
     }
-    if (!expanded) return;
+    if (!show_body) return;
     std.mem.sort(*const Thread, threads, {}, archiveNewestFirst);
+    const clip_r = rect(card.x, header.bottom(), card.w, @max(1, body_h));
+    const old_clip = c.layer.clip;
+    if (expand_t < 0.998) {
+        c.layer.clip = old_clip.intersect(clip_r);
+        try c.scene.pushClip(c.pixels(clip_r), 0);
+    }
+    const body_first = c.scene.items.items.len;
+    const body_clips = c.scene.clips.items.len;
     for (threads[0..shown], 0..) |thread, i| {
         const row = rect(card.x + 14, header.bottom() + l.num(i) * 42, card.w - 28, 42);
         if (!row.intersect(p.view).isEmpty()) try archiveRow(p.f, row, thread);
@@ -172,7 +192,7 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
     if (paginated) {
         const more = shown < threads.len;
         const label = if (more) try p.f.fmt("{s} ({d})", .{ s.local("View more", "查看更多"), threads.len - shown }) else s.local("Show less", "收起部分会话");
-        const foot_r = rect(card.x + 14, card.bottom() - 39, card.w - 28, 36);
+        const foot_r = rect(card.x + 14, header.bottom() + l.num(shown) * 42 + 1, card.w - 28, 36);
         const showing = if (s.language() == .en)
             try p.f.fmt("Showing {d} of {d}", .{ shown, threads.len })
         else
@@ -182,6 +202,13 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
             (try c.memory(page_key)).index = if (more) shown + page_size else page_size;
             c.requestFrame();
         }
+    }
+    if (expand_t < 0.998) {
+        const op = std.math.clamp(expand_t * 1.35, 0, 1);
+        const dy = -(1 - expand_t) * 6.0 * c.scale;
+        c.scene.applyPoseAndOpacity(body_first, body_clips, 0, dy, 1, 1, 0, 0, op);
+        c.scene.popClip() catch unreachable;
+        c.layer.clip = old_clip;
     }
 }
 
@@ -207,7 +234,7 @@ fn archiveRow(f: *m.Frame, row: w.Rect, thread: *const Thread) !void {
     const title = rect(x, row.y, width - timestamp_w, row.h);
     const hit_area = rect(row.x, row.y + 2, @max(0, restore_r.x - 6 - row.x), row.h - 4);
     const row_in = try c.control(w.childId(key, 9), hit_area, true);
-    if (row_in.hovered) try l.hoverGlass(c, hit_area, 8);
+    _ = try l.hoverGlassTween(c, w.childId(key, 777), hit_area, 8, row_in.hovered and c.pressed == null);
     if (thread.Runtime.len > 0) try c.runtimeBrand(thread.Runtime, brand, null) else try c.icon(.terminal, brand, c.palette.icon_muted);
     try c.labelWeight(title, m.fallback(thread.Title, thread.ID), 13, .medium, c.palette.text, false);
     if (row_in.clicked) try f.emit(.{ .palette_execute = .{ .thread = thread.ID } });

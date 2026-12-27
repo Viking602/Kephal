@@ -157,6 +157,12 @@ pub const Subsystems = struct {
 
         // Browser Coordinator (accepts both lowercase GUI params and PascalCase legacy params)
         if (std.mem.eql(u8, method, "browser.state") or std.mem.eql(u8, method, "browser.status")) {
+            if (params_json.len != 0 and !std.mem.eql(u8, params_json, "null")) {
+                const query = try shared.protocol.parse(shared.protocol.BrowserStatusParams, a, params_json);
+                defer query.deinit();
+                if (query.value.handoff_only and !@import("../browser/handoff.zig").userInControl(&self.browser, query.value.thread_id))
+                    return try a.dupe(u8, "null");
+            }
             return try self.browser.stateJsonAlloc();
         }
         if (std.mem.eql(u8, method, "browser.ensure")) {

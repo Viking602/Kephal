@@ -60,11 +60,14 @@ pub fn build(b: *std.Build) void {
     });
     test_options.addOptionPath("mock_codex_probe", mock_codex_probe.getEmittedBin());
     test_mod.addOptions("test_options", test_options);
-    const tests = b.addTest(.{ .root_module = test_mod });
+    const test_filter = b.option([]const u8, "test-filter", "Run daemon tests whose name contains the given text");
+    const tests = b.addTest(.{ .root_module = test_mod, .filters = if (test_filter) |filter| &.{filter} else &.{} });
     const live_tests = b.option(bool, "live-tests", "Print each daemon test as the native runner starts it") orelse false;
     const run_tests = testRun(b, tests, live_tests);
     // No desktop notification for the human gates of test runs.
     run_tests.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");
+    if (b.option([]const u8, "test-browser-engine", "Run the local browser MCP test with this CEF engine executable")) |engine|
+        run_tests.setEnvironmentVariable("KEPHAL_TEST_BROWSER_ENGINE", engine);
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
 

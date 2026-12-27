@@ -339,9 +339,25 @@ pub fn evictThread(thread_id: []const u8, session_id: []const u8) void {
 /// that match either `session_id` or a NUL-separated `thread_id` segment in their pool key.
 /// Returns the number of evicted warm entries.
 pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id: []const u8) usize {
+    const batch = detachRuntimeThread(runtime, thread_id, session_id);
+    batch.destroy();
+    return batch.len;
+}
+
+pub const Detached = struct {
+    entries: [max_pooled_entries + 4]*WarmEntry = undefined,
+    len: usize = 0,
+
+    pub fn destroy(self: *const Detached) void {
+        for (self.entries[0..self.len]) |e| e.killAndDestroy();
+    }
+};
+
+/// Remove parked processes atomically with the session unbind. The caller
+/// can then release actor_mu before killing children and joining stderr.
+pub fn detachRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id: []const u8) Detached {
     const io = std.Io.Threaded.global_single_threaded.io();
-    var doomed: [max_pooled_entries + 4]*WarmEntry = undefined;
-    var n: usize = 0;
+    var batch: Detached = .{};
     pool_mu.lockUncancelable(io);
     var i: usize = 0;
     while (i < pool_entries.items.len) {
@@ -357,16 +373,15 @@ pub fn evictRuntimeThread(runtime: []const u8, thread_id: []const u8, session_id
                 break;
             };
         }
-        if (by_runtime and (by_sid or by_key) and n < doomed.len) {
-            doomed[n] = pool_entries.swapRemove(i);
-            n += 1;
+        if (by_runtime and (by_sid or by_key) and batch.len < batch.entries.len) {
+            batch.entries[batch.len] = pool_entries.swapRemove(i);
+            batch.len += 1;
             continue;
         }
         i += 1;
     }
     pool_mu.unlock(io);
-    for (doomed[0..n]) |e| e.killAndDestroy();
-    return n;
+    return batch;
 }
 
 /// Kill all parked warm processes belonging to `runtime` (e.g. after login/logout
@@ -611,6 +626,10 @@ var cua_hint_mu: std.Io.Mutex = .init;
 var cua_hint_ring: [512]u64 = @splat(0);
 var cua_hint_cursor: usize = 0;
 
+var subagent_hint_mu: std.Io.Mutex = .init;
+var subagent_hint_ring: [512]u64 = @splat(0);
+var subagent_hint_cursor: usize = 0;
+
 /// Returns true if the one-time interactive ask guidance has already been sent
 /// for `(thread_id, runtime)` in this daemon process; otherwise records it and
 /// returns false (matching Go `hostAskState.markHintSent`).
@@ -661,6 +680,26 @@ pub fn resetComputerUseHints() void {
     defer cua_hint_mu.unlock(io);
     cua_hint_ring = @splat(0);
     cua_hint_cursor = 0;
+}
+
+/// Returns true if the one-time subagent lifecycle (proactive close after completion)
+/// guidance has already been sent for `(thread_id, runtime)` in this daemon process.
+pub fn markSubagentLifecycleHintSent(thread_id: []const u8, runtime: []const u8) bool {
+    if (thread_id.len == 0 or runtime.len == 0) return true;
+    var h = std.hash.Wyhash.init(0x7375_6261_6765_6e74);
+    h.update(thread_id);
+    h.update(":");
+    h.update(runtime);
+    const sig = h.final() | 1; // never 0
+    const io = std.Io.Threaded.global_single_threaded.io();
+    subagent_hint_mu.lockUncancelable(io);
+    defer subagent_hint_mu.unlock(io);
+    for (subagent_hint_ring) |slot| {
+        if (slot == sig) return true;
+    }
+    subagent_hint_ring[subagent_hint_cursor] = sig;
+    subagent_hint_cursor = (subagent_hint_cursor + 1) % subagent_hint_ring.len;
+    return false;
 }
 
 test "exe cache round-trip and probe hash invalidation" {

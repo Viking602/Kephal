@@ -28,8 +28,7 @@ pub const subs = [_]args.Sub{
 const pair_usage = "usage: kephal relay pair (--qr <kephal-relay://...> | --relay <url> --code <code>) [--name <device>] [--connect] [--out <file>]";
 const revoke_usage = "usage: kephal relay revoke --peer <peerId>";
 
-pub const relay_status_flags = [_]Flag{
-};
+pub const relay_status_flags = [_]Flag{};
 
 pub const relay_pair_flags = [_]Flag{
     .{ .flag = "--relay", .value = true },

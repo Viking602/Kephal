@@ -109,6 +109,7 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     const footer_y = r.bottom() - 38;
     const add = rect(r.x + 7, footer_y + 5, 28, 28);
     const rail_first_item = c.scene.items.items.len;
+    const orig_filter = s.picker.filter;
     var static_rects: [3]b.R = undefined;
     for (labels, keys, icons, 0..) |label, key, icon, i| {
         static_rects[i] = rect(r.x + 5, r.y + 6 + step * b.num(i), 32, btn_h);
@@ -121,7 +122,57 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     const list_r = rect(r.x, line + 4, r.w - 1, @max(0, footer_y - (line + 4)));
     try w.virtualListView(c, b.id("rail.list"), list_r, &s.picker.rail, s.picker.catalog.?.groups.items.len, providerIcon);
 
-    // Paint the sliding liquid active pill behind all rail items (seamlessly gliding across the divider).
+    const pill_clip = rect(r.x, r.y + 2, @max(0, r.w - 1), @max(0, footer_y - (r.y + 2)));
+    var rail_items: std.ArrayList(w.liquid.ScrubItem) = .empty;
+    var active_scrub_idx: ?usize = null;
+    for (keys, static_rects, 0..) |key, sr, i| {
+        try rail_items.append(c.temp(), .{
+            .id = key,
+            .key = key,
+            .index = i,
+            .doc_y = sr.y - pill_clip.y,
+            .h = sr.h,
+        });
+        if (s.picker.filter == key) active_scrub_idx = i;
+    }
+    for (s.picker.catalog.?.groups.items, 0..) |g, idx| {
+        const row_screen_y: f32 = list_r.y + @as(f32, @floatCast(s.picker.rail.rowOffset(idx) - s.picker.rail.scroll_y)) + 2;
+        if (row_screen_y + 32 < list_r.y - 2 or row_screen_y > list_r.bottom() + 2) continue;
+        const item_idx = 3 + idx;
+        try rail_items.append(c.temp(), .{
+            .id = g.key,
+            .key = g.key,
+            .index = item_idx,
+            .doc_y = row_screen_y - pill_clip.y,
+            .h = 32,
+        });
+        if (s.picker.filter == g.key) active_scrub_idx = item_idx;
+    }
+    const rail_scrub = try w.liquid.scrubList(c, b.id("model.rail.scrub"), rail_items.items, .{
+        .viewport = pill_clip,
+        .active_index = active_scrub_idx,
+        .allow_edge_scroll = false,
+        .pad_x = 32,
+        .pad_y = 32,
+    });
+    if (rail_scrub.commit_index) |ci| {
+        const chosen_key: ?u64 = if (ci < 3)
+            keys[ci]
+        else if (ci - 3 < s.picker.catalog.?.groups.items.len)
+            s.picker.catalog.?.groups.items[ci - 3].key
+        else
+            null;
+        if (chosen_key) |ck| {
+            s.picker.filter = ck;
+            s.picker.row_effort = null;
+            s.model_list.scrollTo(0);
+            c.requestFrame();
+        }
+    } else if (rail_scrub.consumed_click and s.picker.filter != orig_filter) {
+        s.picker.filter = orig_filter;
+    }
+
+    // Paint the sliding liquid active pill behind all rail items (seamlessly gliding/scrubbing across the divider).
     var active_rel: ?b.R = null;
     for (keys, static_rects) |key, sr| {
         if (s.picker.filter == key) {
@@ -138,12 +189,24 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
             }
         }
     }
-    if (active_rel) |rel| {
-        const pill_motion = try c.liquidPill(b.id("model.rail.pill"), s.picker.filter, rel, false, 0.08, c.focus_visible);
+    const rail_has_bud = rail_scrub.bud_amount > 0.01 and rail_scrub.bud_index != null and !rail_scrub.dragging;
+    if (rail_scrub.dragging) {
+        const drag_key: u64 = if (rail_scrub.preview_index) |pi| blk: {
+            for (rail_items.items) |it| if (it.index == pi) break :blk it.key;
+            break :blk s.picker.filter;
+        } else s.picker.filter;
+        const rel = rect(5, (pill_clip.y - r.y) + rail_scrub.drag_doc_y.?, 32, @max(10, rail_scrub.drag_h));
+        var pill_motion = try w.liquid.travel(c, b.id("model.rail.pill"), drag_key, rel, .{
+            .horizontal = false,
+            .squeeze = 0.08,
+            .held = true,
+            .dragging = true,
+            .list_pill = true,
+        });
+        pill_motion.rest_alpha = rail_scrub.rest_alpha;
         var pill = pill_motion.bounds;
         pill.x += r.x;
         pill.y += r.y;
-        const pill_clip = rect(r.x, r.y + 2, @max(0, r.w - 1), @max(0, footer_y - (r.y + 2)));
         if (!pill.intersect(pill_clip).isEmpty()) {
             const before_pill = c.scene.items.items.len;
             try c.scene.pushClip(c.pixels(pill_clip), 0);
@@ -151,6 +214,33 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
             try pill_motion.paint(c, pill, 8, 1);
             const slice = c.scene.items.items[rail_first_item..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first_item);
+            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
+        }
+    } else if (active_rel) |rel| {
+        var pill_motion = try w.liquid.travel(c, b.id("model.rail.pill"), s.picker.filter, rel, .{
+            .horizontal = false,
+            .squeeze = 0.08,
+            .keyboard = c.focus_visible,
+            .held = rail_scrub.held,
+            .dragging = false,
+            .list_pill = true,
+        });
+        pill_motion.rest_alpha = rail_scrub.rest_alpha;
+        if (rail_has_bud) {
+            pill_motion.bud_bounds = rect(r.x + 5, pill_clip.y + rail_scrub.bud_doc_y, 32, rail_scrub.bud_h);
+            pill_motion.bud_amount = rail_scrub.bud_amount;
+        }
+        var pill = pill_motion.bounds;
+        pill.x += r.x;
+        pill.y += r.y;
+        if (!pill.intersect(pill_clip).isEmpty() or rail_has_bud) {
+            const before_pill = c.scene.items.items.len;
+            try c.scene.pushClip(c.pixels(pill_clip), 0);
+            defer c.scene.popClip() catch unreachable;
+            try pill_motion.paint(c, pill, 8, 1);
+            const slice = c.scene.items.items[rail_first_item..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first_item);
+            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
         }
     }
 
@@ -188,7 +278,7 @@ const PopupAnchor = struct { id: u64, bounds: b.R };
 fn beginPopup(c: *b.C, id: u64, r: b.R, opener: b.R, focus: u64, anchors: []const PopupAnchor) !bool {
     const trap = b.keyId(id, "backdrop");
     for (c.events.items) |e| {
-        if ((e.target == trap and e.input == .down) or
+        if ((e.target == trap and (e.input == .down or e.input == .context)) or
             (c.layout.focus_trap == trap and e.input == .key and e.input.key.code == .escape)) return false;
     }
     try c.pushOverlay(trap, false);
@@ -374,27 +464,45 @@ const ConfigCard = struct {
             const sres = try c.smoothScroll(scroll_key, &mem.scroll_x, max_scroll, .{});
             scroll_y = sres.snapped;
         }
+        var agent_choice: ?w.liquid.Group = null;
+        var active_chip_idx: usize = 0;
+        for (card.chips, 0..) |chip, ci| {
+            if (b.same(chip.row.choice.runtime, card.row.choice.runtime)) {
+                active_chip_idx = ci;
+                break;
+            }
+        }
         {
             const prev_clip = c.layer.clip;
             c.layer.clip = prev_clip.intersect(tray_clip);
             defer c.layer.clip = prev_clip;
-            for (card.chips) |*chip| {
-                const chip_rt = chip.row.choice.runtime;
-                const tile = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
-                if (card.chips.len > 1 and !tile.intersect(tray_clip).isEmpty()) {
-                    chip.hit = try c.control(b.keyId(card.key, chip_rt), tile, true);
+            if (card.chips.len > 1) {
+                const chip_tiles = try c.temp().alloc(b.R, card.chips.len);
+                const chip_ids = try c.temp().alloc(u64, card.chips.len);
+                const chip_hits = try c.temp().alloc(w.Interaction, card.chips.len);
+                for (card.chips, 0..) |chip, ci| {
+                    chip_tiles[ci] = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
+                    chip_ids[ci] = b.keyId(card.key, chip.row.choice.runtime);
                 }
-                if (chip.hit.clicked and !b.same(chip_rt, card.row.choice.runtime)) {
-                    if (card.row.matches(composer.selection(f))) try composer.selectRow(f, chip.row, null);
-                    card.row = chip.row;
-                    config.config_model = composer.modelKey(chip.row.choice);
+                const ch = try w.liquid.choose(c, b.keyId(card.key, "agent.strip"), chip_tiles, active_chip_idx, .{
+                    .bar = true,
+                    .ids = chip_ids,
+                    .hits = chip_hits,
+                });
+                for (card.chips, chip_hits) |*chip, h| chip.hit = h;
+                agent_choice = ch;
+                if (ch.activated and ch.changed) {
+                    const picked = card.chips[ch.index];
+                    if (card.row.matches(composer.selection(f))) try composer.selectRow(f, picked.row, null);
+                    card.row = picked.row;
+                    config.config_model = composer.modelKey(picked.row.choice);
                     config.config_effort = null;
                     if (scrollable) {
                         const mem = try c.memory(scroll_key);
-                        if (chip.bounds.y - agent_tray_pad < mem.scroll_x) {
-                            mem.scroll_x = @max(0, chip.bounds.y - agent_tray_pad);
-                        } else if (chip.bounds.bottom() + agent_tray_pad > mem.scroll_x + card.tray_h) {
-                            mem.scroll_x = std.math.clamp(chip.bounds.bottom() + agent_tray_pad - card.tray_h, 0, max_scroll);
+                        if (picked.bounds.y - agent_tray_pad < mem.scroll_x) {
+                            mem.scroll_x = @max(0, picked.bounds.y - agent_tray_pad);
+                        } else if (picked.bounds.bottom() + agent_tray_pad > mem.scroll_x + card.tray_h) {
+                            mem.scroll_x = std.math.clamp(picked.bounds.bottom() + agent_tray_pad - card.tray_h, 0, max_scroll);
                         }
                         scroll_y = mem.scroll_x;
                     }
@@ -428,29 +536,28 @@ const ConfigCard = struct {
             try c.scene.pushClip(c.pixels(tray_clip), 8 * c.scale);
             defer c.scene.popClip() catch unreachable;
 
-            var active_rel: ?b.R = null;
-            for (card.chips) |chip| {
-                const chip_rt = chip.row.choice.runtime;
-                const cur = b.same(rt, chip_rt);
+            const agent_lens: ?w.liquid.Pose = if (agent_choice) |ch| blk: {
+                var l = ch.lens;
+                l.track_bounds = null;
+                break :blk l;
+            } else null;
+            const cur_idx = if (agent_choice) |ch| ch.index else active_chip_idx;
+            for (card.chips, 0..) |chip, ci| {
                 const tile = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
-                if (cur) {
-                    active_rel = chip.bounds;
-                } else if (chip.hit.hovered and !tile.intersect(tray_clip).isEmpty()) {
+                if (ci == cur_idx) {
+                    if (agent_lens == null and !tile.intersect(tray_clip).isEmpty()) {
+                        try b.ui.glass.paintTabRestPill(c, tile, 7, 1);
+                    }
+                } else if (chip.hit.hovered and c.pressed == null and !tile.intersect(tray_clip).isEmpty()) {
                     try c.border(tile, 7, p.surface_hover, b.ui.theme.withAlpha(p.border_subtle, 0.6), 1);
                 }
             }
-            if (active_rel) |rel| {
-                const agent_pill_motion = try c.liquidPill(b.keyId(card.key, "agent.pill"), b.keyId(card.key, rt), rel, true, 0.10, c.focus_visible);
-                var agent_pill = agent_pill_motion.bounds;
-                agent_pill.x += tray.x;
-                agent_pill.y += tray.y - scroll_y;
-                if (!agent_pill.intersect(tray_clip).isEmpty()) {
-                    try agent_pill_motion.paint(c, agent_pill, 7, 1);
-                }
+            if (agent_lens) |l| {
+                if (!l.bounds.intersect(tray_clip).isEmpty()) try l.paintRest(c, l.bounds, 7, 1);
             }
-            for (card.chips) |chip| {
+            for (card.chips, 0..) |chip, ci| {
                 const chip_rt = chip.row.choice.runtime;
-                const cur = b.same(rt, chip_rt);
+                const cur = ci == cur_idx;
                 const tile = rect(tray.x + chip.bounds.x, tray.y + chip.bounds.y - scroll_y, chip.bounds.w, chip.bounds.h);
                 if (tile.intersect(tray_clip).isEmpty()) continue;
                 const hit = chip.hit;
@@ -462,14 +569,17 @@ const ConfigCard = struct {
                     rect(tile.x + 22, tile.y, @max(0, tile.w - 22 - right_pad), tile.h),
                     agentLabel(chip_rt, card.chips.len),
                     10.5,
-                    .medium,
-                    if (cur) p.text else p.text_muted,
+                    if (cur) .semibold else .medium,
+                    if (cur or hit.hovered) p.text else p.text_muted,
                     false,
                 );
                 if (show_dot) {
                     const dot = b.ui.theme.hex(b.rich.ai_logo.agentSpec(chip_rt, p.dark).accent);
                     try c.box(rect(tile.right() - 10, tile.y + 10.5, 5, 5), 2.5, dot);
                 }
+            }
+            if (agent_lens) |l| {
+                if (!l.bounds.intersect(tray_clip).isEmpty()) try l.paintTravelOverlay(c, l.bounds, 7, 1);
             }
         }
 
@@ -523,18 +633,36 @@ const ConfigCard = struct {
         }
         try c.box(rect(inner.x, line_y, inner.w, 1), 0, p.border_subtle);
         const name = if (active) f.s.tr("Done", "完成") else f.s.tr("Use this config", "使用此配置");
-        const width = @min(inner.w, try b.textWidth(c, name, 11, .medium) + @as(f32, if (active) 20 else 38));
+        const width = @min(inner.w, try b.textWidth(c, name, 11, .medium) + @as(f32, if (active) 24 else 40));
         const btn = rect(inner.right() - width, line_y + 7, width, 25);
-        const hit = try c.control(b.keyId(card.key, if (active) "done" else "apply"), btn, true);
+        const btn_id = b.keyId(card.key, if (active) "done" else "apply");
+        const hit = try c.control(btn_id, btn, true);
         if (active) {
             const dot = b.ui.theme.hex(b.rich.ai_logo.agentSpec(rt, p.dark).accent);
             try c.box(rect(inner.x, btn.y + 9.5, 6, 6), 3, dot);
             try c.labelWeight(rect(inner.x + 12, btn.y, btn.x - inner.x - 18, 25), f.s.tr("Active now", "当前生效"), 10.5, .medium, p.text_subtle, false);
         }
-        const bg = if (active) (if (hit.hovered) p.surface_hover else p.surface) else if (hit.hovered) p.primary_hover else p.primary_fill;
-        try c.border(btn, 7, bg, if (hit.focused and c.focus_visible) p.focus else if (active) p.border_subtle else bg, 1);
-        if (!active) try c.icon(.check, rect(btn.x + 10, btn.y + 7, 11, 11), p.primary_fg);
-        try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .medium, if (active) p.text else p.primary_fg, true);
+        {
+            const press = try w.ButtonPress.begin(c, btn_id, hit);
+            defer press.apply(c, btn);
+            press.trackPointer(c, btn);
+            try b.ui.glass.paintLiquidButtonEx(
+                c,
+                btn,
+                btn.h * 0.5,
+                if (active) .glass else .accent,
+                hit.hovered,
+                hit.pressed,
+                hit.focused,
+                false,
+                press.hover,
+                press.lean(c, btn),
+                std.math.clamp(press.amount, 0, 1),
+                press.light,
+            );
+            if (!active) try c.icon(.check, rect(btn.x + 11, btn.y + 7, 11, 11), p.primary_fg);
+            try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .medium, if (active) p.text else p.primary_fg, true);
+        }
         if (hit.clicked) {
             if (!active) {
                 try composer.selectRow(f, card.row, if (steps.levels.len > 0) level else null);
@@ -945,11 +1073,26 @@ fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bo
     const c = f.c;
     const hit = try c.control(key, r, true);
     const p = c.palette;
-    const fill = if (open) (if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.20) else p.accent_surface) else if (hit.hovered) p.surface_hover else p.surface;
-    try c.border(r, 7, fill, if (hit.focused and c.focus_visible) p.focus else if (open) b.ui.theme.withAlpha(p.accent, 0.35) else p.border, 1);
-    const text_x = if (open) r.x + 11 else r.x + 26;
+    const press = try w.ButtonPress.begin(c, key, hit);
+    defer press.apply(c, r);
+    press.trackPointer(c, r);
+    try b.ui.glass.paintLiquidButtonEx(
+        c,
+        r,
+        r.h * 0.5,
+        if (open) .accent_subtle else .glass,
+        hit.hovered,
+        hit.pressed,
+        hit.focused,
+        false,
+        press.hover,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    const text_x = if (open) r.x + 12 else r.x + 27;
     if (!open) try c.icon(.refresh_cw, rect(r.x + 11, r.y + 8.5, 11, 11), p.text_muted);
-    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 11), r.h), text, 11.5, if (open) .medium else .regular, if (open) p.accent else p.text, true);
+    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 12), r.h), text, 11.5, if (open) .medium else .regular, if (open) p.accent else p.text, true);
     return hit.clicked;
 }
 

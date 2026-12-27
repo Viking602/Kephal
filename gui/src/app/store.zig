@@ -75,6 +75,82 @@ pub fn copyRow(a: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
     };
 }
 
+/// Arena growth reserves spare space proportional to the largest request.
+/// A multi-MiB message should neither pay that premium nor inflate the next
+/// chunk of small metadata. Keep its exact allocation on the same lifetime
+/// as the rows, including when exchanging a cached live timeline.
+pub const EntryArena = struct {
+    const Large = struct { bytes: []const u8, next: ?*Large };
+    small: std.heap.ArenaAllocator,
+    large: ?*Large = null,
+    large_bytes: usize = 0,
+
+    pub fn init(a: Allocator) EntryArena {
+        return .{ .small = .init(a) };
+    }
+
+    pub fn deinit(self: *EntryArena) void {
+        var next = self.large;
+        while (next) |item| : (next = item.next) self.small.child_allocator.free(item.bytes);
+        self.small.deinit();
+        self.* = undefined;
+    }
+
+    fn clear(self: *EntryArena) void {
+        const a = self.small.child_allocator;
+        self.deinit();
+        self.* = .init(a);
+    }
+
+    pub fn queryCapacity(self: *const EntryArena) usize {
+        return self.small.queryCapacity() + self.large_bytes;
+    }
+
+    pub fn dupe(self: *EntryArena, bytes: []const u8) ![]const u8 {
+        const a = self.small.allocator();
+        if (bytes.len < 64 << 10) return a.dupe(u8, bytes);
+        const item = try a.create(Large);
+        item.* = .{ .bytes = try self.small.child_allocator.dupe(u8, bytes), .next = self.large };
+        self.large = item;
+        self.large_bytes += bytes.len;
+        return item.bytes;
+    }
+
+    fn copy(self: *EntryArena, row: p.Entry) !p.Entry {
+        var result: p.Entry = undefined;
+        inline for (@typeInfo(p.Entry).@"struct".field_names) |name| {
+            const value = @field(row, name);
+            @field(result, name) = if (comptime @TypeOf(value) == []const u8)
+                try self.dupe(value)
+            else
+                try copyRow(self.small.allocator(), value);
+        }
+        return result;
+    }
+};
+
+test "large entry fields have exact storage and follow the moved arena" {
+    const t = std.testing;
+    const a = t.allocator;
+    const text = try a.alloc(u8, 1 << 20);
+    defer a.free(text);
+    @memset(text, 'v');
+    var arena = EntryArena.init(a);
+    defer arena.deinit();
+    const row = try arena.copy(.{ .ID = "a", .Text = text, .OutputTail = text[0 .. 64 << 10] });
+    try t.expectEqual(text.len + (64 << 10), arena.large_bytes);
+    try t.expect(arena.queryCapacity() < arena.large_bytes + 4096);
+    @memset(text, 'x');
+    var moved = EntryArena.init(a);
+    defer moved.deinit();
+    std.mem.swap(EntryArena, &moved, &arena);
+    arena.clear();
+    try t.expectEqualStrings("a", row.ID);
+    try t.expect(std.mem.allEqual(u8, row.Text, 'v') and std.mem.allEqual(u8, row.OutputTail, 'v'));
+    moved.clear();
+    try t.expectEqual(0, moved.queryCapacity());
+}
+
 // Match the allocations made by copyRow. An in-flight tool often changes
 // OutputTail while Text is empty. Nested replies and attachments also own data.
 fn rowPayloadBytes(value: anytype) usize {
@@ -162,8 +238,8 @@ const LiveTimeline = struct {
     timeline_rows: std.ArrayList(p.Entry) = .empty,
     timeline_agent_count: usize = 0,
     timeline_index: std.StringHashMapUnmanaged(usize) = .empty,
-    timeline_arena: std.heap.ArenaAllocator,
-    edit_arena: std.heap.ArenaAllocator,
+    timeline_arena: EntryArena,
+    edit_arena: EntryArena,
     edit_index: ?usize = null,
     timeline_stale_bytes: usize = 0,
     has_older: bool = false,
@@ -211,8 +287,8 @@ pub const AppStore = struct {
     // alongside the owned rows, including replacements and older pages.
     timeline_agent_count: usize = 0,
     timeline_index: std.StringHashMapUnmanaged(usize) = .empty,
-    timeline_arena: std.heap.ArenaAllocator = undefined,
-    edit_arena: std.heap.ArenaAllocator = undefined,
+    timeline_arena: EntryArena = undefined,
+    edit_arena: EntryArena = undefined,
     edit_index: ?usize = null,
     timeline_stale_bytes: usize = 0,
     last_live: ?LiveTimeline = null,
@@ -274,8 +350,8 @@ pub const AppStore = struct {
         return .{
             .allocator = a,
             .local_build = try a.dupe(u8, local_build),
-            .timeline_arena = std.heap.ArenaAllocator.init(a),
-            .edit_arena = std.heap.ArenaAllocator.init(a),
+            .timeline_arena = .init(a),
+            .edit_arena = .init(a),
             .nav_markers_arena = std.heap.ArenaAllocator.init(a),
             .sent_run_arena = std.heap.ArenaAllocator.init(a),
         };
@@ -421,7 +497,7 @@ pub const AppStore = struct {
         self.timeline_rows.clearAndFree(self.allocator);
         self.timeline_agent_count = 0;
         self.timeline_index.clearAndFree(self.allocator);
-        _ = self.timeline_arena.reset(.free_all);
+        self.timeline_arena.clear();
         self.clearEdit();
         self.timeline_stale_bytes = 0;
         self.timeline = &.{};
@@ -438,21 +514,20 @@ pub const AppStore = struct {
     fn promoteEdit(self: *AppStore) !void {
         const idx = self.edit_index orelse return;
         const row = &self.timeline_rows.items[idx];
-        row.* = try copyRow(self.timeline_arena.allocator(), row.*);
+        row.* = try self.timeline_arena.copy(row.*);
         self.clearEdit();
     }
     fn clearEdit(self: *AppStore) void {
-        _ = self.edit_arena.reset(.free_all);
+        self.edit_arena.clear();
         self.edit_index = null;
     }
     fn compactTimelineArena(self: *AppStore) !void {
-        var fresh_arena = std.heap.ArenaAllocator.init(self.allocator);
+        var fresh_arena = EntryArena.init(self.allocator);
         errdefer fresh_arena.deinit();
-        const fa = fresh_arena.allocator();
         const new_rows = try self.allocator.alloc(p.Entry, self.timeline_rows.items.len);
         defer self.allocator.free(new_rows);
         for (self.timeline_rows.items, new_rows) |row, *dst| {
-            dst.* = try copyRow(fa, row);
+            dst.* = try fresh_arena.copy(row);
         }
         try self.timeline_index.ensureTotalCapacity(self.allocator, @intCast(new_rows.len));
         @memcpy(self.timeline_rows.items, new_rows);
@@ -464,15 +539,14 @@ pub const AppStore = struct {
         self.timeline = self.timeline_rows.items;
     }
     fn replaceTimelineOwned(self: *AppStore, rows: []const p.Entry) !void {
-        var fresh_arena = std.heap.ArenaAllocator.init(self.allocator);
+        var fresh_arena = EntryArena.init(self.allocator);
         errdefer fresh_arena.deinit();
-        const fa = fresh_arena.allocator();
         var next_rows: std.ArrayList(p.Entry) = .empty;
         errdefer next_rows.deinit(self.allocator);
         try next_rows.ensureTotalCapacity(self.allocator, rows.len);
         var agents: usize = 0;
         for (rows) |row| {
-            next_rows.appendAssumeCapacity(try copyRow(fa, row));
+            next_rows.appendAssumeCapacity(try fresh_arena.copy(row));
             agents += row.agentCount();
         }
         try self.timeline_index.ensureTotalCapacity(self.allocator, @intCast(next_rows.items.len));
@@ -506,16 +580,19 @@ pub const AppStore = struct {
         return null;
     }
 
+    pub fn workspacePath(self: *const AppStore, project: []const u8, thread: []const u8) ?[]const u8 {
+        const snap = &(self.snapshot orelse return null).value;
+        for (snap.Projects orelse &.{}) |proj| {
+            if (same(proj.ID, project)) return workspaceDir(snap, thread, proj.Path);
+        }
+        return null;
+    }
+
     pub fn sharesWorkspace(self: *const AppStore, project: []const u8, thread: []const u8) bool {
         if (project.len == 0 or !same(project, self.active_project)) return false;
-        const snap = &(self.snapshot orelse return false).value;
-        for (snap.Projects orelse &.{}) |proj| {
-            if (!same(proj.ID, project)) continue;
-            const current = workspaceDir(snap, self.active_thread, proj.Path) orelse return false;
-            const next = workspaceDir(snap, thread, proj.Path) orelse return false;
-            return sameWorkspacePath(current, next);
-        }
-        return false;
+        const current = self.workspacePath(project, self.active_thread) orelse return false;
+        const next = self.workspacePath(project, thread) orelse return false;
+        return sameWorkspacePath(current, next);
     }
 
     fn discardLastLive(self: *AppStore) void {
@@ -549,8 +626,8 @@ pub const AppStore = struct {
         if (!restore) {
             self.discardLastLive();
             self.last_live = .{
-                .timeline_arena = std.heap.ArenaAllocator.init(self.allocator),
-                .edit_arena = std.heap.ArenaAllocator.init(self.allocator),
+                .timeline_arena = .init(self.allocator),
+                .edit_arena = .init(self.allocator),
             };
         }
         self.last_live.?.exchange(self);
@@ -686,12 +763,12 @@ pub const AppStore = struct {
         return plan;
     }
 
-    fn takeTimelineArena(parsed: *?Parsed(?[]const p.Entry)) std.heap.ArenaAllocator {
+    fn takeTimelineArena(parsed: *?Parsed(?[]const p.Entry)) EntryArena {
         const box = parsed.*.?.arena;
         const arena = box.*;
         arena.child_allocator.destroy(box);
         parsed.* = null;
-        return arena;
+        return .{ .small = arena };
     }
 
     fn adoptTimelineParsed(self: *AppStore, parsed: *?Parsed(?[]const p.Entry)) !void {
@@ -733,7 +810,6 @@ pub const AppStore = struct {
         defer if (rows.len > 1) self.allocator.free(staged);
         var count: usize = 0;
         var added: usize = 0;
-        const a = self.timeline_arena.allocator();
         // A failed copy may have left unused strings in the arena. Compact
         // on the next merge, after the current allocation pressure subsides.
         errdefer self.timeline_stale_bytes = @max(self.timeline_stale_bytes, 1 << 20);
@@ -744,7 +820,7 @@ pub const AppStore = struct {
             staged[count] = if (prev != null and contentEqual(self.timeline_rows.items[prev.?], row))
                 self.timeline_rows.items[prev.?]
             else
-                try copyRow(a, row);
+                try self.timeline_arena.copy(row);
             count += 1;
         }
         try self.timeline_index.ensureTotalCapacity(self.allocator, @intCast(self.timeline_rows.items.len + added));
@@ -784,12 +860,12 @@ pub const AppStore = struct {
                 const row = &self.timeline_rows.items[idx];
                 // V2 already owns a complete row arena. For V1, finish all
                 // allocations before invalidating any of the previous strings.
-                var next = std.heap.ArenaAllocator.init(self.allocator);
+                var next = EntryArena.init(self.allocator);
                 errdefer next.deinit();
                 const owned = if (parsed) |tl| blk: {
                     next = takeTimelineArena(tl);
                     break :blk fresh_timeline[0];
-                } else try copyRow(next.allocator(), fresh_timeline[0]);
+                } else try next.copy(fresh_timeline[0]);
                 if (self.edit_index == null) self.timeline_stale_bytes += rowPayloadBytes(row.*);
                 self.timeline_agent_count = self.timeline_agent_count - row.agentCount() + owned.agentCount();
                 row.* = owned;

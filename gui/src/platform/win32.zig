@@ -159,10 +159,23 @@ pub fn selectFiles(alloc: std.mem.Allocator, window: ?*Window) ![][]u8 {
     }
     return try out.toOwnedSlice(alloc);
 }
+fn shellOpen(file: [*:0]const u16, parameters: ?[*:0]const u16) !void {
+    // A worker has no message pump. Finish the shell handoff (including DDE)
+    // before its COM apartment goes away, without waiting for the app to exit.
+    var info: w.SHELLEXECUTEINFOW = .{
+        .cbSize = @sizeOf(w.SHELLEXECUTEINFOW),
+        .fMask = w.SEE_MASK_NOASYNC,
+        .lpVerb = wide("open"),
+        .lpFile = file,
+        .lpParameters = parameters,
+        .nShow = w.SW_SHOWNORMAL,
+    };
+    if (w.ShellExecuteExW(&info) == 0) return error.OpenLinkFailed;
+}
 pub fn openUrl(alloc: std.mem.Allocator, url: []const u8) !void {
     const path = try std.unicode.utf8ToUtf16LeAllocZ(alloc, url);
     defer alloc.free(path);
-    if (@intFromPtr(w.ShellExecuteW(null, wide("open"), path, null, null, w.SW_SHOWNORMAL)) <= 32) return error.OpenLinkFailed;
+    return shellOpen(path, null);
 }
 pub fn openPath(alloc: std.mem.Allocator, path: []const u8) !void {
     return openUrl(alloc, path);
@@ -172,7 +185,7 @@ pub fn revealPath(alloc: std.mem.Allocator, path: []const u8) !void {
     defer alloc.free(arg);
     const warg = try std.unicode.utf8ToUtf16LeAllocZ(alloc, arg);
     defer alloc.free(warg);
-    if (@intFromPtr(w.ShellExecuteW(null, wide("open"), wide("explorer.exe"), warg, null, w.SW_SHOWNORMAL)) <= 32) return error.OpenLinkFailed;
+    return shellOpen(wide("explorer.exe"), warg);
 }
 const max_clipboard_png_bytes: usize = 64 * 1024 * 1024;
 const max_clipboard_dib_bytes: usize = 256 * 1024 * 1024;
@@ -818,6 +831,7 @@ pub const Window = struct {
         self.hwnd = w.CreateWindowExW(w.WS_EX_ACCEPTFILES, class, wide("Kephal"), w.WS_OVERLAPPEDWINDOW, pos_x, pos_y, width, height, null, null, self.module, null);
         if (self.hwnd == null) return error.CreateWindow;
         errdefer _ = w.DestroyWindow(self.hwnd);
+        if (!smoke) win32_notify.bindDynamicTaskbarWindow(self.hwnd);
         _ = w.SetWindowLongPtrW(self.hwnd, w.GWLP_USERDATA, @intCast(@intFromPtr(self)));
         self.dpi = w.GetDpiForWindow(self.hwnd);
         _ = w.DwmExtendFrameIntoClientArea(self.hwnd, &.{ .cyTopHeight = 1 });
@@ -848,6 +862,12 @@ pub const Window = struct {
     pub fn close(self: *Window) void {
         if (self.timer != null) _ = w.CloseHandle(self.timer);
         if (self.hwnd != null) {
+            if (!self.smoke) win32_notify.clearDynamicTaskbarWindow(self.hwnd);
+            for (self.app_icons, [_]c_int{ w.GCLP_HICON, w.GCLP_HICONSM }) |icon, idx| {
+                if (icon != null and w.GetClassLongPtrW(self.hwnd, idx) == @intFromPtr(icon)) {
+                    _ = w.SetClassLongPtrW(self.hwnd, idx, 0);
+                }
+            }
             _ = w.SetWindowLongPtrW(self.hwnd, w.GWLP_USERDATA, 0);
             _ = w.DestroyWindow(self.hwnd);
         }
@@ -978,11 +998,21 @@ pub const Window = struct {
         var mask: [256 * 32]u8 = @splat(0);
         for (0..count) |i| {
             const o = i * 4;
-            dst[o + 0] = rgba[o + 2];
-            dst[o + 1] = rgba[o + 1];
-            dst[o + 2] = rgba[o + 0];
-            dst[o + 3] = rgba[o + 3];
-            if (rgba[o + 3] == 0) {
+            const alpha = rgba[o + 3];
+            var r_ch = rgba[o + 0];
+            var g_ch = rgba[o + 1];
+            var b_ch = rgba[o + 2];
+            if (alpha > 0 and alpha < 255) {
+                const half = @as(u32, alpha) / 2;
+                r_ch = @intCast(@min((@as(u32, r_ch) * 255 + half) / alpha, 255));
+                g_ch = @intCast(@min((@as(u32, g_ch) * 255 + half) / alpha, 255));
+                b_ch = @intCast(@min((@as(u32, b_ch) * 255 + half) / alpha, 255));
+            }
+            dst[o + 0] = b_ch;
+            dst[o + 1] = g_ch;
+            dst[o + 2] = r_ch;
+            dst[o + 3] = alpha;
+            if (alpha == 0) {
                 const x = i % width;
                 mask[(i / width) * stride + x / 8] |= @as(u8, 0x80) >> @intCast(x % 8);
             }
@@ -994,7 +1024,9 @@ pub const Window = struct {
         const icon = w.CreateIconIndirect(&info);
         if (icon == null) return;
         const slot = &self.app_icons[@intFromBool(small)];
-        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, if (small) w.ICON_SMALL else w.ICON_BIG, @intCast(@intFromPtr(icon)));
+        const icon_ptr: w.LONG_PTR = @intCast(@intFromPtr(icon));
+        _ = w.SendMessageW(self.hwnd, w.WM_SETICON, if (small) w.ICON_SMALL else w.ICON_BIG, icon_ptr);
+        _ = w.SetClassLongPtrW(self.hwnd, if (small) w.GCLP_HICONSM else w.GCLP_HICON, icon_ptr);
         if (slot.* != null) _ = w.DestroyIcon(slot.*);
         slot.* = icon;
     }
@@ -1485,6 +1517,7 @@ test "window icons have separate native sizes and transparent corners in the she
         const icon = window.app_icons[@intFromBool(small)];
         try std.testing.expect(icon != null);
         try std.testing.expectEqual(@intFromPtr(icon), @as(usize, @intCast(w.SendMessageW(window.hwnd, w.WM_GETICON, if (small) w.ICON_SMALL else w.ICON_BIG, 0))));
+        try std.testing.expectEqual(@intFromPtr(icon), w.GetClassLongPtrW(window.hwnd, if (small) w.GCLP_HICONSM else w.GCLP_HICON));
         var info: w.ICONINFO = undefined;
         try std.testing.expect(w.GetIconInfo(icon, &info) != 0);
         defer _ = w.DeleteObject(info.hbmColor);
@@ -1499,6 +1532,12 @@ test "window icons have separate native sizes and transparent corners in the she
         try std.testing.expectEqual(0, mask[stride]);
         try std.testing.expectEqual(@as(u8, 0x80) >> @intCast((px - 1) % 8), mask[(px - 1) * stride + (px - 1) / 8]);
     }
+    win32_notify.bindDynamicTaskbarWindow(window.hwnd);
+    const bound = win32_notify.readWindowAumidAlloc(std.testing.allocator, window.hwnd) orelse return error.MissingWindowAumid;
+    defer std.testing.allocator.free(bound);
+    try std.testing.expectEqualStrings(win32_notify.detectChannel().windowAumid(), bound);
+    win32_notify.clearDynamicTaskbarWindow(window.hwnd);
+    try std.testing.expect(win32_notify.readWindowAumidAlloc(std.testing.allocator, window.hwnd) == null);
 }
 
 test "Win32 UTF-16, composition lifecycle, wheel and posted wake dispatch" {

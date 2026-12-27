@@ -1,14 +1,42 @@
 //! Markdown for a virtualized chat timeline. Offsets survive buffer growth.
-//! Read the public slices after each feed. A Document owns all of its text.
+//! Read the public slices after each feed. A StaticIndex stores only the parsed
+//! offsets and generated text, and binds the original bytes for one read.
 const std = @import("std");
 const unicode = @import("unicode");
 const Allocator = std.mem.Allocator;
 const List = std.ArrayList;
+const source_seed = 0x0b10c451;
 
-pub const Range = struct {
+const Slice = struct {
     start: usize = 0,
     end: usize = 0,
 
+    pub fn len(r: Slice) usize {
+        return r.end - r.start;
+    }
+    pub fn slice(r: Slice, items: anytype) @TypeOf(items) {
+        return items[r.start..r.end];
+    }
+};
+
+// Store source and array offsets compactly in the retained document. Parser
+// arithmetic on transient slices stays usize. Array sizes need their own
+// checks: tables may generate cells even for missing columns.
+// A single source (IPC frames are limited to 256 MiB) or generated buffer
+// that cannot be represented must fail before any offset can wrap.
+pub const Range = struct {
+    start: u32 = 0,
+    end: u32 = 0,
+
+    fn init(start: usize, end: usize) Range {
+        return .{ .start = @intCast(start), .end = @intCast(end) };
+    }
+    fn index(value: usize) Allocator.Error!u32 {
+        return std.math.cast(u32, value) orelse error.OutOfMemory;
+    }
+    fn checked(start: usize, end: usize) Allocator.Error!Range {
+        return .{ .start = try index(start), .end = try index(end) };
+    }
     pub fn len(r: Range) usize {
         return r.end - r.start;
     }
@@ -16,35 +44,12 @@ pub const Range = struct {
         return items[r.start..r.end];
     }
 };
-
-// Every inline span has two text references, including the optional link.
-// Store byte offsets compactly. Parser math and array indices stay usize.
-// A single source (IPC frames are limited to 256 MiB) or generated buffer
-// that cannot be represented must fail before any offset can wrap.
-const ByteRange = struct {
-    start: u32 = 0,
-    end: u32 = 0,
-
-    fn init(start: usize, end: usize) ByteRange {
-        return .{ .start = @intCast(start), .end = @intCast(end) };
-    }
-    fn checked(start: usize, end: usize) Allocator.Error!ByteRange {
-        if (end > std.math.maxInt(u32)) return error.OutOfMemory;
-        return init(start, end);
-    }
-    pub fn len(r: ByteRange) usize {
-        return r.end - r.start;
-    }
-    pub fn slice(r: ByteRange, items: []const u8) []const u8 {
-        return items[r.start..r.end];
-    }
-};
 pub const Text = struct {
-    range: ByteRange = .{},
+    range: Range = .{},
     buffer: enum { source, joined, rendered } = .source,
 
     fn sub(t: Text, a: usize, z: usize) Text {
-        return .{ .range = ByteRange.init(t.range.start + a, t.range.start + z), .buffer = t.buffer };
+        return .{ .range = Range.init(t.range.start + a, t.range.start + z), .buffer = t.buffer };
     }
 };
 pub const BlockKind = enum { heading, paragraph, code_block, blockquote, alert, list_item, table, thematic_break, frontmatter };
@@ -59,7 +64,7 @@ pub const InlineSpan = struct {
     url: ?Text = null,
     style: Style = .{},
 };
-pub const TableCell = struct { row: usize, column: usize, header: bool, text: Text, spans: Range };
+pub const TableCell = struct { row: u32, column: u32, header: bool, text: Text, spans: Range };
 pub const Field = struct { key: Text, value: Text };
 pub const Block = struct {
     kind: BlockKind,
@@ -74,12 +79,12 @@ pub const Block = struct {
     ordered: bool = false,
     number: u32 = 0,
     task: Task = .none,
-    indent_depth: usize = 0,
-    indent_columns: usize = 0,
-    parent_item: ?usize = null,
+    indent_depth: u32 = 0,
+    indent_columns: u32 = 0,
+    parent_item: ?u32 = null,
     cells: Range = .{},
     alignments: Range = .{},
-    row_count: usize = 0,
+    row_count: u32 = 0,
     fields: Range = .{},
 };
 
@@ -103,10 +108,13 @@ pub const Document = struct {
     table_cells: []const TableCell = &.{},
     alignments: []const Alignment = &.{},
     fields: []const Field = &.{},
+    /// Layout can depend on definitions outside a block. Preserve this key
+    /// when a settled index discards the parser's lookup tables.
+    reference_signature: u64 = 0,
 
     allocator: Allocator,
     bytes: List(u8) = .empty,
-    source_hash: std.hash.Wyhash = std.hash.Wyhash.init(0x0b10c451),
+    source_hash: std.hash.Wyhash = std.hash.Wyhash.init(source_seed),
     block_list: List(Block) = .empty,
     span_list: List(InlineSpan) = .empty,
     cell_list: List(TableCell) = .empty,
@@ -212,6 +220,10 @@ pub const Document = struct {
             try d.bytes.ensureTotalCapacityPrecise(d.allocator, chunk.len);
         try d.bytes.appendSlice(d.allocator, chunk);
         d.source = d.bytes.items;
+        try d.update(previous);
+    }
+
+    fn update(d: *Document, previous: usize) Allocator.Error!void {
         // parseOwned starts with bytes already present and feeds an empty
         // chunk. OOM retries must not count accepted bytes a second time.
         if (d.source.len > previous) d.source_hash.update(d.source[previous..]);
@@ -241,14 +253,17 @@ pub const Document = struct {
         d.known.appendSliceAssumeCapacity(defs);
         d.lookup.clearRetainingCapacity();
         // Earlier definitions take precedence over later ones.
+        var signature: u64 = 0;
         var i = defs.len;
         while (i > 0) {
             i -= 1;
             const def = &d.known.items[i];
             const hash = labelHash(def.label.slice(d.source));
+            signature = std.hash.Wyhash.hash(signature ^ hash, def.url.slice(d.source));
             def.next = d.lookup.get(hash);
             d.lookup.putAssumeCapacity(hash, i);
         }
+        d.reference_signature = signature;
         return true;
     }
     fn resolve(d: *const Document, label: []const u8) ?Text {
@@ -302,7 +317,7 @@ pub const Document = struct {
         const src = d.source;
         const trim = first.trimmed(src);
         const s = trim.slice(src);
-        var block: Block = .{ .kind = .paragraph, .source = range(first.start, first.next) };
+        var block: Block = .{ .kind = .paragraph, .source = Range.init(first.start, first.next) };
         if (first.start == 0 and std.mem.eql(u8, s, "---") and first.next < src.len) {
             const second = lineAt(src, first.next).trimmed(src).slice(src);
             if (second.len != 0 and (second[0] == '#' or isYamlField(second)))
@@ -339,12 +354,12 @@ pub const Document = struct {
             if (setextLevel(ln, src)) |n| {
                 block.kind = .heading;
                 block.level = n;
-                block.source.end = ln.next;
+                block.source.end = @intCast(ln.next);
                 break;
             }
             if (ln.trimmed(src).len() == 0 or interrupts(ln, src)) break;
             last = ln;
-            block.source.end = ln.next;
+            block.source.end = @intCast(ln.next);
         }
         var content = range(trim.start, last.end);
         content = trimEnd(src, content);
@@ -364,14 +379,14 @@ pub const Document = struct {
         }
         var raw_end = d.source.len;
         var stable = at;
-        b.source.end = d.source.len;
+        b.source.end = @intCast(d.source.len);
         while (at < d.source.len) {
             const line = lineAt(d.source, at);
             const body = line.trimmed(d.source).slice(d.source);
             if (indentOf(line.body().slice(d.source)).columns <= 3 and body.len >= f.n and run(body, 0, f.char) == body.len) {
                 raw_end = at;
                 b.closed = true;
-                b.source.end = line.next;
+                b.source.end = @intCast(line.next);
                 break;
             }
             if (line.complete) stable = line.next;
@@ -386,14 +401,14 @@ pub const Document = struct {
         var b = initial;
         b.kind = .frontmatter;
         b.closed = false;
-        b.fields.start = d.field_list.items.len;
+        b.fields.start = try Range.index(d.field_list.items.len);
         var at = first.next;
         var raw_end = d.source.len;
         while (at < d.source.len) {
             const ln = lineAt(d.source, at);
             const row = ln.trimmed(d.source);
             const bytes = row.slice(d.source);
-            b.source.end = ln.next;
+            b.source.end = @intCast(ln.next);
             if (std.mem.eql(u8, bytes, "---") or std.mem.eql(u8, bytes, "...")) {
                 b.closed = true;
                 raw_end = at;
@@ -411,7 +426,7 @@ pub const Document = struct {
             at = ln.next;
         }
         b.raw_code = sourceText(range(first.next, raw_end));
-        b.fields.end = d.field_list.items.len;
+        b.fields.end = try Range.index(d.field_list.items.len);
         return b;
     }
 
@@ -429,17 +444,17 @@ pub const Document = struct {
             const skip = skipColumns(body, 4);
             try d.joined.appendSlice(d.allocator, d.source[ln.start + skip .. ln.next]);
             if (indent.bytes < body.len) {
-                b.source.end = ln.next;
+                b.source.end = @intCast(ln.next);
                 used = d.joined.items.len;
             }
             at = ln.next;
         }
         d.joined.shrinkRetainingCapacity(used);
-        b.raw_code = .{ .range = try ByteRange.checked(start, used), .buffer = .joined };
+        b.raw_code = .{ .range = try Range.checked(start, used), .buffer = .joined };
         return b;
     }
 
-    fn readQuote(d: *Document, first: Line, first_body: Range, initial: Block) Allocator.Error!Block {
+    fn readQuote(d: *Document, first: Line, first_body: Slice, initial: Block) Allocator.Error!Block {
         var b = initial;
         b.alert = alertName(trimmed(d.source, first_body).slice(d.source));
         b.kind = if (b.alert != null) .alert else .blockquote;
@@ -453,7 +468,7 @@ pub const Document = struct {
                 if (have_line) try d.joined.append(d.allocator, '\n');
                 try d.joined.appendSlice(d.allocator, ln.body().slice(d.source));
                 have_line = true;
-                b.source.end = ln.next;
+                b.source.end = @intCast(ln.next);
                 at = ln.next;
                 continue;
             };
@@ -462,10 +477,10 @@ pub const Document = struct {
                 try d.joined.appendSlice(d.allocator, body.slice(d.source));
                 have_line = true;
             }
-            b.source.end = ln.next;
+            b.source.end = @intCast(ln.next);
             at = ln.next;
         }
-        b.spans = try d.inlines(.{ .buffer = .joined, .range = try ByteRange.checked(start, d.joined.items.len) }, false);
+        b.spans = try d.inlines(.{ .buffer = .joined, .range = try Range.checked(start, d.joined.items.len) }, false);
         return b;
     }
 
@@ -486,8 +501,8 @@ pub const Document = struct {
         b.kind = .list_item;
         b.ordered = m.ordered;
         b.number = m.number;
-        b.indent_columns = m.indent;
-        b.parent_item = d.listParent(m.indent);
+        b.indent_columns = try Range.index(m.indent);
+        if (d.listParent(m.indent)) |parent| b.parent_item = try Range.index(parent);
         if (b.parent_item) |p| b.indent_depth = d.block_list.items[p].indent_depth + 1;
         var body = range(m.body, first.end);
         const bytes = body.slice(d.source);
@@ -508,13 +523,13 @@ pub const Document = struct {
             multi = true;
             try d.joined.append(d.allocator, '\n');
             try d.joined.appendSlice(d.allocator, trimStart(d.source, ln.body()).slice(d.source));
-            b.source.end = ln.next;
+            b.source.end = @intCast(ln.next);
         }
-        b.spans = try d.inlines(if (multi) .{ .buffer = .joined, .range = try ByteRange.checked(start, d.joined.items.len) } else sourceText(body), false);
+        b.spans = try d.inlines(if (multi) .{ .buffer = .joined, .range = try Range.checked(start, d.joined.items.len) } else sourceText(body), false);
         return b;
     }
 
-    fn isTable(d: *const Document, header: Range, divider: Range) bool {
+    fn isTable(d: *const Document, header: Slice, divider: Slice) bool {
         if (divider.len() == 0) return false;
         var labels = Cells.init(d.source, header);
         var rules = Cells.init(d.source, divider);
@@ -528,14 +543,14 @@ pub const Document = struct {
     fn readTable(d: *Document, first: Line, second: Line, initial: Block) Allocator.Error!Block {
         var b = initial;
         b.kind = .table;
-        b.alignments.start = d.alignment_list.items.len;
+        b.alignments.start = try Range.index(d.alignment_list.items.len);
         var rules = Cells.init(d.source, second.trimmed(d.source));
         while (rules.next()) |cell| try d.alignment_list.append(d.allocator, alignment(cell.slice(d.source)).?);
-        b.alignments.end = d.alignment_list.items.len;
-        b.cells.start = d.cell_list.items.len;
-        b.spans.start = d.span_list.items.len;
+        b.alignments.end = try Range.index(d.alignment_list.items.len);
+        b.cells.start = try Range.index(d.cell_list.items.len);
+        b.spans.start = try Range.index(d.span_list.items.len);
         try d.tableRow(&b, first);
-        b.source.end = second.next;
+        b.source.end = @intCast(second.next);
         if (second.complete) d.rememberTable(b);
         return d.continueTable(b);
     }
@@ -544,11 +559,11 @@ pub const Document = struct {
         for (0..b.alignments.len()) |col| {
             const cell = sourceText(cells.next() orelse range(row.end, row.end));
             const spans = try d.inlines(cell, true);
-            try d.cell_list.append(d.allocator, .{ .row = b.row_count, .column = col, .header = b.row_count == 0, .text = cell, .spans = spans });
+            try d.cell_list.append(d.allocator, .{ .row = b.row_count, .column = @intCast(col), .header = b.row_count == 0, .text = cell, .spans = spans });
         }
         b.row_count += 1;
-        b.cells.end = d.cell_list.items.len;
-        b.spans.end = d.span_list.items.len;
+        b.cells.end = try Range.index(d.cell_list.items.len);
+        b.spans.end = try Range.index(d.span_list.items.len);
     }
     fn rememberTable(d: *Document, b: Block) void {
         d.table_resume = .{ .mark = d.mark(b.source.end), .block = b };
@@ -562,7 +577,7 @@ pub const Document = struct {
                 break;
             }
             try d.tableRow(&b, row);
-            b.source.end = row.next;
+            b.source.end = @intCast(row.next);
             if (row.complete) d.rememberTable(b);
         }
         return b;
@@ -571,7 +586,57 @@ pub const Document = struct {
     fn inlines(d: *Document, input: Text, table_cell: bool) Allocator.Error!Range {
         const start = d.span_list.items.len;
         try readInline(d, input, table_cell);
-        return range(start, d.span_list.items.len);
+        return Range.checked(start, d.span_list.items.len);
+    }
+};
+
+/// Immutable parse of a settled message. The cache never holds a pointer to
+/// the timeline arena, which can move even on an identical snapshot.
+pub const StaticIndex = struct {
+    data: Document,
+    len: usize,
+
+    pub fn init(allocator: Allocator, source: []const u8) Allocator.Error!StaticIndex {
+        if (source.len > std.math.maxInt(u32)) return error.OutOfMemory;
+        var d = Document.init(allocator);
+        errdefer d.deinit();
+        d.source = source;
+        try d.update(0);
+        return take(&d);
+    }
+
+    /// Finish an owned stream without parsing the final reply again.
+    pub fn take(d: *Document) StaticIndex {
+        const len = d.source.len;
+        d.source = "";
+        d.bytes.clearAndFree(d.allocator);
+        // Links already carry their resolved Text references. Only a mutable
+        // parser needs the definition tables for a later chunk.
+        d.known.clearAndFree(d.allocator);
+        d.definitions.clearAndFree(d.allocator);
+        d.lookup.clearAndFree(d.allocator);
+        d.releaseScratch();
+        const data = d.*;
+        d.* = undefined;
+        return .{ .data = data, .len = len };
+    }
+
+    pub fn matches(index: *const StaticIndex, source: []const u8) bool {
+        return index.len == source.len and index.data.sourceSignature() == std.hash.Wyhash.hash(source_seed, source);
+    }
+
+    /// Caller verifies the revision or matches() first. The read-only view
+    /// expires with the frame arena, the source or the index, whichever is first.
+    pub fn view(index: *const StaticIndex, frame: Allocator, source: []const u8) Allocator.Error!*const Document {
+        std.debug.assert(source.len == index.len);
+        const doc = try frame.create(Document);
+        doc.* = index.data;
+        doc.source = source;
+        return doc;
+    }
+
+    pub fn deinit(index: *StaticIndex) void {
+        index.data.deinit();
     }
 };
 
@@ -593,13 +658,13 @@ pub fn parseOwned(allocator: Allocator, source: []u8) Allocator.Error!Document {
     return d;
 }
 
-fn range(start: usize, end: usize) Range {
+fn range(start: usize, end: usize) Slice {
     return .{ .start = start, .end = end };
 }
-fn sourceText(r: Range) Text {
-    return .{ .range = ByteRange.init(r.start, r.end) };
+fn sourceText(r: Slice) Text {
+    return .{ .range = Range.init(r.start, r.end) };
 }
-const Definition = struct { label: Range, url: Range, next: ?usize = null };
+const Definition = struct { label: Slice, url: Slice, next: ?usize = null };
 const DefinitionLine = struct { def: Definition, end: usize };
 fn definitionAt(src: []const u8, first: Line) ?DefinitionLine {
     if (indentOf(first.body().slice(src)).columns > 3) return null;
@@ -621,7 +686,7 @@ fn definitionAt(src: []const u8, first: Line) ?DefinitionLine {
         args = last.trimmed(src);
         if (args.len() == 0) return null;
     }
-    var url: Range = undefined;
+    var url: Slice = undefined;
     i = args.start;
     if (src[i] == '<') {
         i += 1;
@@ -714,17 +779,17 @@ fn isYamlField(line: []const u8) bool {
     const colon = std.mem.findScalar(u8, line, ':') orelse return false;
     return colon > 0 and (colon + 1 == line.len or ws(line[colon + 1]));
 }
-fn trimStart(s: []const u8, r: Range) Range {
+fn trimStart(s: []const u8, r: Slice) Slice {
     var a = r.start;
     while (a < r.end and ws(s[a])) a += 1;
     return range(a, r.end);
 }
-fn trimEnd(s: []const u8, r: Range) Range {
+fn trimEnd(s: []const u8, r: Slice) Slice {
     var z = r.end;
     while (z > r.start and ws(s[z - 1])) z -= 1;
     return range(r.start, z);
 }
-fn trimmed(s: []const u8, r: Range) Range {
+fn trimmed(s: []const u8, r: Slice) Slice {
     return trimEnd(s, trimStart(s, r));
 }
 const Line = struct {
@@ -732,10 +797,10 @@ const Line = struct {
     end: usize,
     next: usize,
     complete: bool,
-    fn body(l: Line) Range {
+    fn body(l: Line) Slice {
         return range(l.start, l.end);
     }
-    fn trimmed(l: Line, s: []const u8) Range {
+    fn trimmed(l: Line, s: []const u8) Slice {
         return trimEnd(s, trimStart(s, l.body()));
     }
 };
@@ -765,7 +830,7 @@ fn run(s: []const u8, start: usize, c: u8) usize {
     while (i < s.len and s[i] == c) i += 1;
     return i - start;
 }
-const Fence = struct { char: u8, n: usize, tag: Range };
+const Fence = struct { char: u8, n: usize, tag: Slice };
 fn fenceAt(l: Line, src: []const u8) ?Fence {
     const r = l.trimmed(src);
     const s = r.slice(src);
@@ -797,7 +862,7 @@ fn thematic(l: Line, src: []const u8) bool {
     }
     return count >= 3;
 }
-fn quoteBody(l: Line, src: []const u8) ?Range {
+fn quoteBody(l: Line, src: []const u8) ?Slice {
     const i = indentOf(l.body().slice(src));
     const a = l.start + i.bytes;
     if (i.columns > 3 or a == l.end or src[a] != '>') return null;
@@ -861,11 +926,11 @@ const Cells = struct {
     at: usize,
     end: usize,
     done: bool,
-    fn init(src: []const u8, r: Range) Cells {
+    fn init(src: []const u8, r: Slice) Cells {
         const leading = r.len() > 0 and src[r.start] == '|';
         return .{ .src = src, .at = r.start + @intFromBool(leading), .end = r.end, .done = r.len() == 0 };
     }
-    fn next(c: *Cells) ?Range {
+    fn next(c: *Cells) ?Slice {
         if (c.done) return null;
         const a = c.at;
         while (c.at < c.end) {
@@ -1061,7 +1126,7 @@ fn flankClass(cp: u21) FlankClass {
     return if (unicode.contains(&punctuation_bounds, cp)) .punctuation else .other;
 }
 
-const Target = struct { label: Range, destination: Text, end: usize };
+const Target = struct { label: Slice, destination: Text, end: usize };
 fn linkAt(d: *const Document, s: []const u8, input: Text, bracket: usize) ?Target {
     const close = d.scratch.pairs.get(bracket) orelse return null;
     const label = range(bracket + 1, close);
@@ -1082,7 +1147,7 @@ fn linkAt(d: *const Document, s: []const u8, input: Text, bracket: usize) ?Targe
     const destination = d.resolve(key.slice(s)) orelse return null;
     return .{ .label = label, .destination = destination, .end = after };
 }
-fn inlineDestination(s: []const u8, close: usize, end: usize) ?Range {
+fn inlineDestination(s: []const u8, close: usize, end: usize) ?Slice {
     const args = trimmed(s, range(close + 2, end));
     var dest = args;
     if (args.len() > 0 and s[args.start] == '<') {
@@ -1114,13 +1179,13 @@ fn renderedCode(d: *Document, input: Text, table_cell: bool) Allocator.Error!Tex
     const out = d.rendered.items[begin..];
     const trim = out.len >= 2 and out[0] == ' ' and out[out.len - 1] == ' ' and run(out, 0, ' ') != out.len;
     const pad: usize = @intFromBool(trim);
-    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin + pad, d.rendered.items.len - pad) };
+    return .{ .buffer = .rendered, .range = try Range.checked(begin + pad, d.rendered.items.len - pad) };
 }
 fn prefixed(d: *Document, prefix: []const u8, body: []const u8) Allocator.Error!Text {
     const begin = d.rendered.items.len;
     try d.rendered.appendSlice(d.allocator, prefix);
     try d.rendered.appendSlice(d.allocator, body);
-    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin, d.rendered.items.len) };
+    return .{ .buffer = .rendered, .range = try Range.checked(begin, d.rendered.items.len) };
 }
 const Entity = struct { scalar: u21, len: usize };
 fn entityAt(s: []const u8) ?Entity {
@@ -1147,7 +1212,7 @@ fn appendScalar(d: *Document, scalar: u21) Allocator.Error!Text {
     const len = std.unicode.utf8Encode(scalar, &bytes) catch unreachable;
     const begin = d.rendered.items.len;
     try d.rendered.appendSlice(d.allocator, bytes[0..len]);
-    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin, d.rendered.items.len) };
+    return .{ .buffer = .rendered, .range = try Range.checked(begin, d.rendered.items.len) };
 }
 fn unescapeDestination(d: *Document, raw: Text) Allocator.Error!Text {
     const s = d.text(raw);
@@ -1167,7 +1232,7 @@ fn unescapeDestination(d: *Document, raw: Text) Allocator.Error!Text {
         try d.rendered.append(d.allocator, s[i]);
         i += 1;
     }
-    return .{ .buffer = .rendered, .range = try ByteRange.checked(begin, d.rendered.items.len) };
+    return .{ .buffer = .rendered, .range = try Range.checked(begin, d.rendered.items.len) };
 }
 fn bareUrl(s: []const u8, i: usize) ?usize {
     if (i > 0 and !std.ascii.isWhitespace(s[i - 1]) and std.mem.findScalar(u8, "([*~_", s[i - 1]) == null) return null;
@@ -1848,13 +1913,65 @@ test "preprocessed Markdown transfers its source once and unwinds all failures" 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, parseOwnedCase, .{});
 }
 
-test "inline text ranges reject unrepresentable offsets without truncating" {
+fn staticIndexCase(a: Allocator) !void {
+    const t = std.testing;
+    const source = "> 测试 **bold**\n\n[link][ref]\n\n[ref]: https://example.test\n\n|a|b|\n|-|-|\n|1|2|\n";
+    const input = try a.dupe(u8, source);
+    defer a.free(input);
+    var index = try StaticIndex.init(a, input);
+    defer index.deinit();
+    @memset(input, 'x');
+    try t.expect(index.matches(source) and !index.matches(input));
+    try t.expect(index.data.source.len == 0 and index.data.bytes.capacity == 0);
+    try t.expect(index.data.lookup.capacity() == 0);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const view = try index.view(arena.allocator(), source);
+    var owned = try parse(a, source);
+    defer owned.deinit();
+    try t.expectEqualSlices(Block, owned.blocks, view.blocks);
+    try t.expectEqualSlices(TableCell, owned.table_cells, view.table_cells);
+    try t.expectEqualSlices(InlineSpan, owned.spans, view.spans);
+    for (view.spans) |span| {
+        try t.expectEqualStrings(owned.text(span.text), view.text(span.text));
+        if (span.url) |url| try t.expectEqualStrings(owned.text(url), view.text(url));
+    }
+}
+
+test "settled indexes rebind offsets, preserve generated text and unwind allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, staticIndexCase, .{});
+}
+
+test "settled table links keep the definition key across promotion and invalidate it on replacement" {
+    const t = std.testing;
+    const table = "|name|value|\n|---|---|\n|a|[link][ref]|\n\n";
+    const first = table ++ "[ref]: https://example.test/a\n\n";
+    var doc = try parse(t.allocator, first);
+    var index = StaticIndex.take(&doc);
+    defer index.deinit();
+    const sig = index.data.reference_signature;
+    try t.expect(sig != 0 and index.data.definitions.capacity == 0);
+    var stream = try parse(t.allocator, table);
+    defer stream.deinit();
+    try t.expectEqual(0, stream.reference_signature);
+    try stream.feed(first[table.len..]);
+    try t.expectEqual(sig, stream.reference_signature);
+    try stream.feed("Unrelated tail.");
+    try t.expectEqual(sig, stream.reference_signature);
+    var changed = try StaticIndex.init(t.allocator, table ++ "[ref]: https://example.test/b\n\n");
+    defer changed.deinit();
+    try t.expect(changed.data.reference_signature != sig);
+}
+
+test "Markdown ranges reject unrepresentable offsets without truncating" {
     const t = std.testing;
     try t.expect(@sizeOf(InlineSpan) <= 32);
+    try t.expect(@sizeOf(Block) <= 104);
+    try t.expect(@sizeOf(TableCell) <= 32);
     const limit = std.math.maxInt(u32);
-    const last = try ByteRange.checked(limit - 32, limit);
+    const last = try Range.checked(limit - 32, limit);
     try t.expectEqual(32, last.len());
-    if (@bitSizeOf(usize) > 32) try t.expectError(error.OutOfMemory, ByteRange.checked(limit, limit + 1));
+    if (@bitSizeOf(usize) > 32) try t.expectError(error.OutOfMemory, Range.checked(limit, limit + 1));
 }
 
 test "a settled document can return spare pages in place and resume streaming" {

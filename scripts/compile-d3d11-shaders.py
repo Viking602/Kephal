@@ -144,12 +144,13 @@ def compile_shader(spv_name, out_name, target, is_vert=False, is_pass=False, def
     hlsl = subprocess.check_output(cmd, text=True)
     hlsl = remap_hlsl(spv_path, hlsl, is_pass)
 
-    if not is_vert and not is_pass and "TEXCOORD3;" in hlsl and "TEXCOORD0;" not in hlsl:
-        hlsl = hlsl.replace(
-            "struct SPIRV_Cross_Input\n{\n",
-            "struct SPIRV_Cross_Input\n{\n    float2 _pad0 : TEXCOORD0;\n    float3 _pad1 : TEXCOORD1;\n    float2 _pad2 : TEXCOORD2;\n",
-            1,
-        )
+    if not is_vert and not is_pass and "TEXCOORD3;" in hlsl:
+        if "TEXCOORD0;" not in hlsl:
+            hlsl = hlsl.replace("struct SPIRV_Cross_Input\n{\n", "struct SPIRV_Cross_Input\n{\n    float2 _pad0 : TEXCOORD0;\n", 1)
+        if "TEXCOORD1;" not in hlsl:
+            hlsl = re.sub(r'(^    [^\n]+ : TEXCOORD0;\n)', r'\1    float3 _pad1 : TEXCOORD1;\n', hlsl, count=1, flags=re.M)
+        if "TEXCOORD2;" not in hlsl:
+            hlsl = re.sub(r'(^    [^\n]+ : TEXCOORD1;\n)', r'\1    float2 _pad2 : TEXCOORD2;\n', hlsl, count=1, flags=re.M)
 
     # Prepend specialization constant defines
     prefix = ""
@@ -205,6 +206,7 @@ JOBS = [
     ("fast_ui.frag.spv", "fast_ui_frag", "ps_5_0", False, False, None),
     ("fast_grad.spv", "fast_grad", "ps_5_0", False, False, None),
     ("fast_shadow.spv", "fast_shadow", "ps_5_0", False, False, None),
+    ("liquid_button.spv", "liquid_button", "ps_5_0", False, False, None),
     ("blit.spv", "blit", "ps_5_0", False, True, None),
     ("down.spv", "down", "ps_5_0", False, True, None),
     ("blur.spv", "blur", "ps_5_0", False, True, None),
@@ -217,19 +219,26 @@ JOBS = [
     ("theme_wave.spv", "theme_wave", "ps_5_0", False, False, ALL_ON),
 ]
 
+only = set(sys.argv[1:])
+compiled = 0
 for job in JOBS:
+    if only and job[1] not in only and job[0] not in only:
+        continue
     compile_shader(*job)
+    compiled += 1
 
-# Standalone raw clear pixel shader for partial clear_areas (writes exact clear_rgba including alpha=0).
-clear_hlsl = b"cbuffer ClearColor : register(b0) { float4 color; };\nfloat4 main() : SV_Target { return color; }\n"
-cb = ctypes.POINTER(ID3DBlob)()
-eb = ctypes.POINTER(ID3DBlob)()
-hr = D3DCompile(clear_hlsl, len(clear_hlsl), b"clear_ps", None, None, b"main", b"ps_5_0", 1 << 15, 0, ctypes.byref(cb), ctypes.byref(eb))
-assert hr >= 0, "clear_ps compile failed"
-if eb:
-    _ = blob_bytes(eb)
-clear_dxbc = blob_bytes(cb)
-with open(os.path.join(OUT_DIR, "clear_ps.dxbc"), "wb") as f:
-    f.write(clear_dxbc)
-print(f"OK clear_ps.dxbc ({len(clear_dxbc)} bytes)")
-print(f"Compiled all {len(JOBS) + 1} D3D11 DXBC shaders into {OUT_DIR}")
+if not only or "clear_ps" in only:
+    # Standalone raw clear pixel shader for partial clear_areas (writes exact clear_rgba including alpha=0).
+    clear_hlsl = b"cbuffer ClearColor : register(b0) { float4 color; };\nfloat4 main() : SV_Target { return color; }\n"
+    cb = ctypes.POINTER(ID3DBlob)()
+    eb = ctypes.POINTER(ID3DBlob)()
+    hr = D3DCompile(clear_hlsl, len(clear_hlsl), b"clear_ps", None, None, b"main", b"ps_5_0", 1 << 15, 0, ctypes.byref(cb), ctypes.byref(eb))
+    assert hr >= 0, "clear_ps compile failed"
+    if eb:
+        _ = blob_bytes(eb)
+    clear_dxbc = blob_bytes(cb)
+    with open(os.path.join(OUT_DIR, "clear_ps.dxbc"), "wb") as f:
+        f.write(clear_dxbc)
+    print(f"OK clear_ps.dxbc ({len(clear_dxbc)} bytes)")
+    compiled += 1
+print(f"Compiled {compiled} D3D11 DXBC shader(s) into {OUT_DIR}")

@@ -109,8 +109,16 @@ pub fn number(v: V, names: []const []const u8) usize {
 pub const Payload = struct {
     root: V = .null,
     args: V = .null,
+    wrapped_server: []const u8 = "",
+    wrapped_tool: []const u8 = "",
     trailing: []const u8 = "",
     trailing_raw: []const u8 = "",
+};
+
+pub const NamedTool = struct {
+    icon: b.rich.icons.IconId,
+    verb_en: []const u8,
+    verb_zh: []const u8,
 };
 
 fn trimNewlines(s: []const u8) []const u8 {
@@ -157,13 +165,101 @@ pub fn payload(a: A, text: []const u8) !Payload {
     var raw = trim(text);
     if (std.ascii.startsWithIgnoreCase(raw, "arguments:")) raw = trim(raw["arguments:".len..]);
     var doc = try leadingJson(a, raw);
-    for (0..8) |_| {
-        var args = field(doc.args, &.{ "arguments", "parameters", "tool_input", "input", "args" });
-        if (args == .string) args = (try leadingJson(a, args.string)).root;
-        if (args != .object and args != .array) break;
-        doc.args = args;
+    for (0..8) |depth| {
+        const srv = string(doc.args, &.{ "server", "serverName", "mcp_server" });
+        if (srv.len > 0 and doc.wrapped_server.len == 0) doc.wrapped_server = srv;
+
+        var next_args = field(doc.args, &.{ "arguments", "parameters", "tool_input", "input", "args" });
+        if (next_args == .string) next_args = (try leadingJson(a, next_args.string)).root;
+        const has_nested = next_args == .object or next_args == .array;
+
+        const explicit_tool = string(doc.args, &.{ "toolName", "tool" });
+        const named_tool = string(doc.args, &.{"name"});
+        const prev_is_wrapper = doc.wrapped_tool.len == 0 or b.p.agent_events.isWrapper(b.p.agent_events.leaf(doc.wrapped_tool));
+        if (explicit_tool.len > 0 and (depth == 0 or has_nested or prev_is_wrapper)) {
+            if (prev_is_wrapper) doc.wrapped_tool = explicit_tool;
+        } else if (named_tool.len > 0 and (has_nested or (depth > 0 and prev_is_wrapper))) {
+            if (prev_is_wrapper) doc.wrapped_tool = named_tool;
+            if (!has_nested and depth > 0) {
+                doc.args = .null;
+                break;
+            }
+        }
+
+        if (!has_nested) break;
+        doc.args = next_args;
     }
     return doc;
+}
+
+/// True when `s` is a raw base64-encoded raster image payload (data URI or raw PNG/JPEG/WebP/GIF).
+pub fn isBase64ImageBlob(s: []const u8) bool {
+    const v = trim(s);
+    if (v.len < 32) return false;
+    if (std.ascii.startsWithIgnoreCase(v, "data:image/") and std.mem.indexOf(u8, v[0..@min(v.len, 64)], ";base64,") != null) return true;
+    if (v.len >= 64) {
+        if (std.mem.startsWith(u8, v, "iVBORw0KGgo") or
+            std.mem.startsWith(u8, v, "/9j/") or
+            std.mem.startsWith(u8, v, "UklGR") or
+            std.mem.startsWith(u8, v, "R0lGOD"))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Replace any large embedded base64 image strings in raw JSON/text so preview & original views
+/// never stall wrapping megabytes of base64 characters.
+pub fn redactBase64Images(a: A, raw: []const u8) ![]const u8 {
+    if (raw.len < 96) return raw;
+    if (std.mem.indexOf(u8, raw, "iVBORw0KGgo") == null and
+        std.mem.indexOf(u8, raw, "data:image/") == null and
+        std.mem.indexOf(u8, raw, "\"/9j/") == null and
+        std.mem.indexOf(u8, raw, "\"UklGR") == null)
+    {
+        return raw;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    var copied: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '"') {
+            var j = i + 1;
+            var escaped = false;
+            while (j < raw.len) : (j += 1) {
+                if (escaped) {
+                    escaped = false;
+                } else if (raw[j] == '\\') {
+                    escaped = true;
+                } else if (raw[j] == '"') {
+                    break;
+                }
+            }
+            if (j > i + 1) {
+                const closed = j < raw.len;
+                const inner = raw[i + 1 .. j];
+                if (inner.len >= 96 and isBase64ImageBlob(inner)) {
+                    try out.appendSlice(a, raw[copied .. i + 1]);
+                    const kb = (inner.len * 3 / 4) / 1024;
+                    if (!closed) {
+                        try out.appendSlice(a, "<truncated image base64 omitted>");
+                    } else if (kb > 0) {
+                        try out.print(a, "<image base64 omitted, ~{d} KB>", .{kb});
+                    } else {
+                        try out.appendSlice(a, "<image base64 omitted>");
+                    }
+                    copied = j;
+                }
+                i = if (closed) j + 1 else raw.len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if (copied == 0) return raw;
+    try out.appendSlice(a, raw[copied..]);
+    return out.items;
 }
 
 /// Decode text results from MCP content arrays, native runtime envelopes and plain stdout.
@@ -176,17 +272,17 @@ pub fn outputText(a: A, raw: []const u8) ![]const u8 {
                 error.OutOfMemory => return err,
                 else => break,
             };
-            try parts.append(a, value);
+            try parts.append(a, if (isBase64ImageBlob(value)) "[Image]" else value);
             break;
         }
         if (rest[0] != '{' and rest[0] != '[') {
-            try parts.append(a, rest);
+            try parts.append(a, try redactBase64Images(a, rest));
             break;
         }
         const before_len = parts.items.len;
         const doc = try leadingJson(a, rest);
         if (doc.root == .null) {
-            try parts.append(a, rest);
+            try parts.append(a, try redactBase64Images(a, rest));
             break;
         }
         try collectOutput(a, doc.root, 0, &parts);
@@ -194,7 +290,7 @@ pub fn outputText(a: A, raw: []const u8) ![]const u8 {
             const consumed_len = rest.len - doc.trailing.len;
             const raw_json = trim(rest[0..consumed_len]);
             if (raw_json.len > 0 and !b.same(raw_json, "{}") and !b.same(raw_json, "[]")) {
-                try parts.append(a, raw_json);
+                try parts.append(a, try redactBase64Images(a, raw_json));
             }
         }
         rest = doc.trailing;
@@ -205,11 +301,22 @@ pub fn outputText(a: A, raw: []const u8) ![]const u8 {
 fn collectOutput(a: A, v: V, depth: usize, parts: *std.ArrayList([]const u8)) A.Error!void {
     if (depth >= 12) return;
     switch (v) {
-        .string => if (trim(v.string).len > 0) {
-            try parts.append(a, trim(v.string));
+        .string => {
+            const s = trim(v.string);
+            if (s.len > 0) {
+                try parts.append(a, if (isBase64ImageBlob(s)) "[Image]" else try redactBase64Images(a, s));
+            }
         },
         .array => for (v.array.items) |part| try collectOutput(a, part, depth + 1, parts),
         .object => {
+            const item_type = string(v, &.{"type"});
+            const mime = string(v, &.{ "mimeType", "mime_type" });
+            if (nameIs(item_type, "image") or std.ascii.startsWithIgnoreCase(mime, "image/")) {
+                if (string(v, &.{ "data", "image", "base64" }).len > 0) {
+                    try parts.append(a, "[Image]");
+                    return;
+                }
+            }
             const primary = field(v, &.{ "final_summary", "summary", "output", "stdout", "result", "response", "content", "message", "text", "detail", "structuredContent" });
             try collectOutput(a, primary, depth + 1, parts);
             const err_val = field(v, &.{ "error", "stderr" });
@@ -469,22 +576,179 @@ fn isFileChange(name: []const u8) bool {
     return oneOf(name, &.{ "file changes", "file change", "fileChange", "fileChanges", "changes" });
 }
 
+const NamedEntry = struct {
+    names: []const []const u8,
+    meta: NamedTool,
+};
+
+const computer_named_tools = [_]NamedEntry{
+    .{ .names = &.{"list_tools"}, .meta = .{ .icon = .wrench, .verb_en = "List desktop tools", .verb_zh = "查看桌面操作工具" } },
+    .{ .names = &.{"status"}, .meta = .{ .icon = .activity, .verb_en = "Check desktop driver", .verb_zh = "检查桌面驱动状态" } },
+    .{ .names = &.{"check_permissions"}, .meta = .{ .icon = .shield_check, .verb_en = "Check desktop permissions", .verb_zh = "检查桌面权限" } },
+    .{ .names = &.{"get_accessibility_tree"}, .meta = .{ .icon = .layers, .verb_en = "Read UI tree", .verb_zh = "读取界面元素树" } },
+    .{ .names = &.{ "launch_app", "open_app" }, .meta = .{ .icon = .rocket, .verb_en = "Launch app", .verb_zh = "启动应用" } },
+    .{ .names = &.{"list_apps"}, .meta = .{ .icon = .blocks, .verb_en = "List apps", .verb_zh = "列出桌面应用" } },
+    .{ .names = &.{"list_windows"}, .meta = .{ .icon = .app_window, .verb_en = "List windows", .verb_zh = "列出桌面窗口" } },
+    .{ .names = &.{"get_window_state"}, .meta = .{ .icon = .monitor, .verb_en = "Inspect window", .verb_zh = "获取窗口状态" } },
+    .{ .names = &.{ "bring_to_front", "focus_window" }, .meta = .{ .icon = .maximize, .verb_en = "Focus window", .verb_zh = "置顶窗口" } },
+    .{ .names = &.{"invoke_menu"}, .meta = .{ .icon = .menu, .verb_en = "Invoke menu", .verb_zh = "调用应用菜单" } },
+    .{ .names = &.{"set_window_frame"}, .meta = .{ .icon = .maximize_2, .verb_en = "Resize window", .verb_zh = "调整窗口位置" } },
+    .{ .names = &.{"get_desktop_state"}, .meta = .{ .icon = .monitor, .verb_en = "Inspect desktop", .verb_zh = "获取桌面状态" } },
+    .{ .names = &.{"verify_state"}, .meta = .{ .icon = .check_circle, .verb_en = "Verify UI state", .verb_zh = "验证界面状态" } },
+    .{ .names = &.{"click"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Click element", .verb_zh = "点击桌面元素" } },
+    .{ .names = &.{"double_click"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Double-click", .verb_zh = "双击桌面元素" } },
+    .{ .names = &.{"right_click"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Right-click", .verb_zh = "右键点击" } },
+    .{ .names = &.{"drag"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Drag element", .verb_zh = "拖拽桌面元素" } },
+    .{ .names = &.{"type_text"}, .meta = .{ .icon = .keyboard, .verb_en = "Type text", .verb_zh = "输入文本" } },
+    .{ .names = &.{"set_value"}, .meta = .{ .icon = .pen_line, .verb_en = "Set field value", .verb_zh = "设置控件内容" } },
+    .{ .names = &.{"press_key"}, .meta = .{ .icon = .keyboard, .verb_en = "Press key", .verb_zh = "按下按键" } },
+    .{ .names = &.{"hotkey"}, .meta = .{ .icon = .command, .verb_en = "Press shortcut", .verb_zh = "发送快捷键" } },
+    .{ .names = &.{"scroll"}, .meta = .{ .icon = .chevrons_up_down, .verb_en = "Scroll window", .verb_zh = "滚动窗口" } },
+    .{ .names = &.{"zoom"}, .meta = .{ .icon = .zoom_in, .verb_en = "Zoom view", .verb_zh = "缩放视图" } },
+    .{ .names = &.{"get_screen_size"}, .meta = .{ .icon = .monitor, .verb_en = "Get screen size", .verb_zh = "获取屏幕尺寸" } },
+    .{ .names = &.{"get_cursor_position"}, .meta = .{ .icon = .locate_fixed, .verb_en = "Get cursor position", .verb_zh = "获取鼠标位置" } },
+    .{ .names = &.{"move_cursor"}, .meta = .{ .icon = .locate_fixed, .verb_en = "Move cursor", .verb_zh = "移动鼠标" } },
+    .{ .names = &.{"get_agent_cursor_state"}, .meta = .{ .icon = .locate_fixed, .verb_en = "Check agent cursor", .verb_zh = "查看智能体光标" } },
+    .{ .names = &.{"start_recording"}, .meta = .{ .icon = .radio, .verb_en = "Start recording", .verb_zh = "开始录制操作" } },
+    .{ .names = &.{"stop_recording"}, .meta = .{ .icon = .square, .verb_en = "Stop recording", .verb_zh = "停止录制操作" } },
+    .{ .names = &.{"replay_trajectory"}, .meta = .{ .icon = .play, .verb_en = "Replay actions", .verb_zh = "回放操作轨迹" } },
+    .{ .names = &.{ "screenshot", "capture_screenshot", "take_screenshot" }, .meta = .{ .icon = .camera, .verb_en = "Capture screenshot", .verb_zh = "截取屏幕" } },
+    .{ .names = &.{"close_window"}, .meta = .{ .icon = .window_close, .verb_en = "Close window", .verb_zh = "关闭窗口" } },
+};
+
+const browser_named_tools = [_]NamedEntry{
+    .{ .names = &.{"list_tools"}, .meta = .{ .icon = .browser, .verb_en = "List browser tools", .verb_zh = "查看浏览器工具" } },
+    .{ .names = &.{"browser_status"}, .meta = .{ .icon = .browser, .verb_en = "Check browser status", .verb_zh = "查看浏览器状态" } },
+    .{ .names = &.{"browser_handoff"}, .meta = .{ .icon = .user_check, .verb_en = "Hand off browser", .verb_zh = "移交浏览器控制" } },
+    .{ .names = &.{"browser_wait_for_control"}, .meta = .{ .icon = .clock, .verb_en = "Wait for browser control", .verb_zh = "等待归还浏览器控制" } },
+    .{ .names = &.{"browser_attachments"}, .meta = .{ .icon = .paperclip, .verb_en = "List browser attachments", .verb_zh = "查看可用附件" } },
+    .{ .names = &.{"browser_upload"}, .meta = .{ .icon = .upload, .verb_en = "Upload file", .verb_zh = "上传网页文件" } },
+    .{ .names = &.{"browser_open"}, .meta = .{ .icon = .browser, .verb_en = "Open browser tab", .verb_zh = "打开网页标签" } },
+    .{ .names = &.{"browser_navigate"}, .meta = .{ .icon = .globe, .verb_en = "Navigate page", .verb_zh = "访问网页" } },
+    .{ .names = &.{"browser_snapshot"}, .meta = .{ .icon = .eye, .verb_en = "Read page snapshot", .verb_zh = "读取页面快照" } },
+    .{ .names = &.{"browser_read_data"}, .meta = .{ .icon = .database, .verb_en = "Read data link", .verb_zh = "读取数据链接" } },
+    .{ .names = &.{"browser_extract"}, .meta = .{ .icon = .list_filter, .verb_en = "Extract page data", .verb_zh = "提取页面数据" } },
+    .{ .names = &.{"browser_inspect"}, .meta = .{ .icon = .search, .verb_en = "Inspect page control", .verb_zh = "检查页面控件" } },
+    .{ .names = &.{"browser_focus"}, .meta = .{ .icon = .locate_fixed, .verb_en = "Focus page control", .verb_zh = "聚焦页面控件" } },
+    .{ .names = &.{"browser_check"}, .meta = .{ .icon = .check_circle, .verb_en = "Toggle checkbox", .verb_zh = "切换勾选状态" } },
+    .{ .names = &.{"browser_fill"}, .meta = .{ .icon = .pen_line, .verb_en = "Fill input", .verb_zh = "填写输入框" } },
+    .{ .names = &.{"browser_type"}, .meta = .{ .icon = .keyboard, .verb_en = "Type in page", .verb_zh = "页面输入文本" } },
+    .{ .names = &.{"browser_select"}, .meta = .{ .icon = .list_checks, .verb_en = "Select option", .verb_zh = "选择下拉选项" } },
+    .{ .names = &.{"browser_click"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Click page element", .verb_zh = "点击页面元素" } },
+    .{ .names = &.{"browser_press"}, .meta = .{ .icon = .keyboard, .verb_en = "Press page key", .verb_zh = "页面按键" } },
+    .{ .names = &.{"browser_hover"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Hover page element", .verb_zh = "悬停页面元素" } },
+    .{ .names = &.{"browser_scroll"}, .meta = .{ .icon = .chevrons_up_down, .verb_en = "Scroll page", .verb_zh = "滚动网页" } },
+    .{ .names = &.{"browser_drag"}, .meta = .{ .icon = .mouse_pointer_click, .verb_en = "Drag on page", .verb_zh = "拖拽页面元素" } },
+    .{ .names = &.{"browser_wait"}, .meta = .{ .icon = .clock, .verb_en = "Wait for page", .verb_zh = "等待页面状态" } },
+    .{ .names = &.{"browser_frames"}, .meta = .{ .icon = .layers, .verb_en = "List page frames", .verb_zh = "查看页面框架" } },
+    .{ .names = &.{"browser_dialog"}, .meta = .{ .icon = .message_square, .verb_en = "Handle page dialog", .verb_zh = "处理网页弹窗" } },
+    .{ .names = &.{"browser_batch"}, .meta = .{ .icon = .zap, .verb_en = "Run browser steps", .verb_zh = "批量执行网页操作" } },
+    .{ .names = &.{"browser_screenshot"}, .meta = .{ .icon = .camera, .verb_en = "Capture page screenshot", .verb_zh = "截取网页截图" } },
+    .{ .names = &.{"browser_close"}, .meta = .{ .icon = .window_close, .verb_en = "Close browser tab", .verb_zh = "关闭网页标签" } },
+    .{ .names = &.{"browser_subagent"}, .meta = .{ .icon = .browser, .verb_en = "Run browser task", .verb_zh = "执行浏览器任务" } },
+};
+
+const kephal_named_tools = [_]NamedEntry{
+    .{ .names = &.{"list_agents"}, .meta = .{ .icon = .bot, .verb_en = "List agents", .verb_zh = "查看可用智能体" } },
+    .{ .names = &.{"delegate_task"}, .meta = .{ .icon = .bot, .verb_en = "Delegate task", .verb_zh = "委派子任务" } },
+    .{ .names = &.{"subagent_wait"}, .meta = .{ .icon = .clock, .verb_en = "Wait for subagents", .verb_zh = "等待子智能体完成" } },
+    .{ .names = &.{"subagent_status"}, .meta = .{ .icon = .activity, .verb_en = "Check subagent status", .verb_zh = "查看子智能体状态" } },
+    .{ .names = &.{"subagent_followup"}, .meta = .{ .icon = .message_square, .verb_en = "Follow up subagent", .verb_zh = "向子智能体追问" } },
+    .{ .names = &.{"subagent_cancel"}, .meta = .{ .icon = .circle_stop, .verb_en = "Cancel subagent", .verb_zh = "取消子智能体" } },
+    .{ .names = &.{"subagent_close"}, .meta = .{ .icon = .check_circle, .verb_en = "Close subagent", .verb_zh = "关闭子智能体" } },
+    .{ .names = &.{"thread_list"}, .meta = .{ .icon = .users, .verb_en = "List project sessions", .verb_zh = "查看项目会话" } },
+    .{ .names = &.{"thread_history_search"}, .meta = .{ .icon = .search, .verb_en = "Search session history", .verb_zh = "搜索会话历史" } },
+    .{ .names = &.{"thread_history_read"}, .meta = .{ .icon = .history, .verb_en = "Read session history", .verb_zh = "读取会话历史" } },
+    .{ .names = &.{"session_claim_files"}, .meta = .{ .icon = .lock, .verb_en = "Claim files", .verb_zh = "声明占用文件" } },
+    .{ .names = &.{"session_release_files"}, .meta = .{ .icon = .unlock, .verb_en = "Release files", .verb_zh = "释放文件占用" } },
+    .{ .names = &.{"message_send"}, .meta = .{ .icon = .send, .verb_en = "Send session message", .verb_zh = "发送会话消息" } },
+    .{ .names = &.{"session_messages"}, .meta = .{ .icon = .inbox, .verb_en = "Read session messages", .verb_zh = "读取会话消息" } },
+    .{ .names = &.{"task_status"}, .meta = .{ .icon = .list_checks, .verb_en = "Check task status", .verb_zh = "查看任务状态" } },
+    .{ .names = &.{"artifact_publish"}, .meta = .{ .icon = .upload, .verb_en = "Publish artifact", .verb_zh = "发布共享产物" } },
+    .{ .names = &.{"artifact_read"}, .meta = .{ .icon = .file_text, .verb_en = "Read artifact", .verb_zh = "读取共享产物" } },
+    .{ .names = &.{"dag_node_result"}, .meta = .{ .icon = .workflow_dag, .verb_en = "Submit workflow result", .verb_zh = "提交工作流结果" } },
+    .{ .names = &.{"flow_list"}, .meta = .{ .icon = .workflow_dag, .verb_en = "List workflows", .verb_zh = "查看工作流模板" } },
+    .{ .names = &.{"flow_run"}, .meta = .{ .icon = .play, .verb_en = "Start workflow", .verb_zh = "启动工作流" } },
+    .{ .names = &.{"flow_status"}, .meta = .{ .icon = .workflow_dag, .verb_en = "Check workflow status", .verb_zh = "查看工作流状态" } },
+    .{ .names = &.{"flow_wait"}, .meta = .{ .icon = .clock, .verb_en = "Wait for workflow", .verb_zh = "等待工作流完成" } },
+    .{ .names = &.{"flow_confirm_timeout"}, .meta = .{ .icon = .alert_triangle, .verb_en = "Confirm workflow timeout", .verb_zh = "确认工作流超时" } },
+    .{ .names = &.{"flow_resolve"}, .meta = .{ .icon = .check_circle, .verb_en = "Resolve workflow gate", .verb_zh = "审批工作流节点" } },
+    .{ .names = &.{"flow_cancel"}, .meta = .{ .icon = .circle_stop, .verb_en = "Cancel workflow", .verb_zh = "取消工作流" } },
+};
+
+const builtin_named_tools = [_]NamedEntry{
+    .{ .names = &.{ "invoke_subagent", "spawn_agent", "spawn_subagent", "run_subagent", "subagent_start" }, .meta = .{ .icon = .bot, .verb_en = "Launch subagent", .verb_zh = "启动子智能体" } },
+    .{ .names = &.{"define_subagent"}, .meta = .{ .icon = .bot, .verb_en = "Define subagent", .verb_zh = "定义子智能体" } },
+    .{ .names = &.{"manage_subagents"}, .meta = .{ .icon = .bot, .verb_en = "Manage subagents", .verb_zh = "管理子智能体" } },
+    .{ .names = &.{"close_agent"}, .meta = .{ .icon = .check_circle, .verb_en = "Close subagent", .verb_zh = "关闭子智能体" } },
+    .{ .names = &.{"wait_agent"}, .meta = .{ .icon = .clock, .verb_en = "Wait for subagent", .verb_zh = "等待子智能体" } },
+    .{ .names = &.{"send_message"}, .meta = .{ .icon = .send, .verb_en = "Send agent message", .verb_zh = "发送协作消息" } },
+    .{ .names = &.{"send_input"}, .meta = .{ .icon = .send, .verb_en = "Send agent input", .verb_zh = "发送子智能体输入" } },
+    .{ .names = &.{ "taskoutput", "task_output" }, .meta = .{ .icon = .file_text, .verb_en = "Read task output", .verb_zh = "读取任务输出" } },
+    .{ .names = &.{"swarm"}, .meta = .{ .icon = .users, .verb_en = "Coordinate swarm", .verb_zh = "协调智能体群" } },
+    .{ .names = &.{ "manage_task", "task_stop", "stop_task", "kill_shell" }, .meta = .{ .icon = .activity, .verb_en = "Manage task", .verb_zh = "管理后台任务" } },
+    .{ .names = &.{ "schedule", "cron_create", "cron_delete", "cron_list", "remote_trigger" }, .meta = .{ .icon = .clock, .verb_en = "Manage schedule", .verb_zh = "管理定时任务" } },
+    .{ .names = &.{"run_workflow"}, .meta = .{ .icon = .workflow_dag, .verb_en = "Run workflow", .verb_zh = "执行工作流" } },
+    .{ .names = &.{ "generate_image", "image_gen", "imageGeneration" }, .meta = .{ .icon = .sparkles, .verb_en = "Generate image", .verb_zh = "生成图片" } },
+    .{ .names = &.{ "list_resources", "list_mcp_resources" }, .meta = .{ .icon = .plug, .verb_en = "List MCP resources", .verb_zh = "查看 MCP 资源" } },
+    .{ .names = &.{ "read_resource", "read_mcp_resource" }, .meta = .{ .icon = .file_text, .verb_en = "Read MCP resource", .verb_zh = "读取 MCP 资源" } },
+    .{ .names = &.{ "skill", "read_skill" }, .meta = .{ .icon = .sparkles, .verb_en = "Load skill", .verb_zh = "加载技能" } },
+    .{ .names = &.{ "lsp", "code_navigation", "find_references", "go_to_definition" }, .meta = .{ .icon = .code, .verb_en = "Inspect code symbol", .verb_zh = "代码符号跳转" } },
+    .{ .names = &.{"enter_plan_mode"}, .meta = .{ .icon = .list_checks, .verb_en = "Enter plan mode", .verb_zh = "进入规划模式" } },
+    .{ .names = &.{"exit_plan_mode"}, .meta = .{ .icon = .check_circle, .verb_en = "Exit plan mode", .verb_zh = "退出规划模式" } },
+    .{ .names = &.{"enter_worktree"}, .meta = .{ .icon = .git_branch, .verb_en = "Create worktree", .verb_zh = "创建工作树" } },
+    .{ .names = &.{"exit_worktree"}, .meta = .{ .icon = .git_branch, .verb_en = "Exit worktree", .verb_zh = "退出工作树" } },
+    .{ .names = &.{ "tool_search", "search_tools", "list_tools" }, .meta = .{ .icon = .search, .verb_en = "Search tools", .verb_zh = "查找可用工具" } },
+    .{ .names = &.{ "memory", "save_memory", "recall_memory", "read_memory", "write_memory" }, .meta = .{ .icon = .brain, .verb_en = "Access memory", .verb_zh = "读写记忆" } },
+    .{ .names = &.{ "command_status", "send_command_input", "read_terminal" }, .meta = .{ .icon = .square_terminal, .verb_en = "Inspect command", .verb_zh = "查看命令状态" } },
+};
+
+fn lookupNamed(table: []const NamedEntry, name: []const u8) ?NamedTool {
+    if (name.len == 0) return null;
+    for (table) |entry| {
+        if (oneOf(name, entry.names)) return entry.meta;
+    }
+    return null;
+}
+
+pub fn computerToolMeta(name: []const u8) ?NamedTool {
+    return lookupNamed(&computer_named_tools, name);
+}
+
+pub fn browserToolMeta(name: []const u8) ?NamedTool {
+    return lookupNamed(&browser_named_tools, name);
+}
+
+pub fn kephalToolMeta(name: []const u8) ?NamedTool {
+    return lookupNamed(&kephal_named_tools, name);
+}
+
+pub fn builtinToolMeta(name: []const u8) ?NamedTool {
+    return lookupNamed(&builtin_named_tools, name);
+}
+
+fn isDistinctComputerTool(name: []const u8) bool {
+    if (name.len == 0 or nameIs(name, "list_tools") or nameIs(name, "status") or nameIs(name, "scroll") or nameIs(name, "zoom") or nameIs(name, "click") or nameIs(name, "drag")) return false;
+    return computerToolMeta(name) != null;
+}
+
 fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Payload) ToolCategory {
     if (isFileChange(title) or isFileChange(e.Kind)) return .edit;
     if (oneOf(title, &.{ "bash", "shell", "execute", "terminal", "powershell", "pwsh", "exec_command", "run_command", "shell_command", "execute_command", "commandExecution" })) return .shell;
     if (nameIs(e.Kind, "plan") or oneOf(title, &.{ "update_steps", "update_plan", "todo_write", "write_todos" })) return .plan;
     if (oneOf(e.Kind, &.{ "reasoning", "thinking" })) return .reasoning;
     if (e.isSubagentEntry()) return .subagent;
-    if (isToolScope(title, "browser") or isToolScope(raw_tool, "browser")) return .browser;
-    if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(string(doc.root, &.{ "server", "serverName" }), "computer") or b.contains(title, "cua") or isToolScope(raw_tool, "cua")) return .computer;
-    if (b.contains(title, "web") or oneOf(title, &.{ "fetch", "fetch_url", "open_url", "read_url_content" })) return .web;
+    const srv = b.fallback(doc.wrapped_server, string(doc.root, &.{ "server", "serverName" }));
+    if (isToolScope(title, "browser") or isToolScope(raw_tool, "browser") or isToolScope(srv, "browser") or (browserToolMeta(title) != null and !nameIs(title, "list_tools"))) return .browser;
+    if (isToolScope(title, "computer") or isToolScope(raw_tool, "computer") or b.contains(srv, "computer") or b.contains(title, "cua") or isToolScope(raw_tool, "cua") or isToolScope(srv, "cua") or isDistinctComputerTool(title)) return .computer;
+    if (b.contains(title, "web") or oneOf(title, &.{ "fetch", "fetch_url", "open_url", "read_url_content", "webfetch", "google_search", "internet_search" })) return .web;
     if (oneOf(title, &.{ "tool", "result" })) {
         if (std.meta.stringToEnum(ToolCategory, e.Kind)) |category| return category;
     }
-    if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "image", "imageView", "view_image", "cat" })) return .read;
-    if (oneOf(title, &.{ "edit", "multiedit", "notebook_edit", "write", "move", "delete", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" })) return .edit;
+    if (oneOf(title, &.{ "read", "read_file", "view_file", "view_file_outline", "view_code_item", "image", "imageView", "view_image", "cat" })) return .read;
+    if (oneOf(title, &.{ "edit", "multiedit", "multi_edit", "notebook_edit", "write", "move", "delete", "edit_file", "write_file", "apply_patch", "write_to_file", "replace_file_content", "multi_replace_file_content", "str_replace", "patch", "create_file", "delete_file", "remove_file" })) return .edit;
     if (oneOf(title, &.{ "grep", "rg", "grep_search", "search", "glob", "find", "find_by_name", "ls", "list", "list_dir", "list_directory", "file_search", "search_files" })) return .search;
-    if (b.contains(e.Title, "mcp") or b.contains(e.Title, " / ") or nameIs(e.Kind, "mcp")) return .mcp;
+    if (kephalToolMeta(title) != null or b.contains(e.Title, "mcp") or b.contains(e.Title, " / ") or nameIs(e.Kind, "mcp") or srv.len > 0) return .mcp;
     if (doc.args == .object and looksLikePlanSteps(planSteps(doc.args))) return .plan;
     if (oneOf(title, &.{ "thinking", "think", "reasoning" })) return .reasoning;
     return .other;
@@ -1027,6 +1291,269 @@ fn stripFilePrefix(raw: []const u8) []const u8 {
     return path;
 }
 
+fn signedNumber(v: V, names: []const []const u8) ?i64 {
+    const val = field(v, names);
+    return switch (val) {
+        .integer => val.integer,
+        .float => @intFromFloat(@round(val.float)),
+        .string => std.fmt.parseInt(i64, trim(val.string), 10) catch null,
+        else => null,
+    };
+}
+
+fn joinStringArray(a: A, v: V, sep: []const u8, max_items: usize, shorten_paths: bool) ![]const u8 {
+    if (v != .array or v.array.items.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    var count: usize = 0;
+    for (v.array.items) |it| {
+        if (it != .string) continue;
+        const raw = trim(it.string);
+        if (raw.len == 0) continue;
+        if (count >= max_items) {
+            try out.print(a, " +{d}", .{v.array.items.len - count});
+            break;
+        }
+        if (count > 0) try out.appendSlice(a, sep);
+        try out.appendSlice(a, if (shorten_paths) shortPath(raw) else raw);
+        count += 1;
+    }
+    return out.items;
+}
+
+fn quotedPreview(a: A, raw: []const u8, max_bytes: usize) ![]const u8 {
+    const line = firstLine(raw);
+    if (line.len == 0) return "";
+    if (line.len <= max_bytes) return std.fmt.allocPrint(a, "“{s}”", .{line});
+    var end = max_bytes;
+    while (end > 0 and line[end] & 0xc0 == 0x80) end -= 1;
+    return std.fmt.allocPrint(a, "“{s}…”", .{line[0..end]});
+}
+
+fn formatKeyName(raw: []const u8) []const u8 {
+    const k = trim(raw);
+    if (nameIs(k, "control") or nameIs(k, "ctrl")) return "Ctrl";
+    if (nameIs(k, "command") or nameIs(k, "cmd") or nameIs(k, "meta") or nameIs(k, "super")) return "Cmd";
+    if (nameIs(k, "shift")) return "Shift";
+    if (nameIs(k, "alt") or nameIs(k, "option")) return "Alt";
+    if (nameIs(k, "return") or nameIs(k, "enter")) return "Enter";
+    if (nameIs(k, "escape") or nameIs(k, "esc")) return "Esc";
+    if (nameIs(k, "tab")) return "Tab";
+    if (nameIs(k, "space")) return "Space";
+    if (nameIs(k, "backspace")) return "Backspace";
+    if (nameIs(k, "delete") or nameIs(k, "del")) return "Delete";
+    return k;
+}
+
+fn formatHotkey(a: A, args: V) ![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    const mods = field(args, &.{"modifiers"});
+    if (mods == .array) {
+        for (mods.array.items) |m| if (m == .string and trim(m.string).len > 0) try parts.append(a, formatKeyName(m.string));
+    }
+    const keys = field(args, &.{ "keys", "chord", "shortcut" });
+    if (keys == .array) {
+        for (keys.array.items) |k| if (k == .string and trim(k.string).len > 0) try parts.append(a, formatKeyName(k.string));
+    } else if (keys == .string and trim(keys.string).len > 0) {
+        try parts.append(a, trim(keys.string));
+    }
+    const single = string(args, &.{"key"});
+    if (single.len > 0) try parts.append(a, formatKeyName(single));
+    if (parts.items.len == 0) return "";
+    return std.mem.join(a, " + ", parts.items);
+}
+
+fn formatCoords(a: A, x: ?i64, y: ?i64) ![]const u8 {
+    if (x == null or y == null) return "";
+    return std.fmt.allocPrint(a, "({d}, {d})", .{ x.?, y.? });
+}
+
+fn computerTarget(a: A, tool: []const u8, args: V) ![]const u8 {
+    if (args != .object) return "";
+    if (nameIs(tool, "list_tools")) return "";
+    if (nameIs(tool, "hotkey") or nameIs(tool, "press_key")) {
+        const hk = try formatHotkey(a, args);
+        if (hk.len > 0) return hk;
+    }
+    if (nameIs(tool, "invoke_menu")) {
+        const mp = field(args, &.{ "menu_path", "path", "items" });
+        if (mp == .array) {
+            const joined = try joinStringArray(a, mp, " → ", 5, false);
+            if (joined.len > 0) return joined;
+        }
+        const m_str = string(args, &.{ "menu_path", "menu_item", "item", "title", "app_name" });
+        if (m_str.len > 0) return m_str;
+    }
+    if (nameIs(tool, "type_text") or nameIs(tool, "set_value")) {
+        const el = string(args, &.{ "element_name", "label", "title", "element_token" });
+        const txt = try quotedPreview(a, string(args, &.{ "text", "value" }), 44);
+        if (el.len > 0 and txt.len > 0) return std.fmt.allocPrint(a, "{s} · {s}", .{ el, txt });
+        if (txt.len > 0) return txt;
+        if (el.len > 0) return el;
+    }
+    if (nameIs(tool, "drag")) {
+        const fx = signedNumber(args, &.{ "from_x", "start_x", "x1", "x" });
+        const fy = signedNumber(args, &.{ "from_y", "start_y", "y1", "y" });
+        const tx = signedNumber(args, &.{ "to_x", "end_x", "x2" });
+        const ty = signedNumber(args, &.{ "to_y", "end_y", "y2" });
+        if (fx != null and fy != null and tx != null and ty != null) {
+            return std.fmt.allocPrint(a, "({d}, {d}) → ({d}, {d})", .{ fx.?, fy.?, tx.?, ty.? });
+        }
+    }
+    if (nameIs(tool, "click") or nameIs(tool, "double_click") or nameIs(tool, "right_click") or nameIs(tool, "move_cursor")) {
+        const el = string(args, &.{ "element_name", "label", "title", "element_token", "target" });
+        if (el.len > 0) return el;
+        const pt = try formatCoords(a, signedNumber(args, &.{"x"}), signedNumber(args, &.{"y"}));
+        if (pt.len > 0) return pt;
+    }
+    if (nameIs(tool, "scroll")) {
+        const dir = string(args, &.{"direction"});
+        const dy = signedNumber(args, &.{ "dy", "delta_y", "amount" });
+        const dx = signedNumber(args, &.{ "dx", "delta_x" });
+        if (dir.len > 0) return dir;
+        if (dy) |v| if (v != 0) return std.fmt.allocPrint(a, "{s} {d}", .{ if (v > 0) "↓" else "↑", @abs(v) });
+        if (dx) |v| if (v != 0) return std.fmt.allocPrint(a, "{s} {d}", .{ if (v > 0) "→" else "←", @abs(v) });
+    }
+    if (nameIs(tool, "set_window_frame")) {
+        const app = string(args, &.{ "window_title", "app_name", "process_name" });
+        const w_val = signedNumber(args, &.{ "width", "w" });
+        const h_val = signedNumber(args, &.{ "height", "h" });
+        if (w_val != null and h_val != null) {
+            if (app.len > 0) return std.fmt.allocPrint(a, "{s} · {d} × {d}", .{ app, w_val.?, h_val.? });
+            return std.fmt.allocPrint(a, "{d} × {d}", .{ w_val.?, h_val.? });
+        }
+    }
+    if (nameIs(tool, "launch_app") or nameIs(tool, "open_app")) {
+        const app = string(args, &.{ "app_name", "name", "display_name", "bundle_id", "aumid", "executable", "path" });
+        if (app.len > 0) return shortPath(app);
+    }
+    if (nameIs(tool, "list_windows") or nameIs(tool, "list_apps")) {
+        return string(args, &.{ "query", "process_name", "app_name", "workspace_root" });
+    }
+    const named = string(args, &.{ "window_title", "app_name", "process_name", "title", "query", "element_name", "element_token", "path", "file_path", "text", "key" });
+    if (named.len > 0) return shortPath(named);
+    if (signedNumber(args, &.{ "window_id", "windowId" })) |wid| return std.fmt.allocPrint(a, "#{d}", .{wid});
+    if (signedNumber(args, &.{"pid"})) |pid| return std.fmt.allocPrint(a, "PID {d}", .{pid});
+    return "";
+}
+
+fn browserTarget(a: A, tool: []const u8, args: V) ![]const u8 {
+    if (args != .object) return "";
+    if (nameIs(tool, "list_tools") or nameIs(tool, "browser_status") or nameIs(tool, "browser_attachments")) return "";
+    const primary = string(args, &.{ "url", "uri", "query", "selector", "css", "label", "name", "ref" });
+    if (primary.len > 0) return primary;
+    if (nameIs(tool, "browser_fill") or nameIs(tool, "browser_type")) {
+        const txt = try quotedPreview(a, string(args, &.{"text"}), 44);
+        if (txt.len > 0) return txt;
+    }
+    if (nameIs(tool, "browser_press")) {
+        const hk = try formatHotkey(a, args);
+        if (hk.len > 0) return hk;
+    }
+    const pt = try formatCoords(a, signedNumber(args, &.{"x"}), signedNumber(args, &.{"y"}));
+    if (pt.len > 0) return pt;
+    return string(args, &.{ "tab_id", "title", "reason" });
+}
+
+fn kephalTarget(a: A, tool: []const u8, args: V) ![]const u8 {
+    if (args != .object) return "";
+    if (nameIs(tool, "session_claim_files") or nameIs(tool, "session_release_files")) {
+        return joinStringArray(a, field(args, &.{"paths"}), ", ", 2, true);
+    }
+    if (nameIs(tool, "subagent_wait") or nameIs(tool, "subagent_close")) {
+        const single = string(args, &.{"id"});
+        if (single.len > 0) return single;
+        return joinStringArray(a, field(args, &.{"ids"}), ", ", 3, false);
+    }
+    if (nameIs(tool, "dag_node_result")) {
+        const sum = string(args, &.{"summary"});
+        if (sum.len > 0) return sum;
+        return joinStringArray(a, field(args, &.{"ports"}), ", ", 3, false);
+    }
+    return string(args, &.{ "query", "workflow_id", "goal", "name", "title", "target", "task_id", "run_id", "node_id", "thread_id", "peer_thread_id", "id", "prompt", "text" });
+}
+
+fn humanizeIdentifier(a: A, raw: []const u8) ![]const u8 {
+    const s = trim(raw);
+    if (s.len == 0) return "";
+    var out: std.ArrayList(u8) = .empty;
+    var word_start = true;
+    for (s, 0..) |ch, i| {
+        if (ch == '_' or ch == '-') {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') try out.append(a, ' ');
+            word_start = true;
+            continue;
+        }
+        if (i > 0 and std.ascii.isUpper(ch) and std.ascii.isLower(s[i - 1])) {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') try out.append(a, ' ');
+            try out.append(a, std.ascii.toLower(ch));
+            word_start = false;
+            continue;
+        }
+        try out.append(a, if (word_start and out.items.len == 0) std.ascii.toUpper(ch) else if (word_start) std.ascii.toLower(ch) else ch);
+        word_start = false;
+    }
+    return trim(out.items);
+}
+
+pub const ResolvedTool = struct {
+    tool: []const u8 = "",
+    raw_tool: []const u8 = "",
+    server: []const u8 = "",
+    doc: Payload = .{},
+};
+
+/// Resolve the concrete inner tool name & unwrapped arguments for any entry (including
+/// `call_tool` / `call_mcp_tool` double wrappers and CUA result envelope `"tool"` fallback).
+pub fn resolveToolInvocation(a: A, e: b.p.Entry) !ResolvedTool {
+    var title = trim(e.Title);
+    var text = e.Text;
+    if (std.mem.indexOf(u8, title, " {")) |start| {
+        if (std.mem.indexOf(u8, title[0..start], " · ") == null) {
+            if (text.len == 0) text = title[start + 1 ..];
+            title = trim(title[0..start]);
+        }
+    }
+    const sep = std.mem.indexOf(u8, title, " · ");
+    const shell_title = if (sep) |i| nameIs(trim(title[0..i]), "shell") else false;
+    const doc = if (shell_title) Payload{} else try payload(a, text);
+    const acp_file_title = sep == null and !isFileChange(title) and !isFileChange(e.Kind) and std.ascii.startsWithIgnoreCase(title, "File ") and trim(title["File ".len..]).len > 0;
+    const raw_tool = if (acp_file_title) "read" else if (sep) |s| title[0..s] else b.fallback(title, e.Kind);
+    var tool = b.p.agent_events.leaf(raw_tool);
+    var final_doc = doc;
+    const inner = b.fallback(doc.wrapped_tool, string(doc.root, &.{ "toolName", "tool", "name" }));
+    if (b.p.agent_events.isWrapper(tool)) {
+        const event_type = string(doc.root, &.{"type"});
+        if (inner.len > 0) {
+            tool = b.p.agent_events.leaf(inner);
+            if (final_doc.args == .object and final_doc.root == .object and
+                final_doc.args.object.count() == final_doc.root.object.count() and
+                field(final_doc.root, &.{ "arguments", "parameters", "tool_input", "input", "args" }) == .null and
+                b.same(string(final_doc.root, &.{ "toolName", "tool", "name" }), inner))
+            {
+                final_doc.args = .null;
+            }
+        } else if (isFileChange(event_type) or nameIs(event_type, "commandExecution")) {
+            tool = event_type;
+        } else if (std.mem.startsWith(u8, trim(text), "*** Begin Patch")) {
+            tool = "apply_patch";
+        }
+    }
+    if (b.p.agent_events.isWrapper(tool)) {
+        const retained = b.fallback(e.OutputTail, b.fallback(e.OutputHead, doc.trailing));
+        if (retained.len > 0 and retained[0] == '{') {
+            const out_doc = try leadingJson(a, retained);
+            const out_tool = string(out_doc.root, &.{"tool"});
+            if (out_tool.len > 0) tool = b.p.agent_events.leaf(out_tool);
+        }
+    }
+    return .{
+        .tool = tool,
+        .raw_tool = raw_tool,
+        .server = b.fallback(final_doc.wrapped_server, string(final_doc.root, &.{ "server", "serverName" })),
+        .doc = final_doc,
+    };
+}
+
 /// Use a frame/snapshot arena. The returned target can borrow either the entry or the arena.
 pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
     var title = trim(e.Title);
@@ -1050,26 +1577,13 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
         }
     }
     const sep = std.mem.indexOf(u8, title, " · ");
-    // Codex puts the script in the title. Its stdout is never tool input,
-    // even when it happens to be JSON with a command or steps field.
-    const shell_title = if (sep) |i| nameIs(trim(title[0..i]), "shell") else false;
-    const doc = if (shell_title) Payload{} else try payload(a, text);
+    const resolved = try resolveToolInvocation(a, e);
+    const doc = resolved.doc;
     const args = doc.args;
-    // ACP encodes a read as "File <path>". Codex uses "File changes" for edits.
     const acp_file_title = sep == null and !isFileChange(title) and !isFileChange(e.Kind) and std.ascii.startsWithIgnoreCase(title, "File ") and trim(title["File ".len..]).len > 0;
-    const raw_tool = if (acp_file_title) "read" else if (sep) |s| title[0..s] else b.fallback(title, e.Kind);
-    var tool = b.p.agent_events.leaf(raw_tool);
-    const inner = string(doc.root, &.{ "toolName", "tool", "name" });
-    if (b.p.agent_events.isWrapper(tool)) {
-        const event_type = string(doc.root, &.{"type"});
-        if (inner.len > 0) {
-            tool = b.p.agent_events.leaf(inner);
-        } else if (isFileChange(event_type) or nameIs(event_type, "commandExecution")) {
-            tool = event_type;
-        } else if (std.mem.startsWith(u8, trim(text), "*** Begin Patch")) {
-            tool = "apply_patch";
-        }
-    }
+    const raw_tool = resolved.raw_tool;
+    const tool = resolved.tool;
+    const inner = b.fallback(doc.wrapped_tool, string(doc.root, &.{ "toolName", "tool", "name" }));
     const hint = if (acp_file_title) stripFilePrefix(title) else if (sep) |s| trim(title[s + " · ".len ..]) else "";
     const is_ask_tool = oneOf(tool, &.{ "ask_user", "askuserquestion", "ask_question", "request_user_input", "request_user_input_async", "send_message_to_user_async" });
     if (is_ask_tool) {
@@ -1143,42 +1657,127 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             result.listing = oneOf(tool, &.{ "ls", "list", "list_dir", "list_directory" });
             result.target = string(args, &.{ "pattern", "query", "queryString", "searchTerm", "path", "directory", "searchDirectory", "directoryPath", "searchPath", "include" });
         },
-        .web, .browser => {
-            const search = oneOf(tool, &.{ "web search", "web_search" });
+        .web => {
+            const search = oneOf(tool, &.{ "web search", "web_search", "search_web", "google_search", "internet_search" });
             if (search) {
+                result.icon = .search;
                 result.verb_en = "Web search";
                 result.verb_zh = "联网搜索";
+            } else {
+                result.icon = .globe;
+                result.verb_en = "Fetch webpage";
+                result.verb_zh = "读取网页内容";
             }
             result.target = string(args, &.{ "url", "uri", "query", "searchTerm", "title", "action" });
             if (search and result.target.len == 0 and doc.root == .null and hint.len == 0) result.target = preview(text);
         },
-        .subagent => result.target = string(args, &.{ "role", "title", "nickname", "agentPath", "description", "task_name", "subagent_type", "agent_type", "recipient", "prompt", "message" }),
-        .mcp => {
-            const server = string(doc.root, &.{ "server", "serverName" });
-            if (server.len > 0 and inner.len > 0) result.target = try std.fmt.allocPrint(a, "{s} / {s}", .{ server, inner }) else if (std.ascii.startsWithIgnoreCase(title, "mcp__")) {
-                result.target = try std.mem.replaceOwned(u8, a, title[5..], "__", " / ");
-            } else if (std.ascii.startsWithIgnoreCase(title, "mcp_")) {
-                const name = title[4..];
-                result.target = if (std.mem.indexOfScalar(u8, name, '_')) |cut| try std.fmt.allocPrint(a, "{s} / {s}", .{ name[0..cut], name[cut + 1 ..] }) else name;
-            } else result.target = b.fallback(title, b.fallback(inner, server));
+        .browser => {
+            if (browserToolMeta(tool)) |meta| {
+                result.icon = meta.icon;
+                result.verb_en = meta.verb_en;
+                result.verb_zh = meta.verb_zh;
+                if (nameIs(tool, "browser_navigate")) {
+                    const act = string(args, &.{"action"});
+                    if (nameIs(act, "back")) {
+                        result.verb_en = "Go back";
+                        result.verb_zh = "网页后退";
+                    } else if (nameIs(act, "forward")) {
+                        result.verb_en = "Go forward";
+                        result.verb_zh = "网页前进";
+                    } else if (nameIs(act, "reload")) {
+                        result.verb_en = "Reload page";
+                        result.verb_zh = "刷新网页";
+                    } else if (nameIs(act, "stop")) {
+                        result.verb_en = "Stop loading";
+                        result.verb_zh = "停止加载网页";
+                    }
+                }
+            } else {
+                result.icon = .browser;
+                result.verb_en = "Browser action";
+                result.verb_zh = "浏览器操作";
+            }
+            result.target = try browserTarget(a, tool, args);
         },
-        .computer => result.target = b.fallback(string(args, &.{ "app_name", "process_name", "query", "key", "text", "window_title", "action" }), b.fallback(inner, tool)),
+        .subagent => {
+            if (kephalToolMeta(tool) orelse builtinToolMeta(tool)) |meta| {
+                result.icon = meta.icon;
+                result.verb_en = meta.verb_en;
+                result.verb_zh = meta.verb_zh;
+            }
+            result.target = string(args, &.{ "role", "title", "nickname", "agentPath", "description", "task_name", "subagent_type", "agent_type", "recipient", "prompt", "message" });
+        },
+        .mcp => {
+            if (kephalToolMeta(tool)) |meta| {
+                result.icon = meta.icon;
+                result.verb_en = meta.verb_en;
+                result.verb_zh = meta.verb_zh;
+                result.target = try kephalTarget(a, tool, args);
+            } else if (builtinToolMeta(tool)) |meta| {
+                result.icon = meta.icon;
+                result.verb_en = meta.verb_en;
+                result.verb_zh = meta.verb_zh;
+                result.target = b.fallback(try kephalTarget(a, tool, args), argSummary(args));
+            } else {
+                const server = resolved.server;
+                const clean_inner = try humanizeIdentifier(a, b.p.agent_events.leaf(b.fallback(inner, tool)));
+                if (server.len > 0 and clean_inner.len > 0) {
+                    result.target = try std.fmt.allocPrint(a, "{s} · {s}", .{ server, clean_inner });
+                } else if (std.ascii.startsWithIgnoreCase(title, "mcp__")) {
+                    const rest = title[5..];
+                    if (std.mem.indexOf(u8, rest, "__")) |cut| {
+                        result.target = try std.fmt.allocPrint(a, "{s} · {s}", .{ rest[0..cut], try humanizeIdentifier(a, rest[cut + 2 ..]) });
+                    } else result.target = try humanizeIdentifier(a, rest);
+                } else if (std.ascii.startsWithIgnoreCase(title, "mcp_")) {
+                    const name = title[4..];
+                    result.target = if (std.mem.indexOfScalar(u8, name, '_')) |cut|
+                        try std.fmt.allocPrint(a, "{s} · {s}", .{ name[0..cut], try humanizeIdentifier(a, name[cut + 1 ..]) })
+                    else
+                        try humanizeIdentifier(a, name);
+                } else result.target = b.fallback(clean_inner, b.fallback(title, server));
+            }
+        },
+        .computer => {
+            if (computerToolMeta(tool)) |meta| {
+                result.icon = meta.icon;
+                result.verb_en = meta.verb_en;
+                result.verb_zh = meta.verb_zh;
+            } else {
+                result.icon = .monitor;
+                result.verb_en = "Desktop action";
+                result.verb_zh = "桌面操作";
+            }
+            result.target = try computerTarget(a, tool, args);
+        },
         .plan => {
+            result.verb_en = "Update plan";
+            result.verb_zh = "更新计划";
             result.target = string(args, &.{ "explanation", "title" });
             const steps = planSteps(args);
             if (result.target.len == 0 and steps == .array and steps.array.items.len > 0) result.target = string(steps.array.items[0], &.{ "step", "title", "content", "text" });
         },
         .reasoning => result.target = b.fallback(string(args, &.{ "summary", "text" }), doc.trailing),
         .other => {
-            // A bare command has no separate tool name. Keep it as the activity detail.
-            const title_only = text.len == 0 and sep == null and std.mem.indexOfScalar(u8, title, ' ') != null;
-            const name = if (title_only) "" else displayName(title, sep, tool);
-            if (name.len > 0) {
-                result.verb_en = name;
-                result.verb_zh = name;
+            if (builtinToolMeta(tool) orelse kephalToolMeta(tool)) |meta| {
+                result.icon = meta.icon;
+                result.verb_en = meta.verb_en;
+                result.verb_zh = meta.verb_zh;
+                result.target = b.fallback(string(args, &.{ "description", "prompt", "name", "role", "title", "target", "path", "query", "url", "action", "uri" }), b.fallback(hint, argSummary(args)));
+            } else {
+                // A bare command has no separate tool name. Keep it as the activity detail.
+                const title_only = text.len == 0 and sep == null and std.mem.indexOfScalar(u8, title, ' ') != null;
+                const raw_name = if (title_only) "" else displayName(title, sep, tool);
+                const name = if (raw_name.len > 0 and std.mem.indexOfScalar(u8, raw_name, ' ') == null)
+                    try humanizeIdentifier(a, raw_name)
+                else
+                    raw_name;
+                if (name.len > 0) {
+                    result.verb_en = name;
+                    result.verb_zh = name;
+                }
+                result.target = b.fallback(string(args, &.{ "description", "name", "target", "path", "query", "url" }), b.fallback(hint, if (title_only) title else argSummary(args)));
+                if (name.len > 0 and std.mem.indexOf(u8, name, trim(result.target)) != null) result.target = "";
             }
-            result.target = b.fallback(string(args, &.{ "description", "name", "target", "path", "query", "url" }), b.fallback(hint, if (title_only) title else argSummary(args)));
-            if (name.len > 0 and std.mem.indexOf(u8, name, trim(result.target)) != null) result.target = "";
         },
     }
     if (result.tool_name.len == 0 and result.category != .other and result.category != .mcp) {
@@ -1376,4 +1975,147 @@ pub fn summarizeSegment(a: A, entries: []const b.p.Entry, lang: b.app.i18n.Langu
         } else try parts.print(a, "{s} {d} {s}", .{ zh[i], count, units[i] });
     }
     return parts.toOwnedSlice(a);
+}
+
+test "all built-in kephal_computer, kephal_browser, kephal MCP and runtime tools have real EN/ZH names" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Every kephal_computer tool (all 29 driver tools + list_tools)
+    const cua_tools = [_][]const u8{
+        "list_tools",          "status",            "check_permissions",      "get_accessibility_tree",
+        "launch_app",          "list_apps",         "list_windows",           "get_window_state",
+        "bring_to_front",      "invoke_menu",       "set_window_frame",       "get_desktop_state",
+        "verify_state",        "click",             "double_click",           "right_click",
+        "drag",                "type_text",         "set_value",              "press_key",
+        "hotkey",              "scroll",            "zoom",                   "get_screen_size",
+        "get_cursor_position", "move_cursor",       "get_agent_cursor_state", "start_recording",
+        "stop_recording",      "replay_trajectory",
+    };
+    for (cua_tools) |name| {
+        const title = try std.fmt.allocPrint(a, "kephal_computer / {s}", .{name});
+        const res = try classifyIn(a, .{ .Kind = "tool", .Title = title, .Text = "{}" });
+        try testing.expectEqual(ToolCategory.computer, res.category);
+        try testing.expect(!b.same(res.verb_en, name));
+        try testing.expect(!b.same(res.verb_zh, name));
+        try testing.expect(!b.same(res.verb_en, res.verb_zh));
+        try testing.expect(std.mem.indexOfScalar(u8, res.verb_en, '_') == null);
+        try testing.expect(std.mem.indexOfScalar(u8, res.verb_zh, '_') == null);
+        // Empty args must never dump raw tool name into target!
+        try testing.expectEqualStrings("", res.target);
+    }
+
+    // 2. Double-wrapped call_mcp_tool -> call_tool -> CUA tool with args
+    const double_wrapped = try classifyIn(a, .{
+        .Kind = "tool",
+        .Title = "call_mcp_tool",
+        .Text = "{\"ServerName\":\"kephal_computer\",\"ToolName\":\"call_tool\",\"Arguments\":{\"name\":\"hotkey\",\"args\":{\"keys\":[\"ctrl\",\"shift\",\"p\"]}}}",
+    });
+    try testing.expectEqual(ToolCategory.computer, double_wrapped.category);
+    try testing.expectEqualStrings("Press shortcut", double_wrapped.verb_en);
+    try testing.expectEqualStrings("发送快捷键", double_wrapped.verb_zh);
+    try testing.expectEqualStrings("Ctrl + Shift + p", double_wrapped.target);
+
+    // 3. Single-wrapped call_tool with no inner args must not leak wrapper name into target
+    const single_wrapped = try classifyIn(a, .{
+        .Kind = "tool",
+        .Title = "kephal_computer / call_tool",
+        .Text = "{\"name\":\"launch_app\"}",
+    });
+    try testing.expectEqual(ToolCategory.computer, single_wrapped.category);
+    try testing.expectEqualStrings("Launch app", single_wrapped.verb_en);
+    try testing.expectEqualStrings("启动应用", single_wrapped.verb_zh);
+    try testing.expectEqualStrings("", single_wrapped.target);
+
+    // 4. Every kephal_browser tool (all 26 browser_* + list_tools)
+    const browser_tools = [_][]const u8{
+        "list_tools",          "browser_status",    "browser_handoff",    "browser_wait_for_control",
+        "browser_attachments", "browser_upload",    "browser_open",       "browser_navigate",
+        "browser_snapshot",    "browser_read_data", "browser_extract",    "browser_inspect",
+        "browser_focus",       "browser_check",     "browser_fill",       "browser_type",
+        "browser_select",      "browser_click",     "browser_press",      "browser_hover",
+        "browser_scroll",      "browser_drag",      "browser_wait",       "browser_frames",
+        "browser_dialog",      "browser_batch",     "browser_screenshot", "browser_close",
+    };
+    for (browser_tools) |name| {
+        const title = try std.fmt.allocPrint(a, "kephal_browser / {s}", .{name});
+        const res = try classifyIn(a, .{ .Kind = "tool", .Title = title, .Text = "{}" });
+        try testing.expectEqual(ToolCategory.browser, res.category);
+        try testing.expect(!b.same(res.verb_en, name));
+        try testing.expect(!b.same(res.verb_zh, res.verb_en));
+        try testing.expect(std.mem.indexOfScalar(u8, res.verb_en, '_') == null);
+    }
+    const nav_reload = try classifyIn(a, .{
+        .Kind = "tool",
+        .Title = "kephal_browser / call_tool",
+        .Text = "{\"name\":\"browser_navigate\",\"args\":{\"action\":\"reload\"}}",
+    });
+    try testing.expectEqual(ToolCategory.browser, nav_reload.category);
+    try testing.expectEqualStrings("Reload page", nav_reload.verb_en);
+    try testing.expectEqualStrings("刷新网页", nav_reload.verb_zh);
+
+    // 5. Every kephal workspace MCP tool (excluding delegate_task/ask_user which have dedicated cards)
+    const kephal_tools = [_][]const u8{
+        "list_agents",         "subagent_wait",        "subagent_status",       "subagent_followup",
+        "subagent_cancel",     "subagent_close",       "thread_list",           "thread_history_search",
+        "thread_history_read", "session_claim_files",  "session_release_files", "message_send",
+        "session_messages",    "task_status",          "artifact_publish",      "artifact_read",
+        "dag_node_result",     "flow_list",            "flow_run",              "flow_status",
+        "flow_wait",           "flow_confirm_timeout", "flow_resolve",          "flow_cancel",
+    };
+    for (kephal_tools) |name| {
+        const title = try std.fmt.allocPrint(a, "kephal / {s}", .{name});
+        const res = try classifyIn(a, .{ .Kind = "tool", .Title = title, .Text = "{}" });
+        try testing.expectEqual(ToolCategory.mcp, res.category);
+        try testing.expect(!b.same(res.verb_en, name));
+        try testing.expect(!b.same(res.verb_zh, res.verb_en));
+        try testing.expect(std.mem.indexOfScalar(u8, res.verb_en, '_') == null);
+    }
+    const claim = try classifyIn(a, .{
+        .Kind = "tool",
+        .Title = "kephal / session_claim_files",
+        .Text = "{\"paths\":[\"gui/src/views/workbench/chat.zig\",\"gui/src/views/workbench/cua_card.zig\",\"gui/src/views/workbench/mod.zig\"]}",
+    });
+    try testing.expectEqualStrings("Claim files", claim.verb_en);
+    try testing.expectEqualStrings("声明占用文件", claim.verb_zh);
+    try testing.expectEqualStrings("gui/src/views/workbench/chat.zig, gui/src/views/workbench/cua_card.zig +1", claim.target);
+
+    // 6. Built-in agent runtime tools
+    const runtime_tools = [_][]const u8{
+        "manage_subagents", "define_subagent", "send_message",   "manage_task",
+        "schedule",         "run_workflow",    "swarm",          "generate_image",
+        "list_resources",   "read_resource",   "skill",          "lsp",
+        "enter_plan_mode",  "exit_plan_mode",  "enter_worktree", "exit_worktree",
+        "tool_search",      "memory",          "command_status", "web_fetch",
+    };
+    for (runtime_tools) |name| {
+        const res = try classifyIn(a, .{ .Kind = "tool", .Title = name, .Text = "{}" });
+        try testing.expect(!b.same(res.verb_en, name));
+        try testing.expect(!b.same(res.verb_zh, res.verb_en));
+        try testing.expect(std.mem.indexOfScalar(u8, res.verb_en, '_') == null);
+    }
+}
+
+test "outputPreview and redactBase64Images never leak giant base64 image payloads" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fake_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" ++
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const raw = "{\"ok\":true,\"tool\":\"browser_screenshot\",\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"" ++ fake_b64 ++ "\",\"mimeType\":\"image/png\"}]}}";
+    const preview_out = try outputPreview(a, .{
+        .Kind = "tool",
+        .Title = "kephal_browser / browser_screenshot",
+        .OutputTail = raw,
+    });
+    try testing.expect(std.mem.indexOf(u8, preview_out, "iVBORw0KGgo") == null);
+    try testing.expectEqualStrings("[Image]", preview_out);
+
+    const redacted = try redactBase64Images(a, raw);
+    try testing.expect(std.mem.indexOf(u8, redacted, "iVBORw0KGgo") == null);
+    try testing.expect(std.mem.indexOf(u8, redacted, "<image base64 omitted") != null);
 }

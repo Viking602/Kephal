@@ -136,12 +136,12 @@ fn row(c: *C, i: usize, area: Rect) !void {
     try c.icon(.clock, rect(r.x + 2, r.y + 5, 18, 18), if (active or running) p.accent else p.icon_muted);
     const name = rect(r.x + 30, r.y, r.w - 248, 27);
     try c.labelWeight(name, job.name, 14, .semibold, p.text, false);
-    if (name.contains(c.pointer)) try w.tooltip(c, name, job.prompt);
+    if (c.layout.focus_trap == null and name.contains(c.pointer)) try w.tooltip(c, name, job.prompt);
     const schedule = if (job.state == .finished) s.tr("One-time task", "单次任务") else try cadence(s, ar, job);
     try c.label(rect(name.x, r.y + 30, r.w - 35, 21), try fmt(ar, "{s}  ·  {s}", .{ schedule, status }), 13, p.text, false);
     const result = rect(name.x, r.y + 54, r.w - 35, 20);
     try c.label(result, last_run, 12, if (failed) p.warning else p.text_muted, false);
-    if (eq(u8, job.last_status, "completed") and job.last_result.len != 0 and result.contains(c.pointer)) try w.tooltip(c, result, job.last_result);
+    if (c.layout.focus_trap == null and eq(u8, job.last_status, "completed") and job.last_result.len != 0 and result.contains(c.pointer)) try w.tooltip(c, result, job.last_result);
     if ((try w.button(c, w.childId(key, 0), rect(r.right() - 216, r.y, 86, 30), .{
         .label = s.tr("Run now", "立即运行"),
         .variant = .ghost,

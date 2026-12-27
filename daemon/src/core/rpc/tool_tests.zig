@@ -839,7 +839,11 @@ test "bridge browser list_tools returns the agent browser tools with filter" {
     defer one.deinit(a);
     try std.testing.expect(one.has("\"browser_snapshot\""));
     try std.testing.expect(one.has("\"inputSchema\""));
+    try std.testing.expect(one.has("\"offset\"") and one.has("\"role\""));
     try std.testing.expect(!one.has("\"browser_open\""));
+    const actions = try callTool(&b, "list_tools", "{\"names\":[\"browser_click\",\"browser_type\"]}");
+    defer actions.deinit(a);
+    try std.testing.expect(actions.has("\"expect\"") and actions.has("\"timeout_ms\""));
 }
 
 test "bridge browser call_tool opens, lists and closes a tab of the calling session" {
@@ -861,6 +865,12 @@ test "bridge browser call_tool opens, lists and closes a tab of the calling sess
 
     var other = env.bridge(.browser, "t-other");
     defer other.deinit();
+    const hidden = try callTool(&other, "call_tool", "{\"name\":\"browser_status\",\"args\":{}}");
+    defer hidden.deinit(a);
+    try std.testing.expect(hidden.has("\"tabs\":[]") and !hidden.has("https://example.com/b1"));
+    const stale = try callTool(&b, "call_tool", "{\"name\":\"browser_click\",\"args\":{\"tab_id\":1,\"ref\":\"e123\"}}");
+    defer stale.deinit(a);
+    try std.testing.expect(stale.is_error and stale.has("REF_NOT_FOUND"));
     const foreign = try callTool(&other, "call_tool", "{\"name\":\"browser_close\",\"ThreadID\":\"t-browser\",\"Token\":\"override\",\"args\":{\"tab_id\":1}}");
     defer foreign.deinit(a);
     try std.testing.expect(foreign.is_error);
@@ -1405,4 +1415,71 @@ test "bridge thread_history_search and thread_history_read paginate across >1000
     try std.testing.expect(rd.has("earliest seq 3"));
     try std.testing.expect(rd.has("MIDDLE_MARKER seq 600"));
     try std.testing.expect(rd.has("latest seq 1140"));
+}
+
+test "bridge delegate_task sets ParentThreadID/Role and subagent_close releases completed claims" {
+    const a = std.testing.allocator;
+    const env = try Env.create(a, test_tmp.path("b1-subagent-close"));
+    defer env.destroy();
+    const parent = try env.createThread(env.project_id, "Parent");
+    defer a.free(parent);
+
+    var b = env.bridge(.workspace, parent);
+    defer b.deinit();
+
+    // Start a read-only background subagent so we can verify its thread metadata & active claim.
+    const started = try callTool(&b, "delegate_task", "{\"agent\":\"codex\",\"prompt\":\"check tree\",\"read_only\":true,\"background\":true}");
+    defer started.deinit(a);
+    try std.testing.expect(!started.is_error);
+    const parsed_start = try std.json.parseFromSlice(std.json.Value, a, started.text, .{});
+    defer parsed_start.deinit();
+    const first_sub = parsed_start.value.object.get("Subagents").?.array.items[0].object;
+    const sub_id = first_sub.get("ID").?.string;
+    const child_tid = first_sub.get("ThreadID").?.string;
+
+    // Persisted child thread must carry ParentThreadID and Role = "subagent-readonly".
+    const child_raw = blk: {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        break :blk (try env.d.store.getThreadJsonAlloc(child_tid)).?;
+    };
+    defer a.free(child_raw);
+    const child_obj = try std.json.parseFromSlice(std.json.Value, a, child_raw, .{});
+    defer child_obj.deinit();
+    try std.testing.expectEqualStrings(parent, child_obj.value.object.get("ParentThreadID").?.string);
+    try std.testing.expectEqualStrings("subagent-readonly", child_obj.value.object.get("Role").?.string);
+
+    // Simulate the child holding a file claim while running.
+    var child_bridge = env.bridge(.workspace, child_tid);
+    defer child_bridge.deinit();
+    const claim = try callTool(&child_bridge, "session_claim_files", "{\"paths\":[\"gui/src/views/workbench/sidebar.zig\"],\"note\":\"inspect\"}");
+    defer claim.deinit(a);
+    try std.testing.expect(claim.has("\"ok\":true"));
+
+    // Finish the child run and wait; completion proactively marks Closed=true and frees claims.
+    env.runner.release.store(true, .release);
+    const waited = try callTool(&b, "subagent_wait", "{\"timeout_seconds\":30}");
+    defer waited.deinit(a);
+    try std.testing.expect(waited.has("\"Done\":true"));
+    try std.testing.expect(waited.has("\"Closed\":true"));
+
+    // Parent can now claim the same file immediately without conflict.
+    const reclaim = try callTool(&b, "session_claim_files", "{\"paths\":[\"gui/src/views/workbench/sidebar.zig\"],\"note\":\"parent edit\"}");
+    defer reclaim.deinit(a);
+    try std.testing.expect(reclaim.has("\"ok\":true"));
+
+    // Explicit subagent_close on a running background subagent stops and closes it cleanly.
+    env.runner.release.store(false, .release);
+    const bg2 = try callTool(&b, "delegate_task", "{\"agent\":\"codex\",\"prompt\":\"second worker\",\"background\":true}");
+    defer bg2.deinit(a);
+    try std.testing.expect(!bg2.is_error);
+    const id2 = try firstSubagentId(a, bg2.text);
+    defer a.free(id2);
+    const close_args = try std.fmt.allocPrint(a, "{{\"ids\":[\"{s}\",\"{s}\"]}}", .{ sub_id, id2 });
+    defer a.free(close_args);
+    const closed = try callTool(&b, "subagent_close", close_args);
+    defer closed.deinit(a);
+    try std.testing.expect(!closed.is_error);
+    try std.testing.expect(closed.has("\"ok\":true"));
+    try std.testing.expect(closed.has(id2));
 }

@@ -8,11 +8,12 @@ const D = root.Desktop;
 
 fn legacy(p: *const prefs.Prefs) Layout {
     const last: i32 = @intCast(std.enums.values(prefs.WorkspaceTab).len - 1);
+    const raw: prefs.WorkspaceTab = @fromBackingInt(@intCast(std.math.clamp(p.WorkspacePage, 0, last)));
     return .{
         .open = p.ShowWorkspace,
         .bottom = p.WorkspaceBottom,
         .fraction = 1 - p.Main / 100,
-        .selected = .{ .tab = @fromBackingInt(@intCast(std.math.clamp(p.WorkspacePage, 0, last))) },
+        .selected = .{ .tab = if (raw == .runs) .files else raw },
     };
 }
 
@@ -53,6 +54,7 @@ pub fn restore(d: *D) !void {
     const p = &d.prefs.value;
     var layout = if (p.ProjectWorkspaces) |layouts| layouts.map.get(d.store.active_project) orelse Layout{} else legacy(p);
     layout.fraction = std.math.clamp(layout.fraction, 0.18, 0.8);
+    if (layout.selected.tab == .runs) layout.selected.tab = .files;
     if ((d.work.surface.usesSessions() or d.work.drawer_open) and layout.selected.tab == .terminal) layout.selected.tab = .files;
     const pane = &d.pane;
     const chrome = try d.c.memory(root.wb.id("ws.chrome"));
@@ -80,6 +82,7 @@ pub fn restore(d: *D) !void {
     pane.page_motion = .{};
     pane.panels.clearRetainingCapacity();
     for (layout.panels) |key| {
+        if (key.tab == .runs) continue;
         // A restored browser placeholder is resolved by the next browser status.
         for (pane.panels.items) |existing| {
             if (std.meta.eql(existing, key)) break;
@@ -93,18 +96,15 @@ pub fn restore(d: *D) !void {
 // input state moves here, never a borrowed response, texture or pending action.
 pub const Drafts = struct {
     const Git = root.workspace.git_github.State;
-    const Editor = @FieldType(root.workspace.WorkspaceState, "check_input");
+    const Editor = @FieldType(root.workspace.files_diff.State, "filter");
     const Inputs = struct {
         git: Git,
         filter: Editor,
-        check: Editor,
 
         fn init(a: std.mem.Allocator) !Inputs {
             var filter = try Editor.init(a, .{ .multiline = false });
             errdefer filter.deinit();
-            var check = try Editor.init(a, .{ .multiline = false });
-            errdefer check.deinit();
-            return .{ .git = try Git.init(a), .filter = filter, .check = check };
+            return .{ .git = try Git.init(a), .filter = filter };
         }
 
         fn exchange(inputs: *Inputs, pane: *root.workspace.WorkspaceState) void {
@@ -112,21 +112,86 @@ pub const Drafts = struct {
                 std.mem.swap(@FieldType(Git, field), &@field(inputs.git, field), &@field(pane.git, field));
             }
             std.mem.swap(Editor, &inputs.filter, &pane.files.filter);
-            std.mem.swap(Editor, &inputs.check, &pane.check_input);
+        }
+    };
+
+    // Store only owned editor state, including undo history and the original
+    // disk digest. Never move the tree, cached GPU resources or a pending switch.
+    const Files = root.workspace.files_diff.State;
+    const Document = struct {
+        project: []const u8,
+        thread: []const u8,
+        dir: ?[]const u8,
+        files: Files,
+
+        fn deinit(doc: *Document) void {
+            if (doc.dir) |dir| doc.files.allocator.free(dir);
+            doc.files.deinit();
+        }
+
+        fn exchange(doc: *Document, files: *Files) void {
+            inline for (.{ "editor", "path", "digest", "baseline", "language", "markdown_preview", "file_list_visible", "save_ticket" }) |field| {
+                std.mem.swap(@FieldType(Files, field), &@field(doc.files, field), &@field(files, field));
+            }
+        }
+
+        fn matches(doc: *const Document, d: *const D) bool {
+            if (!std.mem.eql(u8, doc.project, d.store.active_project)) return false;
+            if (doc.dir) |dir| {
+                const next_dir = d.store.workspacePath(d.store.active_project, d.store.active_thread) orelse return false;
+                return root.app.store.sameWorkspacePath(dir, next_dir);
+            }
+            // A new thread may not yet be known to the current snapshot.
+            return std.mem.eql(u8, doc.thread, d.store.active_thread);
         }
     };
     entries: std.StringHashMapUnmanaged(*Inputs) = .empty,
+    documents: std.ArrayList(Document) = .empty,
+
+    pub fn parkDocument(self: *Drafts, d: *D) !void {
+        const files = &d.pane.files;
+        if (files.path.len == 0 or (!files.dirty() and files.save_ticket == null)) return;
+        try self.documents.ensureUnusedCapacity(d.a, 1);
+        const dir = d.store.workspacePath(d.store.active_project, d.store.active_thread);
+        const owned_dir = if (dir) |path| try d.a.dupe(u8, path) else null;
+        errdefer if (owned_dir) |path| d.a.free(path);
+        var doc = Document{
+            .project = d.prefs.value.Project,
+            .thread = d.prefs.value.Thread,
+            .dir = owned_dir,
+            .files = try Files.init(d.a),
+        };
+        doc.exchange(files);
+        self.documents.appendAssumeCapacity(doc);
+    }
+
+    pub fn restoreDocument(self: *Drafts, d: *D) void {
+        for (self.documents.items, 0..) |*doc, i| {
+            if (doc.matches(d)) {
+                doc.exchange(&d.pane.files);
+                var old = self.documents.swapRemove(i);
+                old.deinit();
+                return;
+            }
+        }
+    }
+
+    pub fn pendingSave(self: *Drafts, ticket: u64) ?*Files {
+        for (self.documents.items) |*doc| if (doc.files.save_ticket == ticket) return &doc.files;
+        return null;
+    }
 
     pub fn deinit(self: *Drafts, a: std.mem.Allocator) void {
         var entries = self.entries.valueIterator();
         while (entries.next()) |slot| {
             const inputs = slot.*;
             inputs.git.deinit();
-            inputs.check.deinit();
             inputs.filter.deinit();
             a.destroy(inputs);
         }
         self.entries.deinit(a);
+        for (self.documents.items) |*doc| doc.deinit();
+        self.documents.deinit(a);
     }
 
     pub fn change(self: *Drafts, d: *D, next: []const u8) !void {

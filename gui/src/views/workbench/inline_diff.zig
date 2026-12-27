@@ -133,6 +133,16 @@ pub fn paintInlineDiffForPath(f: *b.Frame, key: u64, r: b.R, path: []const u8, r
     return paintFile(f, key, r, .{ .path = path, .diff = raw, .added = counts.add, .removed = counts.del }, max_lines);
 }
 
+pub fn measureInlineDiffForPath(a: std.mem.Allocator, raw: []const u8, max_lines: usize) !f32 {
+    if (max_lines == 0) return 0;
+    const rows = try diffRows(a, raw);
+    var shown_h: f32 = 0;
+    for (rows, 0..) |item, i| {
+        if (i < max_lines) shown_h += rowHeight(item) else break;
+    }
+    return 32 + @min(320, shown_h + 9);
+}
+
 pub fn paintFile(f: *b.Frame, key: u64, r: b.R, file: FileChange, max_lines: usize) !f32 {
     const c = f.c;
     const path = file.path;

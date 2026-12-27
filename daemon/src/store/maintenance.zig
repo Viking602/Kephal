@@ -1,6 +1,7 @@
 //! Storage maintenance for the `storage.maintain` RPC and the background pass.
 //! Port of Go `App.runStorageMaintenance` and `store.Maintain` (adcd38f), adapted to the
-//! Zig store. The caller holds `actor_mu`: every function here writes the store directly.
+//! Zig store. A daemon pass prepares work on a private connection. Only the
+//! short commits that change application state take the actor lock.
 //!
 //! Differences from Go:
 //! - Compaction and archives keep entries verbatim (lossless). The Zig readers do not
@@ -60,7 +61,7 @@ pub const Result = struct {
     auto_archived_threads: i64 = 0,
     native_sessions_evicted: i64 = 0,
     native_cache_freed_bytes: i64 = 0,
-    /// Threads that this pass archived. The caller emits events for them, then calls deinit.
+    /// Threads that this pass archived. Owned until deinit.
     archived_ids: []const []const u8 = &.{},
 
     pub fn deinit(self: *Result, a: Allocator) void {
@@ -176,23 +177,80 @@ pub fn needsAutoCompaction(st: *Store) bool {
     return false;
 }
 
-/// One maintenance pass. `now_secs` is the Unix time; tests pass a fixed value.
+/// The private WAL connection is used only by the maintenance thread. A
+/// standalone store (including :memory:) already has an exclusive caller.
+pub const Pass = struct {
+    st: *Store,
+    event_cv: ?*std.Io.Condition = null,
+    gate: ?struct {
+        actor: *Store,
+        mu: *std.Io.Mutex,
+        ctx: *anyopaque,
+        should_stop: *const fn (*anyopaque) bool,
+    } = null,
+
+    pub fn stopped(self: Pass) bool {
+        const g = self.gate orelse return false;
+        return g.should_stop(g.ctx);
+    }
+
+    /// SQLite changes this connection's data_version only for commits from
+    /// *other* connections. Capture it before reading candidates, with no
+    /// statement/transaction left open when validating. Fail closed on errors.
+    pub fn version(self: Pass) i64 {
+        return if (self.gate == null) 1 else queryPragmaInt(self.st.db, "PRAGMA data_version");
+    }
+
+    pub fn lockCurrent(self: Pass, expected: ?i64) bool {
+        const g = self.gate orelse return true;
+        g.mu.lockUncancelable(std.Io.Threaded.global_single_threaded.io());
+        if (self.stopped() or (expected != null and (expected.? == 0 or expected.? != self.version()))) {
+            self.unlock();
+            return false;
+        }
+        return true;
+    }
+
+    pub fn unlock(self: Pass) void {
+        if (self.gate) |g| g.mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    pub fn actorStore(self: Pass) *Store {
+        return if (self.gate) |g| g.actor else self.st;
+    }
+
+    /// Publish under the same short lock as the change. Use the worker
+    /// connection so our event doesn't invalidate our own candidate list.
+    pub fn threadChanged(self: Pass, id: []const u8) void {
+        const actor = self.actorStore();
+        actor.cache.threads.invalidate(actor.allocator);
+        const cv = self.event_cv orelse return;
+        _ = self.st.emitEvent("ThreadUpdated", "core", id, "", 0, null) catch return;
+        cv.broadcast(std.Io.Threaded.global_single_threaded.io());
+    }
+};
+
+/// Standalone call with exclusive use of the store.
 pub fn run(a: Allocator, st: *Store, cfg: Config, p: Params, now_secs: i64) !Result {
+    return runPass(a, .{ .st = st }, cfg, p, now_secs);
+}
+
+pub fn runPass(a: Allocator, pass: Pass, cfg: Config, p: Params, now_secs: i64) !Result {
+    const st = pass.st;
     var out: Result = .{};
     errdefer out.deinit(a);
     const before = inspectVacuum(st);
     cleanupStaleArchiveTemps(st);
-    out.db = try maintainDb(a, st, p);
-    const gc = gcOrphanArtifacts(a, st);
+    out.db = try maintainDb(a, pass, p);
+    if (pass.stopped()) return out;
+    const gc = gcOrphanArtifacts(a, pass);
     out.artifacts_deleted = gc.deleted;
     out.artifacts_freed_bytes = gc.freed;
-    if (p.RunAutoArchive and !cfg.disable_auto_archive) {
-        out.archived_ids = try autoArchive(a, st, cfg, now_secs);
+    if (p.RunAutoArchive and !cfg.disable_auto_archive and !pass.stopped()) {
+        out.archived_ids = try autoArchive(a, pass, cfg, now_secs);
         out.auto_archived_threads = @intCast(out.archived_ids.len);
     }
-    reclaimSpace(st, p, &out.db, out.auto_archived_threads > 0, before);
-    st.cache.threads.invalidate(st.allocator);
-    st.cache.runs.invalidate(st.allocator);
+    if (!pass.stopped()) reclaimSpace(pass, p, &out.db, out.auto_archived_threads > 0, before);
     return out;
 }
 
@@ -248,18 +306,12 @@ fn execChanges(db: *sqlite.Db, sql: []const u8, texts: []const []const u8) !i64 
 
 // ── Database pass (Go store.Maintain) ───────────────────────────────────────
 
-fn maintainDb(a: Allocator, st: *Store, p: Params) !Report {
+fn maintainDb(a: Allocator, pass: Pass, p: Params) !Report {
     var rep: Report = .{};
-    const db = st.db;
-    try exec(db, "BEGIN IMMEDIATE");
-    {
-        errdefer exec(db, "ROLLBACK") catch {};
-        rep.pruned_events = try pruneBeyond(db, "SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?", "DELETE FROM events WHERE seq<=?", retain_events);
-        rep.pruned_commands = try pruneBeyond(db, "SELECT rowid FROM commands ORDER BY rowid DESC LIMIT 1 OFFSET ?", "DELETE FROM commands WHERE rowid<=?", retain_commands);
-        if (p.PruneNonTaskSnapshots) rep.pruned_snapshot_artifacts = try pruneNonTaskSnapshots(db);
-        if (p.CompactLegacyTimelines) try compactSettledRuns(a, db, &rep);
-        try exec(db, "COMMIT");
-    }
+    rep.pruned_events = try pruneBeyond(pass, "events", "seq", retain_events);
+    rep.pruned_commands = try pruneBeyond(pass, "commands", "rowid", retain_commands);
+    if (p.PruneNonTaskSnapshots and !pass.stopped()) rep.pruned_snapshot_artifacts = try pruneNonTaskSnapshots(pass);
+    if (p.CompactLegacyTimelines and !pass.stopped()) try compactSettledRuns(a, pass, &rep);
     return rep;
 }
 
@@ -273,72 +325,63 @@ fn runCheckpoint(db: *sqlite.Db, sql: []const u8, rep: *Report) bool {
     return rep.checkpoint_busy == 0;
 }
 
-/// Reclaims SQLite freelist pages and checkpoints/truncates the WAL after all
-/// table mutations (pruning, run chunk compaction, and thread auto-archiving).
-/// Errors here are non-fatal so maintenance still reports completed work.
-fn reclaimSpace(st: *Store, p: Params, rep: *Report, archived_any: bool, before: VacuumMetrics) void {
+/// Even on a separate connection VACUUM takes SQLite's writer lock. Yield
+/// instead of making a foreground writer wait for the whole database copy.
+/// This callback must never wait on the actor or call back into SQLite.
+fn yieldVacuum(ctx: ?*anyopaque) callconv(.c) c_int {
+    const mu: *std.Io.Mutex = @ptrCast(@alignCast(ctx.?));
+    if (!mu.tryLock()) return 1;
+    mu.unlock(std.Io.Threaded.global_single_threaded.io());
+    return 0;
+}
+
+fn vacuum(pass: Pass, sql: [:0]const u8) bool {
+    const db = pass.st.db;
+    if (pass.gate) |g| sqlite.sqlite3_progress_handler(db, 2000, yieldVacuum, g.mu);
+    defer if (pass.gate != null) sqlite.sqlite3_progress_handler(db, 0, null, null);
+    exec(db, sql) catch return false;
+    return true;
+}
+
+/// Reclamation is best effort. A later idle pass can resume after contention.
+fn reclaimSpace(pass: Pass, p: Params, rep: *Report, archived_any: bool, before: VacuumMetrics) void {
+    const st = pass.st;
     const db = st.db;
     const pre = inspectVacuum(st);
     const mutated = rep.pruned_events > 0 or rep.pruned_commands > 0 or rep.pruned_snapshot_artifacts > 0 or rep.compacted_runs > 0 or archived_any;
     var did_vacuum = false;
 
-    if (p.Vacuum) {
-        // Explicit user-requested compaction: migrate legacy auto_vacuum=NONE databases
-        // to INCREMENTAL and run a full VACUUM when fragmentation or mutations exist.
-        if (pre.auto_vacuum != 2) {
+    if (pre.auto_vacuum != 2) {
+        const worthy_ratio = pre.reclaimable_bytes >= auto_compact_ratio_min_bytes and
+            (p.CompactLegacyTimelines or (pre.db_bytes > 0 and pre.reclaimable_bytes *| 4 >= pre.db_bytes));
+        if (p.Vacuum or pre.reclaimable_bytes >= auto_compact_min_bytes or worthy_ratio) {
             exec(db, "PRAGMA auto_vacuum=INCREMENTAL") catch {};
-            if (exec(db, "VACUUM")) |_| {
-                did_vacuum = true;
-            } else |_| {}
-        } else {
-            if (pre.freelist_count > 0) {
-                exec(db, "PRAGMA incremental_vacuum") catch {};
-            }
-            const mid = inspectVacuum(st);
-            if (mid.freelist_count < pre.freelist_count) did_vacuum = true;
-            if (mid.freelist_count > 0 or pre.reclaimable_bytes >= (1 << 20) or mutated) {
-                if (exec(db, "VACUUM")) |_| {
-                    did_vacuum = true;
-                } else |_| {}
-            }
+            did_vacuum = vacuum(pass, "VACUUM");
         }
     } else {
-        // Automatic / background pass: reclaim incremental free pages or run a one-time
-        // VACUUM on heavily fragmented or legacy auto_vacuum=NONE databases.
-        if (pre.auto_vacuum == 2) {
-            if (pre.reclaimable_bytes >= auto_compact_ratio_min_bytes) {
-                exec(db, "PRAGMA incremental_vacuum") catch {};
-                const mid = inspectVacuum(st);
-                if (mid.freelist_count < pre.freelist_count) did_vacuum = true;
-                if (mid.reclaimable_bytes >= auto_compact_min_bytes) {
-                    if (exec(db, "VACUUM")) |_| {
-                        did_vacuum = true;
-                    } else |_| {}
-                }
-            } else if (pre.freelist_count > 0) {
-                exec(db, std.fmt.comptimePrint("PRAGMA incremental_vacuum({d})", .{vacuum_pages})) catch {};
-                const mid = inspectVacuum(st);
-                if (mid.freelist_count < pre.freelist_count) did_vacuum = true;
-            }
-        } else {
-            const worthy_ratio = pre.reclaimable_bytes >= auto_compact_ratio_min_bytes and
-                (p.CompactLegacyTimelines or (pre.db_bytes > 0 and pre.reclaimable_bytes *| 4 >= pre.db_bytes));
-            if (pre.reclaimable_bytes >= auto_compact_min_bytes or worthy_ratio) {
-                exec(db, "PRAGMA auto_vacuum=INCREMENTAL") catch {};
-                if (exec(db, "VACUUM")) |_| {
-                    did_vacuum = true;
-                } else |_| {}
-            }
+        // Each statement releases SQLite's writer lock. Only explicit manual
+        // maintenance may request another full rewrite of an incremental DB.
+        var remaining = pre.freelist_count;
+        while (remaining > 0 and !pass.stopped()) {
+            if (!vacuum(pass, std.fmt.comptimePrint("PRAGMA incremental_vacuum({d})", .{vacuum_pages}))) break;
+            const after_batch = queryPragmaInt(db, "PRAGMA freelist_count");
+            if (after_batch >= remaining) break;
+            did_vacuum = true;
+            remaining = after_batch;
+            if (!p.Vacuum and pre.reclaimable_bytes < auto_compact_ratio_min_bytes) break;
+        }
+        if (p.Vacuum and !pass.stopped() and (pre.reclaimable_bytes >= (1 << 20) or mutated)) {
+            did_vacuum = vacuum(pass, "VACUUM") or did_vacuum;
         }
     }
 
+    // Copy frames without blocking writers first. Never wait for a reader
+    // with a pinned snapshot just to truncate the WAL.
     const want_truncate = p.Vacuum or did_vacuum or pre.wal_bytes >= (4 << 20);
-    if (want_truncate) {
-        if (!runCheckpoint(db, "PRAGMA wal_checkpoint(TRUNCATE)", rep)) {
-            _ = runCheckpoint(db, "PRAGMA wal_checkpoint(PASSIVE)", rep);
-        }
-    } else {
-        _ = runCheckpoint(db, "PRAGMA wal_checkpoint(PASSIVE)", rep);
+    if (runCheckpoint(db, "PRAGMA wal_checkpoint(PASSIVE)", rep) and want_truncate and
+        rep.checkpoint_log_frames == rep.checkpoint_checkpointed and !pass.stopped())
+    {
+        _ = runCheckpoint(db, "PRAGMA wal_checkpoint(TRUNCATE)", rep);
     }
 
     const after = inspectVacuum(st);
@@ -353,8 +396,12 @@ fn reclaimSpace(st: *Store, p: Params, rep: *Report, archived_any: bool, before:
     rep.vacuumed = did_vacuum or rep.reclaimed_pages > 0 or (before.wal_bytes > after.wal_bytes and before.wal_bytes - after.wal_bytes >= 64 * 1024);
 }
 
-/// Keeps the `keep` newest rows. `cutoff_sql` finds the newest row to drop.
-fn pruneBeyond(db: *sqlite.Db, cutoff_sql: []const u8, delete_sql: []const u8, keep: i64) !i64 {
+/// Keep the newest rows. Drop a backlog in bounded transactions, allowing
+/// foreground RPCs to run between batches without chasing new inserts.
+fn pruneBeyond(pass: Pass, comptime table: []const u8, comptime key: []const u8, keep: i64) !i64 {
+    const db = pass.st.db;
+    const cutoff_sql = "SELECT " ++ key ++ " FROM " ++ table ++ " ORDER BY " ++ key ++ " DESC LIMIT 1 OFFSET ?";
+    const delete_sql = "DELETE FROM " ++ table ++ " WHERE " ++ key ++ " IN (SELECT " ++ key ++ " FROM " ++ table ++ " WHERE " ++ key ++ "<=? LIMIT 512)";
     const cutoff: i64 = blk: {
         const s = try Stmt.init(db, cutoff_sql);
         defer s.deinit();
@@ -363,16 +410,25 @@ fn pruneBeyond(db: *sqlite.Db, cutoff_sql: []const u8, delete_sql: []const u8, k
         break :blk s.colInt(0);
     };
     if (cutoff <= 0) return 0;
-    const d = try Stmt.init(db, delete_sql);
-    defer d.deinit();
-    d.int(1, cutoff);
-    _ = try d.step();
-    return sqlite.sqlite3_changes(db);
+    var total: i64 = 0;
+    while (pass.lockCurrent(null)) {
+        defer pass.unlock();
+        const d = try Stmt.init(db, delete_sql);
+        defer d.deinit();
+        d.int(1, cutoff);
+        _ = try d.step();
+        const n = sqlite.sqlite3_changes(db);
+        total += n;
+        if (n < 512) break;
+    }
+    return total;
 }
 
 /// Drops snapshot artifacts of ordinary agent runs that no task, review or
 /// published artifact references, and clears the run's `ArtifactID` link to them.
-fn pruneNonTaskSnapshots(db: *sqlite.Db) !i64 {
+fn pruneNonTaskSnapshots(pass: Pass) !i64 {
+    const db = pass.st.db;
+    const version = pass.version();
     try exec(db,
         \\CREATE TEMP TABLE IF NOT EXISTS maint_doomed(id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
         \\DELETE FROM temp.maint_doomed;
@@ -384,12 +440,21 @@ fn pruneNonTaskSnapshots(db: *sqlite.Db) !i64 {
         \\  AND NOT EXISTS(SELECT 1 FROM published_artifacts p WHERE p.artifact_id = a.id)
         \\  AND NOT EXISTS(SELECT 1 FROM tasks tk WHERE json_extract(CAST(tk.data AS TEXT),'$.SnapshotID') = a.id OR json_extract(CAST(tk.data AS TEXT),'$.EvidenceID') = a.id)
         \\  AND NOT EXISTS(SELECT 1 FROM reviews rv WHERE json_extract(CAST(rv.data AS TEXT),'$.SnapshotID') = a.id OR json_extract(CAST(rv.data AS TEXT),'$.EvidenceID') = a.id OR json_extract(CAST(rv.data AS TEXT),'$.ArtifactID') = a.id);
+    );
+    defer exec(db, "DROP TABLE IF EXISTS temp.maint_doomed") catch {};
+    if (!pass.lockCurrent(version)) return 0;
+    defer pass.unlock();
+    try exec(db, "BEGIN IMMEDIATE");
+    errdefer exec(db, "ROLLBACK") catch {};
+    try exec(db,
         \\UPDATE runs SET data = CAST(json_set(CAST(data AS TEXT),'$.ArtifactID','') AS BLOB)
         \\WHERE id IN (SELECT run_id FROM temp.maint_doomed)
         \\  AND json_extract(CAST(data AS TEXT),'$.ArtifactID') IN (SELECT id FROM temp.maint_doomed);
     );
     const n = try execChanges(db, "DELETE FROM artifacts WHERE id IN (SELECT id FROM temp.maint_doomed)", &.{});
-    try exec(db, "DROP TABLE IF EXISTS temp.maint_doomed");
+    try exec(db, "COMMIT");
+    const actor = pass.actorStore();
+    if (n > 0) actor.cache.runs.invalidate(actor.allocator);
     return n;
 }
 
@@ -397,7 +462,9 @@ const settled_states = "('completed','failed','interrupted','cancelled')";
 const entry_run_id = "COALESCE(NULLIF(tl.run_id,''), json_extract(CAST(tl.data AS TEXT),'$.RunID'), '')";
 
 /// Packs the hot timeline rows of settled runs into zstd `timeline_chunks` rows.
-fn compactSettledRuns(a: Allocator, db: *sqlite.Db, rep: *Report) !void {
+fn compactSettledRuns(a: Allocator, pass: Pass, rep: *Report) !void {
+    const db = pass.st.db;
+    const version = pass.version();
     const Pair = struct { tid: []u8, rid: []u8 };
     var targets: std.ArrayList(Pair) = .empty;
     defer {
@@ -415,11 +482,14 @@ fn compactSettledRuns(a: Allocator, db: *sqlite.Db, rep: *Report) !void {
         while (try s.step()) {
             const tid = try a.dupe(u8, s.colSlice(0));
             errdefer a.free(tid);
-            try targets.append(a, .{ .tid = tid, .rid = try a.dupe(u8, s.colSlice(1)) });
+            const rid = try a.dupe(u8, s.colSlice(1));
+            errdefer a.free(rid);
+            try targets.append(a, .{ .tid = tid, .rid = rid });
         }
     }
     for (targets.items) |t| {
-        const packed_run = try packRun(a, db, t.tid, t.rid);
+        if (pass.stopped() or pass.version() != version) break;
+        const packed_run = try packRun(a, pass, version, t.tid, t.rid);
         if (packed_run.entries == 0) continue;
         rep.compacted_runs += 1;
         rep.compacted_entries += packed_run.entries;
@@ -446,19 +516,23 @@ fn lineLess(_: void, x: Line, y: Line) bool {
     return std.mem.order(u8, x.id, y.id) == .lt;
 }
 
-const EntryMeta = struct { ID: []const u8 = "", Seq: i64 = 0, RunID: []const u8 = "" };
+const EntryMeta = struct { ID: []const u8, Seq: i64, RunID: []const u8 = "" };
 
 /// Adds one JSON entry line unless an entry with the same ID is already present.
 fn addLine(a: Allocator, lines: *std.ArrayList(Line), seen: *std.StringHashMapUnmanaged(void), raw: []const u8) !void {
-    const meta = std.json.parseFromSlice(EntryMeta, a, raw, .{ .ignore_unknown_fields = true }) catch return;
+    // The caller may delete every source row after this pass. Never build a
+    // replacement from a partial input, even on allocation or decoding failure.
+    const meta = try std.json.parseFromSlice(EntryMeta, a, raw, .{ .ignore_unknown_fields = true });
     defer meta.deinit();
+    if (meta.value.ID.len == 0 or meta.value.Seq < 0) return error.InvalidHistoryEntry;
     if (seen.contains(meta.value.ID)) return;
     const id = try a.dupe(u8, meta.value.ID);
     errdefer a.free(id);
     const dup = try a.dupe(u8, raw);
     errdefer a.free(dup);
-    try lines.append(a, .{ .seq = meta.value.Seq, .id = id, .raw = dup });
+    try lines.ensureUnusedCapacity(a, 1);
     try seen.put(a, id, {});
+    lines.appendAssumeCapacity(.{ .seq = meta.value.Seq, .id = id, .raw = dup });
 }
 
 /// Hot rows of one thread (or one run of it), with `Seq` taken from the row.
@@ -473,7 +547,7 @@ fn loadHotLines(a: Allocator, db: *sqlite.Db, thread_id: []const u8, run_id: ?[]
 
 /// Lines of the `timeline_chunks` rows of one thread (or one run of it).
 fn loadChunkLines(a: Allocator, db: *sqlite.Db, thread_id: []const u8, run_id: ?[]const u8, lines: *std.ArrayList(Line), seen: *std.StringHashMapUnmanaged(void)) !void {
-    const base = "SELECT codec, payload FROM timeline_chunks WHERE thread_id=?";
+    const base = "SELECT codec, payload, entry_count, raw_bytes FROM timeline_chunks WHERE thread_id=?";
     const s = try Stmt.init(db, if (run_id != null) base ++ " AND run_id=? ORDER BY min_seq ASC" else base ++ " ORDER BY min_seq ASC");
     defer s.deinit();
     try s.text(1, thread_id);
@@ -481,17 +555,24 @@ fn loadChunkLines(a: Allocator, db: *sqlite.Db, thread_id: []const u8, run_id: ?
     while (try s.step()) {
         const codec = s.colSlice(0);
         const payload = s.colSlice(1);
-        const decoded: []u8 = if (std.mem.eql(u8, codec, "zstd"))
+        const decoded = if (std.mem.eql(u8, codec, "zstd"))
             try c_libs.zstd.decompressAlloc(a, payload, 32 << 20)
+        else if (std.mem.eql(u8, codec, "raw"))
+            null
         else
-            try a.dupe(u8, payload);
-        defer a.free(decoded);
-        var it = std.mem.splitScalar(u8, decoded, '\n');
+            return error.UnsupportedTimelineCodec;
+        defer if (decoded) |bytes| a.free(bytes);
+        const raw = decoded orelse payload;
+        if (raw.len != s.colInt(3)) return error.CorruptTimelineChunk;
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        var count: i64 = 0;
         while (it.next()) |line| {
             const t = std.mem.trim(u8, line, " \r\t");
-            if (t.len < 2 or t[0] != '{') continue;
+            if (t.len == 0) continue;
             try addLine(a, lines, seen, t);
+            count += 1;
         }
+        if (count != s.colInt(2)) return error.CorruptTimelineChunk;
     }
 }
 
@@ -507,7 +588,8 @@ fn joinLinesAlloc(a: Allocator, lines: []const Line) ![]u8 {
 
 /// Moves the hot rows of one settled run into one chunk. A chunk that the run
 /// already has is merged in. Hot rows win over chunk rows with the same ID.
-fn packRun(a: Allocator, db: *sqlite.Db, thread_id: []const u8, run_id: []const u8) !Packed {
+fn packRun(a: Allocator, pass: Pass, version: i64, thread_id: []const u8, run_id: []const u8) !Packed {
+    const db = pass.st.db;
     var lines: std.ArrayList(Line) = .empty;
     defer freeLines(a, &lines);
     var seen: std.StringHashMapUnmanaged(void) = .empty;
@@ -525,6 +607,10 @@ fn packRun(a: Allocator, db: *sqlite.Db, thread_id: []const u8, run_id: []const 
     const use_zstd = compressed.len < raw.len;
     const payload = if (use_zstd) compressed else raw;
 
+    if (!pass.lockCurrent(version)) return .{};
+    defer pass.unlock();
+    try exec(db, "BEGIN IMMEDIATE");
+    errdefer exec(db, "ROLLBACK") catch {};
     _ = try execChanges(db, "DELETE FROM timeline_chunks WHERE thread_id=? AND run_id=?", &.{ thread_id, run_id });
     {
         const s = try Stmt.init(db, "INSERT INTO timeline_chunks(thread_id,run_id,min_seq,max_seq,entry_count,codec,raw_bytes,payload) VALUES(?,?,?,?,?,?,?,?)");
@@ -541,6 +627,7 @@ fn packRun(a: Allocator, db: *sqlite.Db, thread_id: []const u8, run_id: []const 
     }
     const tl_alias = "DELETE FROM timeline AS tl WHERE tl.thread_id=? AND " ++ entry_run_id ++ "=?";
     _ = try execChanges(db, tl_alias, &.{ thread_id, run_id });
+    try exec(db, "COMMIT");
     return .{ .entries = @intCast(lines.items.len), .raw_bytes = @intCast(raw.len), .stored_bytes = @intCast(payload.len) };
 }
 
@@ -565,10 +652,14 @@ pub fn runEntriesJsonAlloc(a: Allocator, st: *Store, run_id: []const u8) ![]u8 {
     defer freeLines(a, &arch);
     try loadArchiveLines(a, st, thread_id, &arch, &seen);
     for (arch.items) |l| {
-        const meta = std.json.parseFromSlice(EntryMeta, a, l.raw, .{ .ignore_unknown_fields = true }) catch continue;
+        const meta = try std.json.parseFromSlice(EntryMeta, a, l.raw, .{ .ignore_unknown_fields = true });
         defer meta.deinit();
         if (!std.mem.eql(u8, meta.value.RunID, run_id)) continue;
-        try lines.append(a, .{ .seq = l.seq, .id = try a.dupe(u8, l.id), .raw = try a.dupe(u8, l.raw) });
+        const id = try a.dupe(u8, l.id);
+        errdefer a.free(id);
+        const raw = try a.dupe(u8, l.raw);
+        errdefer a.free(raw);
+        try lines.append(a, .{ .seq = l.seq, .id = id, .raw = raw });
     }
     std.mem.sort(Line, lines.items, {}, lineLess);
     var buf: std.ArrayList(u8) = .empty;
@@ -594,7 +685,8 @@ fn isDigest(s: []const u8) bool {
 
 /// Removes `<data_dir>/artifacts` files that no artifacts row references, and
 /// stale `.artifact-*` temp files. Subdirectories (for example `artifacts/cua`) stay.
-fn gcOrphanArtifacts(a: Allocator, st: *Store) GcResult {
+fn gcOrphanArtifacts(a: Allocator, pass: Pass) GcResult {
+    const st = pass.st;
     var out: GcResult = .{};
     if (std.mem.eql(u8, st.dir, ":memory:")) return out;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -603,6 +695,7 @@ fn gcOrphanArtifacts(a: Allocator, st: *Store) GcResult {
     var dir = std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return out;
     defer dir.close(io);
 
+    const version = pass.version();
     var keep: std.StringHashMapUnmanaged(void) = .empty;
     defer {
         var it = keep.keyIterator();
@@ -650,6 +743,8 @@ fn gcOrphanArtifacts(a: Allocator, st: *Store) GcResult {
     }
     for (doomed.items) |name| {
         const size: i64 = if (dir.statFile(io, name, .{ .follow_symlinks = false })) |s| @intCast(s.size) else |_| continue;
+        if (!pass.lockCurrent(version)) break;
+        defer pass.unlock();
         dir.deleteFile(io, name) catch continue;
         out.deleted += 1;
         out.freed += size;
@@ -722,25 +817,34 @@ fn listCandidates(a: Allocator, st: *Store, cutoff_iso: []const u8, limit: i64) 
         for (ids.items) |id| a.free(id);
         ids.deinit(a);
     }
-    while (try s.step()) try ids.append(a, try a.dupe(u8, s.colSlice(0)));
+    while (try s.step()) {
+        const id = try a.dupe(u8, s.colSlice(0));
+        errdefer a.free(id);
+        try ids.append(a, id);
+    }
     return ids.toOwnedSlice(a);
 }
 
-fn autoArchive(a: Allocator, st: *Store, cfg: Config, now_secs: i64) ![]const []const u8 {
+fn autoArchive(a: Allocator, pass: Pass, cfg: Config, now_secs: i64) ![]const []const u8 {
     const cutoff = try formatIsoAlloc(a, now_secs - cfg.auto_archive_days * 86_400);
     defer a.free(cutoff);
     const now_iso = try formatIsoAlloc(a, now_secs);
     defer a.free(now_iso);
-    const ids = try listCandidates(a, st, cutoff, auto_archive_limit);
+    const version = pass.version();
+    const ids = try listCandidates(a, pass.st, cutoff, auto_archive_limit);
     defer a.free(ids);
     var done: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (done.items) |id| a.free(id);
         done.deinit(a);
     }
+    done.ensureTotalCapacity(a, ids.len) catch |err| {
+        for (ids) |id| a.free(id);
+        return err;
+    };
     for (ids) |id| {
-        const ok = archiveThread(a, st, id, now_iso) catch false;
-        if (ok) try done.append(a, id) else a.free(id);
+        const ok = if (pass.stopped() or pass.version() != version) false else archiveThread(a, pass, version, id, now_iso) catch false;
+        if (ok) done.appendAssumeCapacity(id) else a.free(id);
     }
     return done.toOwnedSlice(a);
 }
@@ -764,7 +868,10 @@ fn loadArchiveLines(a: Allocator, st: *Store, thread_id: []const u8, lines: *std
     const io = std.Io.Threaded.global_single_threaded.io();
     const path = try archivePathAlloc(a, st, thread_id, false);
     defer a.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch return;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
     defer a.free(bytes);
     var decoded = try archive.decodeRangeAlloc(a, bytes, std.math.minInt(i64), std.math.maxInt(i64));
     defer {
@@ -778,7 +885,8 @@ fn loadArchiveLines(a: Allocator, st: *Store, thread_id: []const u8, lines: *std
 /// the thread archived. The archive also holds the entries of an earlier archive.
 /// The native session binding stays, so the next turn still resumes it.
 /// Returns false when the thread is skipped.
-fn archiveThread(a: Allocator, st: *Store, thread_id: []const u8, now_iso: []const u8) !bool {
+fn archiveThread(a: Allocator, pass: Pass, version: i64, thread_id: []const u8, now_iso: []const u8) !bool {
+    const st = pass.st;
     if (std.mem.eql(u8, st.dir, ":memory:") or !safeThreadId(thread_id)) return false;
     const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -794,6 +902,12 @@ fn archiveThread(a: Allocator, st: *Store, thread_id: []const u8, now_iso: []con
 
     var archive_bytes: i64 = 0;
     var digest_hex: [64]u8 = @splat('0');
+    const tmp = try archivePathAlloc(a, st, thread_id, true);
+    defer a.free(tmp);
+    const dest = try archivePathAlloc(a, st, thread_id, false);
+    defer a.free(dest);
+    var staged = false;
+    defer if (staged) std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
     if (lines.items.len > 0) {
         const raws = try a.alloc([]const u8, lines.items.len);
         defer a.free(raws);
@@ -814,15 +928,15 @@ fn archiveThread(a: Allocator, st: *Store, thread_id: []const u8, now_iso: []con
         const dir_path = try std.fmt.allocPrint(a, "{s}/archives", .{st.dir});
         defer a.free(dir_path);
         try std.Io.Dir.cwd().createDirPath(io, dir_path);
-        const tmp = try archivePathAlloc(a, st, thread_id, true);
-        defer a.free(tmp);
-        const dest = try archivePathAlloc(a, st, thread_id, false);
-        defer a.free(dest);
+        staged = true;
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = karc });
-        std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), dest, io) catch |e| {
-            std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-            return e;
-        };
+    }
+
+    if (!pass.lockCurrent(version)) return false;
+    defer pass.unlock();
+    if (staged) {
+        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), dest, io);
+        staged = false;
     }
 
     // The new archive is a superset of the hot rows, so a failed transaction loses nothing.
@@ -846,6 +960,7 @@ fn archiveThread(a: Allocator, st: *Store, thread_id: []const u8, now_iso: []con
     }
     _ = try execChanges(db, "UPDATE threads SET summary_json=data WHERE id=?", &.{thread_id});
     try exec(db, "COMMIT");
+    pass.threadChanged(thread_id);
     return true;
 }
 
@@ -889,7 +1004,7 @@ test "maintenance prunes events and commands beyond the retain window" {
     var st = try Store.open(a, ":memory:");
     defer st.close();
     try testExec(&st,
-        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10005)
+        \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 11005)
         \\INSERT INTO events(event_id,kind,source,thread_id,run_id,epoch,at,schema_version)
         \\  SELECT 'ev'||i,'K','test','','',0,'',1 FROM n;
         \\WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2003)
@@ -897,11 +1012,65 @@ test "maintenance prunes events and commands beyond the retain window" {
     );
     var res = try run(a, &st, .{}, .{}, 0);
     defer res.deinit(a);
-    try std.testing.expectEqual(@as(i64, 5), res.db.pruned_events);
+    try std.testing.expectEqual(@as(i64, 1005), res.db.pruned_events);
     try std.testing.expectEqual(@as(i64, 3), res.db.pruned_commands);
     try std.testing.expectEqual(retain_events, try countRows(&st, "SELECT COUNT(*) FROM events"));
     try std.testing.expectEqual(@as(i64, 1), try countRows(&st, "SELECT COUNT(*) FROM commands WHERE id='c2003'"));
     try std.testing.expectEqual(@as(i64, 0), try countRows(&st, "SELECT COUNT(*) FROM commands WHERE id='c3'"));
+}
+
+test "maintenance rejects stale chunks and staged archives after a foreground write" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var actor = try Store.open(a, dir);
+    defer actor.close();
+    try seed(&actor);
+    var worker = try Store.openMaintenance(a, dir);
+    defer worker.close();
+    var mu: std.Io.Mutex = .init;
+    const pass: Pass = .{ .st = &worker, .gate = .{
+        .actor = &actor,
+        .mu = &mu,
+        .ctx = &actor,
+        .should_stop = struct {
+            fn check(_: *anyopaque) bool {
+                return false;
+            }
+        }.check,
+    } };
+    const stale = pass.version();
+    try t.expect(stale != 0);
+    try testExec(&actor, "UPDATE runs SET state='running' WHERE id='r1'");
+    try t.expect(pass.version() != stale);
+    const discarded = try packRun(a, pass, stale, "t-old", "r1");
+    try t.expectEqual(0, discarded.entries);
+    try t.expect(!try archiveThread(a, pass, stale, "t-old", "2026-12-13T00:00:00Z"));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "archives/t-old.karc", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "archives/.karc-t-old.tmp", .{}));
+    try t.expectEqual(2, try countRows(&actor, "SELECT COUNT(*) FROM timeline WHERE thread_id='t-old'"));
+
+    // A fresh pass can commit multiple runs. Its own commits must not
+    // invalidate the remainder of the candidate list.
+    try testExec(&actor, "UPDATE runs SET state='completed' WHERE id='r1'");
+    const rev = actor.cache.threads.rev;
+    var res = try runPass(a, pass, .{}, .{ .CompactLegacyTimelines = true, .RunAutoArchive = true }, 1_797_120_000);
+    defer res.deinit(a);
+    try t.expectEqual(2, res.db.compacted_runs);
+    try t.expectEqual(1, res.auto_archived_threads);
+    try t.expect(actor.cache.threads.rev > rev);
+    try t.expectEqual(1, try countRows(&actor, "SELECT COUNT(*) FROM timeline WHERE run_id='r3'"));
+    const entries = try runEntriesJsonAlloc(a, &actor, "r1");
+    defer a.free(entries);
+    try t.expect(std.mem.indexOf(u8, entries, "old a") != null);
+
+    // A busy foreground actor preempts a full database rewrite.
+    mu.lockUncancelable(t.io);
+    defer mu.unlock(t.io);
+    try t.expectEqual(1, yieldVacuum(&mu));
 }
 
 test "maintenance compacts settled runs into chunks and the readers still see them" {
@@ -1001,4 +1170,69 @@ test "maintenance reads the storage policy from settings" {
     try std.testing.expectEqual(@as(i64, 14), c2.auto_archive_days);
     const c3 = Config.fromSettingsJson(a, "not json");
     try std.testing.expectEqual(@as(i64, 14), c3.auto_archive_days);
+}
+
+test "maintenance preserves all originals if even one timeline entry is unreadable" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var st = try Store.open(a, dir);
+    defer st.close();
+    try seed(&st);
+    const pass: Pass = .{ .st = &st };
+    try testExec(&st,
+        \\UPDATE timeline SET data='{"ID":42,"RunID":"r1"}' WHERE id='e2';
+    );
+    const pack = packRun(a, pass, pass.version(), "t-old", "r1") catch null;
+    try t.expect(pack == null or pack.?.entries == 0);
+    try t.expectEqual(2, try countRows(&st, "SELECT COUNT(*) FROM timeline WHERE thread_id='t-old'"));
+    try t.expectEqual(0, try countRows(&st, "SELECT COUNT(*) FROM timeline_chunks"));
+    try testExec(&st,
+        \\UPDATE timeline SET data='{"ID":"e2","RunID":"r1"}' WHERE id='e2';
+        \\INSERT INTO timeline_chunks(thread_id,run_id,min_seq,max_seq,entry_count,codec,raw_bytes,payload)
+        \\VALUES('t-old','r1',3,4,2,'raw',19,'{"ID":"e3","Seq":3}');
+    );
+    try t.expect(!(archiveThread(a, pass, pass.version(), "t-old", "2026-01-02") catch false));
+    try t.expectEqual(2, try countRows(&st, "SELECT COUNT(*) FROM timeline WHERE thread_id='t-old'"));
+    try t.expectEqual(1, try countRows(&st, "SELECT COUNT(*) FROM timeline_chunks"));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "archives/t-old.karc", .{}));
+}
+
+test "maintenance does not overwrite an existing archive when reading it fails" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var st = try Store.open(a, dir);
+    defer st.close();
+    try seed(&st);
+    try tmp.dir.createDirPath(t.io, "archives");
+    const path = "archives/t-old.karc";
+    const oversized = (64 << 20) + 1;
+    {
+        const file = try tmp.dir.createFile(t.io, path, .{});
+        defer file.close(t.io);
+        try file.setLength(t.io, oversized);
+    }
+    const pass: Pass = .{ .st = &st };
+    try t.expect(!(archiveThread(a, pass, pass.version(), "t-old", "2026-01-02") catch false));
+    try t.expectEqual(oversized, (try tmp.dir.statFile(t.io, path, .{})).size);
+    try t.expectEqual(2, try countRows(&st, "SELECT COUNT(*) FROM timeline WHERE thread_id='t-old'"));
+}
+
+test "maintenance accepts explicit legacy sequence zero but never invents one for incomplete rows" {
+    const t = std.testing;
+    var lines: std.ArrayList(Line) = .empty;
+    defer freeLines(t.allocator, &lines);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(t.allocator);
+    try addLine(t.allocator, &lines, &seen, "{\"ID\":\"legacy\",\"Seq\":0}");
+    try t.expectError(error.MissingField, addLine(t.allocator, &lines, &seen, "{\"ID\":\"incomplete\"}"));
+    try t.expectEqual(1, lines.items.len);
+    try t.expectEqual(0, lines.items[0].seq);
 }

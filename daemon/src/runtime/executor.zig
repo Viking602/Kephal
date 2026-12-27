@@ -12,6 +12,7 @@ const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const auth_probe = @import("auth.zig");
 const codex_profile = @import("codex_profile.zig");
+const pi_profile = @import("pi_profile.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
 const turn_watchdog = @import("turn_watchdog.zig");
@@ -39,6 +40,19 @@ pub const ExecutionOutcome = struct {
     output_tokens: i64 = 0,
     bound_session_id: []u8 = &.{},
     error_message: []u8 = &.{},
+
+    fn terminalState(self: *const ExecutionOutcome) []const u8 {
+        if (self.cancelled) return "cancelled";
+        if (self.failed) return "failed";
+        return if (self.completed) "completed" else "interrupted";
+    }
+
+    /// A killed child can close stdout cleanly after emitting only progress.
+    /// For Codex only turn/completed (or watchdog settlement) confirms success.
+    fn interruptedOnExit(self: *const ExecutionOutcome, rt: []const u8, stopping: bool, clean_eof: bool) bool {
+        if (self.completed or self.failed or self.cancelled) return false;
+        return stopping or (clean_eof and self.text_bytes > 0 and std.mem.eql(u8, rt, "codex"));
+    }
 
     pub fn deinit(self: *ExecutionOutcome, a: Allocator) void {
         if (self.bound_session_id.len > 0) a.free(self.bound_session_id);
@@ -1318,6 +1332,11 @@ fn isInteractiveRole(role: []const u8) bool {
     return false;
 }
 
+pub fn isSubagentRole(role: []const u8) bool {
+    const r = std.mem.trim(u8, role, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(r, "subagent") or std.ascii.eqlIgnoreCase(r, "subagent-readonly");
+}
+
 /// Transform GUI ask_user decision (`"answer:{\"q1\":[\"A\"]}"`) into Codex / ACP
 /// `ToolRequestUserInputResponse.answers` JSON (`{"q1":{"answers":["A"]}}`).
 pub fn formatCodexUserInputAnswersAlloc(a: Allocator, dec_opt: ?[]const u8) ![]u8 {
@@ -1454,6 +1473,34 @@ pub fn appendInteractiveAskContextAlloc(
         "<kephal_interactive_ask>\nWhen you need to ask the user clarifying questions or present multiple-choice options in Kephal, call the `kephal` MCP tool `ask_user` (server `kephal`, tool `ask_user`, with `questions: [{id, header, question, options: [{label, description}], multi_select, allow_custom}]`) rather than printing plain-text `[1]/[2]/[3]` option lists (native `ask_question` may be unavailable in headless ACP mode).\n</kephal_interactive_ask>\n\n"
     else
         "<kephal_interactive_ask>\nWhen you need to ask the user clarifying questions or present multiple-choice options in Kephal, prefer the `kephal` MCP tool `ask_user` (`mcp__kephal__ask_user`) if native `AskUserQuestion` is unavailable in headless mode, rather than printing plain-text numbered option lists.\n</kephal_interactive_ask>\n\n";
+    return try std.mem.concat(a, u8, &.{ note, prompt });
+}
+
+/// Prepend a concise one-time `<kephal_subagent_lifecycle>` directive for interactive
+/// main-agent sessions so the main agent proactively closes completed subagents instead
+/// of letting finished subagents accumulate and hit runtime concurrency limits
+/// (e.g., Codex `max_threads` via `close_agent`, AGY active subagent cap via
+/// `manage_subagents(Action="kill")`, or Kephal MCP `subagent_close`).
+pub fn appendSubagentLifecycleContextAlloc(
+    a: Allocator,
+    runtime: []const u8,
+    role: []const u8,
+    thread_id: []const u8,
+    has_workspace_mcp: bool,
+    prompt: []const u8,
+) !?[]u8 {
+    if (!isInteractiveRole(role)) return null;
+    const is_codex = std.ascii.eqlIgnoreCase(runtime, "codex");
+    const is_agy = std.ascii.eqlIgnoreCase(runtime, "agy");
+    if (!is_codex and !is_agy and !has_workspace_mcp) return null;
+    if (warm_pool.markSubagentLifecycleHintSent(thread_id, runtime)) return null;
+
+    const note = if (is_codex)
+        "<kephal_subagent_lifecycle>\nSubagent slot hygiene: whenever a spawned subagent completes and you have integrated its result, proactively call `close_agent` on that completed subagent immediately (unless you specifically need another follow-up turn on it) so finished subagents do not stay open and trigger Codex's concurrent agent limit error. For Kephal MCP subagents (`delegate_task`), call `subagent_close` after completion to release their runtime slots.\n</kephal_subagent_lifecycle>\n\n"
+    else if (is_agy)
+        "<kephal_subagent_lifecycle>\nSubagent slot hygiene: whenever a subagent launched via `invoke_subagent` finishes and you have integrated its result, proactively close it with `manage_subagents(Action=\"kill\", ConversationIds=[...])` (unless you genuinely need to send it a follow-up) so completed subagents do not accumulate and trigger concurrent subagent limit errors. For Kephal MCP `delegate_task` subagents, call `subagent_close` after completion.\n</kephal_subagent_lifecycle>\n\n"
+    else
+        "<kephal_subagent_lifecycle>\nSubagent slot hygiene: whenever a delegated subagent (`delegate_task`) finishes and you have integrated its result, proactively call `subagent_close` (or close it via your runtime's native close tool) so completed subagents do not stay open or exhaust concurrent subagent limits.\n</kephal_subagent_lifecycle>\n\n";
     return try std.mem.concat(a, u8, &.{ note, prompt });
 }
 
@@ -1707,6 +1754,7 @@ test "AGY guard sync never replaces an unreadable or malformed hooks file" {
 }
 
 fn canReuseWarmEntry(daemon: *Daemon, spec: *const LiveTurnSpec, sink: *const LiveSink) bool {
+    if (isSubagentRole(spec.role)) return false;
     return sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled();
 }
 
@@ -3726,7 +3774,8 @@ pub const OpenCodeControl = struct {
         defer a.free(resp.body);
         if (resp.status != 200) {
             std.log.warn("opencode steer rejected on session {s} (HTTP {d})", .{ self.session_id, resp.status });
-            return false;
+            if (resp.status == 409) return false;
+            return error.SteerDeliveryUnknown;
         }
         const ok = opencode.acceptedSteer(a, resp.body, self.session_id, id, text) catch |err| {
             std.log.warn("opencode steer ack parse failed on session {s} ({s})", .{ self.session_id, @errorName(err) });
@@ -3734,8 +3783,9 @@ pub const OpenCodeControl = struct {
         };
         if (!ok) {
             std.log.warn("opencode steer ack mismatch on session {s}", .{self.session_id});
+            return error.SteerDeliveryUnknown;
         }
-        return ok;
+        return true;
     }
 
     fn waitForSteer(self: *OpenCodeControl) void {
@@ -4998,7 +5048,10 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, thinking, route_fp, probe_env.get("PI_CODING_AGENT_DIR") orelse "" });
+    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}\x00{s}\x00{s}", .{
+        agent_sandbox.poolExe(spec.sandbox, exe),       spec.cwd,        spec.thread_id,  eff_model, thinking, route_fp,
+        probe_env.get("PI_CODING_AGENT_DIR") orelse "", daemon.data_dir, daemon.self_exe,
+    });
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -5014,9 +5067,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         warm_pool.applyFastStartupEnv(&env);
         try env.put("PYTHONUTF8", "1");
         try env.put("PYTHONIOENCODING", "utf-8");
-        if (pi_route) |r| {
-            try env.put("PI_CODING_AGENT_DIR", r.agent_dir);
-        }
+        const has_mcp = try pi_profile.prepare(a, io, &env, daemon.self_exe, daemon.data_dir, spec.thread_id, if (pi_route) |r| r.agent_dir else null);
 
         const launch = try warm_pool.resolvePiDirectLaunchAlloc(a, io, exe, &env);
         defer launch.deinit(a);
@@ -5025,9 +5076,8 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         defer argv.deinit(a);
         try argv.append(a, launch.exe);
         if (launch.prefix_arg) |pa| try argv.append(a, pa);
-        // Isolate from unmanaged host ~/.pi/agent extensions (which can fail startup when expired/broken),
-        // matching Go `pi_materializer.go` clean startup flags while still using Pi's auth.json OAuth logins.
-        try argv.appendSlice(a, &.{ "--mode", "rpc", "--no-extensions", "--no-themes", "--no-prompt-templates", "--no-approve" });
+        try argv.appendSlice(a, &pi_profile.rpc_args);
+        if (has_mcp) try argv.appendSlice(a, &pi_profile.mcp_args);
         if (pi_route) |r| try argv.appendSlice(a, &.{ "--provider", r.provider_id });
         if (eff_model.len > 0) try argv.appendSlice(a, &.{ "--model", eff_model });
         if (thinking.len > 0) try argv.appendSlice(a, &.{ "--thinking", thinking });
@@ -5402,6 +5452,11 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+            if (appendSubagentLifecycleContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_sub| {
+                if (expanded) |prompt| a.free(prompt);
+                expanded = with_sub;
+                spec.prompt = with_sub;
+            }
             if (appendInteractiveAskContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_ask| {
                 if (expanded) |prompt| a.free(prompt);
                 expanded = with_ask;
@@ -5561,6 +5616,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 break :blk null;
             };
 
+            const stopping = daemon.stopping.load(.acquire);
             if (daemon.isRunCancelled(spec.run_id)) {
                 sink.finishReasoningIfOpen();
                 sink.finishAssistantIfOpen();
@@ -5581,6 +5637,18 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 defer if (diag.len > 0) a.free(diag);
                 if (diag.len > 0) sink.emitDiagnosticWarning(diag);
                 sink.outcome.completed = true;
+            } else if (sink.outcome.interruptedOnExit(rt, stopping, run_err == null)) {
+                sink.finishReasoningIfOpen();
+                sink.finishAssistantIfOpen();
+                sink.finishOpenTools("interrupted");
+                if (stopping or sink.outcome.error_message.len == 0) {
+                    if (sink.outcome.error_message.len != 0) a.free(sink.outcome.error_message);
+                    const msg = if (stopping)
+                        (if (wd_is_zh) "后端关闭，任务已中断。" else "Run interrupted by daemon shutdown.")
+                    else
+                        (if (wd_is_zh) "Codex 在确认本轮完成前断开连接。" else "Codex disconnected before confirming turn completion.");
+                    sink.outcome.error_message = a.dupe(u8, msg) catch &.{};
+                }
             } else if (run_err) |err| {
                 sink.finishReasoningIfOpen();
                 sink.finishAssistantIfOpen();
@@ -5606,8 +5674,8 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
         }
     }
 
-    const final_state = if (sink.outcome.cancelled) "cancelled" else if (sink.outcome.failed) "failed" else "completed";
-    if (sink.outcome.failed or sink.outcome.cancelled) {
+    const final_state = sink.outcome.terminalState();
+    if (!std.mem.eql(u8, final_state, "completed")) {
         const seq = sink.allocSeq();
         var eid_buf: [64]u8 = undefined;
         const eid = std.fmt.bufPrint(&eid_buf, "{s}-result-{d}", .{ spec.run_id, seq }) catch "res";
@@ -5640,7 +5708,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 spec.provider_id
             else
                 "";
-            const persist_bound_session = effective_bound_sid.len > 0 and ((!sink.outcome.failed and !sink.outcome.cancelled) or
+            const persist_bound_session = effective_bound_sid.len > 0 and (std.mem.eql(u8, final_state, "completed") or
                 sink.outcome.text_bytes > 0 or
                 sink.outcome.tool_events > 0);
             var rrb: shared.json_raw.RawBuilder = .{};
@@ -5742,8 +5810,31 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
             }
             daemon.event_cv.broadcast(io);
             daemon.broadcastDelta(ev_seq, .{ .runs = true, .threads = true }, spec.thread_id, .run_upsert, final_run_json);
+            // Proactively reap finished subagent runtime processes and driver handles so
+            // completed subagents never linger in warm_pool or hold open session slots.
+            if (isSubagentRole(spec.role)) {
+                warm_pool.evictThread(spec.thread_id, "");
+                @import("../cua/driver_mcp.zig").closeSession(spec.thread_id);
+                _ = daemon.pty.closeSession(spec.thread_id);
+            }
         }
     }
+}
+
+test "daemon shutdown and Codex EOF do not promote a progress message to success" {
+    var out: ExecutionOutcome = .{ .text_bytes = 32 };
+    try std.testing.expect(out.interruptedOnExit("codex", true, true));
+    try std.testing.expect(out.interruptedOnExit("codex", false, true));
+    try std.testing.expect(out.interruptedOnExit("claude", true, false));
+    try std.testing.expect(!out.interruptedOnExit("claude", false, true));
+    try std.testing.expectEqualStrings("interrupted", out.terminalState());
+    out.completed = true;
+    try std.testing.expect(!out.interruptedOnExit("codex", true, true));
+    try std.testing.expectEqualStrings("completed", out.terminalState());
+    out.failed = true;
+    try std.testing.expectEqualStrings("failed", out.terminalState());
+    out.cancelled = true;
+    try std.testing.expectEqualStrings("cancelled", out.terminalState());
 }
 
 /// Legacy single-command subprocess turn helper (retained for unit tests).
@@ -5964,8 +6055,13 @@ test "Pi live turns spawn a child and reuse its RPC pipes on the next prompt" {
     defer tmp.cleanup();
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
-    const d = try Daemon.init(a, ":memory:", "0.2.0-zig", "test", "");
+    const d = try Daemon.init(a, cwd, "0.2.0-zig", "test", "kephal");
     defer d.deinit();
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{ .pi = .{
+        .env = .{.{ .key = "PI_CODING_AGENT_DIR", .value = cwd }},
+    } } }, .{});
+    a.free(d.settings_json);
+    d.settings_json = settings;
 
     // A fresh process answers get_state once, then gives each prompt a distinct reply.
     const windows = builtin.os.tag == .windows;
@@ -5975,10 +6071,18 @@ test "Pi live turns spawn a child and reuse its RPC pipes on the next prompt" {
     const first = "{\"type\":\"agent_end\"}";
     const second = "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"ok\"}}";
     const script = if (windows)
-        "@echo off\r\n" ++ read ++ "echo " ++ init ++ "\r\n" ++ read ++ "echo " ++ first ++ "\r\n" ++
+        "@echo off\r\n" ++
+            "if not defined KEPHAL_WORKSPACE_TOKEN exit /b 1\r\n" ++
+            "if not \"%KEPHAL_THREAD_ID%\"==\"pi-test\" exit /b 1\r\n" ++
+            "if not exist \"%PI_CODING_AGENT_DIR%\\mcp.json\" exit /b 1\r\n" ++
+            "if not \"%~8\"==\"builtin:mcp\" exit /b 1\r\n" ++
+            read ++ "echo " ++ init ++ "\r\n" ++ read ++ "echo " ++ first ++ "\r\n" ++
             read ++ "echo " ++ second ++ "\r\necho " ++ first ++ "\r\n"
     else
-        "#!/bin/sh\n" ++ read ++ "echo '" ++ init ++ "'\n" ++ read ++ "echo '" ++ first ++ "'\n" ++
+        "#!/bin/sh\n" ++
+            "[ -n \"$KEPHAL_WORKSPACE_TOKEN\" ] && [ \"$KEPHAL_THREAD_ID\" = pi-test ] || exit 1\n" ++
+            "[ -f \"$PI_CODING_AGENT_DIR/mcp.json\" ] && [ \"$8\" = builtin:mcp ] || exit 1\n" ++
+            read ++ "echo '" ++ init ++ "'\n" ++ read ++ "echo '" ++ first ++ "'\n" ++
             read ++ "echo '" ++ second ++ "'\necho '" ++ first ++ "'\n";
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = script, .flags = .{ .permissions = .executable_file } });
     const exe = try std.fs.path.join(a, &.{ cwd, name });
@@ -8042,6 +8146,30 @@ test "LiveSink preserves sequential [asst 1] -> [tool] -> [asst 2] and steer spl
     try std.testing.expectEqual(@as(usize, 2), asst_n);
     try std.testing.expectEqualStrings("First sentence.", assts[0]);
     try std.testing.expectEqualStrings("Second sentence.", assts[1]);
+}
+
+test "subagent lifecycle guidance fires once per interactive thread and marks subagent roles non-reusable" {
+    const a = std.testing.allocator;
+    try std.testing.expect(isSubagentRole("subagent"));
+    try std.testing.expect(isSubagentRole("subagent-readonly"));
+    try std.testing.expect(!isSubagentRole(""));
+    try std.testing.expect(!isSubagentRole("worker"));
+
+    const codex_first = (try appendSubagentLifecycleContextAlloc(a, "codex", "", "sub-hint-codex-1", true, "review")).?;
+    defer a.free(codex_first);
+    try std.testing.expect(std.mem.indexOf(u8, codex_first, "<kephal_subagent_lifecycle>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, codex_first, "close_agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, codex_first, "subagent_close") != null);
+    try std.testing.expectEqual(@as(?[]u8, null), try appendSubagentLifecycleContextAlloc(a, "codex", "", "sub-hint-codex-1", true, "next"));
+
+    const agy_first = (try appendSubagentLifecycleContextAlloc(a, "agy", "", "sub-hint-agy-1", true, "review")).?;
+    defer a.free(agy_first);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "manage_subagents") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agy_first, "subagent_close") != null);
+
+    // Subagent child roles must never receive the parent lifecycle prompt.
+    try std.testing.expectEqual(@as(?[]u8, null), try appendSubagentLifecycleContextAlloc(a, "codex", "subagent", "sub-hint-child-1", true, "hi"));
+    try std.testing.expectEqual(@as(?[]u8, null), try appendSubagentLifecycleContextAlloc(a, "agy", "subagent-readonly", "sub-hint-child-2", true, "hi"));
 }
 
 test {

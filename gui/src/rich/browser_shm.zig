@@ -54,6 +54,8 @@ pub const BrowserHistoryEntry = struct { url: Str = "", title: Str = "", visited
 pub const BrowserTabRecord = struct {
     snapshot: BrowserTab = .{},
     thread_id: Str = "",
+    handoff: ?@import("shared").protocol.BrowserHandoff = null,
+    agent_control: ?@import("shared").protocol.BrowserAgentControl = null,
     residency: struct { phase: Str = "", since: Str = "" } = .{},
     refusal: Str = "",
     find_query: Str = "",

@@ -1,6 +1,6 @@
 //! storage.maintain and the background storage maintenance pass.
-//! The logic lives in store/maintenance.zig. storage.maintain runs with actor_mu
-//! held (a normal registry method). The background pass locks actor_mu itself.
+//! The RPC dispatcher and background worker serialize on storage_mu, then
+//! use actor_mu only for settings, validated commits and event publication.
 const std = @import("std");
 const rpc = @import("registry.zig");
 const maintenance = @import("../../store/maintenance.zig");
@@ -22,23 +22,44 @@ fn nowSecs() i64 {
 
 const nowMs = @import("shared").time.awakeMs;
 
-/// Runs one pass. The caller holds actor_mu. Emits ThreadUpdated for each archived
-/// thread and for each thread whose native session was evicted.
-pub fn runLocked(d: *Daemon, a: Allocator, p: maintenance.Params) !maintenance.Result {
+fn stopBackground(ctx: *anyopaque) bool {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    return !d.isMaintenanceIdle();
+}
+
+fn stopManual(ctx: *anyopaque) bool {
+    const d: *Daemon = @ptrCast(@alignCast(ctx));
+    return d.stopping.load(.acquire) or d.draining.load(.acquire);
+}
+
+/// Enter and return with both locks held. File-backed stores always run
+/// preparation and filesystem work off the actor, even for the manual RPC.
+pub fn runLocked(d: *Daemon, a: Allocator, p: maintenance.Params, should_stop: *const fn (*anyopaque) bool) !maintenance.Result {
     const cfg = maintenance.Config.fromSettingsJson(a, d.settings_json);
-    var res = try maintenance.run(a, &d.store, cfg, p, nowSecs());
+    const cache_cfg = native_cache.Config.fromSettingsJson(a, d.settings_json);
+    const disk = !std.mem.eql(u8, d.data_dir, ":memory:");
+    if (disk) d.actor_mu.unlock(io());
+    defer if (disk) d.actor_mu.lockUncancelable(io());
+
+    var worker = if (disk) try @import("../../store/db.zig").Store.openMaintenance(a, d.data_dir) else null;
+    defer if (worker) |*st| st.close();
+    const pass: maintenance.Pass = .{
+        .st = if (worker) |*st| st else &d.store,
+        .event_cv = &d.event_cv,
+        .gate = if (disk) .{
+            .actor = &d.store,
+            .mu = &d.actor_mu,
+            .ctx = d,
+            .should_stop = should_stop,
+        } else null,
+    };
+    if (pass.stopped()) return .{};
+    var res = try maintenance.runPass(a, pass, cfg, p, nowSecs());
     errdefer res.deinit(a);
-    var gc: native_cache.GcResult = .{};
-    defer gc.deinit(a);
-    if (p.RunNativeCacheGC) {
-        gc = try native_cache.gcPass(a, &d.store, d.data_dir, native_cache.Config.fromSettingsJson(a, d.settings_json));
+    if (p.RunNativeCacheGC and !pass.stopped()) {
+        const gc = try native_cache.gcPass(a, pass, cache_cfg);
         res.native_sessions_evicted = gc.evicted;
         res.native_cache_freed_bytes = gc.freed_bytes;
-    }
-    if (res.archived_ids.len > 0 or gc.thread_ids.len > 0) {
-        for (res.archived_ids) |tid| _ = try d.store.emitEvent("ThreadUpdated", "core", tid, "", 0, null);
-        for (gc.thread_ids) |tid| _ = try d.store.emitEvent("ThreadUpdated", "core", tid, "", 0, null);
-        d.event_cv.broadcast(io());
     }
     return res;
 }
@@ -46,7 +67,7 @@ pub fn runLocked(d: *Daemon, a: Allocator, p: maintenance.Params) !maintenance.R
 fn maintain(ctx: *const rpc.Ctx) ![]u8 {
     const p = try ctx.parse(maintenance.Params);
     defer p.deinit();
-    var res = try runLocked(ctx.daemon, ctx.a, p.value);
+    var res = try runLocked(ctx.daemon, ctx.a, p.value, stopManual);
     defer res.deinit(ctx.a);
     return res.jsonAlloc(ctx.a);
 }
@@ -122,6 +143,8 @@ pub const Background = struct {
 
     fn pass(self: *Background, first: bool) bool {
         const a = self.d.allocator;
+        if (!self.d.storage_mu.tryLock()) return false;
+        defer self.d.storage_mu.unlock(io());
         self.d.actor_mu.lockUncancelable(io());
         defer self.d.actor_mu.unlock(io());
         if (!self.d.isMaintenanceIdle()) return false;
@@ -130,7 +153,7 @@ pub const Background = struct {
             .CompactLegacyTimelines = true,
             .RunAutoArchive = true,
             .RunNativeCacheGC = true,
-        }) catch |err| {
+        }, stopBackground) catch |err| {
             std.log.debug("background storage maintenance failed: {s}", .{@errorName(err)});
             return false;
         };
@@ -150,14 +173,15 @@ pub const Background = struct {
     /// SQLite reports substantial reclaimable space or WAL bloat.
     pub fn compactIfNeeded(self: *Background) bool {
         const a = self.d.allocator;
+        if (!self.d.storage_mu.tryLock()) return false;
+        defer self.d.storage_mu.unlock(io());
         self.d.actor_mu.lockUncancelable(io());
         defer self.d.actor_mu.unlock(io());
         if (!self.d.isMaintenanceIdle()) return false;
         if (!maintenance.needsAutoCompaction(&self.d.store)) return false;
         var res = runLocked(self.d, a, .{
             .CompactLegacyTimelines = true,
-            .Vacuum = true,
-        }) catch |err| {
+        }, stopBackground) catch |err| {
             std.log.debug("auto idle database compaction failed: {s}", .{@errorName(err)});
             return false;
         };

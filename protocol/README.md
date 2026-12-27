@@ -13,6 +13,32 @@
 - **macOS**: Unix domain socket (`/tmp/kephal-<uid>/<sha256[:28]>.sock`), peer PID verified via `LOCAL_PEERPID`.
 - **Linux**: Unix domain socket (`/tmp/kephal-<uid>/<sha256[:28]>.sock`), peer PID verified via `SO_PEERCRED`.
 
+## Browser handoff
+
+On startup and conversation switches a hidden pane asks for `browser.status` with `handoff_only` and the current `thread_id`. If no handoff is pending for the thread the daemon returns JSON `null` and the client keeps its existing browser state.
+
+The daemon emits a thread-scoped `browser.handoff` event. The desktop refreshes `browser.status` even if the browser pane is closed. Each tab belonging to that thread carries the same [handoff](rpc-fixtures/browser_handoff.json) with the request ID, the tab to reveal and a brief instruction. The desktop sends `browser.return_control` with the matching thread, request ID and the tab the user chose. The response has the same shape as `browser.status`. The request accepts a single return. A returned tab carries `agent_control` in desktop status with the request ID, selected tab and originating `run_id`. The instruction is cleared on return.
+
+A desktop `browser.take_control` request includes `thread_id`, `handoff_id` and `tab_id`. It must match the most recent return and the current run. It creates a fresh request ID and sets `taken_over` so a delayed click from the previous handoff cannot release the new one. Closing the final tab clears pending and returned states.
+
+The desktop sends the same identifiers to `browser.stop_task` to end the displayed browser task in either control state. The daemon verifies the request against the tab owner and run lease, wakes pending waits, invalidates browser handles and removes the overlay. The agent sees `BROWSER_TASK_STOPPED` on a waiting, interrupted or subsequent browser tool call. The run, other tools and open tabs remain active. A different live run in the same thread clears the stop. A standalone client without a run can start fresh after the user closes its last tab.
+
+The [browser MCP](../docs/browser-mcp.md) waits for that decision outside the actor lock. The agent's status response omits tab details and the desktop request ID while the user has control.
+
+## Agent installation and authentication
+
+The desktop uses `runtime.install.status` to follow active jobs by runtime. An upgrade has
+`action: "update"`. A job reports its current or last attempted `stage`. During downloads
+`downloaded_bytes` is the number written and `total_bytes` is zero when the length is unknown.
+Failures may include `http_status`, `exit_code`, a reason in `message` and a bounded diagnostic
+tail in `output`. Missing optional fields indicate that the information is unavailable.
+
+`runtime.auth.status` returns running and failed jobs by default. Pass
+`{"IncludeFinished":true}` to include the most recent successful or cancelled job for
+each runtime and omit raw terminal output. One-time links and device codes are only
+available while authentication is in progress. The fixture is
+`rpc-fixtures/runtime_operations.json`.
+
 ## Selected conversation history
 
 See the [performance results and benchmark instructions](../docs/history-performance.md) for the desktop and streaming read paths.
@@ -52,13 +78,17 @@ All Bot methods take [`BotRequest` parameters](rpc-fixtures/bot_requests.json) a
 | `bot.state` | `bot_id`, `run_id` | On a `BotProgress` event matching the active message, request only the current partial assistant reply. Ignore empty or stale responses. A `BotChanged` event still requires a fresh snapshot. |
 | `bot.save` | `bot` | Create with an empty `bot.id` and version 0. To edit, send the current ID and version with the complete form. |
 | `bot.delete` | `bot_id` | Remove the Bot. Its projects and execution threads remain. |
-| `bot.send` | `bot_id`, `conversation_id`, `client_id`, `text` | Enqueue a turn in this Bot's FIFO. Refresh state after `BotChanged` for interim text, tool activity and the final reply. |
+| `bot.send` | `bot_id`, `conversation_id`, `client_id`, `text` | Send to the conversation at any time. The daemon delivers the message to the active Bot or starts work with the conversation history if idle. Refresh after `BotChanged` for replies, approvals and tool activity. |
 | `bot.routine` | `bot_id`, `conversation_id`, `routine_action`, `routine`, `client_id` on create | Save, pause, resume, run or delete a scheduled prompt for this conversation. |
 | `bot.dispatch` | `bot_id`, `conversation_id`, `client_id`, `project_id`, `thread_id`, `agent`, `text` | Submit a task directly to an Agent. Leave `thread_id` empty to create a thread in the target project. |
 | `bot.cancel` | `bot_id`, `run_id` | Cancel a specific run dispatched by this Bot. |
-| `bot.stop` | `bot_id`, `run_id` | Stop the turn identified by `active_message`. Queued messages keep their order. Use `bot.cancel` for accepted Agent runs. |
+| `bot.stop` | `bot_id`, `run_id` | Stop the work identified by `active_message`, including a chat waiting for worker capacity. Use `bot.cancel` for accepted Agent runs. |
 | `bot.decide` | `bot_id`, `approval_id`, `decision` | Accept or decline the single proposed edit. Only `accept` and `decline` are valid. The daemon rejects stale approvals. |
 | `bot.models.test` | `bot_id`, `bot` | Test the form's model selection without saving. This call waits for the model and returns `test_result="ok"` on success. |
+
+Send to the Bot using its `conversation_id` regardless of `busy`. Each message has its own `id`. Render both `user` and `steer` as user messages. The shared `turn_id` groups work for history, progress and cancellation. A new message interrupts outdated inference and withdraws a pending Bot edit approval. Commands and submitted Agent runs keep reporting results. When all workers are occupied, additional messages join the same visible request before inference starts. The `queued` count covers background prompts.
+
+Retry an uncertain send with the same `client_id` and payload even if the Bot has finished replying. The daemon checks duplicates before resolving the active work. Older callers can supply an optional `run_id` guard that must match `active_message` or the send fails with `BotTurnChanged`. Each message is limited to 32 KiB. An active request accepts up to 32 updates totaling 64 KiB. Preserve the draft on `BotSteerLimit`.
 
 For `bot.routine`, use `routine_action="save"` and supply a name, prompt and schedule. Omit the ID and supply a fresh `client_id` to create. Retry an uncertain creation with the same key and payload. Edits and the actions `pause`, `resume`, `run` and `delete` require the latest routine ID and version from `BotState.routines`. Refetch on `BotRoutineChanged`. Running manually preserves the schedule. Pause and deletion affect future triggers only.
 

@@ -2290,6 +2290,72 @@ fn jsonBoolField(obj: std.json.ObjectMap, key: []const u8) bool {
 
 const jsonTrimmedStr = @import("shared").fields.trimmedString;
 
+// OAuthProviderStatus.email is the per-connection display string (OpenCode
+// labels can be handles). Never promote it to the runtime's billing identity.
+fn displayableIdentity(value: []const u8) bool {
+    if (value.len == 0 or value.len > 254 or !std.unicode.utf8ValidateSlice(value)) return false;
+    for (value) |ch| if (std.ascii.isControl(ch)) return false;
+    for ([_][]const u8{ "cred_", "sk-", "sk_", "ghp_", "gho_", "github_pat_", "eyJ", "Bearer ", "oauth:", "ya29." }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(value, prefix)) return false;
+    }
+    if (std.mem.indexOfAny(u8, value, "/\\=?") != null) return false;
+    if (value.len >= 32 and std.mem.indexOfAny(u8, value, "@ ") == null) return false;
+    return true;
+}
+
+fn identityField(obj: std.json.ObjectMap, keys: []const []const u8, depth: u8) []const u8 {
+    for (keys) |key| {
+        const v = jsonTrimmedStr(obj, key);
+        if (displayableIdentity(v)) return v;
+    }
+    if (depth > 0) {
+        for ([_][]const u8{ "account", "user", "profile", "metadata" }) |key| {
+            const child = obj.get(key) orelse continue;
+            if (child != .object) continue;
+            const v = identityField(child.object, keys, depth - 1);
+            if (v.len > 0) return v;
+        }
+    }
+    return "";
+}
+
+fn oauthIdentityAlloc(a: Allocator, obj: std.json.ObjectMap, source: enum { pi, opencode }) ![]u8 {
+    const mail = identityField(obj, &.{ "email", "emailAddress", "email_address", "accountEmail", "account_email" }, 2);
+    if (mail.len != 0) return a.dupe(u8, mail);
+
+    // Only use claims for display. Login state, expiry and logout targeting
+    // are determined independently by the runtime. Never use refresh tokens.
+    if (source == .pi) {
+        for ([_][]const u8{ "idToken", "id_token", "access" }) |key| {
+            const token = jsonTrimmedStr(obj, key);
+            if (token.len == 0 or token.len > 32 * 1024 or std.mem.countScalar(u8, token, '.') != 2) continue;
+            var claims = try parseOpenAIJwtClaimsAlloc(a, token);
+            defer claims.deinit(a);
+            if (displayableIdentity(claims.email)) return a.dupe(u8, claims.email);
+        }
+    }
+    const handle = identityField(obj, &.{ "username", "userName", "user_name", "preferred_username", "login", "displayName", "display_name" }, 2);
+    if (handle.len != 0) return a.dupe(u8, handle);
+    for ([_][]const u8{ "user", "account", "profile" }) |key| {
+        const child = obj.get(key) orelse continue;
+        if (child != .object) continue;
+        const name = jsonTrimmedStr(child.object, "name");
+        if (displayableIdentity(name)) return a.dupe(u8, name);
+    }
+    const label = jsonTrimmedStr(obj, "label");
+    if (displayableIdentity(label) and !std.ascii.eqlIgnoreCase(label, "oauth") and !std.ascii.eqlIgnoreCase(label, "default")) return a.dupe(u8, label);
+
+    // Explicit account IDs only. A connection's "id" is a credential locator.
+    for ([_][]const u8{ "accountId", "account_id", "userId", "user_id" }) |key| {
+        const raw = jsonTrimmedStr(obj, key);
+        if (raw.len < 6 or raw.len > 128 or std.mem.startsWith(u8, raw, "cred_")) continue;
+        for (raw) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') break;
+        } else return std.fmt.allocPrint(a, "…{s}", .{raw[raw.len - 4 ..]});
+    }
+    return &.{};
+}
+
 fn jsonExpiryUnix(obj: std.json.ObjectMap) i64 {
     for ([_][]const u8{ "expires", "expiresAt", "expires_at" }) |k| {
         if (obj.get(k)) |ev| {
@@ -2391,9 +2457,7 @@ fn probePiStatusAlloc(
                             const time_expired = ref_tok.len == 0 and exp_s > 0 and exp_s <= now_s + 30;
                             const is_expired = explicit_expired or time_expired;
 
-                            var hit_email: []u8 = &.{};
-                            const raw_email = jsonTrimmedStr(obj, "email");
-                            if (raw_email.len > 0) hit_email = try a.dupe(u8, raw_email);
+                            const hit_email = try oauthIdentityAlloc(a, obj, .pi);
                             errdefer if (hit_email.len > 0) a.free(hit_email);
 
                             var hit_msg: []u8 = &.{};
@@ -2740,17 +2804,7 @@ pub fn probeDimStatusAlloc(
 // OpenCode 2 stores accounts in its own database. Only consume the public
 // auth list projection; an integration may have multiple saved credentials.
 fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
-    const Connection = struct {
-        type: []const u8 = "",
-        id: []const u8 = "",
-        method: []const u8 = "",
-        label: []const u8 = "",
-        status: ?struct {
-            status: []const u8 = "",
-            message: []const u8 = "",
-        } = null,
-    };
-    const Integration = struct { id: []const u8, connections: []const Connection = &.{} };
+    const Integration = struct { id: []const u8, connections: []const std.json.Value = &.{} };
     const parsed = try std.json.parseFromSlice([]const Integration, a, raw, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     var list: std.ArrayList(OAuthProviderStatus) = .empty;
@@ -2766,19 +2820,23 @@ fn parseOpenCodeAccounts(a: Allocator, raw: []const u8) !AccountInfo {
         const start = list.items.len;
         for (parsed.value) |integration| {
             if (!std.mem.eql(u8, integration.id, spec.id)) continue;
-            for (integration.connections) |conn| {
-                if (!std.mem.eql(u8, conn.type, "credential") or !std.mem.eql(u8, conn.method, "oauth")) continue;
-                if (!std.mem.startsWith(u8, conn.id, "cred_") or !isValidProviderToken(conn.id)) continue;
+            for (integration.connections) |item| {
+                if (item != .object) continue;
+                const conn = item.object;
+                if (!std.mem.eql(u8, jsonTrimmedStr(conn, "type"), "credential") or !std.mem.eql(u8, jsonTrimmedStr(conn, "method"), "oauth")) continue;
+                const credential = jsonTrimmedStr(conn, "id");
+                if (!std.mem.startsWith(u8, credential, "cred_") or !isValidProviderToken(credential)) continue;
                 const op = try list.addOne(a);
-                const status_s = if (conn.status) |st| std.mem.trim(u8, st.status, " \t\r\n") else "";
-                const status_msg = if (conn.status) |st| std.mem.trim(u8, st.message, " \t\r\n") else "";
+                const status = conn.get("status") orelse std.json.Value.null;
+                const status_s = if (status == .object) jsonTrimmedStr(status.object, "status") else jsonTrimmedStr(conn, "status");
+                const status_msg = if (status == .object) jsonTrimmedStr(status.object, "message") else "";
                 const expired = isExpiredStatusString(status_s);
                 op.* = .{
                     .connected = !expired,
                     .needs_relogin = expired,
                 };
-                op.credential_id = try a.dupe(u8, conn.id);
-                op.email = try a.dupe(u8, conn.label);
+                op.credential_id = try a.dupe(u8, credential);
+                op.email = try oauthIdentityAlloc(a, conn, .opencode);
                 op.auth_type = try a.dupe(u8, if (expired) "needs_auth" else "oauth");
                 op.status = try a.dupe(u8, if (expired) "expired" else "valid");
                 if (expired) {
@@ -3023,10 +3081,12 @@ pub const RuntimeAuthManager = struct {
         user_code: []u8 = &.{},
         output: std.ArrayList(u8) = .empty,
         session: ?*pty_mod.PtySession = null,
+        exit_code: ?i32 = null,
         cancelled: bool = false,
 
         fn deinit(self: *LiveAuthJob, a: Allocator) void {
             if (self.session) |s| {
+                s.detachCallbacks();
                 s.stop(true);
                 s.release();
                 self.session = null;
@@ -3057,28 +3117,15 @@ pub const RuntimeAuthManager = struct {
         self.shutting_down.store(true, .release);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
-        var it = self.jobs.valueIterator();
-        while (it.next()) |jp| {
-            if (jp.*.session) |s| s.stop(true);
-        }
-        var wait_i: usize = 0;
-        while (wait_i < 80) : (wait_i += 1) {
-            var alive = false;
-            var it2 = self.jobs.valueIterator();
-            while (it2.next()) |jp| {
-                if (jp.*.session) |s| {
-                    if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > 1) alive = true;
-                }
-            }
-            if (!alive) break;
-            self.mu.unlock(io);
-            io.sleep(.fromMilliseconds(10), .awake) catch {};
-            self.mu.lockUncancelable(io);
-        }
-        var it3 = self.jobs.valueIterator();
-        while (it3.next()) |jp| jp.*.deinit(self.allocator);
-        self.jobs.deinit(self.allocator);
+        var jobs = self.jobs;
+        self.jobs = .empty;
         self.mu.unlock(io);
+
+        // A reader may already be waiting for the manager lock. Drain its
+        // callbacks outside that lock before destroying any borrowed context.
+        var it = jobs.valueIterator();
+        while (it.next()) |jp| jp.*.deinit(self.allocator);
+        jobs.deinit(self.allocator);
     }
 
     fn replaceStr(a: Allocator, slot: *[]u8, val: []const u8) void {
@@ -3110,7 +3157,7 @@ pub const RuntimeAuthManager = struct {
             defer mgr.mu.unlock(io);
             if (mgr.shutting_down.load(.acquire)) return;
             // Verify job is still active for its runtime key
-            if (mgr.jobs.get(job.runtime) != job) return;
+            if (mgr.jobs.get(job.runtime) != job or job.cancelled or !std.mem.eql(u8, job.state, "running")) return;
             appendStrippedAnsi(mgr.allocator, &job.output, chunk, 16 * 1024) catch return;
             const hints = parseAuthOutputHints(job.output.items);
             if (hints.url.len > 0 and !std.mem.eql(u8, job.auth_url, hints.url)) {
@@ -3175,6 +3222,7 @@ pub const RuntimeAuthManager = struct {
             if (mgr.jobs.get(job.runtime) != job) return;
             if (job.session != sess) return;
             active = true;
+            job.exit_code = exit_code;
             // Clear one-time OAuth URL & device code once the interactive process exits.
             replaceStr(mgr.allocator, &job.auth_url, "");
             replaceStr(mgr.allocator, &job.user_code, "");
@@ -3188,6 +3236,7 @@ pub const RuntimeAuthManager = struct {
                 replaceStr(mgr.allocator, &job.message, "Could not sync the Codex login. Check file permissions and retry.");
                 job.output.clearRetainingCapacity();
             } else if (!logout_verified) {
+                job.output.clearRetainingCapacity();
                 replaceStr(mgr.allocator, &job.state, "failed");
                 replaceStr(mgr.allocator, &job.message, "Could not verify Pi sign-out. Check the selected provider's credentials.");
             } else if (exit_code == 0) {
@@ -3203,15 +3252,28 @@ pub const RuntimeAuthManager = struct {
                 job.output.clearRetainingCapacity();
             } else {
                 replaceStr(mgr.allocator, &job.state, "failed");
-                if (job.message.len == 0) {
-                    replaceStr(mgr.allocator, &job.message, "Authentication failed.");
-                }
+                // The last PTY line may still be a prompt, callback URL or echoed
+                // one-time code. Publish a diagnosis rather than replaying it.
+                replaceStr(mgr.allocator, &job.message, failureReason(job.output.items));
+                job.output.clearRetainingCapacity();
             }
             rt_len = @min(job.runtime.len, rt_buf.len);
             @memcpy(rt_buf[0..rt_len], job.runtime[0..rt_len]);
         }
         if (auth_changed) _ = @import("warm_pool.zig").evictRuntime(rt_buf[0..rt_len]);
         if (active and rt_len > 0) mgr.notify(rt_buf[0..rt_len], true);
+    }
+
+    fn failureReason(output: []const u8) []const u8 {
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "access_denied", "AuthDenied" },            .{ "authorization denied", "AuthDenied" },
+            .{ "expired", "AuthExpired" },                 .{ "invalid_grant", "AuthExpired" },
+            .{ "timed out", "Timeout" },                   .{ "timeout", "Timeout" },
+            .{ "permission denied", "AccessDenied" },      .{ "EACCES", "AccessDenied" },
+            .{ "network", "AuthNetworkError" },            .{ "ECONN", "AuthNetworkError" },
+            .{ "address already in use", "AddressInUse" },
+        }) |pair| if (std.ascii.findIgnoreCase(output, pair[0]) != null) return pair[1];
+        return "Authentication failed.";
     }
 
     pub fn startAction(
@@ -3241,6 +3303,7 @@ pub const RuntimeAuthManager = struct {
         var args: []const []const u8 = &.{};
         var overrides: std.ArrayList(pty_mod.SpawnOptions.EnvOverride) = .empty;
         var pi_logout_dir: []const u8 = "";
+        var already_signed_out = false;
         var codex_home: []const u8 = "";
         const custom_args: []const u8 = if (std.mem.eql(u8, runtime_id, "opencode")) blk: {
             const auth_args = try openCodeArgs(temp, provider, credential, is_logout, no_browser);
@@ -3272,8 +3335,10 @@ pub const RuntimeAuthManager = struct {
             const target = if (is_logout) key: {
                 pi_logout_dir = dir;
                 break :key try piLogoutKeyAlloc(temp, dir, provider) orelse {
-                    self.notify(runtime_id, true);
-                    return;
+                    // Publish a new outcome, even when the account disappeared
+                    // before the user clicked. Never replay an older login job.
+                    already_signed_out = true;
+                    break :blk "";
                 };
             } else provider;
             const auth_args: []const []const u8 = if (is_logout)
@@ -3334,8 +3399,8 @@ pub const RuntimeAuthManager = struct {
         job.pi_logout_dir = try a.dupe(u8, pi_logout_dir);
         job.codex_home = try a.dupe(u8, codex_home);
         job.action = try a.dupe(u8, if (is_logout) "logout" else "login");
-        job.state = try a.dupe(u8, "running");
-        job.message = try a.dupe(u8, if (is_logout) "Signing out…" else "Starting sign-in…");
+        job.state = try a.dupe(u8, if (already_signed_out) "succeeded" else "running");
+        job.message = try a.dupe(u8, if (already_signed_out) "Signed out." else if (is_logout) "Signing out…" else "Starting sign-in…");
 
         // Spawn PTY while holding `self.mu` and only insert into `self.jobs` once spawned,
         // so callbacks observe the registered job and spawn errors never leave dangling entries.
@@ -3343,13 +3408,12 @@ pub const RuntimeAuthManager = struct {
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            if (is_pi) {
-                if (self.jobs.get(runtime_id)) |active_job| {
-                    if (std.mem.eql(u8, active_job.state, "running")) return error.AuthAlreadyRunning;
-                }
+            if (self.shutting_down.load(.acquire)) return error.DaemonStopping;
+            if (self.jobs.get(runtime_id)) |active_job| {
+                if (std.mem.eql(u8, active_job.state, "running")) return error.AuthAlreadyRunning;
             }
             try self.jobs.ensureUnusedCapacity(a, 1);
-            const sess = try pty_mod.PtySession.spawnEx(a, job.runtime, .{
+            if (!already_signed_out) job.session = try pty_mod.PtySession.spawnEx(a, job.runtime, .{
                 .shell_path = exe,
                 .args = args,
                 .env_overrides = overrides.items,
@@ -3365,24 +3429,14 @@ pub const RuntimeAuthManager = struct {
                 .on_exit = onPtyExit,
                 .on_exit_ctx = job,
             });
-            job.session = sess;
             if (self.jobs.fetchRemove(runtime_id)) |kv| {
                 old_job = kv.value;
             }
             self.jobs.putAssumeCapacity(job.runtime, job);
         }
-        if (old_job) |oj| {
-            if (oj.session) |s| {
-                s.stop(true);
-                var wait_i: usize = 0;
-                while (wait_i < 80) : (wait_i += 1) {
-                    if (s.exited.load(.acquire) and s.ref_count.load(.acquire) <= 1) break;
-                    io.sleep(.fromMilliseconds(10), .awake) catch {};
-                }
-            }
-            oj.deinit(a);
-        }
-        self.notify(runtime_id, false);
+        if (old_job) |oj| oj.deinit(a);
+        if (already_signed_out) _ = @import("warm_pool.zig").evictRuntime(runtime_id);
+        self.notify(runtime_id, already_signed_out);
     }
 
     pub fn sendInput(self: *RuntimeAuthManager, runtime_id: []const u8, text: []const u8) !void {
@@ -3391,6 +3445,7 @@ pub const RuntimeAuthManager = struct {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             const job = self.jobs.get(runtime_id) orelse return error.NotFound;
+            if (!std.mem.eql(u8, job.state, "running") or !std.mem.eql(u8, job.action, "login")) return error.NotFound;
             const s = job.session orelse return error.NotFound;
             s.retain();
             break :blk s;
@@ -3409,6 +3464,7 @@ pub const RuntimeAuthManager = struct {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
             const job = self.jobs.get(runtime_id) orelse return false;
+            if (!std.mem.eql(u8, job.state, "running") and !std.mem.eql(u8, job.state, "failed")) return false;
             job.cancelled = true;
             replaceStr(self.allocator, &job.state, "cancelled");
             replaceStr(self.allocator, &job.message, "Authentication cancelled.");
@@ -3442,6 +3498,10 @@ pub const RuntimeAuthManager = struct {
     }
 
     pub fn statusJsonAlloc(self: *RuntimeAuthManager, a: Allocator) ![]u8 {
+        return self.statusForClient(a, false);
+    }
+
+    pub fn statusForClient(self: *RuntimeAuthManager, a: Allocator, include_finished: bool) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -3458,8 +3518,7 @@ pub const RuntimeAuthManager = struct {
             const job = kv.value_ptr.*;
             const is_running = std.mem.eql(u8, job.state, "running");
             const is_failed = std.mem.eql(u8, job.state, "failed");
-            // Omit completed/cancelled jobs so the interactive OAuth card clears immediately upon completion.
-            if (!is_running and !is_failed) continue;
+            if (!include_finished and !is_running and !is_failed) continue;
             try rb.fieldKey(a, &jf, job.runtime);
             var f = true;
             try rb.beginObject(a);
@@ -3467,8 +3526,9 @@ pub const RuntimeAuthManager = struct {
             if (job.provider.len > 0) try rb.fieldString(a, &f, "provider", job.provider);
             try rb.fieldString(a, &f, "action", job.action);
             try rb.fieldString(a, &f, "state", job.state);
-            if (job.message.len > 0) try rb.fieldString(a, &f, "message", job.message);
-            if (job.output.items.len > 0) try rb.fieldString(a, &f, "output", job.output.items);
+            if (job.message.len > 0 and !(include_finished and is_running)) try rb.fieldString(a, &f, "message", job.message);
+            if (is_failed) if (job.exit_code) |code| try rb.fieldInt(a, &f, "exit_code", code);
+            if (!include_finished and is_running and job.output.items.len > 0) try rb.fieldString(a, &f, "output", job.output.items);
             if (is_running and job.auth_url.len > 0) try rb.fieldString(a, &f, "auth_url", job.auth_url);
             if (is_running and job.user_code.len > 0) try rb.fieldString(a, &f, "user_code", job.user_code);
             try rb.endObject(a);
@@ -3717,6 +3777,84 @@ test "parseRfc3339Unix handles UTC and timezone offsets" {
     try testing.expectEqual(@as(i64, 0), parseRfc3339Unix("1970-01-01T00:00:00Z"));
     try testing.expectEqual(@as(i64, 1700000000), parseRfc3339Unix("2023-11-14T22:13:20Z"));
     try testing.expectEqual(@as(i64, 1700000000), parseRfc3339Unix("2023-11-15T06:13:20+08:00"));
+}
+
+test "OpenCode projects human identities per credential and excludes secrets" {
+    const a = testing.allocator;
+    var acc = try parseOpenCodeAccounts(a,
+        \\[{"id":"openai","connections":[
+        \\ {"type":"credential","method":"oauth","id":"cred_a","label":"OAuth","metadata":{"user":{"email":" dev@example.test "}}},
+        \\ {"type":"credential","method":"oauth","id":"cred_b","account":{"username":"dev-two"},"status":"expired"},
+        \\ {"type":"credential","method":"oauth","id":"cred_c","label":"Work"},
+        \\ {"type":"credential","method":"oauth","id":"cred_d","label":"sk-private","accountId":"tenant-8842"},
+        \\ {"type":"credential","method":"oauth","id":"cred_e","label":"cred_hidden","access":"not-for-display","refresh":"secret"},
+        \\ {"type":"credential","method":"oauth","id":"cred_f","profile":{"name":"小明"}},
+        \\ {"type":"credential","method":"key","id":"cred_key","email":"api@example.test"}]}]
+    );
+    defer acc.deinit(a);
+    const expected = [_][]const u8{ "dev@example.test", "dev-two", "Work", "…8842", "", "小明" };
+    var i: usize = 0;
+    for (acc.oauth_providers) |op| {
+        if (op.credential_id.len == 0) continue;
+        try testing.expect(i < expected.len);
+        try testing.expectEqualStrings(expected[i], op.email);
+        try testing.expectEqual(i == 1, op.isExpired());
+        i += 1;
+    }
+    try testing.expectEqual(expected.len, i);
+    const json = try acc.toJsonAlloc(a);
+    defer a.free(json);
+    for ([_][]const u8{ "sk-private", "tenant-", "cred_hidden", "not-for-display", "secret", "api@example.test" }) |private| {
+        try testing.expect(std.mem.indexOf(u8, json, private) == null);
+    }
+}
+
+test "Pi uses only the selected profile's OAuth identities and clears them on logout" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(home);
+    var env = std.process.Environ.Map.init(a);
+    defer env.deinit();
+    try env.put("PI_CODING_AGENT_DIR", home);
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "auth.json",
+        .data =
+        \\{
+        \\ "openai-codex":{"type":"oauth","access":"h.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL3Byb2ZpbGUiOnsiZW1haWwiOiJvbmVAZXhhbXBsZS50ZXN0In19.s","accountId":"acct-9823"},
+        \\ "google-ai-ultra":{"type":"oauth","access":"opaque","idToken":"h.eyJlbWFpbCI6InR3b0BleGFtcGxlLnRlc3QifQ.s"},
+        \\ "xai-auth":{"type":"oauth","access":"opaque","profile":{"email":"x@example.test"},"id_token":"h.eyJlbWFpbCI6InR3b0BleGFtcGxlLnRlc3QifQ.s"},
+        \\ "github-copilot":{"type":"oauth","refresh":"secret","user":{"login":"dev-octocat"}},
+        \\ "extra":{"type":"oauth","access":"h.invalid.s","accountId":"acct-123456"},
+        \\ "unknown":{"type":"oauth","access":"opaque","refresh":"h.eyJlbWFpbCI6InR3b0BleGFtcGxlLnRlc3QifQ.s"},
+        \\ "other":{"type":"api_key","key":"private","email":"api@example.test"}
+        \\}
+        ,
+    });
+    var res = try probePiStatusAlloc(a, &env, null);
+    defer res.deinit(a);
+    const acc = res.account.?;
+    try testing.expect(acc.isUsable());
+    try testing.expectEqualStrings("", acc.email);
+    var found: usize = 0;
+    for (acc.oauth_providers) |op| {
+        if (!op.isUsable()) continue;
+        const expected: []const u8 = if (std.mem.eql(u8, op.id, "openai-codex")) "one@example.test" else if (std.mem.eql(u8, op.id, "google-ai-ultra")) "two@example.test" else if (std.mem.eql(u8, op.id, "xai")) "x@example.test" else if (std.mem.eql(u8, op.id, "github-copilot")) "dev-octocat" else if (std.mem.eql(u8, op.id, "extra")) "…3456" else "";
+        try testing.expectEqualStrings(expected, op.email);
+        found += 1;
+    }
+    try testing.expectEqual(@as(usize, 6), found);
+    const json = try acc.toJsonAlloc(a);
+    defer a.free(json);
+    for ([_][]const u8{ "opaque", "secret", "acct-", "private", "api@example.test", "h." }) |private| {
+        try testing.expect(std.mem.indexOf(u8, json, private) == null);
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = "{}" });
+    var signed_out = try probePiStatusAlloc(a, &env, null);
+    defer signed_out.deinit(a);
+    try testing.expect(!signed_out.account.?.isUsable());
+    for (signed_out.account.?.oauth_providers) |op| try testing.expectEqualStrings("", op.email);
 }
 
 test "OpenCode 2 lists only OAuth credentials, targets the chosen account and uses method IDs" {
@@ -4030,6 +4168,15 @@ test "RuntimeAuthManager statusJsonAlloc omits succeeded/cancelled jobs and hide
     try testing.expect(std.mem.indexOf(u8, json1, "auth.openai.com") == null);
     try testing.expect(std.mem.indexOf(u8, json1, "\"agy\"") != null);
     try testing.expect(std.mem.indexOf(u8, json1, "accounts.google.com/o/oauth2/v2/auth?agy=1") != null);
+
+    try testing.expect(!mgr.cancel("pi"));
+    try testing.expectError(error.AuthAlreadyRunning, mgr.startAction("agy", "", "", "test-only", false, true, "{}"));
+    const full = try mgr.statusForClient(a, true);
+    defer a.free(full);
+    try testing.expect(std.mem.indexOf(u8, full, "\"state\":\"succeeded\"") != null);
+    try testing.expect(std.mem.indexOf(u8, full, "auth?x=1") == null);
+    try testing.expectEqualStrings("AuthDenied", RuntimeAuthManager.failureReason("access_denied\ncode=hidden"));
+    try testing.expectEqualStrings("Authentication failed.", RuntimeAuthManager.failureReason("https://localhost/?code=hidden"));
 
     // Dismissing a failed job clears it from statusJsonAlloc too.
     try testing.expect(mgr.cancel("codex"));
@@ -4437,4 +4584,24 @@ test "probeCodexStatusAlloc recovers from 401 via refreshToken retry, promotes r
     const new_host = try tmp.dir.readFileAlloc(io, "data/runtime-profiles/codex/probe/mock-host/auth.json", a, .limited(4096));
     defer a.free(new_host);
     try testing.expectEqualStrings(switched, new_host);
+}
+
+test "interactive auth records an already signed out Pi provider without invoking the CLI" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(dir);
+    const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{ .pi = .{
+        .env = &.{.{ .key = "PI_CODING_AGENT_DIR", .value = dir }},
+    } } }, .{});
+    defer a.free(settings);
+    var mgr = RuntimeAuthManager{ .allocator = a };
+    defer mgr.deinit();
+    try mgr.startAction("pi", "xai", "", "missing-test-cli", true, false, settings);
+    const status = try mgr.statusForClient(a, true);
+    defer a.free(status);
+    try testing.expect(std.mem.indexOf(u8, status, "\"action\":\"logout\"") != null);
+    try testing.expect(std.mem.indexOf(u8, status, "\"state\":\"succeeded\"") != null);
+    try testing.expectEqual(0, mgr.runningJobCount());
 }

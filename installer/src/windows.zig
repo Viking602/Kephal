@@ -533,10 +533,16 @@ test "Windows upgrade detects a main-branch install, rolls back busy files, regi
         try t.expectEqual(@as(c_long, 0), w.RegGetValueW(sandbox, sys.aumid_key_path, wide("ShowInSettings"), w.RRF_RT_REG_DWORD, null, &show_settings, &show_size));
         try t.expectEqual(@as(u32, 1), show_settings);
     }
+    // Previous manifests can spell an existing file with a different
+    // case. It must not also be removed as an obsolete file after upgrade.
+    const inventory = try join(a, &.{ dir, ".kephal-files" });
+    const old_manifest = try cwd.readFileAlloc(io, inventory, a, .limited(1024));
+    try cwd.writeFile(io, .{ .sub_path = inventory, .data = try std.ascii.allocUpperString(a, old_manifest) });
     try cwd.deleteFile(io, try join(a, &.{ src, "obsolete.dll" }));
     _ = try @import("main.zig").pack(t.allocator, io, stub, src, exe);
     try execute(&setup);
     try t.expect(try sys.attributes(a, try join(a, &.{ dir, "obsolete.dll" })) == null);
+    try t.expectEqualStrings("new version", try cwd.readFileAlloc(io, old, a, .limited(1024)));
     try files.uninstall(a, io, dir, shell, true);
     try files.removeStub(a, io, dir, exe);
     try t.expect(try sys.attributes(a, old) == null);

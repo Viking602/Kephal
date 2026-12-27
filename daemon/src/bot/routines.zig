@@ -35,7 +35,7 @@ pub fn list(ar: Allocator, st: *Store, bot: wire.Bot) ![]const Routine {
         \\FROM bot_routines s LEFT JOIN bot_messages m ON m.id=s.last_message
         \\LEFT JOIN bot_messages msg ON msg.rowid=(
         \\ SELECT r.rowid FROM bot_messages r
-        \\ WHERE r.bot_id=s.bot_id AND r.parent_id=m.id AND r.fingerprint<>'segment'
+        \\ WHERE r.bot_id=s.bot_id AND r.parent_id=m.id AND r.role IN ('assistant','error') AND r.fingerprint<>'segment'
         \\ ORDER BY (r.role='error') DESC, r.rowid DESC LIMIT 1
         \\)
         \\WHERE s.bot_id=? AND s.conversation_id=? ORDER BY s.next_at=0,s.next_at,s.rowid DESC
@@ -293,6 +293,10 @@ test "Routine results distinguish decline, interruption and authorization failur
         const messages = try store.query(Str, a, st, "SELECT json_quote(id) FROM bot_messages WHERE role='queued'", &.{});
         try t.expectEqual(1, messages.len);
         try store.exec(st, "UPDATE bot_messages SET role='user' WHERE id=?", &.{messages[0]});
+        try store.steer(a, st, bot, messages[0], 0, messages[0], "add detail", "steer/test");
+        const running = (try list(a, st, bot))[0];
+        try t.expectEqualStrings("running", running.last_status);
+        try t.expectEqualStrings("", running.last_result);
         try store.reply(a, st, bot, messages[0], "error", @errorName(err));
         try pauseAfterFailure(st, bot.id, messages[0], err);
         try t.expectEqualStrings(status, (try list(a, st, bot))[0].last_status);

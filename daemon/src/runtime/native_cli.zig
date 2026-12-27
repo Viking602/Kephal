@@ -74,7 +74,21 @@ const Release = struct {
 const Asset = struct { ver: Str, url: Str, checksum: Str };
 const json_opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
-fn manifest(a: Allocator, url: Str, cancel: Cancel) !Str {
+// Only counters and stage names cross threads. Network callbacks never
+// wait on the actor or the GUI.
+pub const Progress = struct {
+    pub const StageName = enum(u8) { preparing, release, downloading, checksum, extracting, verifying, stopping, installing, activating };
+    stage: std.atomic.Value(StageName) = .init(.preparing),
+    downloaded: std.atomic.Value(u64) = .init(0),
+    total: std.atomic.Value(u64) = .init(0),
+    http_error: std.atomic.Value(u16) = .init(0),
+
+    pub fn enter(self: *Progress, stage: StageName) void {
+        self.stage.store(stage, .release);
+    }
+};
+
+fn manifest(a: Allocator, url: Str, cancel: Cancel, progress: *Progress) !Str {
     if (cancel.load(.acquire)) return error.Canceled;
     const res = try http.fetch(a, .{
         .url = url,
@@ -82,7 +96,10 @@ fn manifest(a: Allocator, url: Str, cancel: Cancel) !Str {
         .max_body_bytes = 2 << 20,
         .cancel = cancel,
     });
-    if (res.status != 200) return error.ReleaseUnavailable;
+    if (res.status != 200) {
+        progress.http_error.store(res.status, .release);
+        return error.ReleaseUnavailable;
+    }
     return std.mem.trim(u8, res.body, " \t\r\n");
 }
 
@@ -116,15 +133,15 @@ fn releaseAsset(a: Allocator, rt: Runtime, rel: Release) !Asset {
     return error.NoSupportedInstaller;
 }
 
-fn latest(a: Allocator, rt: Runtime, cancel: Cancel) !Asset {
+fn latest(a: Allocator, rt: Runtime, cancel: Cancel, progress: *Progress) !Asset {
     if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.NoSupportedInstaller;
     switch (rt) {
         .codex, .pi => {
-            const body = try manifest(a, if (rt == .codex) version.codex_channel else version.pi_release, cancel);
+            const body = try manifest(a, if (rt == .codex) version.codex_channel else version.pi_release, cancel, progress);
             return releaseAsset(a, rt, try std.json.parseFromSliceLeaky(Release, a, body, json_opts));
         },
         .dim => {
-            const body = try manifest(a, version.dim_releases, cancel);
+            const body = try manifest(a, version.dim_releases, cancel, progress);
             const releases = try std.json.parseFromSliceLeaky([]const Release, a, body, json_opts);
             for (releases) |rel| if (!rel.draft) return releaseAsset(a, rt, rel);
             return error.ReleaseUnavailable;
@@ -132,17 +149,17 @@ fn latest(a: Allocator, rt: Runtime, cancel: Cancel) !Asset {
         .opencode => {
             const File = struct { url: Str, sha256: Str };
             const Channel = struct { version: Str, metadata: struct { files: std.json.ArrayHashMap(File) } };
-            const body = try manifest(a, version.opencode_release, cancel);
+            const body = try manifest(a, version.opencode_release, cancel, progress);
             const rel = try std.json.parseFromSliceLeaky(Channel, a, body, json_opts);
             if (!discover.isOpenCode2(rel.version)) return error.OpenCode2Required;
             const file = rel.metadata.files.map.get(try packageName(a, rt, rel.version)) orelse return error.NoSupportedInstaller;
             return .{ .ver = rel.version, .url = file.url, .checksum = file.sha256 };
         },
         .claude => {
-            const ver = try manifest(a, version.claude_releases ++ "/latest", cancel);
+            const ver = try manifest(a, version.claude_releases ++ "/latest", cancel, progress);
             if (ver.len == 0 or !std.mem.eql(u8, ver, version.extractSemver(ver))) return error.ReleaseUnavailable;
             const base = try std.fmt.allocPrint(a, version.claude_releases ++ "/{s}", .{ver});
-            const body = try manifest(a, try std.mem.concat(a, u8, &.{ base, "/manifest.json" }), cancel);
+            const body = try manifest(a, try std.mem.concat(a, u8, &.{ base, "/manifest.json" }), cancel, progress);
             const Manifest = struct { platforms: std.json.ArrayHashMap(struct { checksum: Str }) };
             const rel = try std.json.parseFromSliceLeaky(Manifest, a, body, json_opts);
             const key = if (windows) "win32-" ++ arch else platform ++ musl;
@@ -150,23 +167,41 @@ fn latest(a: Allocator, rt: Runtime, cancel: Cancel) !Asset {
             return .{ .ver = ver, .url = try std.mem.join(a, "/", &.{ base, key, binary(rt) }), .checksum = file.checksum };
         },
         .agy => {
-            const body = try manifest(a, version.agyManifestUrl() orelse return error.NoSupportedInstaller, cancel);
+            const body = try manifest(a, version.agyManifestUrl() orelse return error.NoSupportedInstaller, cancel, progress);
             const rel = try std.json.parseFromSliceLeaky(struct { version: Str, url: Str, sha512: Str }, a, body, json_opts);
             return .{ .ver = rel.version, .url = rel.url, .checksum = rel.sha512 };
         },
     }
 }
 
-fn download(comptime Hash: type, a: Allocator, asset: Asset, dest: Str, cancel: Cancel) !void {
+fn download(comptime Hash: type, a: Allocator, asset: Asset, dest: Str, cancel: Cancel, progress: *Progress) !void {
     const Sink = struct {
         file: std.Io.File,
         hash: Hash = .init(.{}),
         bytes: usize = 0,
+        progress: *Progress,
+        failure: ?anyerror = null,
+        fn head(ctx: *anyopaque, h: @import("shared").HttpClient.Head) !void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            const status: u16 = @backingInt(h.status);
+            if (status != 200) {
+                s.progress.http_error.store(status, .release);
+                return error.DownloadFailed;
+            }
+            s.progress.total.store(h.content_length orelse 0, .release);
+        }
         fn write(ctx: *anyopaque, chunk: Str) bool {
             const s: *@This() = @ptrCast(@alignCast(ctx));
             s.bytes += chunk.len;
-            if (s.bytes > 1 << 30) return false;
-            s.file.writeStreamingAll(io(), chunk) catch return false;
+            if (s.bytes > 1 << 30) {
+                s.failure = error.PackageTooLarge;
+                return false;
+            }
+            s.file.writeStreamingAll(io(), chunk) catch |err| {
+                s.failure = err;
+                return false;
+            };
+            s.progress.downloaded.store(s.bytes, .release);
             s.hash.update(chunk);
             return true;
         }
@@ -174,16 +209,17 @@ fn download(comptime Hash: type, a: Allocator, asset: Asset, dest: Str, cancel: 
     if (asset.checksum.len != 2 * Hash.digest_length) return error.InvalidChecksum;
     if (!std.mem.startsWith(u8, asset.url, "https://")) return error.InvalidReleaseUrl;
     if (cancel.load(.acquire)) return error.Canceled;
-    var sink: Sink = .{ .file = try Dir.cwd().createFile(io(), dest, .{ .exclusive = true }) };
+    var sink: Sink = .{ .progress = progress, .file = try Dir.cwd().createFile(io(), dest, .{ .exclusive = true }) };
     defer sink.file.close(io());
-    const status = try http.fetchStream(a, .{
+    const status = http.fetchStream(a, .{
         .url = asset.url,
         .headers = &.{.{ .name = "User-Agent", .value = "Kephal" }},
         .timeout_ms = 2 * 60 * 60 * 1000,
         .idle_timeout_ms = 60_000,
         .cancel = cancel,
-    }, .{ .ctx = &sink, .on_chunk = Sink.write });
+    }, .{ .ctx = &sink, .on_head = Sink.head, .on_chunk = Sink.write }) catch |err| return sink.failure orelse err;
     if (status != 200) return error.DownloadFailed;
+    progress.enter(.checksum);
     const digest = std.fmt.bytesToHex(sink.hash.finalResult(), .lower);
     if (!std.ascii.eqlIgnoreCase(&digest, asset.checksum)) return error.InvalidChecksum;
     try sink.file.sync(io());
@@ -211,9 +247,10 @@ pub const Stage = struct {
 };
 
 // The caller's arena owns the manifest, paths and version for this install only.
-pub fn prepare(a: Allocator, data_dir: Str, rt: Runtime, before: Str, env: *const std.process.Environ.Map, cancel: Cancel, result: anytype) !Stage {
+pub fn prepare(a: Allocator, data_dir: Str, rt: Runtime, before: Str, env: *const std.process.Environ.Map, cancel: Cancel, progress: *Progress, result: anytype) !Stage {
     if (data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:")) return error.InvalidPath;
-    const asset = try latest(a, rt, cancel);
+    progress.enter(.release);
+    const asset = try latest(a, rt, cancel, progress);
     if (before.len > 0 and !version.isNewerVersion(before, asset.ver)) return error.VersionUnchanged;
     const cwd = Dir.cwd();
     // Profiles are writable in the sandbox and counted against session cache limits.
@@ -228,12 +265,14 @@ pub fn prepare(a: Allocator, data_dir: Str, rt: Runtime, before: Str, env: *cons
     errdefer cwd.deleteTree(io(), dir) catch {};
     const exe = try std.fs.path.join(a, &.{ dir, binary(rt) });
     const raw = rt == .claude or (rt == .agy and windows);
+    progress.enter(.downloading);
     const dest = if (raw) exe else try std.fs.path.join(a, &.{ dir, "archive" });
     if (rt == .agy)
-        try download(std.crypto.hash.sha2.Sha512, a, asset, dest, cancel)
+        try download(std.crypto.hash.sha2.Sha512, a, asset, dest, cancel, progress)
     else
-        try download(std.crypto.hash.sha2.Sha256, a, asset, dest, cancel);
+        try download(std.crypto.hash.sha2.Sha256, a, asset, dest, cancel, progress);
     if (!raw) {
+        progress.enter(.extracting);
         const tar: Str = if (windows) try std.fs.path.join(a, &.{
             try std.unicode.wtf16LeToWtf8Alloc(a, std.os.windows.getSystemDirectoryWtf16Le()), "tar.exe",
         }) else if (cwd.access(io(), "/usr/bin/tar", .{ .execute = true })) |_| "/usr/bin/tar" else |_| "/bin/tar";
@@ -241,6 +280,7 @@ pub fn prepare(a: Allocator, data_dir: Str, rt: Runtime, before: Str, env: *cons
         try cwd.deleteFile(io(), dest);
         if (rt == .agy) try Dir.rename(cwd, try std.fs.path.join(a, &.{ dir, "antigravity" }), cwd, exe, io());
     }
+    progress.enter(.verifying);
     if ((try cwd.statFile(io(), exe, .{ .follow_symlinks = false })).kind != .file) return error.VerificationFailed;
     if (!windows) {
         const file = try cwd.openFile(io(), exe, .{});
@@ -297,5 +337,6 @@ test "release selection ignores unrelated packages and rejects missing digests a
     try t.expectError(error.InvalidChecksum, releaseAsset(t.allocator, .codex, rel));
     const asset: Asset = .{ .ver = "1.0.0", .url = "http://unused", .checksum = &@as([64]u8, @splat('0')) };
     const cancel = std.atomic.Value(bool).init(false);
-    try t.expectError(error.InvalidReleaseUrl, download(std.crypto.hash.sha2.Sha256, t.allocator, asset, "", &cancel));
+    var progress: Progress = .{};
+    try t.expectError(error.InvalidReleaseUrl, download(std.crypto.hash.sha2.Sha256, t.allocator, asset, "", &cancel, &progress));
 }

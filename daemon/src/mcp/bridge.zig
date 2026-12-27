@@ -1,6 +1,6 @@
 //! Ultralight pure-Zig MCP stdio <-> local IPC bridge (`kephal mcp`, `browser-mcp`, `computer-mcp`).
 //! Replaces the 35-48 MB RSS Go MCP bridge processes with a ~2-4 MB RSS Zig bridge,
-//! maintaining a single persistent IPC v2 connection (with automatic v1 fallback against legacy Go daemon).
+//! Each worker owns a persistent IPC v2 connection with legacy v1 fallback.
 const std = @import("std");
 const is_macos = @import("builtin").os.tag == .macos;
 const shared = @import("shared");
@@ -26,7 +26,7 @@ pub const Mode = enum {
 const workspace_instructions =
     \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
     \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
-    \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, and subagent_cancel for cross-agent delegation.
+    \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, subagent_cancel, and subagent_close for cross-agent delegation. Proactively close finished subagents with subagent_close (or your runtime's native close_agent / manage_subagents kill tool) immediately after integrating their results so idle subagents never accumulate or trigger concurrent-agent limit errors.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
     \\- Use thread_history_search and thread_history_read only when a session handoff omitted an earlier detail you specifically need (never dump full history).
     \\- When desktop GUI inspection/control or embedded web browsing is needed, use the sibling `kephal_computer` or `kephal_browser` MCP servers proactively rather than asking the user to click manually or synthesizing desktop keystrokes from the shell.
@@ -35,7 +35,14 @@ const workspace_instructions =
 const browser_instructions =
     \\Kephal built-in isolated Chromium browser (`kephal_browser`):
     \\- Use this server proactively for web pages, local dev servers, DOM inspection, clicking/typing, and screenshot verification inside isolated session tabs.
-    \\- Call `list_tools` (optionally passing `names`) to inspect parameter schemas, then `call_tool` with `browser_open` / `browser_navigate` / `browser_snapshot` / `browser_click` / `browser_type` / `browser_screenshot` / `browser_close`.
+    \\- Start with list_tools for the compact index. Pass names for full schemas, then use call_tool. Prefer browser_snapshot refs and browser_inspect for live field values. Follow next_offset and next_text_offset when needed.
+    \\- Use browser_fill to replace text, browser_type to insert, browser_select for native selects, browser_press for keys, browser_scroll or browser_drag for pointers. Group known steps with browser_batch. Use browser_wait for state changes.
+    \\- For table rows use browser_extract with cells:true to keep empty columns. Use labels:true for accessible ratings or dates and links:true to open a row's link_ref. Use interval_ms on browser_fill for key-driven suggestions.
+    \\- Before ranking results, verify all requested filters and the sort order. Use browser_check for checkboxes and pressed buttons. Use active_only:true,text_limit:0 in browser_snapshot or observe to list checked, pressed and selected controls.
+    \\- For a time-sensitive click that the user authorized, call browser_click directly on the disabled ref with timeout_ms up to 45000. It waits for readiness and clicks once without a model round trip.
+    \\- Refresh refs after navigation. Use expect for confirmation. Stop on uncertain input and check the page before any retry. Use browser_screenshot for canvas or visual inspection.
+    \\- For login, MFA or another human step use browser_handoff(tab_id, reason). Wait for the person to return control in Kephal. Never use another tool to operate their browser or return it yourself. After interruption use browser_wait_for_control. Snapshot the returned tab_id before resuming.
+    \\- BROWSER_TASK_STOPPED ends the browser task only. Do not retry, wait for control, reopen tabs or switch tools to keep browsing. Continue the conversation and any non-browser work.
 ;
 
 const computer_instructions =
@@ -47,9 +54,8 @@ const computer_instructions =
     \\- On macOS use strict background input. Never promote a failed action to foreground. Only request foreground control when essential. Kephal asks the user to approve each such action. If refused or busy, stop that action.
 ;
 
-const browser_tool_names_enum =
-    \\"browser_status","browser_open","browser_navigate","browser_snapshot","browser_click","browser_type","browser_screenshot","browser_close"
-;
+const browser_catalog = @import("../browser/tools.zig");
+const browser_tool_names_enum = browser_catalog.names_enum;
 
 const computer_tool_names_enum =
     \\"status","check_permissions","get_accessibility_tree","launch_app","list_apps","list_windows","get_window_state","bring_to_front","invoke_menu","set_window_frame","get_desktop_state","verify_state","click","double_click","right_click","drag","type_text","set_value","press_key","hotkey","scroll","zoom","get_screen_size","get_cursor_position","move_cursor","get_agent_cursor_state","start_recording","stop_recording","replay_trajectory"
@@ -107,6 +113,7 @@ const workspace_tools = [_]ToolSpec{
     .{ .name = "subagent_status", .ipc_method = "tool.subagent_status", .description = "Inspect status of delegated subagents.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}", .read_only = true },
     .{ .name = "subagent_followup", .ipc_method = "tool.subagent_followup", .description = "Send a follow-up prompt to a delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"id\",\"prompt\"]}" },
     .{ .name = "subagent_cancel", .ipc_method = "tool.subagent_cancel", .description = "Cancel a running delegated subagent.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}" },
+    .{ .name = "subagent_close", .ipc_method = "tool.subagent_close", .description = "Close one or more delegated subagents (or all completed subagents when id/ids are omitted) to release their runtime slots and file claims after collecting their results.", .input_schema = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Optional single subagent ID to close\"},\"ids\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional list of subagent IDs to close\"}}}" },
     .{ .name = "thread_list", .ipc_method = "tool.thread_list", .description = "List this session, sibling sessions in the same project, and claimed files.", .input_schema = "{\"type\":\"object\",\"properties\":{}}", .read_only = true },
     .{
         .name = "thread_history_search",
@@ -156,9 +163,11 @@ pub const Bridge = struct {
     prefer_v2: bool = true,
     /// DAG node context of this session, loaded on first use (workspace mode only).
     dag: DagContext = .{},
-    /// The tools/call that waits in tool.ask_user now. notifications/cancelled
-    /// from the MCP client (another thread, see serveStdio) cancels it.
+    /// A blocking question, foreground approval or browser handoff. The stdio
+    /// reader can cancel the active request while the worker waits.
     ask: AskFlight = .{},
+    /// Only the dedicated handoff worker sends MCP progress notifications.
+    progress_writer: ?*std.Io.Mutex = null,
 
     pub fn deinit(self: *Bridge) void {
         if (self.v2_client) |*c| c.close();
@@ -223,12 +232,14 @@ pub const Bridge = struct {
                     c.close();
                     self.v2_client = null;
                     // The daemon may already have dispatched the action before the reply was lost.
-                    if (std.mem.eql(u8, method, "computer.call_tool")) {
+                    const browser_call = std.mem.eql(u8, method, "browser.call_tool");
+                    if (browser_call or std.mem.eql(u8, method, "computer.call_tool")) {
                         const Call = struct { name: []const u8 };
                         const call = try std.json.parseFromSlice(Call, self.allocator, params_json, .{ .ignore_unknown_fields = true });
                         defer call.deinit();
                         const name = std.mem.trim(u8, call.value.name, " \t\r\n");
-                        if (!(try cua.toolReadOnly(self.allocator, name) orelse false)) {
+                        const read_only = if (browser_call) browser_catalog.readOnly(name) else try cua.toolReadOnly(self.allocator, name) orelse false;
+                        if (!read_only) {
                             return self.allocator.dupe(u8,
                                 \\{"ok":false,"errorCode":"ACTION_OUTCOME_UNKNOWN","message":"Lost the daemon reply. The action was not replayed. Check the target state before continuing."}
                             );
@@ -256,6 +267,9 @@ pub const Bridge = struct {
             request_id = pv.object.get("requestId") orelse return;
         }
         const ask_id = self.ask.cancel(request_id) orelse return;
+        // The browser waiter notices cancellation at the next bounded IPC
+        // renewal. Cancelling an MCP request never releases the user's tabs.
+        if (self.mode == .browser) return;
         self.cancelAsk(&ask_id);
     }
 
@@ -289,6 +303,46 @@ pub const Bridge = struct {
         defer once.deinit();
         const body = once.callDaemon("tool.ask_user_cancel", pb.bytes(), 3000) catch return;
         a.free(body);
+    }
+
+    fn waitForControl(self: *Bridge, params: []const u8, token: ?std.json.Value) ![]u8 {
+        const a = self.allocator;
+        var key: [32]u8 = undefined;
+        var started = false;
+        var ticks: u64 = 0;
+        while (!self.ask.isCancelled()) {
+            // The first request initiates the transfer. All later requests
+            // only wait for the same id, even across a daemon restart.
+            var query: shared.json_raw.RawBuilder = .{};
+            defer query.deinit(a);
+            try query.appendRaw(a, params[0 .. params.len - 1]);
+            var first = false;
+            try query.fieldString(a, &first, "WaitSlice", if (started) &key else "");
+            try query.endObject(a);
+            const body = try self.callDaemon("browser.call_tool", query.bytes(), 10_000);
+            if (!std.mem.startsWith(u8, body, "{\"handoff_pending\":")) return body;
+            defer a.free(body);
+            const pending = try std.json.parseFromSlice(struct { handoff_pending: []const u8 }, a, body, .{});
+            defer pending.deinit();
+            if (pending.value.handoff_pending.len != key.len) return error.InvalidHandoff;
+            @memcpy(&key, pending.value.handoff_pending);
+            started = true;
+            // Pi and other MCP clients refresh the request timer on progress.
+            // Report once early and then every ten two-second waits.
+            if (ticks % 10 == 0 and !self.ask.isCancelled()) {
+                if (self.progress_writer) |writer| if (token) |t| {
+                    const msg = try std.json.Stringify.valueAlloc(a, .{
+                        .jsonrpc = "2.0",
+                        .method = "notifications/progress",
+                        .params = .{ .progressToken = t, .progress = ticks + 1, .message = "Waiting for the user to return browser control in Kephal." },
+                    }, .{});
+                    defer a.free(msg);
+                    try writeLine(writer, msg);
+                };
+            }
+            ticks += 1;
+        }
+        return error.Canceled;
     }
 
     /// Handle a single JSON-RPC 2.0 MCP line and return optional JSON response line (null for notifications).
@@ -383,6 +437,7 @@ pub const Bridge = struct {
                 try pbuf.fieldString(self.allocator, &pf, "Token", self.token);
                 if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
                 const browser_index = self.mode == .browser and std.mem.eql(u8, tool_name, "list_tools");
+                const browser_wait = std.mem.eql(u8, spec.?.ipc_method, "browser.call_tool") and isBrowserWait(params_obj.?);
                 if (browser_index) try pbuf.fieldBool(self.allocator, &pf, "compact", true);
                 // Both questions and foreground approvals can wait on an interactive card.
                 const is_ask = std.mem.eql(u8, spec.?.name, "ask_user") or
@@ -399,6 +454,7 @@ pub const Bridge = struct {
                                 // Keep bridge-owned fields out of the caller's arguments.
                                 if (std.mem.eql(u8, kv.key_ptr.*, "Token") or std.mem.eql(u8, kv.key_ptr.*, "ThreadID")) continue;
                                 if (browser_index and std.mem.eql(u8, kv.key_ptr.*, "compact")) continue;
+                                if (self.mode == .browser and std.mem.eql(u8, kv.key_ptr.*, "WaitSlice")) continue;
                                 if (is_ask and std.mem.eql(u8, kv.key_ptr.*, "AskID")) continue;
                                 try pbuf.fieldKey(self.allocator, &pf, kv.key_ptr.*);
                                 try writeJsonValue(self.allocator, &pbuf, kv.value_ptr.*);
@@ -409,9 +465,12 @@ pub const Bridge = struct {
                 try pbuf.endObject(self.allocator);
 
                 if (ask_id) |aid| self.ask.begin(id_val, aid);
-                const call_res = self.callDaemon(spec.?.ipc_method, pbuf.bytes(), spec.?.timeout_ms);
+                const call_res = if (browser_wait)
+                    self.waitForControl(pbuf.bytes(), progressToken(params_obj.?))
+                else
+                    self.callDaemon(spec.?.ipc_method, pbuf.bytes(), spec.?.timeout_ms);
                 // MCP: a request that the client cancelled gets no reply.
-                if (ask_id != null and self.ask.end()) {
+                if ((ask_id != null and self.ask.end()) or (browser_wait and self.ask.isCancelled())) {
                     if (call_res) |body| self.allocator.free(body) else |_| {}
                     return null;
                 }
@@ -424,9 +483,11 @@ pub const Bridge = struct {
                         try rb.fieldBool(self.allocator, &rf, "isError", true);
                     }
                     try rb.fieldKey(self.allocator, &rf, "content");
-                    try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
-                    try rb.appendQuoted(self.allocator, body);
-                    try rb.appendRaw(self.allocator, "}]");
+                    if (self.mode != .browser or !try appendBrowserImage(self.allocator, &rb, body)) {
+                        try rb.appendRaw(self.allocator, "[{\"type\":\"text\",\"text\":");
+                        try rb.appendQuoted(self.allocator, body);
+                        try rb.appendRaw(self.allocator, "}]");
+                    }
                     try rb.endObject(self.allocator);
                 } else |err| {
                     const err_text = try std.fmt.allocPrint(self.allocator, "{{\"ok\":false,\"errorCode\":\"IPC_ERROR\",\"message\":\"{s}\"}}", .{@errorName(err)});
@@ -462,7 +523,35 @@ const DagContext = struct {
 };
 
 /// Go addSubagentTools: the tools a DAG node gets only with allow_subagents.
-const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel" };
+const subagent_tool_names = [_][]const u8{ "list_agents", "delegate_task", "subagent_wait", "subagent_status", "subagent_followup", "subagent_cancel", "subagent_close" };
+
+/// Keep the daemon's JSON contract intact. MCP clients need an actual image
+/// block; sending base64 as tool text gets clipped by the client's text budget.
+fn appendBrowserImage(a: Allocator, rb: *shared.json_raw.RawBuilder, body: []const u8) !bool {
+    if (std.mem.indexOf(u8, body, "\"png_b64\":") == null) return false;
+    if (!std.mem.startsWith(u8, body, "{\"ok\":true,\"tool\":\"browser_") and
+        !std.mem.startsWith(u8, body, "{\"ok\":false,\"tool\":\"browser_")) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch return false;
+    defer parsed.deinit();
+    const result = &parsed.value.object;
+    const shot = if (result.getPtr("observation")) |obs| blk: {
+        if (obs.* != .object) return false;
+        const img = obs.object.getPtr("image") orelse return false;
+        if (img.* != .object) return false;
+        break :blk &img.object;
+    } else result;
+    const data = shot.get("png_b64") orelse return false;
+    if (data != .string or data.string.len == 0) return false;
+    _ = shot.orderedRemove("png_b64");
+    const metadata = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    defer a.free(metadata);
+    try rb.appendRaw(a, "[{\"type\":\"text\",\"text\":");
+    try rb.appendQuoted(a, metadata);
+    try rb.appendRaw(a, "},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":");
+    try rb.appendQuoted(a, data.string);
+    try rb.appendRaw(a, "}]");
+    return true;
+}
 
 fn responseIsToolError(body: []const u8) bool {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
@@ -489,23 +578,71 @@ fn writeJsonValue(a: Allocator, rb: *shared.json_raw.RawBuilder, val: std.json.V
 /// cancel the ask_user call that the worker waits on (Go mcp-go cancels the
 /// request context). At EOF the client is gone: a waiting ask_user call is
 /// cancelled, then the worker ends after the queued requests.
+// Preserve submission order for a tab. A slow renderer must not block every
+// other tab or a session status request behind a long wait. Only create the
+// extra connections/threads on demand, with a small bound per MCP session.
+const browser_workers = 6;
+const handoff_worker = browser_workers + 1;
+
+fn isBrowserWait(params: std.json.ObjectMap) bool {
+    const args = params.get("arguments") orelse return false;
+    if (args != .object) return false;
+    const name = args.object.get("name") orelse return false;
+    return name == .string and browser_catalog.waitsForUser(name.string);
+}
+
+fn progressToken(params: std.json.ObjectMap) ?std.json.Value {
+    const meta = params.get("_meta") orelse return null;
+    if (meta != .object) return null;
+    const token = meta.object.get("progressToken") orelse return null;
+    return if (token == .integer or token == .string) token else null;
+}
+
+fn workerIndex(a: Allocator, mode: Mode, line: []const u8) usize {
+    if (mode != .browser) return 0;
+    const Call = struct {
+        method: []const u8,
+        params: struct {
+            name: []const u8,
+            arguments: struct { name: []const u8 = "", args: struct { tab_id: u64 = 0 } = .{} },
+        },
+    };
+    const request = std.json.parseFromSlice(Call, a, line, .{ .ignore_unknown_fields = true }) catch return 0;
+    defer request.deinit();
+    const call = request.value;
+    if (!std.mem.eql(u8, call.method, "tools/call") or !std.mem.eql(u8, call.params.name, "call_tool")) return 0;
+    // Keep same-tab requests off this queue so a click during a handoff is
+    // rejected now and cannot be replayed after the user's return.
+    if (browser_catalog.waitsForUser(call.params.arguments.name)) return handoff_worker;
+    const tab_id = call.params.arguments.args.tab_id;
+    if (tab_id == 0) return 0;
+    return 1 + @as(usize, @intCast(tab_id % browser_workers));
+}
+
+const StdioWorker = struct {
+    bridge: Bridge,
+    queue: LineQueue,
+    thread: ?std.Thread = null,
+};
+
 pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const u8, thread_id: []const u8) !void {
     if (token.len < 40 or token.len > 128) return error.MissingSessionGrant;
-    var bridge: Bridge = .{
-        .allocator = a,
-        .mode = mode,
-        .data_dir = data_dir,
-        .token = token,
-        .thread_id = thread_id,
+    var workers: [handoff_worker + 1]StdioWorker = undefined;
+    var writer_mu: std.Io.Mutex = .init;
+    for (&workers) |*worker| worker.* = .{
+        .bridge = .{ .allocator = a, .mode = mode, .data_dir = data_dir, .token = token, .thread_id = thread_id },
+        .queue = .{ .a = a },
     };
-    defer bridge.deinit();
-    var queue: LineQueue = .{ .a = a };
-    defer queue.deinit();
-    const worker = try std.Thread.spawn(shared.worker_thread, serveQueue, .{ &bridge, &queue });
+    const cancel = if (mode == .browser) &workers[handoff_worker].bridge else &workers[0].bridge;
+    workers[handoff_worker].bridge.progress_writer = &writer_mu;
     defer {
-        bridge.cancelRequest(null);
-        queue.close();
-        worker.join();
+        cancel.cancelRequest(null);
+        for (&workers) |*worker| worker.queue.close();
+        for (&workers) |*worker| {
+            if (worker.thread) |th| th.join();
+            worker.queue.deinit();
+            worker.bridge.deinit();
+        }
     }
 
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -522,7 +659,19 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
         for (data, 0..) |c, i| {
             if (c == '\n') {
                 try line_buf.appendSlice(a, data[start..i]);
-                if (!bridge.handleCancelLine(line_buf.items)) try queue.push(line_buf.items);
+                if (!cancel.handleCancelLine(line_buf.items)) {
+                    const index = workerIndex(a, mode, line_buf.items);
+                    const worker = &workers[index];
+                    if (index == handoff_worker and !try reserveWait(&worker.bridge, line_buf.items, &writer_mu)) {
+                        line_buf.clearRetainingCapacity();
+                        start = i + 1;
+                        continue;
+                    }
+                    if (worker.thread == null) {
+                        worker.thread = try std.Thread.spawn(shared.worker_thread, serveQueue, .{ &worker.bridge, &worker.queue, &writer_mu });
+                    }
+                    try worker.queue.push(line_buf.items);
+                }
                 line_buf.clearRetainingCapacity();
                 start = i + 1;
             }
@@ -531,18 +680,101 @@ pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const
     }
 }
 
-/// The worker of serveStdio: handles the queued lines in order and writes
-/// each reply as one stdout line.
-fn serveQueue(bridge: *Bridge, queue: *LineQueue) void {
+/// Reserve on the reader before enqueuing. Immediate cancellation and EOF
+/// therefore reach even a worker that has not yet started executing the call.
+fn reserveWait(bridge: *Bridge, line: []const u8, writer_mu: *std.Io.Mutex) !bool {
+    const a = bridge.allocator;
+    const request = std.json.parseFromSlice(struct { id: std.json.Value }, a, line, .{ .ignore_unknown_fields = true }) catch return false;
+    defer request.deinit();
+    const id = request.value.id;
+    if (bridge.ask.tryBegin(id, @splat(0))) return true;
+    const body =
+        \\{"ok":false,"errorCode":"HANDOFF_WAIT_ACTIVE","message":"A browser control wait is already active. Wait for its result."}
+    ;
+    const reply = try std.json.Stringify.valueAlloc(a, .{
+        .jsonrpc = "2.0",
+        .id = id,
+        .result = .{ .isError = true, .content = .{.{ .type = "text", .text = body }} },
+    }, .{});
+    defer a.free(reply);
+    try writeLine(writer_mu, reply);
+    return false;
+}
+
+/// Keep full JSON lines intact even when PNGs span multiple pipe writes.
+fn writeLine(writer_mu: *std.Io.Mutex, line: []const u8) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const stdout_file = std.Io.File.stdout();
+    writer_mu.lockUncancelable(io);
+    defer writer_mu.unlock(io);
+    try stdout_file.writeStreamingAll(io, line);
+    try stdout_file.writeStreamingAll(io, "\n");
+}
+
+fn serveQueue(bridge: *Bridge, queue: *LineQueue, writer_mu: *std.Io.Mutex) void {
     while (queue.pop()) |line| {
         defer queue.a.free(line);
-        const resp = (bridge.handleJsonRpcLine(line) catch null) orelse continue;
+        const result = bridge.handleJsonRpcLine(line) catch null;
+        if (bridge.progress_writer != null and bridge.ask.end()) {
+            if (result) |resp| bridge.allocator.free(resp);
+            continue;
+        }
+        const resp = result orelse continue;
         defer bridge.allocator.free(resp);
-        stdout_file.writeStreamingAll(io, resp) catch {};
-        stdout_file.writeStreamingAll(io, "\n") catch {};
+        writeLine(writer_mu, resp) catch {};
     }
+}
+
+test "browser MCP handoff wait has its own cancellable queue even for calls with no args" {
+    const a = std.testing.allocator;
+    const line =
+        \\{"id":"user","method":"tools/call","params":{"name":"call_tool","arguments":{"name":"browser_handoff","args":{"tab_id":1,"reason":"Sign in"}}}}
+    ;
+    const recovery =
+        \\{"id":4,"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"browser_wait_for_control"}}}
+    ;
+    try std.testing.expectEqual(handoff_worker, workerIndex(a, .browser, line));
+    try std.testing.expectEqual(handoff_worker, workerIndex(a, .browser, recovery));
+    var b = Bridge{ .allocator = a, .mode = .browser, .data_dir = "", .thread_id = "one", .token = "" };
+    defer b.deinit();
+    var mu: std.Io.Mutex = .init;
+    try std.testing.expect(try reserveWait(&b, line, &mu));
+    try std.testing.expect(b.handleCancelLine(
+        \\{"method":"notifications/cancelled","params":{"requestId":"other"}}
+    ));
+    try std.testing.expect(!b.ask.isCancelled());
+    try std.testing.expect(b.handleCancelLine(
+        \\{"method":"notifications/cancelled","params":{"requestId":"user"}}
+    ));
+    try std.testing.expect((try b.handleJsonRpcLine(line)) == null);
+    try std.testing.expect(b.ask.end());
+    try std.testing.expect(try reserveWait(&b, recovery, &mu));
+    b.cancelRequest(null);
+    try std.testing.expect(b.ask.end());
+}
+
+test "browser MCP worker assignment preserves per-tab order and isolates status and other bridges" {
+    const a = std.testing.allocator;
+    const click =
+        \\{"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"browser_click","args":{"tab_id":1,"ref":"e1"}}}}
+    ;
+    const read =
+        \\{"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"browser_snapshot","args":{"tab_id":1}}}}
+    ;
+    const second =
+        \\{"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"browser_snapshot","args":{"tab_id":2}}}}
+    ;
+    const status =
+        \\{"method":"tools/call","params":{"name":"call_tool","arguments":{"name":"browser_status","args":{}}}}
+    ;
+    const one = workerIndex(a, .browser, click);
+    try std.testing.expect(one > 0 and one <= browser_workers);
+    try std.testing.expectEqual(one, workerIndex(a, .browser, read));
+    try std.testing.expect(one != workerIndex(a, .browser, second));
+    try std.testing.expectEqual(0, workerIndex(a, .browser, status));
+    try std.testing.expectEqual(0, workerIndex(a, .workspace, read));
+    try std.testing.expectEqual(0, workerIndex(a, .computer, click));
+    try std.testing.expectEqual(0, workerIndex(a, .browser, "invalid"));
 }
 
 /// Lines from stdin for the serveStdio worker, oldest first.
@@ -599,7 +831,7 @@ const LineQueue = struct {
     }
 };
 
-/// The ask_user tools/call that waits now. The worker handles one request at
+/// The interactive tools/call that waits now. The worker handles one request at
 /// a time, so one slot is enough. `request_id` is the JSON text of the MCP
 /// request id.
 const AskFlight = struct {
@@ -611,16 +843,30 @@ const AskFlight = struct {
     ask_id: [32]u8 = undefined,
 
     fn begin(self: *AskFlight, request_id: std.json.Value, ask_id: [32]u8) void {
+        const started = self.tryBegin(request_id, ask_id);
+        std.debug.assert(started);
+    }
+
+    fn tryBegin(self: *AskFlight, request_id: std.json.Value, ask_id: [32]u8) bool {
         var buf: [64]u8 = undefined;
         const text = idText(&buf, request_id);
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (self.active) return false;
         self.active = true;
         self.cancelled = false;
         self.ask_id = ask_id;
         @memcpy(self.request_id[0..text.len], text);
         self.request_id_len = text.len;
+        return true;
+    }
+
+    fn isCancelled(self: *AskFlight) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.active and self.cancelled;
     }
 
     /// Ends the call. True when the client cancelled it.
@@ -927,5 +1173,51 @@ test "MCP computer and browser bridges emit initialize instructions and enum too
         defer a.free(init_resp);
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "\"instructions\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, init_resp, "kephal_browser") != null);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, browser_tools[1].input_schema, .{});
+        defer parsed.deinit();
+        const names = parsed.value.object.get("properties").?.object.get("name").?.object.get("enum").?.array.items;
+        try std.testing.expectEqual(browser_catalog.tools.len, names.len);
+        for (names, browser_catalog.tools) |value, tool| try std.testing.expectEqualStrings(tool.name, value.string);
     }
+}
+
+test "browser screenshots are MCP image blocks with CSS metadata, not base64 text" {
+    const a = std.testing.allocator;
+    var rb: shared.json_raw.RawBuilder = .{};
+    defer rb.deinit(a);
+    try std.testing.expect(!try appendBrowserImage(a, &rb,
+        \\{"ok":false,"tool":"browser_screenshot","errorCode":"TAB_NOT_FOUND"}
+    ));
+    try std.testing.expect(try appendBrowserImage(a, &rb,
+        \\{"ok":true,"tool":"browser_screenshot","tab_id":22,"png_b64":"YWJj","css_width":400,"css_height":300,"pixel_width":800,"pixel_height":600}
+    ));
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, rb.bytes(), .{});
+    defer parsed.deinit();
+    const blocks = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 2), blocks.len);
+    const metadata = blocks[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, metadata, "YWJj") == null);
+    try std.testing.expect(std.mem.indexOf(u8, metadata, "css_width") != null);
+    try std.testing.expectEqualStrings("image", blocks[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image/png", blocks[1].object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("YWJj", blocks[1].object.get("data").?.string);
+    var post: shared.json_raw.RawBuilder = .{};
+    defer post.deinit(a);
+    try std.testing.expect(try appendBrowserImage(a, &post,
+        \\{"ok":true,"tool":"browser_batch","completed":3,"observation":{"image":{"css_width":800,"png_b64":"YWJj"}}}
+    ));
+    const sent = try std.json.parseFromSlice(std.json.Value, a, post.bytes(), .{});
+    defer sent.deinit();
+    const receipt = sent.value.array.items[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, receipt, "png_b64") == null);
+    try std.testing.expect(std.mem.indexOf(u8, receipt, "\"completed\":3") != null);
+    const blocked =
+        \\{"ok":false,"tool":"browser_click","errorCode":"ELEMENT_OBSCURED","observation":{"image":{"css_width":800,"png_b64":"YWJj"}}}
+    ;
+    var failed: shared.json_raw.RawBuilder = .{};
+    defer failed.deinit(a);
+    try std.testing.expect(responseIsToolError(blocked));
+    try std.testing.expect(try appendBrowserImage(a, &failed, blocked));
+    try std.testing.expect(std.mem.indexOf(u8, failed.bytes(), "ELEMENT_OBSCURED") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failed.bytes(), "png_b64") == null);
 }

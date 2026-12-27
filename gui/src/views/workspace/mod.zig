@@ -16,7 +16,6 @@ pub const files_diff = @import("files_diff.zig");
 pub const git_github = @import("git_github.zig");
 pub const terminal_view = @import("terminal_view.zig");
 pub const browser_view = @import("browser_view.zig");
-const Editor = @import("core").editor_core.EditorCore;
 
 pub const WorkspaceTab = @import("app").prefs.WorkspaceTab;
 
@@ -138,7 +137,9 @@ pub const BrowserCommandKind = enum {
     open_download,
     reveal_download,
     cancel_download,
+    save_bookmark,
     delete_bookmark,
+    remove_history_item,
     clear_history,
     /// Open the last closed tab of the session again (Go "browser.reopen_tab").
     reopen_tab,
@@ -181,15 +182,6 @@ pub const BrowserPermissionReply = struct {
     persist: bool = false,
 };
 
-pub const VerificationCheck = struct {
-    id: []const u8 = "",
-    name: []const u8 = "",
-    command: []const u8 = "",
-    status: []const u8 = "", // passed, failed, running, pending
-    summary: []const u8 = "",
-    duration_ms: i64 = 0,
-};
-
 pub const WorkspaceAction = union(enum) {
     open_file: []const u8,
     open_dir: []const u8,
@@ -199,13 +191,11 @@ pub const WorkspaceAction = union(enum) {
     open_external_file: []const u8,
     preview_page: u64,
     open_file_line: FileLineTarget,
+    discard_and_open: FileLineTarget,
     select_change: []const u8,
-    save_file: struct { path: []const u8, text: []const u8, digest: []const u8 = "" },
+    save_file: struct { path: []const u8, text: []const u8, digest: []const u8 = "", switch_after: bool = false },
     toggle_diff_split: bool,
     cancel_run: []const u8,
-    /// Run a verification command in the worktree of the active session
-    /// (Go "run.check").
-    run_check: []const u8,
     inspect_run: []const u8,
     task_accept: []const u8,
     task_request_revision: []const u8,
@@ -257,6 +247,9 @@ pub const WorkspaceAction = union(enum) {
     browser_new_tab,
     browser_close_tab: u64,
     browser_select_tab: u64,
+    browser_return_control: protocol.BrowserReturnControl,
+    browser_take_control: protocol.BrowserTakeControl,
+    browser_stop_task: protocol.BrowserStopTask,
     browser_pointer: browser_view.Pointer,
     browser_wheel: browser_view.Wheel,
     browser_key: browser_view.KeyEvent,
@@ -296,17 +289,10 @@ pub const WorkspaceState = struct {
     git: git_github.State,
     terminal: terminal_view.State,
     browser: browser_view.State,
-    /// Borrowed daemon snapshots for the Runs/Verification & Handoffs sub-panels.
+    browser_threads: []const protocol.Thread = &.{},
+    /// Borrowed daemon snapshots for browser handoff & Handoffs sub-panels.
     runs: []const protocol.Run = &.{},
-    verification_checks: []const VerificationCheck = &.{},
     tasks: []const protocol.Task = &.{},
-    run_runtime: []const u8 = "",
-    /// Command of the Runs panel check bar (Go checkBar).
-    check_input: Editor,
-    /// A session is selected, so run.check has a target.
-    check_session: bool = false,
-    /// The active session is a task worker. The task runs its saved check.
-    check_task_session: bool = false,
     reviews: []const protocol.Review = &.{},
     launcher_open: bool = false,
     panels: std.ArrayList(DockKey) = .empty,
@@ -320,8 +306,6 @@ pub const WorkspaceState = struct {
     delegate_task: ?*const fn (?*anyopaque) void = null,
     expanded: bool = false,
     close_requested: bool = false,
-    runs_scroll: f32 = 0,
-    runs_content_h: f32 = 0,
     handoffs_scroll: f32 = 0,
     handoffs_content_h: f32 = 0,
     subagent_count: usize = 0,
@@ -335,9 +319,7 @@ pub const WorkspaceState = struct {
         errdefer git.deinit();
         var terminal = try terminal_view.State.init(a);
         errdefer terminal.deinit();
-        var check_input = try Editor.init(a, .{ .multiline = false });
-        errdefer check_input.deinit();
-        return .{ .files = files, .git = git, .terminal = terminal, .browser = try browser_view.State.init(a), .check_input = check_input };
+        return .{ .files = files, .git = git, .terminal = terminal, .browser = try browser_view.State.init(a) };
     }
 
     pub fn closeExternalPreview(self: *WorkspaceState) void {
@@ -350,7 +332,6 @@ pub const WorkspaceState = struct {
         self.closeExternalPreview();
         self.panels.deinit(self.files.allocator);
         self.browser.deinit();
-        self.check_input.deinit();
         self.terminal.deinit();
         self.git.deinit();
         self.files.deinit();
@@ -391,7 +372,7 @@ const PageMotion = struct {
     direction: f32 = 0,
     active: bool = false,
 
-    fn apply(m: *PageMotion, c: *w.UiContext, s: *WorkspaceState, first: usize, clips: usize) void {
+    fn apply(m: *PageMotion, c: *w.UiContext, s: *WorkspaceState, bounds: w.Rect, first: usize, clips: usize) void {
         const page = activePanel(s);
         const rank: u8 = if (s.launcher_open) 10 else switch (page.tab) {
             .files => 0,
@@ -413,13 +394,18 @@ const PageMotion = struct {
         m.page = page;
         m.rank = rank;
         if (!m.active) return;
-        const t = if (c.paused() or c.instant_transition) 1 else std.math.clamp((c.now - m.since) / 0.210, 0, 1);
+        const t = if (c.paused() or c.instant_transition or c.scheduler.reduce_motion) 1 else std.math.clamp((c.now - m.since) / 0.230, 0, 1);
         if (t >= 1) {
             m.active = false;
             return;
         }
-        const k: f32 = @floatCast(@import("core").motion.Easing.sample(.easeOutCubic, t));
-        c.scene.applyPoseAndOpacity(first, clips, m.direction * (1 - k) * 16 * c.scale, 0, 1, 1, 0, 0, 0.2 + 0.8 * k);
+        const k: f32 = @floatCast(@import("core").motion.Easing.sample(.disclosureOpen, t));
+        const sc: f32 = 0.974 + 0.026 * k;
+        const dx: f32 = m.direction * (1.0 - k) * 5.0 * c.scale;
+        const op: f32 = std.math.clamp(0.16 + (k / 0.60) * 0.84, 0.16, 1.0);
+        const px: f32 = (bounds.x + bounds.w * (0.5 + 0.14 * m.direction)) * c.scale;
+        const py: f32 = (bounds.y + bounds.h * 0.46) * c.scale;
+        c.scene.applyPoseAndOpacity(first, clips, dx, 0, sc, sc, px, py, op);
         c.animate();
     }
 };
@@ -430,7 +416,6 @@ const entries = [_]Entry{
     .{ .key = .{ .tab = .github }, .short = "PR", .zh_short = "PR", .en = "Pull Requests", .zh = "拉取请求", .desc = "Review PRs, replies, CI monitor & repair, and merge", .zh_desc = "审查、回复与合并拉取请求", .icon = .git_pr },
     .{ .key = .{ .tab = .github, .issues = true }, .short = "Issues", .zh_short = "议题", .en = "Issues", .zh = "议题", .desc = "Browse, reply to, and dispatch GitHub Issues to Agent", .zh_desc = "查看、回复或委派 GitHub 议题", .icon = .circle_alert },
     .{ .key = .{ .tab = .browser }, .short = "Browser", .zh_short = "浏览器", .en = "Browser", .zh = "浏览器", .desc = "Preview local dev servers and web pages", .zh_desc = "预览本地开发服务和网页", .icon = .globe },
-    .{ .key = .{ .tab = .runs }, .short = "Runs", .zh_short = "运行", .en = "Background runs", .zh = "后台运行", .desc = "Inspect agent turns and verification checks", .zh_desc = "查看智能体回合与验证检查", .icon = .activity },
     .{ .key = .{ .tab = .handoffs }, .short = "Handoffs", .zh_short = "移交", .en = "Handoffs", .zh = "任务移交", .desc = "Inspect delegated tasks and handoffs", .zh_desc = "查看委派的任务与移交", .icon = .git_fork },
     .{ .key = .{ .tab = .subagents }, .short = "Subagents", .zh_short = "子智能体", .en = "Subagents", .zh = "子智能体", .desc = "Inspect and chat with delegated subagents", .zh_desc = "查看并与委派的子智能体对话", .icon = .sparkles },
     .{ .key = .{ .tab = .terminal }, .short = "Terminal", .zh_short = "终端", .en = "Terminal", .zh = "终端", .desc = "Open integrated session terminal in right panel", .zh_desc = "打开内置会话终端", .icon = .terminal },
@@ -550,10 +535,9 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
             'P' => 2,
             'I' => 3,
             'B' => 4,
-            'R' => 5,
-            'H' => 6,
-            'S' => 7,
-            'T' => 8,
+            'H' => 5,
+            'S' => 6,
+            'T' => 7,
             else => continue,
         };
         selectPanel(c, s, entries[index].key);
@@ -583,10 +567,10 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
         } else false;
         const tail = row.right() - 12;
         try c.icon(.chevron_right, w.rect(tail - 12.5, row.y + 20.75, 12.5, 12.5), c.palette.text_subtle);
-        if (i < 9) {
+        if (i < 8) {
             const hint = w.rect(tail - 47.5, row.y + 16, 22, 22);
             try c.border(hint, 6, ui.theme.withAlpha(c.palette.surface, 0.55), ui.theme.withAlpha(ui.glass.liquidGlassBorder(c.palette), 0.75), 1);
-            try c.labelStyled(hint, "FDPIBRHST"[i..][0..1], .{ .px = 10.5, .weight = .medium, .mono = true, .align_x = .center, .color = c.palette.text_muted });
+            try c.labelStyled(hint, "FDPIBHST"[i..][0..1], .{ .px = 10.5, .weight = .medium, .mono = true, .align_x = .center, .color = c.palette.text_muted });
         }
         try c.icon(entry.icon, w.rect(x + 15, row.y + 19, 16, 16), if (hit.hovered) c.palette.accent else if (open) c.palette.text else c.palette.icon_muted);
         const title = tr(s.language, entry.en, entry.zh);
@@ -610,11 +594,14 @@ fn dockTabId(key: DockKey) u64 {
     return if (key.browser_id != 0) browser_view.tabId(key.browser_id) else w.childId(tabs_id, if (key.issues) 16 else @as(usize, @backingInt(key.tab)));
 }
 fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
+    if (s.tab == .runs) s.tab = .files;
     const selected = activePanel(s);
     var i: usize = 0;
     while (i < s.panels.items.len) {
         const key = s.panels.items[i];
-        if (key.tab == .browser and key.browser_id == 0 and s.browser.tabs.len != 0) {
+        if (key.tab == .runs) {
+            _ = s.panels.orderedRemove(i);
+        } else if (key.tab == .browser and key.browser_id == 0 and s.browser.tabs.len != 0) {
             s.panels.items[i].browser_id = s.browser.tabs[0].snapshot.tab_id;
             i += 1;
         } else if (key.tab == .browser and key.browser_id != 0 and s.browser.record(key.browser_id) == null) {
@@ -683,27 +670,37 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     const tab_y_off = @floor((track.h - tab_h) * 0.5);
     const tab_rad: f32 = 9;
     pos = 0;
-    const track_first = c.scene.items.items.len;
+    const panel_count = s.panels.items.len;
+    const tab_tiles = try c.temp().alloc(w.Rect, panel_count);
+    const tab_ids = try c.temp().alloc(u64, panel_count);
+    const tab_hits = try c.temp().alloc(w.Interaction, panel_count);
+    var active_tab_idx: usize = 0;
     for (s.panels.items, measured_tabs, 0..) |key, layout, index| {
-        const active = !s.launcher_open and std.meta.eql(key, selected);
-        const tile = w.rect(track.x + pos - s.dock_scroll, track.y + tab_y_off, layout.width, tab_h);
+        tab_tiles[index] = w.rect(track.x + pos - s.dock_scroll, track.y + tab_y_off, layout.width, tab_h);
+        tab_ids[index] = dockTabId(key);
+        if (std.meta.eql(key, selected)) active_tab_idx = index;
         pos += layout.width + 4;
+    }
+    const dock_choice = try ui.liquid.choose(c, std.hash.Wyhash.hash(0, "ws.dock.strip"), tab_tiles, active_tab_idx, .{
+        .bar = true,
+        .ids = tab_ids,
+        .hits = tab_hits,
+    });
+    if (dock_choice.activated and panel_count > 0) {
+        selectPanel(c, s, s.panels.items[dock_choice.index]);
+    }
+    var dock_lens = dock_choice.lens;
+    dock_lens.track_bounds = null;
+    if (!s.launcher_open and panel_count > 0 and !dock_lens.bounds.intersect(clip_rect).isEmpty()) {
+        try dock_lens.paintRest(c, dock_lens.bounds, tab_rad, 1);
+    }
+    const hov_bg = ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.06 else 0.045);
+    for (s.panels.items, measured_tabs, tab_tiles, tab_ids, tab_hits, 0..) |key, layout, tile, id, hit, index| {
+        const active = !s.launcher_open and index == dock_choice.index;
         const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
-        const id = dockTabId(key);
-        const hit = try c.control(id, tile.inset(.{ .right = 24 }), true);
         if (s.focus_dock == id and c.layout.setFocus(id)) s.focus_dock = null;
-        if (hit.clicked) selectPanel(c, s, key);
-        for (c.events.items) |ev| if (ev.target == id and ev.input == .key) {
-            const next = switch (ev.input.key.code) {
-                .left => (index + s.panels.items.len - 1) % s.panels.items.len,
-                .right => (index + 1) % s.panels.items.len,
-                else => continue,
-            };
-            s.focus_dock = dockTabId(s.panels.items[next]);
-            selectPanel(c, s, s.panels.items[next]);
-        };
         if (tile.intersect(clip_rect).isEmpty()) continue;
-        if (!active and hit.hovered) try ui.glass.paintGlassRowHighlight(c, tile, tab_rad, 0, 1);
+        if (!active and hit.hovered and c.pressed == null) try c.box(tile, tab_rad, hov_bg);
         if (c.focus_visible and hit.focused) try c.border(tile, tab_rad, .{ 0, 0, 0, 0 }, c.palette.focus, 1.25);
         if (browser != null and hit.hovered and layout.label.len > 0) {
             const elapsed = c.now - c.hover_since;
@@ -721,7 +718,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         const title_x = icon.right() + 6 + pin_w;
         try c.labelStyled(w.rect(title_x, tile.y, layout.label_w + 1.5, tab_h), layout.label, .{
             .px = 12,
-            .weight = if (active) w.numericWeight(580) else w.numericWeight(500),
+            .weight = if (active) w.numericWeight(600) else w.numericWeight(520),
             .color = if (active or hit.hovered) c.palette.text else c.palette.text_muted,
         });
         try layout.badge.paint(c, title_x + layout.label_w + 6, tile.y + tab_h * 0.5, false);
@@ -731,25 +728,8 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
         if (active or hit.hovered or ch.hovered) try c.icon(.x, cr.inset(.all(5)), if (ch.hovered) c.palette.text else c.palette.text_subtle);
         if (ch.clicked) close = index;
     }
-    if (!s.launcher_open) {
-        const cur_sel = activePanel(s);
-        var tab_x: f32 = 0;
-        for (s.panels.items, measured_tabs) |key, layout| {
-            if (std.meta.eql(key, cur_sel)) {
-                const pill_motion = try c.liquidPill(std.hash.Wyhash.hash(0, "ws.dock.pill"), dockTabId(cur_sel), w.rect(tab_x, tab_y_off, layout.width, tab_h), true, 0.08, c.focus_visible);
-                var pill = pill_motion.bounds;
-                pill.x += track.x - s.dock_scroll;
-                pill.y += track.y;
-                if (!pill.intersect(clip_rect).isEmpty()) {
-                    const before_pill = c.scene.items.items.len;
-                    try pill_motion.paint(c, pill, tab_rad, 1);
-                    const slice = c.scene.items.items[track_first..];
-                    std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - track_first);
-                }
-                break;
-            }
-            tab_x += layout.width + 4;
-        }
+    if (!s.launcher_open and panel_count > 0 and !dock_lens.bounds.intersect(clip_rect).isEmpty()) {
+        try dock_lens.paintTravelOverlay(c, dock_lens.bounds, tab_rad, 1);
     }
     if (close) |idx| {
         const key = s.panels.orderedRemove(idx);
@@ -857,48 +837,46 @@ fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool
     }
 }
 
-fn runTone(state_name: []const u8) w.Tone {
-    if (std.ascii.eqlIgnoreCase(state_name, "running") or std.ascii.eqlIgnoreCase(state_name, "dispatching")) return .run;
-    if (std.ascii.eqlIgnoreCase(state_name, "completed") or std.ascii.eqlIgnoreCase(state_name, "passed") or std.ascii.eqlIgnoreCase(state_name, "succeeded")) return .success;
-    if (std.ascii.eqlIgnoreCase(state_name, "failed") or std.ascii.eqlIgnoreCase(state_name, "error")) return .danger;
-    if (std.ascii.eqlIgnoreCase(state_name, "queued") or std.ascii.eqlIgnoreCase(state_name, "pending") or std.ascii.eqlIgnoreCase(state_name, "cancelling")) return .warning;
-    return .neutral;
-}
-
-// Go formats the run's RFC 3339 instant in the operating system's local zone.
-const LocalCalendar = extern struct {
-    sec: c_int,
-    min: c_int,
-    hour: c_int,
-    day: c_int,
-    month: c_int,
-    year: c_int,
-    weekday: c_int,
-    yearday: c_int,
-    dst: c_int,
-    offset: c_long,
-    zone: ?[*:0]const u8,
-    extern "c" fn _localtime64_s(out: *LocalCalendar, stamp: *const i64) c_int;
-    extern "c" fn localtime_r(stamp: *const std.c.time_t, out: *LocalCalendar) ?*LocalCalendar;
-};
-fn runClock(stamp: []const u8, buf: *[5]u8) []const u8 {
-    if (stamp.len < 19 or stamp[4] != '-' or stamp[7] != '-' or stamp[10] != 'T' or stamp[13] != ':' or stamp[16] != ':') return stamp;
-    const fallback = stamp[11..16];
-    const instant = (@import("app").time.parse(stamp, .{ .allow_leap_second = true }) orelse return fallback).seconds;
-    var t: LocalCalendar = undefined;
-    if (@import("builtin").os.tag == .windows) {
-        if (LocalCalendar._localtime64_s(&t, &instant) != 0) return fallback;
-    } else {
-        const raw = std.math.cast(std.c.time_t, instant) orelse return fallback;
-        _ = LocalCalendar.localtime_r(&raw, &t) orelse return fallback;
-    }
-    return std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(t.hour)), @as(u8, @intCast(t.min)) }) catch fallback;
-}
-test "run clocks normalize offsets across midnight before applying the local time zone" {
+test "removed background runs panel is omitted from launcher and legacy .runs layouts migrate safely to .files" {
     _ = files_diff;
-    var a: [5]u8 = undefined;
-    var b: [5]u8 = undefined;
-    try std.testing.expectEqualStrings(runClock("2026-12-09T23:45:35Z", &a), runClock("2026-12-10T05:15:35.501+05:30", &b));
+    const t = std.testing;
+    for (entries) |entry| try t.expect(entry.key.tab != .runs);
+
+    const View = struct {
+        state: *WorkspaceState,
+        fn draw(c: *w.UiContext, area: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            try paint(c, area, self.state);
+        }
+    };
+
+    var ws = try WorkspaceState.init(t.allocator);
+    defer ws.deinit();
+    ws.tab = .runs;
+    try ws.panels.append(t.allocator, .{ .tab = .runs });
+    try ws.panels.append(t.allocator, .{ .tab = .handoffs });
+
+    const tester = try ui.tester.Tester.init(t.allocator, 460, 700, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var v: View = .{ .state = &ws };
+    tester.setView(View.draw, &v);
+    try tester.frame();
+
+    try t.expectEqual(WorkspaceTab.files, ws.tab);
+    for (ws.panels.items) |panel| try t.expect(panel.tab != .runs);
+
+    // Launcher 'R' no longer opens anything, while 'H' opens .handoffs and 'T' opens .terminal.
+    ws.launcher_open = true;
+    try tester.frame();
+    try tester.keyDown(@fromBackingInt('R'), .{});
+    try tester.frame();
+    try t.expect(ws.launcher_open);
+
+    try tester.keyDown(@fromBackingInt('H'), .{});
+    try tester.frame();
+    try t.expectEqual(WorkspaceTab.handoffs, ws.tab);
+    try t.expect(!ws.launcher_open);
 }
 
 test "PR links stay in the sidebar before the list loads and Back opens the list" {
@@ -1032,148 +1010,6 @@ test "subagents panel tab has unique dock ID, appears in Add Panel launcher, and
     try tester.frame();
     try t.expect(hook.called);
     try t.expect(hook.got_rect.w > 300 and hook.got_rect.h > 500);
-}
-
-fn paintRunsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
-    const p = c.palette;
-    const lang = state.language;
-    const bar_h: f32 = 48;
-    try paintCheckBar(c, w.rect(r.x, r.y, r.w, @min(bar_h, r.h)), state);
-    const body = w.rect(r.x, r.y + bar_h, r.w, @max(0, r.h - bar_h));
-    if (body.isEmpty()) return;
-    if (state.runs.len == 0 and state.verification_checks.len == 0) {
-        _ = try w.emptyState(c, body, .activity, tr(lang, "No background runs or checks", "暂无后台运行或校验"), tr(lang, "Active turns and verification results appear here.", "运行中的智能体回合与验证结果将显示在此处。"), "");
-        return;
-    }
-    const scroll_id = std.hash.Wyhash.hash(0, "workspace.runs.scroll");
-    const prev_wheel = c.layer.wheel;
-    const prev_clip = c.layer.clip;
-    c.layer.wheel = scroll_id;
-    c.layer.clip = prev_clip.intersect(body);
-    defer {
-        c.layer.wheel = prev_wheel;
-        c.layer.clip = prev_clip;
-    }
-    try c.region(scroll_id, body, false, .default);
-    const inner = body.inset(.symmetric(12, 10));
-    const max_opt: ?f32 = if (state.runs_content_h > 0) @max(0, state.runs_content_h - inner.h) else null;
-    const rres = try c.smoothScroll(scroll_id, &state.runs_scroll, max_opt, .{});
-    const painted_scroll = rres.snapped;
-    try c.scene.pushClip(c.pixels(body), 0);
-    defer c.scene.popClip() catch unreachable;
-    const first_item = c.scene.items.items.len;
-    const first_clip = c.scene.clips.items.len;
-
-    var y = inner.y - painted_scroll;
-    const start_y = y;
-
-    if (state.runs.len == 0) {
-        try c.label(w.rect(inner.x + 4, y, inner.w - 8, 22), tr(lang, "No recent runs.", "暂无运行记录。"), 12, p.text_muted, false);
-        y += 28;
-    } else {
-        for (state.runs, 0..) |run, idx| {
-            const queued = std.ascii.eqlIgnoreCase(run.State, "queued");
-            var detail = try c.text.layoutLines(c.temp(), run.Detail, .{ .px = 12 * c.scale }, @max(1, (inner.w - 24) * c.scale), .word, false);
-            defer detail.deinit();
-            detail.line_height = 17.4 * c.scale;
-            const detail_h: f32 = if (run.Detail.len > 0) 6 + 17.4 * ui.scene.number(detail.lines.items.len) else 0;
-            const card = w.rect(inner.x, y, inner.w, 62 + detail_h + (if (queued) @as(f32, 30) else 0));
-            y += card.h + 8;
-            if (card.intersect(body).isEmpty()) continue;
-            try c.border(card, 10, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
-            const name = if (std.mem.eql(u8, run.Kind, "check")) tr(lang, "Verification command", "验证命令") else if (std.mem.eql(u8, run.Kind, "browser")) tr(lang, "Browser check", "浏览器检查") else if (std.mem.eql(u8, run.Kind, "review")) tr(lang, "Claude review", "Claude 审查") else tr(lang, "Agent turn", "智能体回合");
-            const icon = w.rect(card.x + 12, card.y + 12, 14, 14);
-            if (std.mem.eql(u8, run.Kind, "check")) try c.icon(.terminal, icon, p.icon_muted) else if (std.mem.eql(u8, run.Kind, "browser")) try c.runtimeBrand("chrome", icon, null) else if (std.mem.eql(u8, run.Kind, "review")) try c.runtimeBrand("claude", icon, null) else if (state.run_runtime.len > 0) try c.runtimeBrand(state.run_runtime, icon, null) else try c.icon(.bot, icon, p.icon_muted);
-            try c.labelWeight(w.rect(card.x + 33, card.y + 10, @max(0, card.w - 98), 18), name, 12.5, .semibold, p.text, false);
-            var clock_buf: [5]u8 = undefined;
-            const time = runClock(run.CreatedAt, &clock_buf);
-            try c.labelStyled(w.rect(card.right() - 62, card.y + 10, 50, 18), time, .{ .px = 11, .mono = true, .align_x = .right, .color = p.text_subtle });
-            const state_w = 14 + (try c.text.measure(run.State, .{ .px = 10.5 * c.scale }, 0)).width / c.scale;
-            try w.badge(c, w.rect(icon.x, card.y + 34, state_w, 18), run.State, runTone(run.State));
-            if (run.ArtifactID.len > 0) {
-                const art = run.ArtifactID[0..@min(12, run.ArtifactID.len)];
-                const art_w = @min(@max(0, card.w - state_w - 30), 10 + (try c.text.measure(art, .{ .px = 10.5 * c.scale, .mono = true }, 0)).width / c.scale);
-                const art_r = w.rect(icon.x + state_w + 6, card.y + 34, art_w, 18);
-                try c.border(art_r, 5, ui.theme.withAlpha(p.surface, 0.72), p.border_subtle, 1);
-                try c.labelStyled(art_r.inset(.symmetric(5, 0)), art, .{ .px = 10.5, .mono = true, .color = p.text_subtle });
-            }
-            if (detail_h > 0) try detail.emitGlyphs(c.scene, icon.x * c.scale, (card.y + 58) * c.scale, p.text_muted);
-            if (queued) {
-                const wd_r = w.rect(icon.x, card.bottom() - 34, 80, 24);
-                const wd_hit = try c.control(w.childId(std.hash.Wyhash.hash(0, "ws.run.cancel"), idx), wd_r, true);
-                if (wd_hit.hovered) try c.border(wd_r, 6, p.danger_surface, ui.theme.withAlpha(p.danger, 0.35), 1);
-                try c.labelWeight(wd_r, tr(lang, "Withdraw", "撤回"), 11.5, .medium, p.danger, true);
-                if (wd_hit.clicked) state.sink.emit(.{ .cancel_run = run.ID });
-            }
-        }
-    }
-    if (state.verification_checks.len > 0) {
-        try c.labelWeight(w.rect(inner.x, y, inner.w, 22), tr(lang, "Verification Checks", "验证检查列表"), 13, .semibold, p.text, false);
-        y += 26;
-        for (state.verification_checks) |chk| {
-            const card = w.rect(inner.x, y, inner.w, 60);
-            if (!card.intersect(body).isEmpty()) {
-                try c.border(card, 9, p.panel_opaque, p.border_subtle, 1);
-                const tone = runTone(chk.status);
-                try w.badge(c, w.rect(card.x + 10, card.y + 10, 74, 20), if (chk.status.len > 0) chk.status else "pending", tone);
-                try c.labelWeight(w.rect(card.x + 92, card.y + 8, @max(0, card.w - 170), 22), if (chk.name.len > 0) chk.name else chk.command, 13, .medium, p.text, false);
-                if (chk.duration_ms > 0) {
-                    var dbuf: [32]u8 = undefined;
-                    const ds = try std.fmt.bufPrint(&dbuf, "{d}ms", .{chk.duration_ms});
-                    try c.labelStyled(w.rect(card.right() - 72, card.y + 8, 62, 22), ds, .{ .px = 11, .mono = true, .align_x = .right, .color = p.text_muted });
-                }
-                const sub = if (chk.summary.len > 0) chk.summary else chk.command;
-                try c.labelStyled(w.rect(card.x + 10, card.y + 34, card.w - 20, 18), sub, .{ .px = 11.5, .mono = true, .color = p.text_muted });
-            }
-            y += 68;
-        }
-    }
-    const content_h = y - start_y;
-    state.runs_content_h = content_h;
-    const max_scroll = @max(0, content_h - inner.h);
-    if (state.runs_scroll > max_scroll) {
-        const dy = (painted_scroll - max_scroll) * c.scale;
-        if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
-        state.runs_scroll = max_scroll;
-        c.requestFrame();
-    }
-}
-
-pub const run_check_input_id = std.hash.Wyhash.hash(0, "workspace.runs.check.input");
-pub const run_check_button_id = std.hash.Wyhash.hash(0, "workspace.runs.check.run");
-/// The largest run.check command (Go MaxInput).
-pub const max_check_input: usize = 32 << 10;
-
-/// Check bar of the Runs panel (Go workspace.go checkBar). Sends the command
-/// as run.check for the active session. A task worker session shows a note:
-/// its task runs the saved verification command.
-fn paintCheckBar(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
-    const p = c.palette;
-    const lang = state.language;
-    const inner = r.inset(.symmetric(12, 8));
-    if (inner.isEmpty()) return;
-    if (state.check_task_session) {
-        try c.labelStyled(inner, tr(lang, "This task runs its saved verification command automatically.", "此任务自动运行已保存的验证命令。"), .{ .px = 12, .color = p.text_muted });
-        return;
-    }
-    const btn_w: f32 = if (lang == .zh_CN) 84 else 104;
-    const field = w.rect(inner.x, inner.y, @max(60, inner.w - btn_w - 8), inner.h);
-    const res = try w.textInput(c, run_check_input_id, field, &state.check_input, .{
-        .placeholder = tr(lang, "Verification command, for example go test ./...", "验证命令，例如 go test ./..."),
-        .font = .{ .px = 12.5 },
-    });
-    const text = std.mem.trim(u8, state.check_input.text(), " \t\r\n");
-    const disabled = !state.check_session or text.len == 0 or text.len > max_check_input;
-    const btn = try w.button(c, run_check_button_id, w.rect(field.right() + 8, inner.y, btn_w, inner.h), .{
-        .variant = .primary,
-        .label = tr(lang, "Run check", "运行检查"),
-        .disabled = disabled,
-    });
-    if ((btn.clicked or res.submitted) and !disabled) {
-        state.sink.emit(.{ .run_check = text });
-        try state.check_input.setText("");
-        c.requestFrame();
-    }
 }
 
 fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
@@ -1410,10 +1246,11 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
     state.browser.viewport_visible = !state.launcher_open and state.tab == .browser;
     const content_first = c.scene.items.items.len;
     const content_clips = c.scene.clips.items.len;
-    defer state.page_motion.apply(c, state, content_first, content_clips);
+    defer state.page_motion.apply(c, state, pane, content_first, content_clips);
+    if (state.tab == .runs) state.tab = .files;
     if (state.launcher_open) return paintLauncher(c, pane, state);
     switch (state.tab) {
-        .files => if (state.external_preview) |*preview| {
+        .files, .runs => if (state.external_preview) |*preview| {
             preview.ui_language = state.language;
             try files_diff.paintFiles(c, pane, preview, state.sink);
             if (preview.file_list_visible) state.closeExternalPreview();
@@ -1425,8 +1262,7 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
             state.terminal.hide_header = false;
             try terminal_view.paintOnGlass(c, pane, &state.terminal, state.sink);
         } else try terminal_view.paint(c, pane, &state.terminal, state.sink),
-        .browser => try browser_view.paint(c, pane, &state.browser, state.sink),
-        .runs => try paintRunsPanel(c, pane, state),
+        .browser => try browser_view.paintDocked(c, pane, &state.browser, state.sink, state.runs, state.browser_threads),
         .handoffs => try paintHandoffsPanel(c, pane, state),
         .subagents => if (state.paint_subagents) |paint_fn| {
             try paint_fn(state.sink.context, c, pane);

@@ -155,9 +155,21 @@ pub const ControlMetrics = struct {
     pub const regular: f32 = 32;
     pub const glass_gap: f32 = 8;
     pub const segment_gap: f32 = 2;
+    pub const switch_w: f32 = 48;
+    pub const switch_h: f32 = 22;
+    pub const switch_gap: f32 = 12;
 
+    /// Full Liquid Glass capsule radius (`H / 2`) for all buttons, icon buttons,
+    /// dropdown triggers, button groups, and single-line inputs. Square controls
+    /// naturally become crisp circles.
     pub fn radius(h: f32) f32 {
-        return @min(h / 2, if (h <= 26) @as(f32, 6) else if (h >= 40) @as(f32, 12) else 8);
+        return @max(0, h * 0.5);
+    }
+
+    /// Concentric rounded-rect radius for shell-nested rectangular controls
+    /// (e.g. Windows titlebar `− □ ×` controls: `R_shell(14) - inset(6) = 8`).
+    pub fn rectRadius(h: f32) f32 {
+        return @min(h / 2, if (h <= 26) @as(f32, 6) else if (h < 30) @as(f32, 8) else if (h >= 40) @as(f32, 12) else 9);
     }
 
     pub fn segmentTrack(area: Rect) Rect {
@@ -260,10 +272,9 @@ pub const ButtonPress = struct {
         }
 
         const down = hit.pressed;
-        const hov = hit.hovered or down;
         const press_act = bf.press.step(if (down) 1 else 0, liquid.press, dt, 0.012);
-        const gx_act = bf.grow_x.step(if (hov) 1 else 0, liquid.hover_x, dt, 0.012);
-        const gy_act = bf.grow_y.step(if (hov) 1 else 0, liquid.hover_y, dt, 0.012);
+        bf.grow_x.snap(0);
+        bf.grow_y.snap(0);
 
         // Rubber-band gel pull (`PULL` in `engine.ts`).
         var pull_act = false;
@@ -319,15 +330,15 @@ pub const ButtonPress = struct {
 
         face.amount = std.math.clamp(bf.press.x, -0.12, 1.15);
         face.vertical = std.math.clamp(bf.press.x, 0, 1);
-        face.grow_x = std.math.clamp(bf.grow_x.x, -0.35, 1.45);
-        face.grow_y = std.math.clamp(bf.grow_y.x, -0.35, 1.45);
+        face.grow_x = 0;
+        face.grow_y = 0;
 
-        const any_active = press_act or gx_act or gy_act or pull_act or light_act or (hit.clicked and bf.press.v != 0);
+        const any_active = press_act or pull_act or light_act or (hit.clicked and bf.press.v != 0);
         slot.active = any_active;
         if (any_active) {
-            const speed = @max(@abs(bf.press.v) * 24, @max(@abs(bf.grow_x.v) * 20, @max(@abs(bf.grow_y.v) * 20, @max(@abs(bf.pull_x.v), @abs(bf.pull_y.v)))));
+            const speed = @max(@abs(bf.press.v) * 24, @max(@abs(bf.pull_x.v), @abs(bf.pull_y.v)));
             c.animateVelocity(@max(140, speed));
-        } else if (!hov and !down and bf.press.x == 0 and bf.grow_x.x == 0 and bf.grow_y.x == 0 and bf.pull_x.x == 0 and bf.pull_y.x == 0 and bf.light.isIdle()) {
+        } else if (!down and bf.press.x == 0 and bf.pull_x.x == 0 and bf.pull_y.x == 0 and bf.light.isIdle()) {
             c.removeFx(fx_key);
         }
         return face;
@@ -364,23 +375,37 @@ pub const ButtonPress = struct {
         self.applyWithStretch(c, r, 0, 1, 1);
     }
 
+    // Keep the stretched face inside the scissor without moving the hit target
+    // or pulling a partially scrolled button back into view. All units are pixels.
+    fn limitPull(delta: f32, pos: f32, size: f32, scale: f32, lo: f32, hi: f32) f32 {
+        if (delta == 0 or pos < lo or pos + size > hi) return delta;
+        const padding = @max(0, (scale - 1) * size / 2) + 1;
+        return std.math.clamp(delta, @min(0, lo + padding - pos), @max(0, hi - padding - pos - size));
+    }
+
     pub fn applyWithStretch(self: ButtonPress, c: *UiContext, r: Rect, extra_dy: f32, extra_sx: f32, extra_sy: f32) void {
         if (r.isEmpty()) return;
+        // Restrained desktop press feel: zero hover shell wobble/ballooning (hover is
+        // communicated via crisp optical light/surface/border response), and a subtle
+        // 1.032x tactile swell on press + rubber-band stretch only while dragging.
         const max_sc = 1 + (2 * liquid.max_grow_px) / @max(r.w, @max(r.h, 1));
-        const press_max = @min(liquid.press_scale, max_sc);
+        const press_max = @min(@as(f32, 1.032), max_sc);
         const press_k = 1 + (press_max - 1) * self.amount;
-        // Out-of-phase wobbly liquid drop swell on hover (`HOVER_X` 17/0.42 vs `HOVER_Y` 12/0.34).
-        const h_share = 1 - std.math.clamp(self.amount, 0, 1) * 0.55;
-        const gx = @min(@as(f32, 3.6), r.h * liquid.hover_grow) * self.grow_x;
-        const gy = @min(@as(f32, 3.0), r.h * liquid.hover_grow) * self.grow_y;
-        const sx = (press_k + (gx / @max(r.w, 1)) * h_share) * self.pull_sx * extra_sx;
-        const sy = (press_k + (gy / @max(r.h, 1)) * h_share) * self.pull_sy * extra_sy;
-        const tx = self.pull_x;
-        const ty = self.pull_y + extra_dy;
-        const has_tx = @abs(tx) > 0.01 or @abs(ty) > 0.01;
+        const sx = press_k * self.pull_sx * extra_sx;
+        const sy = press_k * self.pull_sy * extra_sy;
+        const has_tx = @abs(self.pull_x) > 0.01 or @abs(self.pull_y + extra_dy) > 0.01;
         const has_sc = @abs(sx - 1) > 0.0008 or @abs(sy - 1) > 0.0008;
         if (!has_tx and !has_sc) return;
-        c.scene.applyPoseAndOpacity(self.first, self.clip, tx * c.scale, ty * c.scale, sx, sy, (r.x + r.w / 2) * c.scale, (r.y + r.h / 2) * c.scale, 1);
+        var tx = self.pull_x * c.scale;
+        var ty = self.pull_y * c.scale;
+        if ((tx != 0 or ty != 0) and c.scene.active_clip < c.scene.clips.items.len) {
+            const clip = c.scene.clips.items[c.scene.active_clip].bounds;
+            const q = c.pixels(r);
+            tx = limitPull(tx, q[0], q[2], sx, num(clip.left), num(clip.right));
+            ty = limitPull(ty, q[1], q[3], sy, num(clip.top), num(clip.bottom));
+        }
+        ty += extra_dy * c.scale;
+        c.scene.applySharpContentPose(self.first, self.clip, tx, ty, sx, sy, (r.x + r.w / 2) * c.scale, (r.y + r.h / 2) * c.scale);
     }
 };
 
@@ -445,7 +470,7 @@ pub fn searchClearAt(c: *UiContext, id: u64, pill_end_x: f32, area: Rect, has_te
             const clip = c.scene.clips.items.len;
             const press = if (has_text) try ButtonPress.begin(c, id, hit) else ButtonPress{};
             defer if (has_text) press.apply(c, face);
-            try glass.paintLiquidButton(c, face, face.h * 0.5, .glass, hit.hovered, hit.pressed, hit.focused, false, press.lean(c, face), std.math.clamp(press.amount, 0, 1), press.light);
+            try glass.paintLiquidButtonEx(c, face, face.h * 0.5, .glass, hit.hovered, hit.pressed, hit.focused, false, press.hover, press.lean(c, face), std.math.clamp(press.amount, 0, 1), press.light);
             const icon_scale = 0.45 + 0.55 * vis;
             const ink = if (hit.hovered or hit.focused) pal.text else pal.icon_muted;
             try c.icon(.x, square(face, d * 0.44 * icon_scale), theme.withAlpha(ink, vis * ink[3]));
@@ -485,8 +510,19 @@ test "press feedback preserves the target, swells outward on tap, releases and s
     const hit = try button(c, id, area, .{ .label = "Apply", .variant = .primary });
     try t.expect(hit.clicked);
     try t.expectEqual(area, c.layer.regions.items[0].hit.rect);
-    // Authentic Liquid Glass grows/swells on press rather than shrinking.
+    // Authentic Liquid Glass grows/swells on press rather than shrinking,
+    // while keeping pre-rasterized glyphs/icons at exact 1:1 scale (no hover/press font blur).
     try t.expect(c.scene.items.items[0].i.transform0[0] > 1);
+    var checked_glyphs: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.i.params[0] == 2 or it.i.params[0] == 3) {
+            try t.expectEqual(@as(f32, 1), it.i.transform0[0]);
+            try t.expectEqual(@as(f32, 1), it.i.transform1[1]);
+            try t.expectEqual(@as(f32, 0), it.i.transform0[3]);
+            checked_glyphs += 1;
+        }
+    }
+    try t.expect(checked_glyphs >= 4);
     _ = try c.finishFrame(false);
     for (1..75) |i| {
         try c.beginFrame(480, 200, 2, 1.016 + @as(f64, @floatFromInt(i)) / 60);
@@ -554,7 +590,7 @@ pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
     if (!p.disabled) press.trackPointer(c, r);
     const pal = &c.palette;
     const white = theme.hex(0xffffff);
-    const radius = if (p.variant == .accent_pill or r.h >= 28) r.h * 0.5 else ControlMetrics.radius(r.h);
+    const radius = ControlMetrics.radius(r.h);
     const font_px: f32 = if (r.h <= 26) 11.5 else if (r.h >= 34) 13 else if (p.variant == .primary) 12.5 else 12;
     const weight: FontWeight = switch (p.variant) {
         .primary, .danger => numericWeight(600),
@@ -577,86 +613,86 @@ pub fn button(c: *UiContext, id: u64, r: Rect, p: ButtonProps) !Interaction {
     const pressure = std.math.clamp(press.amount, 0, 1);
 
     switch (p.variant) {
-        .primary => try glass.paintLiquidButton(c, r, radius, .accent, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
-        .danger => try glass.paintLiquidButton(c, r, radius, .danger, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
-        .secondary => try glass.paintLiquidButton(c, r, radius, .glass, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
-        .subtle => try glass.paintLiquidButton(c, r, radius, .subtle, v.hovered, v.pressed, v.focused, p.disabled, lean, pressure, press.light),
-        .ghost => {
-            const fill = if (p.disabled)
-                clear
-            else if (v.pressed)
-                pal.surface_pressed
-            else if (v.hovered)
-                glass.glassHoverBg(pal.*)
-            else
-                clear;
-            const edge = if (!p.disabled and v.hovered) glass.glassHoverBorder(pal.*) else clear;
-            if (fill[3] > 0.001 or edge[3] > 0.001) try c.border(r, radius, fill, edge, 1);
-            if (!p.disabled) try press.lens(c, r, radius, 0);
-            try ring(c, v, r, radius);
-        },
-        .accent_pill => {
-            const base = pal.accent_surface;
-            const fill = if (p.disabled) theme.withAlpha(base, base[3] * alpha_mul) else surface(c, v, base);
-            try c.border(r, radius, fill, if (!p.disabled and v.hovered) theme.withAlpha(pal.accent, 0.34) else clear, 1);
-            if (!p.disabled) try press.lens(c, r, radius, 0.36);
-            try ring(c, v, r, radius);
-        },
+        .primary => try glass.paintLiquidButtonEx(c, r, radius, .accent, v.hovered, v.pressed, v.focused, p.disabled, press.hover, lean, pressure, press.light),
+        .danger => try glass.paintLiquidButtonEx(c, r, radius, .danger, v.hovered, v.pressed, v.focused, p.disabled, press.hover, lean, pressure, press.light),
+        .secondary => try glass.paintLiquidButtonEx(c, r, radius, .glass, v.hovered, v.pressed, v.focused, p.disabled, press.hover, lean, pressure, press.light),
+        .subtle => try glass.paintLiquidButtonEx(c, r, radius, .subtle, v.hovered, v.pressed, v.focused, p.disabled, press.hover, lean, pressure, press.light),
+        .ghost => try glass.paintHoverLiquidButton(c, r, radius, .subtle, v.hovered, v.pressed, v.focused, p.disabled, false, press.hover, lean, pressure, press.light),
+        .accent_pill => try glass.paintLiquidButtonEx(c, r, radius, .accent_subtle, v.hovered, v.pressed, v.focused, p.disabled, press.hover, lean, pressure, press.light),
     }
     const size = if (r.h <= 26) @as(f32, 12) else if (r.h >= 34) @as(f32, 14.5) else 13.5;
     const icon_side = @min(size, @max(0, r.h - 6));
-    const pad_x: f32 = if (r.h <= 26) 9 else 10;
-    var label_rect = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
     const has_leading = p.leading != null or p.mark != null or p.loading;
-    if (has_leading and p.trailing == null and p.label.len > 0) {
-        const gap: f32 = 5.5;
-        const avail_w = @max(0, label_rect.w - icon_side - gap);
-        const tw = @min(avail_w, try labelWidth(c, p.label, font_px, weight));
-        const start_x = label_rect.x + @max(0, (label_rect.w - (icon_side + gap + tw)) / 2);
+    const has_trailing = p.trailing != null;
+    const trail_side = if (has_leading and p.label.len > 0) @min(icon_side, 11.0) else icon_side;
+    const pad_x: f32 = if (has_leading and has_trailing) 10 else if (r.h >= 30) 12 else if (r.h >= 27) 11 else 9;
+    const inner = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
+    const gap: f32 = 5.5;
+    const trail_gap: f32 = if (has_leading) 4.5 else gap;
+    if (p.label.len == 0) {
+        if (has_leading and has_trailing) {
+            const content_w = icon_side * 2 + gap;
+            const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+            const lead_slot = rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
+            if (p.loading) {
+                try spinner(c, lead_slot, ink);
+            } else if (p.mark) |mark| try mark.paint(c, lead_slot) else try c.icon(p.leading.?, lead_slot, icon_ink);
+            try c.icon(p.trailing.?, rect(start_x + icon_side + gap, r.y + (r.h - icon_side) / 2, icon_side, icon_side), icon_ink);
+        } else if (has_leading) {
+            const slot = square(r, icon_side);
+            if (p.loading) {
+                try spinner(c, slot, ink);
+            } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, icon_ink);
+        } else if (has_trailing) {
+            try c.icon(p.trailing.?, square(r, icon_side), icon_ink);
+        }
+        return v;
+    }
+    if (!has_leading and !has_trailing) {
+        try c.labelWeight(inner, p.label, font_px, weight, ink, true);
+        return v;
+    }
+    const lead_w: f32 = if (has_leading) icon_side + gap else 0;
+    const trail_w: f32 = if (has_trailing) trail_gap + trail_side else 0;
+    const avail_w = @max(0, inner.w - lead_w - trail_w);
+    const measured_tw = try labelWidth(c, p.label, font_px, weight);
+    const tw = @min(avail_w, measured_tw);
+    const content_w = lead_w + tw + trail_w;
+    const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+    if (has_leading) {
         const slot = rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
         if (p.loading) {
             try spinner(c, slot, ink);
         } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, icon_ink);
-        const text_r = rect(start_x + icon_side + gap, label_rect.y, @max(0, label_rect.right() - (start_x + icon_side + gap)), label_rect.h);
-        try c.labelWeight(text_r, p.label, font_px, weight, ink, false);
-        return v;
     }
-    if (has_leading) {
-        const slot = if (p.label.len == 0 and p.trailing == null) square(r, icon_side) else rect(label_rect.x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
-        if (p.loading) {
-            try spinner(c, slot, ink);
-        } else if (p.mark) |mark| try mark.paint(c, slot) else try c.icon(p.leading.?, slot, icon_ink);
-        label_rect.x += icon_side + 5.5;
-        label_rect.w = @max(0, label_rect.w - (icon_side + 5.5));
-    }
+    try c.labelWeight(rect(start_x + lead_w, inner.y, @min(avail_w, @ceil(tw) + 2), inner.h), p.label, font_px, weight, ink, false);
     if (p.trailing) |icon| {
-        try c.icon(icon, rect(r.right() - 8 - icon_side, r.y + (r.h - icon_side) / 2, icon_side, icon_side), icon_ink);
-        label_rect.w = @max(0, label_rect.w - (icon_side + 5.5));
+        try c.icon(icon, rect(start_x + lead_w + tw + trail_gap, r.y + (r.h - trail_side) / 2, trail_side, trail_side), icon_ink);
     }
-    try c.labelWeight(label_rect, p.label, font_px, weight, ink, true);
     return v;
 }
 pub fn iconButton(c: *UiContext, id: u64, r: Rect, icon: IconId, opts: IconButtonOptions) !Interaction {
     const v = try c.control(id, r, !opts.disabled);
     const press = try ButtonPress.begin(c, id, v);
+    if (!opts.disabled) press.trackPointer(c, r);
     const p = c.palette;
-    const radius = if (opts.pill) r.h / 2 else ControlMetrics.radius(r.h);
-    if (!opts.disabled) {
-        const selected = try liquid.selectedAmount(c, id, opts.active);
-        if (selected > 0.005) {
-            const pose = liquid.Pose{ .bounds = r, .lift = 4 * selected * (1 - selected), .lean = selected * 2 - 1 };
-            try pose.paint(c, r, radius, selected);
-        } else if (press.hover > 0.001) {
-            const fill = theme.mix(glass.glassHoverBg(p), p.surface_pressed, std.math.clamp(press.amount, 0, 1));
-            const rim = glass.glassHoverBorder(p);
-            try c.border(r, radius, theme.withAlpha(fill, fill[3] * press.hover), theme.withAlpha(rim, rim[3] * press.hover), 1);
-        }
-        try press.lens(c, r, radius, if (opts.active) 0.45 else 0);
-    } else if (opts.active) {
-        const bg = glass.glassActivePillBg(p);
-        try c.border(r, radius, theme.withAlpha(bg, bg[3] * 0.42), theme.withAlpha(p.accent, 0.14), 1);
-    }
-    try ring(c, v, r, radius);
+    const radius = ControlMetrics.radius(r.h);
+    const tone: glass.ButtonTone = if (opts.active) .accent_subtle else .subtle;
+    try glass.paintHoverLiquidButton(
+        c,
+        r,
+        radius,
+        tone,
+        !opts.disabled and v.hovered,
+        !opts.disabled and v.pressed,
+        v.focused,
+        opts.disabled,
+        opts.active,
+        press.hover,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
     const icon_side = opts.icon_size orelse std.math.clamp(@min(r.w, r.h) * 0.50, 12, 15);
     const icon_ink = if (opts.disabled)
         theme.withAlpha(p.icon_muted, p.icon_muted[3] * 0.42)
@@ -738,7 +774,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
         const sliders_w: f32 = if (show_sliders) 10.5 else 0;
         const parts: usize = @as(usize, @intFromBool(has_effort_icon)) + @as(usize, @intFromBool(opts.effort.len > 0)) + @as(usize, @intFromBool(show_sliders));
         const gaps: f32 = if (parts > 1) @as(f32, @floatFromInt(parts - 1)) * 4 else 0;
-        const pad_x: f32 = if (effort_interactive) 13 else 6;
+        const pad_x: f32 = if (effort_interactive) 17 else 6;
         const width = @min(content.w * 0.48, pad_x + icon_w + text_w + sliders_w + gaps);
         result.effort_rect = trailingSlot(&content, width, 24, 4);
     }
@@ -791,22 +827,37 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
         try c.labelWeight(content, opts.title, 13.5, weight, p.text, false);
     }
     if (!star_rect.isEmpty() and (opts.favorited or result.hovered or opts.config_open or (star.focused and c.focus_visible) or star.pressed)) {
-        if (star.hovered or star.pressed) try c.box(star_rect, 6, if (star.pressed) p.surface_pressed else p.surface_hover);
+        const star_rad = star_rect.h * 0.5;
+        if (star.hovered or star.pressed) try c.border(star_rect, star_rad, if (star.pressed) p.surface_pressed else glass.glassHoverBg(p.*), glass.glassHoverBorder(p.*), 1 / c.scale);
         try c.icon(if (opts.favorited) .star_filled else .star, square(star_rect, @min(11.5, star_rect.h)), if (opts.favorited) p.warning else p.icon_muted);
-        if (c.focus_visible) try ring(c, star, star_rect, 6);
+        if (c.focus_visible) try ring(c, star, star_rect, star_rad);
     }
     if (!pill.isEmpty()) {
-        // Resting rows keep effort label clean & borderless; selected/hovered/config-open rows elevate into a crisp pill (Go parity).
-        if (effort_interactive) {
-            if (opts.config_open) {
-                try c.border(pill, 6.5, p.accent_surface, theme.withAlpha(p.accent, 0.55), 1);
-            } else if (effort.hovered or effort.pressed) {
-                try c.border(pill, 6.5, if (effort.pressed) p.surface_pressed else p.surface_raised, p.border, 1);
-            } else if (result.hovered or opts.selected) {
-                try c.border(pill, 6.5, theme.withAlpha(p.surface, if (p.dark) 0.72 else 0.75), p.border_subtle, 1);
-            }
+        // Resting rows keep effort label clean & borderless; selected/hovered/config-open
+        // rows elevate into a full-capsule Liquid Glass button.
+        const pill_id = childId(id, 1);
+        const pill_rad = ControlMetrics.radius(pill.h);
+        const show_glass = effort_interactive and (opts.config_open or effort.hovered or effort.pressed or result.hovered or opts.selected or (effort.focused and c.focus_visible));
+        const press: ButtonPress = if (effort_interactive) try ButtonPress.begin(c, pill_id, effort) else .{};
+        defer if (effort_interactive) press.apply(c, pill);
+        if (effort_interactive) press.trackPointer(c, pill);
+        if (show_glass) {
+            try glass.paintLiquidButtonEx(
+                c,
+                pill,
+                pill_rad,
+                if (opts.config_open) .accent_subtle else .glass,
+                effort.hovered,
+                effort.pressed,
+                effort.focused,
+                false,
+                press.hover,
+                press.lean(c, pill),
+                std.math.clamp(press.amount, 0, 1),
+                press.light,
+            );
         }
-        var label = pill.inset(if (effort_interactive) .{ .left = 6, .right = 7 } else .{ .left = 3, .right = 3 });
+        var label = pill.inset(if (effort_interactive) .{ .left = 8, .right = 9 } else .{ .left = 3, .right = 3 });
         if (has_effort_icon) {
             const side = @min(12, @min(label.w, label.h));
             const mark = rect(label.x, label.y + (label.h - side) / 2, side, side);
@@ -822,7 +873,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
             const effort_ink = if (opts.config_open or effort.hovered or opts.selected or result.hovered) p.text else p.text_subtle;
             try c.labelWeight(label, opts.effort, 11.5, .medium, effort_ink, false);
         }
-        if (effort_interactive and c.focus_visible) try ring(c, effort, pill, 6.5);
+        if (effort_interactive and !show_glass and c.focus_visible) try ring(c, effort, pill, pill_rad);
     }
     return result;
 }
@@ -843,7 +894,7 @@ fn switchThumb(track: Rect, pos: f32, lift: f32) Rect {
 
 pub fn switchToggleEnabled(c: *UiContext, id: u64, r: Rect, checked: bool, enabled: bool) !ToggleResult {
     const hit = try c.control(id, r, enabled);
-    const unit = @max(0, @min(0.30, r.w / 137, r.h / 60));
+    const unit = @max(0, @min(0.355, r.w / 137, r.h / 60));
     if (unit == 0) return .{ .changed = false, .checked = checked };
     const track = rect(r.x + (r.w - 137 * unit) / 2, r.y + (r.h - 60 * unit) / 2, 137 * unit, 60 * unit);
     const drag = try c.memory(childId(id, 0xD6A6));
@@ -898,48 +949,44 @@ pub fn switchToggleEnabled(c: *UiContext, id: u64, r: Rect, checked: bool, enabl
     // while optical clarity (`pc`) clamps to [0, 1].
     const p_bounce = if (c.scheduler.reduce_motion or !liquid.optics(c)) 0 else std.math.clamp(pressure, -0.12, 1.15);
     const pc = if (c.scheduler.reduce_motion or !liquid.optics(c)) 0 else std.math.clamp(pressure, 0, 1);
-    const trk = glass.choiceTrackColors(p);
-    const off = theme.mix(p.border_strong, trk.bg, 0.35);
-    const edge = if (hit.hovered or theme.system_high_contrast) p.border_strong else trk.rim;
+    const off = if (p.glass_level <= 0.005 or theme.system_high_contrast)
+        theme.mix(p.border_strong, p.surface_raised, 0.25)
+    else if (p.dark)
+        theme.rgba(255, 255, 255, 0.18)
+    else
+        theme.rgba(120, 124, 134, 0.28);
+    const off_rim = if (hit.hovered or theme.system_high_contrast)
+        p.border_strong
+    else if (p.dark)
+        theme.rgba(255, 255, 255, 0.14)
+    else
+        theme.rgba(15, 23, 42, 0.10);
     const active_fill = theme.mix(off, p.accent_fill, pos);
-    if (pos > 0.05 and liquid.optics(c)) {
-        try glass.paintLiquidAura(c, track, track.h * 0.5, pos * (0.28 + 0.45 * pc), glass.dinggaoCaustic(p));
-    }
-    try c.border(track, track.h / 2, active_fill, theme.mix(edge, p.accent, pos), 1 / c.scale);
-    // Subtle Dinggao precision hairline ticks inside active switch track (`motion-fluid-toggle`).
-    if (pos > 0.18 and track.w >= 34 and liquid.optics(c)) {
-        const tick_a = std.math.clamp((pos - 0.18) / 0.82, 0, 1) * 0.26;
-        const tick_col = theme.withAlpha(theme.hex(0xffffff), tick_a);
-        const left_end = track.x + track.h * 0.38;
-        const span_t = @max(0, (track.w - track.h * 0.95) * pos);
-        if (span_t >= 8) {
-            const count: usize = 5;
-            for (0..count) |ti| {
-                const frac = (@as(f32, @floatFromInt(ti)) + 0.5) / @as(f32, @floatFromInt(count));
-                const tx = left_end + span_t * frac;
-                const th = track.h * (if (ti % 2 == 0) @as(f32, 0.42) else 0.28);
-                try c.box(rect(tx - 0.5, track.y + (track.h - th) * 0.5, 1, th), 0.5, tick_col);
-            }
-        }
-    }
+    const track_rim = theme.mix(off_rim, theme.withAlpha(p.accent_fill, 0), pos);
+    try c.border(track, track.h / 2, active_fill, track_rim, 1 / c.scale);
     const knob = switchThumb(track, position, p_bounce);
     const sw_light = try liquid.surfaceLight(c, childId(id, 0x4845), knob, hit.down, hit.pressed, if (c.pointer.x >= 0) c.pointer else .{ .x = knob.x + knob.w * 0.5, .y = knob.y + knob.h * 0.5 }, false);
     const dx = c.pointer.x - (knob.x + knob.w * 0.5);
     const dy = c.pointer.y - (knob.y + knob.h * 0.5);
     const dl = @sqrt(dx * dx + dy * dy);
     const has_ptr = (hit.hovered or hit.pressed) and c.pointer.x >= 0 and dl > 1;
-    try glass.paintGlassThumb(c, knob, theme.mix(off, p.accent_fill, pos), pc, 2 * pos - 1, 1);
+    try glass.paintGlassThumb(c, knob, active_fill, pc, 2 * pos - 1, 1);
     try c.refraction.rail(c, knob, pc, 1, .{
         .area = track,
         .fill = track,
         .idle = off,
-        .active = theme.mix(off, p.accent_fill, pos),
-        .refract_ratio = 26.0 / 120.0,
+        .active = active_fill,
+        .refract_ratio = 28.0 / 120.0,
         .frost_at_rest = 1.0,
         .cursor_dir = if (has_ptr) .{ dx / dl, dy / dl } else .{ 0.707, -0.707 },
         .cursor_mix = if (has_ptr) 0.85 else 0,
         .light = sw_light,
     });
+    if (pc > 0.04 and liquid.optics(c)) {
+        const off_edge = if (p.dark) theme.rgba(255, 255, 255, 0.26 * pc) else theme.rgba(15, 23, 42, 0.12 * pc);
+        const on_edge = theme.withAlpha(theme.mix(p.accent_fill, theme.hex(0xffffff), 0.24), 0.44 * pc);
+        try c.border(knob, knob.h * 0.5, @splat(0), theme.mix(off_edge, on_edge, pos), 1 / c.scale);
+    }
     if (sw_light.active() and pc <= 0.028) try glass.paintPressLight(c, knob, knob.h * 0.5, sw_light);
     try ring(c, hit, track, track.h / 2);
     return .{ .changed = next != checked, .checked = next };
@@ -1183,10 +1230,12 @@ fn coveredByPill(tile: Rect, pill: Rect, vertical: bool) f32 {
     return if (vertical) part.h / @max(1, tile.h) else part.w / @max(1, tile.w);
 }
 fn itemSurface(c: *UiContext, id: u64, r: Rect, selected: bool) !void {
+    const hover_t = try c.tweenInteractive(childId(id, 777), if (!selected and c.hovered == id and c.pressed == null) 1 else 0, 0.12, .disclosureOpen);
     if (c.pressed == id) {
         try c.box(r, r.h / 2, c.palette.surface_pressed);
-    } else if (c.hovered == id and !selected) {
-        try c.box(r, r.h / 2, glass.glassHoverBg(c.palette));
+    } else if (!selected and hover_t > 0.005) {
+        const bg = glass.glassHoverBg(c.palette);
+        try c.box(r, r.h / 2, theme.withAlpha(bg, bg[3] * hover_t));
     }
     if (c.layout.focused == id and c.focus_visible) try c.border(r, r.h / 2, clear, c.palette.focus, 1);
 }
@@ -1215,23 +1264,26 @@ pub fn segmentedControl(c: *UiContext, id: u64, r: Rect, labels: []const []const
         tile.w = tile.w * shrink + extra;
         x = tile.right() + gap;
     }
-    const result = try liquid.choose(c, id, tiles, active, .{});
+    const result = try liquid.choose(c, id, tiles, active, .{ .bar = true });
     const pill = result.lens.bounds;
-    try liquid.track(c, track, track.h / 2);
+    try result.paintTrack(c, track, track.h / 2);
     try result.lens.paint(c, pill, inner.h / 2, 1);
+    const hover_wash = if (c.palette.dark) theme.rgba(255, 255, 255, 0.06) else theme.rgba(15, 23, 42, 0.045);
     for (labels, tiles, label_ws, 0..) |label, tile, lw, i| {
         const key = childId(id, i);
         const selected = i == result.index;
-        const hovered = c.hovered == key;
-        if (!selected and hovered) {
-            try c.box(tile, tile.h / 2, glass.glassHoverBg(c.palette));
+        const hovered = c.hovered == key and c.pressed == null;
+        const hover_t = try c.tweenInteractive(childId(key, 777), if (!selected and hovered) 1 else 0, 0.12, .disclosureOpen);
+        if (!selected and hover_t > 0.005) {
+            try c.box(tile, tile.h / 2, theme.withAlpha(hover_wash, hover_wash[3] * hover_t));
         }
         try ring(c, .{ .focused = c.layout.focused == key }, tile, tile.h / 2);
         const eff_pad = @min(pad_x, @max(@as(f32, 3), (tile.w - lw) * 0.5));
-        const ink = theme.mix(c.palette.text_muted, c.palette.text, if (hovered) 1 else coveredByPill(tile, pill, false));
+        const ink = theme.mix(c.palette.text_muted, c.palette.text, @max(hover_t, coveredByPill(tile, pill, false)));
+        const weight = if (selected) numericWeight(600) else numericWeight(540);
         const first = c.scene.items.items.len;
         const clip = c.scene.clips.items.len;
-        try c.labelWeight(tile.inset(.symmetric(eff_pad, 0)), label, 12, numericWeight(540), ink, true);
+        try c.labelWeight(tile.inset(.symmetric(eff_pad, 0)), label, 12, weight, ink, true);
         result.lens.magnify(c, tile, first, clip);
     }
     return .{ .index = result.index, .changed = result.changed };
@@ -1300,7 +1352,7 @@ pub const ButtonGroupItem = struct {
 /// at the pressed item's coordinates while separating siblings with crisp hairlines.
 pub fn buttonGroup(c: *UiContext, id: u64, r: Rect, items: []const ButtonGroupItem) !?usize {
     if (items.len == 0 or r.isEmpty()) return null;
-    const radius = r.h * 0.5;
+    const radius = ControlMetrics.radius(r.h);
     var any_hit = Interaction{};
     var clicked_idx: ?usize = null;
     var active_press_at: ctx.Point = .{ .x = r.x + r.w * 0.5, .y = r.y + r.h * 0.5 };
@@ -1328,14 +1380,16 @@ pub fn buttonGroup(c: *UiContext, id: u64, r: Rect, items: []const ButtonGroupIt
     press.trackPointer(c, r);
     const pal = c.palette;
     const group_light = try liquid.surfaceLight(c, id, r, any_hit.down or any_hit.clicked, any_hit.pressed, active_press_at, true);
-    try glass.paintLiquidButton(c, r, radius, .glass, any_hit.hovered, any_hit.pressed, false, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), group_light);
+    try glass.paintLiquidButtonEx(c, r, radius, .glass, any_hit.hovered, any_hit.pressed, false, false, press.hover, press.lean(c, r), std.math.clamp(press.amount, 0, 1), group_light);
     for (items, hits, 0..) |it, h, i| {
         const tile = rect(r.x + slot_w * num(i), r.y, slot_w, r.h);
         if (i > 0) try c.box(rect(tile.x, tile.y + tile.h * 0.22, 1 / c.scale, tile.h * 0.56), 0, pal.border_subtle);
+        const hover_t = try c.tweenInteractive(childId(childId(id, i), 777), if (!it.active and h.hovered and !it.disabled) 1 else 0, 0.12, .disclosureOpen);
         if (it.active) {
-            try glass.paintLiquidActivePill(c, tile.inset(.all(2)), (tile.h - 4) * 0.5, 1);
-        } else if (h.hovered and !it.disabled) {
-            try c.box(tile.inset(.all(2)), (tile.h - 4) * 0.5, glass.glassHoverBg(pal));
+            try glass.paintLiquidActivePill(c, tile.inset(.all(2)), @max(@as(f32, 4), radius - 2), 1);
+        } else if (hover_t > 0.005 and !it.disabled) {
+            const bg = glass.glassHoverBg(pal);
+            try c.box(tile.inset(.all(2)), @max(@as(f32, 4), radius - 2), theme.withAlpha(bg, bg[3] * hover_t));
         }
         try ring(c, h, tile, radius);
         const ink = if (it.disabled) pal.text_subtle else if (it.active) pal.accent else if (h.hovered or h.pressed) pal.text else pal.text_muted;
@@ -1400,8 +1454,7 @@ pub fn glassCard(c: *UiContext, r: Rect, o: GlassOptions) !void {
     if (r.isEmpty()) return;
     try elevation(c, r, o.radius, 5, 10, 1);
     try c.scene.backdropGlass(c.pixels(r), o.radius * c.scale, c.palette, c.scale);
-    const rim = theme.rgba(255, 255, 255, if (c.palette.dark) 0.18 else 0.82);
-    try c.border(r, o.radius, clear, rim, 1 / c.scale);
+    try glass.paintFrostedLiquidRim(c, r, o.radius, false);
 }
 pub fn sectionCard(c: *UiContext, r: Rect, opts: SectionCardOptions) !void {
     if (!c.palette.dark) try elevation(c, r, opts.radius, 2, 4, 0.55);
@@ -1419,7 +1472,9 @@ pub const dropdownWithIcons = @import("widget_overlays.zig").dropdownWithIcons;
 pub const contextMenu = @import("widget_overlays.zig").contextMenu;
 pub const RichMenuItem = @import("widget_overlays.zig").RichMenuItem;
 pub const RichMenuOptions = @import("widget_overlays.zig").RichMenuOptions;
+pub const SubMenuResult = @import("widget_overlays.zig").SubMenuResult;
 pub const richContextMenu = @import("widget_overlays.zig").richContextMenu;
+pub const richContextMenuWithSub = @import("widget_overlays.zig").richContextMenuWithSub;
 pub const placePopover = @import("widget_overlays.zig").placePopover;
 pub const popover = @import("widget_overlays.zig").popover;
 pub const popoverMounted = @import("widget_overlays.zig").popoverMounted;
@@ -1678,6 +1733,15 @@ test "switch drag previews the track, commits once and cancels away from the con
     try t.expect(checked);
 }
 
+test "button pull leaves room for stretch at either clip edge and respects partial scrolling" {
+    const t = std.testing;
+    // A 20 px face at 1.2x grows 2 px per side. Leave another pixel for AA.
+    try t.expectApproxEqAbs(@as(f32, -2), ButtonPress.limitPull(-8, 15, 20, 1.2, 10, 80), 0.001);
+    try t.expectApproxEqAbs(@as(f32, 2), ButtonPress.limitPull(8, 55, 20, 1.2, 10, 80), 0.001);
+    try t.expectEqual(@as(f32, -8), ButtonPress.limitPull(-8, 30, 20, 1.2, 10, 80));
+    try t.expectEqual(@as(f32, -8), ButtonPress.limitPull(-8, 5, 20, 1.2, 10, 80));
+}
+
 test "button rubber-band pull translates and stretches during drag, rebounds and sleeps" {
     const t = std.testing;
     const c = try UiContext.init(t.allocator, null);
@@ -1753,4 +1817,161 @@ test "checkbox animates fill and overhanging clear glass cap, buttonGroup activa
     });
     try t.expectEqual(@as(?usize, 1), picked);
     _ = try c.finishFrame(false);
+}
+
+test "ghost buttons and iconButtons stay transparent at rest and reveal frosted liquid glass on hover or active" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    const ghost_r = rect(20, 20, 120, 32);
+    const icon_r = rect(160, 20, 32, 32);
+
+    // Frame 0 (rest): zero background boxes on idle ghost & inactive iconButton, content stays centered.
+    try c.beginFrame(480, 160, 1, 1.0);
+    _ = try button(c, 9201, ghost_r, .{ .variant = .ghost, .leading = .settings, .label = "Settings" });
+    var ghost_glass: usize = 0;
+    var min_x: f32 = std.math.inf(f32);
+    var max_x: f32 = -std.math.inf(f32);
+    for (c.scene.items.items) |it| {
+        if (it.i.params[0] == 7) {
+            ghost_glass += 1;
+        } else if (it.i.params[0] == 2 or it.i.params[0] == 3) {
+            min_x = @min(min_x, it.i.rect[0]);
+            max_x = @max(max_x, it.i.rect[0] + it.i.rect[2]);
+        }
+    }
+    try t.expectEqual(@as(usize, 0), ghost_glass);
+    if (min_x < max_x) {
+        const left_gap = min_x - ghost_r.x;
+        const right_gap = ghost_r.right() - max_x;
+        try t.expectApproxEqAbs(left_gap, right_gap, 2.5);
+    }
+
+    const start_icon = c.scene.items.items.len;
+    _ = try iconButton(c, 9202, icon_r, .search, .{});
+    var icon_glass: usize = 0;
+    for (c.scene.items.items[start_icon..]) |it| {
+        if (it.i.params[0] == 7) icon_glass += 1;
+    }
+    try t.expectEqual(@as(usize, 0), icon_glass);
+    _ = try c.finishFrame(false);
+
+    // Frame 1 (hovered ghost + active iconButton): both emit frosted liquid glass.
+    try c.feed(.{ .move = .{ .x = 80, .y = 36 } });
+    try c.beginFrame(480, 160, 1, 1.05);
+    _ = try button(c, 9201, ghost_r, .{ .variant = .ghost, .leading = .settings, .label = "Settings" });
+    var hov_ghost_glass: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.i.params[0] == 7) hov_ghost_glass += 1;
+    }
+    try t.expectEqual(@as(usize, 1), hov_ghost_glass);
+
+    const active_start = c.scene.items.items.len;
+    _ = try iconButton(c, 9202, icon_r, .search, .{ .active = true });
+    var active_icon_glass: usize = 0;
+    for (c.scene.items.items[active_start..]) |it| {
+        if (it.i.params[0] == 7) active_icon_glass += 1;
+    }
+    try t.expectEqual(@as(usize, 1), active_icon_glass);
+    _ = try c.finishFrame(false);
+}
+
+test "buttons, iconButtons, select pills, buttonGroups, and single-line inputs share full capsule radii and 1px hairline borders" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    var ed = try core.editor_core.EditorCore.init(t.allocator, .{});
+    defer ed.deinit();
+
+    try t.expectEqual(@as(f32, 12), ControlMetrics.radius(24));
+    try t.expectEqual(@as(f32, 14), ControlMetrics.radius(28));
+    try t.expectEqual(@as(f32, 15), ControlMetrics.radius(30));
+    try t.expectEqual(@as(f32, 16), ControlMetrics.radius(32));
+    try t.expectEqual(@as(f32, 8), ControlMetrics.rectRadius(28));
+
+    for ([_]f32{ 1.0, 2.0 }, 0..) |scale, si| {
+        try c.beginFrame(640, 240, scale, 1.0 + num(si));
+        _ = try button(c, 9301, rect(12, 12, 108, 32), .{ .variant = .primary, .label = "Save" });
+        _ = try iconButton(c, 9302, rect(130, 12, 28, 28), .search, .{ .active = true });
+        _ = try buttonGroup(c, 9303, rect(170, 12, 120, 32), &.{ .{ .label = "A" }, .{ .label = "B" } });
+        try glass.paintSelectPill(c, rect(300, 12, 120, 30), false, false, false, false, 0, 0, .{});
+
+        var lb_seen: usize = 0;
+        for (c.scene.items.items) |it| {
+            if (it.i.params[0] != 7) continue;
+            lb_seen += 1;
+            try t.expectApproxEqAbs(it.i.rect[3] * 0.5, it.i.radii[0], 0.01);
+            try t.expectApproxEqAbs(@as(f32, 1.0), it.i.params[2], 0.01);
+        }
+        try t.expectEqual(@as(usize, 4), lb_seen);
+
+        const in_start = c.scene.items.items.len;
+        _ = try textInput(c, 9304, rect(12, 64, 180, 32), &ed, .{});
+        var saw_input_capsule = false;
+        for (c.scene.items.items[in_start..]) |it| {
+            if (it.i.params[0] == 0 and @abs(it.i.rect[3] - 32 * scale) < 0.1) {
+                try t.expectApproxEqAbs(16 * scale, it.i.radii[0], 0.01);
+                saw_input_capsule = true;
+                break;
+            }
+        }
+        try t.expect(saw_input_capsule);
+
+        const ta_start = c.scene.items.items.len;
+        _ = try textArea(c, 9305, rect(12, 110, 180, 72), &ed, .{});
+        var saw_area_rect = false;
+        for (c.scene.items.items[ta_start..]) |it| {
+            if (it.i.params[0] == 0 and @abs(it.i.rect[3] - 72 * scale) < 0.1) {
+                try t.expectApproxEqAbs(12 * scale, it.i.radii[0], 0.01);
+                saw_area_rect = true;
+                break;
+            }
+        }
+        try t.expect(saw_area_rect);
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "modelRow effort pill stays borderless at rest and elevates to full-capsule liquid glass button when selected or active" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+
+    // Unselected resting row keeps effort badge clean & borderless (no liquid button SDF).
+    try c.beginFrame(480, 160, 2.0, 1.0);
+    _ = try modelRow(c, 9401, rect(12, 12, 300, 40), .{
+        .title = "Gemini Carbon",
+        .effort = "High",
+        .effort_runtime = "agy",
+        .show_config_icon = true,
+    });
+    var rest_lb: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.i.params[0] == 7) rest_lb += 1;
+    }
+    try t.expectEqual(@as(usize, 0), rest_lb);
+    _ = try c.finishFrame(false);
+
+    // Selected row and config-open row both emit a full-capsule Liquid Glass effort button.
+    for ([_]bool{ false, true }, 0..) |cfg_open, idx| {
+        try c.beginFrame(480, 160, 2.0, 2.0 + num(idx));
+        const res = try modelRow(c, 9402 + idx, rect(12, 12, 300, 40), .{
+            .title = "Gemini Neon",
+            .effort = "XHigh",
+            .effort_runtime = "agy",
+            .selected = !cfg_open,
+            .config_open = cfg_open,
+            .show_config_icon = true,
+        });
+        try t.expect(!res.effort_rect.isEmpty());
+        var active_lb: usize = 0;
+        for (c.scene.items.items) |it| {
+            if (it.i.params[0] != 7) continue;
+            active_lb += 1;
+            try t.expectApproxEqAbs(res.effort_rect.h * 2.0 * 0.5, it.i.radii[0], 0.05);
+            try t.expectApproxEqAbs(@as(f32, 1.0), it.i.params[2], 0.01);
+        }
+        try t.expectEqual(@as(usize, 1), active_lb);
+        _ = try c.finishFrame(false);
+    }
 }

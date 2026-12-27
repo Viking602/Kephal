@@ -270,21 +270,67 @@ fn showFiles(d: *D) !void {
 
 fn openWorkspaceCitation(d: *D, lines: wb.markdown_view.FileLocation, path: Str) !void {
     d.pane.closeExternalPreview();
+    d.pane.files.clearLocate();
     try showFiles(d);
-    if (same(d.pane.files.path, path)) {
-        d.pane.files.file_list_visible = false;
-        d.pane.files.revealLines(lines.first, lines.last);
+    try openDocument(d, path, lines.first, lines.last, false);
+}
+
+/// All editor entry points share this gate, including GitHub findings and citations.
+pub fn openDocument(d: *D, path: Str, first: usize, last: usize, discard: bool) !void {
+    const files = &d.pane.files;
+    d.file_request = null;
+    if (same(files.path, path)) {
+        files.file_list_visible = false;
+        files.clearPendingOpen();
+        if (first > 0) files.revealLines(first, last);
+        d.c.requestFrame();
         return;
     }
-    if (d.pane.files.dirty()) {
-        d.pane.files.file_list_visible = false;
-        try d.pane.files.setPendingOpen(path);
-        d.pane.files.pending_first = lines.first;
-        d.pane.files.pending_last = lines.last;
+    if (!discard and files.dirty()) {
+        files.file_list_visible = false;
+        try files.setPendingOpen(path);
+        files.pending_first = first;
+        files.pending_last = last;
+        d.c.requestFrame();
         return;
     }
     const ticket = try d.submit("file", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = path });
-    d.citation = .{ .ticket = ticket, .first = lines.first, .last = lines.last };
+    files.clearPendingOpen();
+    d.file_request = .{ .ticket = ticket, .first = first, .last = last, .discard_version = if (discard) files.editor_version else null };
+}
+
+fn locateWorkspaceFile(d: *D, rel: Str) !void {
+    d.pane.closeExternalPreview();
+    try d.pane.files.locateInTree(rel);
+    d.pane.launcher_open = false;
+    d.pane.tab = .files;
+    d.prefs.value.WorkspacePage = @backingInt(d.pane.tab);
+    if (!d.work.workspace_open) {
+        try d.togglePane();
+    } else if (!d.files_loaded_live or d.pane.files.nodes.len == 0) {
+        try data.loadPane(d);
+    }
+    const target = d.pane.files.locate_target orelse rel;
+    const parent_dir = if (std.mem.lastIndexOfScalar(u8, target, '/')) |slash| target[0..slash] else "";
+    if (parent_dir.len > 0) {
+        const top_end = std.mem.indexOfScalar(u8, parent_dir, '/') orelse parent_dir.len;
+        const top_dir = parent_dir[0..top_end];
+        const has_top = for (d.pane.files.nodes) |node| {
+            if (std.ascii.eqlIgnoreCase(node.Path, top_dir)) break true;
+        } else false;
+        if (!has_top and d.worker != null and d.files_refresh_ticket == 0) {
+            try d.rpc("files", p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread });
+        }
+        try data.openDirChain(d, parent_dir);
+    } else {
+        const has_root_file = for (d.pane.files.nodes) |node| {
+            if (std.ascii.eqlIgnoreCase(node.Path, target)) break true;
+        } else false;
+        if (!has_root_file and d.worker != null and d.files_refresh_ticket == 0) {
+            try d.rpc("files", p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread });
+        }
+    }
+    d.changed();
 }
 
 const page_bytes = 128 * 1024;
@@ -342,9 +388,31 @@ fn preferSystemViewer(path: Str) bool {
     return false;
 }
 
+const max_editor_file_bytes: u64 = 16 << 20;
+
+fn isBuildArtifactPath(path: Str) bool {
+    const ext = std.fs.path.extension(path);
+    if (ext.len == 0) return false;
+    for ([_]Str{
+        ".exe", ".msi",   ".msix",    ".appx",     ".cab",
+        ".dmg", ".pkg",   ".app",     ".appimage", ".deb",
+        ".rpm", ".snap",  ".flatpak", ".dll",      ".sys",
+        ".so",  ".dylib", ".bin",     ".elf",      ".o",
+        ".obj", ".a",     ".lib",     ".pdb",      ".wasm",
+        ".apk", ".ipa",   ".aab",     ".zip",      ".7z",
+        ".rar", ".tar",   ".gz",      ".tgz",      ".xz",
+        ".zst", ".bz2",   ".iso",     ".img",      ".whl",
+        ".jar", ".war",   ".nupkg",   ".vsix",     ".karc",
+    }) |suffix| {
+        if (std.ascii.eqlIgnoreCase(ext, suffix)) return true;
+    }
+    return false;
+}
+
 const ChatLinkMode = enum { normal, external, reveal };
 const ChatFileTarget = union(enum) {
     workspace: Str,
+    locate_workspace: Str,
     reveal: Str,
     external: Str,
     preview: struct { path: Str, permissions: std.Io.File.Permissions },
@@ -354,13 +422,20 @@ fn chatFileTarget(io: std.Io, link: LocalLink, mode: ChatLinkMode) !ChatFileTarg
     const path = link.absolute;
     const ext = std.fs.path.extension(path);
     const bundle = std.ascii.eqlIgnoreCase(ext, ".app");
-    const image = std.ascii.eqlIgnoreCase(ext, ".dmg");
-    // A normal chat click should neither launch an application nor mount an
-    // image. Keep both out of the text editor, including inside the worktree.
+    const artifact = isBuildArtifactPath(path);
+    // A normal chat click should neither launch an installer/application nor try
+    // to stream a huge binary into the text editor. Built artifacts inside the
+    // workspace locate themselves in the right-side file tree; external ones reveal
+    // in the OS file manager.
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
-        if (err == error.IsDir) return .{ .reveal = path };
+        if (err == error.IsDir) {
+            if (mode == .normal) {
+                if (link.relative) |rel| return .{ .locate_workspace = rel };
+            }
+            return .{ .reveal = path };
+        }
         // The daemon owns workspace reads, including paths only it can resolve.
-        if (mode == .normal and !bundle and !image) {
+        if (mode == .normal and !bundle and !artifact) {
             if (link.relative) |rel| return .{ .workspace = rel };
         }
         return err;
@@ -368,29 +443,97 @@ fn chatFileTarget(io: std.Io, link: LocalLink, mode: ChatLinkMode) !ChatFileTarg
     if (mode == .reveal) return .{ .reveal = path };
     if (stat.kind == .directory) {
         if (mode == .external and (bundle or link.relative != null)) return .{ .external = path };
+        if (link.relative) |rel| return .{ .locate_workspace = rel };
         return .{ .reveal = path };
     }
     if (stat.kind != .file) return error.InvalidFilePath;
     if (mode == .external) return .{ .external = path };
-    if (image) return .{ .reveal = path };
+    const too_large = stat.size > max_editor_file_bytes and !wb.markdown_view.isLocalImagePath(path);
+    if (artifact or too_large) {
+        if (link.relative) |rel| return .{ .locate_workspace = rel };
+        return .{ .reveal = path };
+    }
     if (link.relative) |rel| return .{ .workspace = rel };
     return .{ .preview = .{ .path = path, .permissions = stat.permissions } };
 }
+
+/// Shell handlers can block on file inspection, application startup or a
+/// system dialog. Only explicit external actions use this path. A normal
+/// click still needs the synchronous result for its read-only preview fallback.
+pub const ExternalOpener = struct {
+    jobs: std.Io.Group = .init,
+    failure: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(0),
+
+    const Request = struct {
+        action: union(enum) { url, open, reveal, chat: ChatLinkMode },
+        path: Str,
+        relative: ?Str = null,
+
+        fn run(req: Request, io: std.Io, a: std.mem.Allocator) !void {
+            switch (req.action) {
+                .url => try platform.openUrl(a, req.path),
+                .open => try platform.openPath(a, req.path),
+                .reveal => try platform.revealPath(a, req.path),
+                .chat => |mode| switch (try chatFileTarget(io, .{ .absolute = req.path, .relative = req.relative }, mode)) {
+                    .external => |path| try platform.openPath(a, path),
+                    .reveal => |path| try platform.revealPath(a, path),
+                    else => unreachable,
+                },
+            }
+        }
+    };
+
+    fn submit(d: *D, req: Request) !void {
+        if (@import("builtin").os.tag != .windows) return req.run(d.io, d.a);
+        // Links and folder aliases can point into the current frame's arena.
+        const a = std.heap.c_allocator;
+        var owned = req;
+        owned.path = try a.dupe(u8, req.path);
+        errdefer a.free(owned.path);
+        if (req.relative) |rel| owned.relative = try a.dupe(u8, rel);
+        errdefer if (owned.relative) |rel| a.free(rel);
+        const self = &d.external_opener;
+        try self.jobs.concurrent(d.io, worker, .{ self, d.io, d.window, owned });
+    }
+
+    fn worker(self: *ExternalOpener, io: std.Io, window: ?*platform.Window, req: Request) void {
+        const a = std.heap.c_allocator;
+        defer a.free(req.path);
+        defer if (req.relative) |rel| a.free(rel);
+        var thread = platform.initThread();
+        defer thread.deinit();
+        req.run(io, a) catch |err| {
+            self.failure.store(@intFromError(err), .release);
+            D.wake(window);
+        };
+    }
+
+    pub fn takeError(self: *ExternalOpener) ?anyerror {
+        if (self.failure.load(.acquire) == 0) return null;
+        return @errorFromInt(self.failure.swap(0, .acquire));
+    }
+};
 
 fn openChatLink(d: *D, url: Str, mode: ChatLinkMode) !void {
     const lines = wb.markdown_view.fileLocation(url) orelse {
         if (mode == .reveal) return error.InvalidFilePath;
         if (mode == .normal) return data.openWebLink(d, url);
-        return platform.openUrl(d.a, url);
+        return ExternalOpener.submit(d, .{ .action = .url, .path = url });
     };
     const temp = d.c.temp();
     const root_dir = workspaceRoot(d) catch "";
     const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
     const link = try resolveLocalLink(temp, root_dir, folders, url);
+    if (mode != .normal) return ExternalOpener.submit(d, .{
+        .action = .{ .chat = mode },
+        .path = link.absolute,
+        .relative = link.relative,
+    });
     const file = switch (try chatFileTarget(d.io, link, mode)) {
         .workspace => |rel| return openWorkspaceCitation(d, lines, rel),
+        .locate_workspace => |rel| return locateWorkspaceFile(d, rel),
         .reveal => |full| return platform.revealPath(d.a, full),
-        .external => |full| return platform.openPath(d.a, full),
+        .external => unreachable,
         .preview => |file| file,
     };
     const path = file.path;
@@ -415,7 +558,42 @@ fn openChatLink(d: *D, url: Str, mode: ChatLinkMode) !void {
     try showFiles(d);
 }
 
-test "chat reveals app bundles and disk images without editing or executing them" {
+test "default app action lets the next frame render while file inspection waits and reports failure on the UI thread" {
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Probe = struct {
+        var ui_thread: std.Thread.Id = undefined;
+        var gate: std.Io.Event = .unset;
+        fn stat(_: ?*anyopaque, _: std.Io.Dir, path: Str, _: std.Io.Dir.StatFileOptions) std.Io.Dir.StatFileError!std.Io.File.Stat {
+            if (std.Thread.getCurrentId() == ui_thread) return error.AccessDenied;
+            gate.waitUncancelable(t.io);
+            if (!same(path, "C:\\repo\\测试 #1.exe")) return error.AccessDenied;
+            return error.FileNotFound;
+        }
+    };
+    var vtable = t.io.vtable.*;
+    vtable.dirStatFile = Probe.stat;
+    Probe.ui_thread = std.Thread.getCurrentId();
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    defer Probe.gate.set(t.io);
+    d.io.vtable = &vtable;
+    try d.c.beginFrame(800, 600, 1, 0);
+    try workAction(&d, .{ .open_external_link = "file:///C:/repo/测试%20%231.exe" });
+    _ = try d.c.finishFrame(false);
+    try d.c.beginFrame(800, 600, 1, 0.016);
+    @memset(try d.c.temp().alloc(u8, 1024), 'x');
+    _ = try d.c.finishFrame(false);
+    try t.expect(!d.toast_active and d.pane.external_preview == null);
+    Probe.gate.set(t.io);
+    try d.external_opener.jobs.await(d.io);
+    d.io = t.io;
+    try d.drain();
+    try t.expectEqualStrings(d.work.tr("File not found", "文件不存在"), d.toast[0..d.toast_len]);
+    try t.expect(d.external_opener.takeError() == null);
+}
+
+test "chat locates workspace build artifacts in file tree and reveals external ones without editing or executing them" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -425,33 +603,59 @@ test "chat reveals app bundles and disk images without editing or executing them
     try tmp.dir.createDirPath(t.io, "repo/bin/Kephal.app/Contents");
     try tmp.dir.createDirPath(t.io, "repo/dist");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/dist/Kephal-ea11332-darwin-arm64.dmg", .data = "\x00\xff" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "repo/dist/Kephal-Setup-windows-amd64.exe", .data = "MZ\x90\x00" });
     try tmp.dir.createDirPath(t.io, "builds");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "builds/测试 #1.DMG", .data = "" });
     const repo = try tmp.dir.realPathFileAlloc(t.io, "repo", a);
     const builds = try tmp.dir.realPathFileAlloc(t.io, "builds", a);
     const folders = [_]p.WorkspaceFolder{.{ .Alias = "packages", .Path = builds }};
-    const Case = struct { url: Str, path: Str };
+    const Case = struct { url: Str, path: Str, rel: Str };
     for ([_]Case{
-        .{ .url = "./bin/Kephal.app", .path = "repo/bin/Kephal.app" },
-        .{ .url = "./dist/Kephal-ea11332-darwin-arm64.dmg", .path = "repo/dist/Kephal-ea11332-darwin-arm64.dmg" },
-        .{ .url = "packages/测试%20%231.DMG?download#latest", .path = "builds/测试 #1.DMG" },
+        .{ .url = "./bin/Kephal.app", .path = "repo/bin/Kephal.app", .rel = "bin/Kephal.app" },
+        .{ .url = "./dist/Kephal-ea11332-darwin-arm64.dmg", .path = "repo/dist/Kephal-ea11332-darwin-arm64.dmg", .rel = "dist/Kephal-ea11332-darwin-arm64.dmg" },
+        .{ .url = "./dist/Kephal-Setup-windows-amd64.exe", .path = "repo/dist/Kephal-Setup-windows-amd64.exe", .rel = "dist/Kephal-Setup-windows-amd64.exe" },
+        .{ .url = "packages/测试%20%231.DMG?download#latest", .path = "builds/测试 #1.DMG", .rel = "packages/测试 #1.DMG" },
     }) |case| {
         const full = try tmp.dir.realPathFileAlloc(t.io, case.path, a);
         const url = try fileUrlFromPath(a, full);
+        // Workspace-relative links locate the artifact inside the right-side file tree on normal click.
         for ([_]LocalLink{
             try resolveLocalLink(a, repo, &folders, case.url),
             try resolveLocalLink(a, repo, &folders, url),
-            try resolveLocalLink(a, "", &.{}, url),
         }) |link| {
-            try t.expectEqualStrings(full, (try chatFileTarget(t.io, link, .normal)).reveal);
+            try t.expectEqualStrings(case.rel, (try chatFileTarget(t.io, link, .normal)).locate_workspace);
             try t.expectEqualStrings(full, (try chatFileTarget(t.io, link, .reveal)).reveal);
             try t.expectEqualStrings(full, (try chatFileTarget(t.io, link, .external)).external);
         }
+        // Outside-workspace links fall back to OS folder reveal (never executing or streaming into editor).
+        const external_link = try resolveLocalLink(a, "", &.{}, url);
+        try t.expectEqualStrings(full, (try chatFileTarget(t.io, external_link, .normal)).reveal);
+        try t.expectEqualStrings(full, (try chatFileTarget(t.io, external_link, .reveal)).reveal);
+        try t.expectEqualStrings(full, (try chatFileTarget(t.io, external_link, .external)).external);
     }
     const dir = try resolveLocalLink(a, repo, &.{}, "./dist/");
-    try t.expectEqualStrings(dir.absolute, (try chatFileTarget(t.io, dir, .normal)).reveal);
-    const missing = try resolveLocalLink(a, repo, &.{}, "./dist/missing.dmg");
+    try t.expectEqualStrings("dist", (try chatFileTarget(t.io, dir, .normal)).locate_workspace);
+    const missing = try resolveLocalLink(a, repo, &.{}, "./dist/missing.exe");
     try t.expectError(error.FileNotFound, chatFileTarget(t.io, missing, .normal));
+
+    // End-to-end openChatLink on a workspace installer opens the right-side file tree and highlights it.
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.c.beginFrame(800, 600, 1, 0);
+    const exe_full = try tmp.dir.realPathFileAlloc(t.io, "repo/dist/Kephal-Setup-windows-amd64.exe", a);
+    const exe_url = try fileUrlFromPath(a, exe_full);
+    const snap = try std.json.Stringify.valueAlloc(a, p.Snapshot{
+        .Projects = &.{.{ .ID = "p", .Path = repo }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = repo }},
+    }, .{});
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator, snap), "t");
+    try openChatLink(&d, exe_url, .normal);
+    try t.expect(d.work.workspace_open and d.pane.tab == .files);
+    try t.expect(d.pane.files.file_list_visible);
+    try t.expect(d.pane.files.isDirExpanded("dist"));
+    try t.expectEqualStrings("dist/Kephal-Setup-windows-amd64.exe", d.pane.files.locate_target.?);
+    try t.expect(d.pane.external_preview == null);
 }
 
 test "clicked image links resolve from the worktree but passive loads remain confined" {
@@ -597,6 +801,31 @@ test "external preview pages do not split UTF-8 or discard data at the boundary"
     try openChatLink(&d, try tmp.dir.realPathFileAlloc(t.io, "binary", a), .normal);
     try workspaceAction(&d, .{ .preview_page = 1 });
     try t.expectEqualStrings("00020000  b8 ad e6 96 87 \n", d.pane.external_preview.?.editor.text());
+}
+
+test "change summary opens the Changes list from the launcher or a file diff and stays open" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.pane.files.changes = &.{ .{ .Path = "a.txt" }, .{ .Path = "b.txt" } };
+    d.pane.launcher_open = true;
+    try workAction(&d, .{ .open_changes = "" });
+    try t.expect(d.work.workspace_open and !d.pane.launcher_open and d.pane.tab == .changes);
+    try t.expectEqual(@backingInt(d.pane.tab), d.prefs.value.WorkspacePage);
+
+    const patch = "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    try d.catalog.diffs.put(d.a, try d.a.dupe(u8, "b.txt"), try d.a.dupe(u8, patch));
+    d.pane.launcher_open = true;
+    try workAction(&d, .{ .open_changes = "b.txt" });
+    try t.expect(!d.pane.launcher_open and d.pane.files.change_detail == true);
+    try t.expectEqual(1, d.pane.files.selected_change);
+    try t.expectEqualStrings(patch, d.pane.files.diff.raw);
+
+    for (0..2) |_| {
+        try workAction(&d, .{ .open_changes = "" });
+        try t.expect(d.work.workspace_open and d.pane.tab == .changes);
+        try t.expect(d.pane.files.change_detail == false);
+    }
 }
 
 pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
@@ -771,28 +1000,23 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
         .open_terminal_settings => try d.settingsTab(.cli_terminal),
         .toggle_drawer => try d.toggleDrawer(),
         .open_changes => |file_path| {
+            d.pane.launcher_open = false;
+            d.pane.tab = .changes;
+            d.pane.files.change_detail = file_path.len > 0;
+            pref.WorkspacePage = @backingInt(d.pane.tab);
+            if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
             if (file_path.len > 0) {
-                d.pane.tab = .changes;
                 for (d.pane.files.changes, 0..) |ch, idx| {
                     if (same(ch.Path, file_path)) {
                         d.pane.files.selected_change = idx;
                         break;
                     }
                 }
-                d.pane.files.change_detail = true;
-                pref.WorkspacePage = @backingInt(d.pane.tab);
-                if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
                 if (d.catalog.diffs.get(file_path)) |cached| {
                     try d.pane.files.diff.setPatch(cached);
                 } else {
                     try d.rpc("diff", p.FileParams{ .ThreadID = d.store.active_thread, .ProjectID = d.store.active_project, .Path = file_path });
                 }
-            } else if (d.work.workspace_open and d.pane.tab == .changes) {
-                try d.togglePane();
-            } else {
-                d.pane.tab = .changes;
-                pref.WorkspacePage = @backingInt(d.pane.tab);
-                if (!d.work.workspace_open) try d.togglePane() else try data.loadPane(d);
             }
             d.changed();
         },
@@ -979,8 +1203,9 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             if (tid.len > 0) try d.send(d.store.active_project, .{ .ThreadID = tid, .Text = "Continue." }, false);
         },
         .install_runtime => |rt| {
+            d.modal.runtime_index = st.runtime_ops.index(rt) orelse return error.InvalidRuntime;
             try d.settingsTab(.agents);
-            try d.rpc("runtime.install", .{ .Runtime = rt });
+            try data.agentRequest(d, rt, .install, "", .start, "runtime.install", .{ .Runtime = rt });
         },
         .paste_clipboard_files => |target| {
             const files = try platform.clipboardReadFiles(d.a, d.window);
@@ -1438,7 +1663,10 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             pref.DiffSplit = v;
             d.pane.files.split = v;
         },
-        .open_url => |url| return platform.openUrl(d.a, url),
+        .open_url => |url| {
+            try platform.openUrl(d.a, url);
+            if (d.modal.tab == .agents) d.noticeKind(.info, d.modal.local("Opened in browser", "已在浏览器打开"));
+        },
         .copy_text => |s| if (d.c.clipboard) |cb| {
             try cb.write(cb.context, s);
             d.noticeKind(.success, d.modal.local("Copied", "已复制"));
@@ -1452,7 +1680,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             d.drainNotifications();
             return;
         },
-        .refresh_runtimes => return d.rpc("probe", .{ .Force = true }),
+        .refresh_runtimes => return data.refreshAgents(d),
         .refresh_models => return refreshModels(d),
         .open_releases => return platform.openUrl(d.a, "https://github.com/Viking602/Kephal/releases"),
         .check_updates => {
@@ -1467,16 +1695,16 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .updater_download => |ver| return d.rpc("updater.download", .{ .Version = ver }),
         .updater_cancel => return d.rpc("updater.cancel", .{}),
         .updater_open_downloaded => |v| return d.rpc("updater.open_downloaded", .{ .Reveal = v.reveal }),
-        .runtime_login => |s| return d.rpc("runtime.auth.login", .{ .Runtime = s }),
-        .runtime_logout => |s| return d.rpc("runtime.auth.logout", .{ .Runtime = s }),
-        .runtime_check_status => |s| return d.rpc("probe", p.ProbeParams{ .Runtime = s, .Force = true }),
-        .runtime_oauth_login => |v| return d.rpc("runtime.auth.login", .{ .Runtime = v.runtime, .Provider = v.provider }),
-        .runtime_oauth_logout => |v| return d.rpc("runtime.auth.logout", .{ .Runtime = v.runtime, .Provider = v.provider, .CredentialID = v.credential_id }),
-        .runtime_install => |s| return d.rpc("runtime.install", .{ .Runtime = s }),
-        .runtime_install_method => |v| return d.rpc("runtime.install", .{ .Runtime = v.runtime, .Method = v.method, .Upgrade = v.upgrade }),
-        .runtime_install_cancel => |s| return d.rpc("runtime.install.cancel", .{ .Runtime = s }),
-        .runtime_auth_input => |v| return d.rpc("runtime.auth.input", .{ .Runtime = v.runtime, .Input = v.text }),
-        .runtime_auth_cancel => |s| return d.rpc("runtime.auth.cancel", .{ .Runtime = s }),
+        .runtime_login => |s| return data.agentRequest(d, s, .login, "", .start, "runtime.auth.login", .{ .Runtime = s }),
+        .runtime_logout => |s| return data.agentRequest(d, s, .logout, "", .start, "runtime.auth.logout", .{ .Runtime = s }),
+        .runtime_check_status => |s| return data.agentRequest(d, s, .check, "", .start, "probe", p.ProbeParams{ .Runtime = s, .Force = true }),
+        .runtime_oauth_login => |v| return data.agentRequest(d, v.runtime, .login, v.provider, .start, "runtime.auth.login", .{ .Runtime = v.runtime, .Provider = v.provider }),
+        .runtime_oauth_logout => |v| return data.agentRequest(d, v.runtime, .logout, if (v.credential_id.len > 0) v.credential_id else v.provider, .start, "runtime.auth.logout", .{ .Runtime = v.runtime, .Provider = v.provider, .CredentialID = v.credential_id }),
+        .runtime_install => |s| return data.agentRequest(d, s, .install, "", .start, "runtime.install", .{ .Runtime = s }),
+        .runtime_install_method => |v| return data.agentRequest(d, v.runtime, if (v.upgrade) .upgrade else .install, "", .start, "runtime.install", .{ .Runtime = v.runtime, .Method = v.method, .Upgrade = v.upgrade }),
+        .runtime_install_cancel => |s| return data.agentRequest(d, s, .install, "", .cancel, "runtime.install.cancel", .{ .Runtime = s }),
+        .runtime_auth_input => |v| return data.agentRequest(d, v.runtime, .login, "", .input, "runtime.auth.input", .{ .Runtime = v.runtime, .Input = v.text }),
+        .runtime_auth_cancel => |s| return data.agentRequest(d, s, .login, "", .cancel, "runtime.auth.cancel", .{ .Runtime = s }),
         .runtime_browse_executable => |rt| {
             if (try platform.selectPath(d.a, d.window, .file)) |exe_path| {
                 defer d.a.free(exe_path);
@@ -1799,7 +2027,10 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
     switch (a) {
         .open_file => |path| {
             d.pane.closeExternalPreview();
-            try d.rpc("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path });
+            try openDocument(d, path, 0, 0, false);
+        },
+        .discard_and_open => |v| {
+            try openDocument(d, v.path, @intCast(@max(0, v.line)), @intCast(@max(0, v.last)), true);
         },
         .preview_page => |index| if (d.pane.external_preview) |*preview| {
             const markdown = preview.markdown_preview;
@@ -1809,17 +2040,11 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .open_dir => |path| try data.openDirChain(d, path),
         .refresh_files => try data.refreshFilesTree(d),
         .delete_file => |path| try d.rpc("file.delete", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path }),
-        .reveal_file => |path| {
+        .reveal_file, .open_external_file => |path| {
             const root_dir = workspaceRoot(d) catch "";
             const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
             const full = try resolveWorkspaceDiskPath(d.c.temp(), root_dir, folders, path);
-            try platform.revealPath(d.a, full);
-        },
-        .open_external_file => |path| {
-            const root_dir = workspaceRoot(d) catch "";
-            const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
-            const full = try resolveWorkspaceDiskPath(d.c.temp(), root_dir, folders, path);
-            try platform.openPath(d.a, full);
+            try ExternalOpener.submit(d, .{ .action = if (a == .reveal_file) .reveal else .open, .path = full });
         },
         .open_file_line => |v| {
             d.pane.closeExternalPreview();
@@ -1828,15 +2053,9 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             if (!d.work.workspace_open) try d.togglePane();
             const line: usize = @intCast(@max(1, v.line));
             const last: usize = @intCast(@max(v.line, v.last));
-            if (same(d.pane.files.path, v.path)) {
-                d.pane.files.revealLines(line, last);
-            } else {
-                const ticket = try d.submit("file", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = v.path });
-                d.citation = .{ .ticket = ticket, .first = line, .last = last };
-            }
+            try openDocument(d, v.path, line, last, false);
         },
         .cancel_run => |run_id| try d.rpc("run.cancel", p.RunParams{ .RunID = run_id }),
-        .run_check => |text| if (d.store.active_thread.len > 0) try d.rpc("run.check", .{ .ThreadID = d.store.active_thread, .Text = text }),
         .inspect_run => |run_id| {
             if (d.store.snapshot) |snap| {
                 for (snap.value.Runs orelse &.{}) |run| {
@@ -1878,7 +2097,13 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
                 try d.rpc("diff", p.FileParams{ .ThreadID = tid, .ProjectID = pid, .Path = path });
             }
         },
-        .save_file => |v| try d.rpc("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest }),
+        .save_file => |v| {
+            const files = &d.pane.files;
+            if (files.save_ticket != null) return;
+            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest });
+            files.switch_after_save = v.switch_after;
+            d.c.requestFrame();
+        },
         .toggle_diff_split => |v| {
             d.pane.files.split = v;
             d.prefs.value.DiffSplit = v;
@@ -2049,6 +2274,9 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_new_tab => try d.rpc("browser.open", .{ .thread_id = data.browserOwner(d), .url = "about:blank", .focused = true }),
         .browser_close_tab => |id| try d.rpc("browser.close", .{ .tab_id = id }),
+        .browser_return_control => |v| try d.rpc("browser.return_control", v),
+        .browser_take_control => |v| try d.rpc("browser.take_control", v),
+        .browser_stop_task => |v| try d.rpc("browser.stop_task", v),
         .browser_select_tab, .browser_back, .browser_forward, .browser_stop, .browser_reload => |id| try d.rpc("browser.action", .{ .tab_id = id, .action = switch (a) {
             .browser_select_tab => "focus",
             .browser_back => "back",
@@ -2089,7 +2317,9 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
             .pin, .unpin => try d.rpc("browser.pin_tab", .{ .tab_id = v.tab_id, .pinned = v.command == .pin }),
             .save_pdf => try d.rpc("browser.save_pdf", .{ .tab_id = v.tab_id }),
             .open_download, .reveal_download, .cancel_download => try d.rpc("browser.download_action", .{ .id = v.extra, .action = @tagName(v.command) }),
+            .save_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .title = v.extra, .saved = true }),
             .delete_bookmark => try d.rpc("browser.set_bookmark", .{ .url = v.url, .saved = false }),
+            .remove_history_item => try d.rpc("browser.remove_history", .{ .url = v.url, .all = false }),
             .clear_history => try d.rpc("browser.remove_history", .{ .all = true }),
             .reopen_tab => try d.rpc("browser.reopen_tab", .{ .thread_id = data.browserOwner(d) }),
             .devtools => try d.rpc("browser.native_action", .{ .tab_id = v.tab_id, .action = "dev_tools" }),

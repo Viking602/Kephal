@@ -5,6 +5,40 @@ const std = @import("std");
 const cef = @import("cef_types.zig");
 pub const isLocalFileUrl = @import("shared").origin.isLocalFileUrl;
 
+/// CEF also calls CDP-synthesized clicks user gestures. An agent tab needs
+/// fresh surface input after delegation before a foreground login can pop up.
+pub const ManualInput = enum {
+    inactive,
+    awaiting,
+    received,
+
+    pub fn set(self: *ManualInput, active: bool) void {
+        self.* = if (active) .awaiting else .inactive;
+    }
+
+    pub fn note(self: *ManualInput) void {
+        if (self.* == .awaiting) self.* = .received;
+    }
+
+    pub fn allowsPopup(self: ManualInput, agent_tab: bool, gesture: bool) bool {
+        return gesture and (!agent_tab or self == .received);
+    }
+};
+
+test "browser handoff permits agent-tab popups only on a fresh native gesture" {
+    var input: ManualInput = .inactive;
+    input.note();
+    try std.testing.expect(input.allowsPopup(false, true));
+    try std.testing.expect(!input.allowsPopup(true, true));
+    input.set(true);
+    try std.testing.expect(!input.allowsPopup(true, true));
+    input.note();
+    try std.testing.expect(!input.allowsPopup(true, false));
+    try std.testing.expect(input.allowsPopup(true, true));
+    input.set(false);
+    try std.testing.expect(!input.allowsPopup(true, true));
+}
+
 /// CEF marks the actual CreateBrowser/LoadURL request and history traversal.
 /// A concurrent page navigation or a same-document back action cannot transfer
 /// those qualifiers to a later request. Host commands are checked separately.

@@ -36,10 +36,36 @@ pub const Channel = enum {
         };
     }
 
+    /// Dedicated per-HWND AppUserModelID used by the main GUI window so Windows 11's
+    /// XAML Taskbar does not hijack the running window's taskbar button with the static
+    /// Start Menu `.lnk` icon (`kephal.exe,0`), enabling real-time theme icon updates
+    /// via `WM_SETICON` + `GCLP_HICON` while keeping process-level WinRT notifications
+    /// bound to the canonical `aumid()`.
+    pub fn windowAumid(self: Channel) []const u8 {
+        return switch (self) {
+            .release => "dev.kephal.desktop.window",
+            .dev => "dev.kephal.desktop.dev.window",
+        };
+    }
+
+    pub fn windowAumidW(self: Channel) [:0]const u16 {
+        return switch (self) {
+            .release => wide("dev.kephal.desktop.window"),
+            .dev => wide("dev.kephal.desktop.dev.window"),
+        };
+    }
+
     pub fn displayName(self: Channel) []const u8 {
         return switch (self) {
             .release => "Kephal",
             .dev => "Kephal Dev",
+        };
+    }
+
+    pub fn displayNameW(self: Channel) [:0]const u16 {
+        return switch (self) {
+            .release => wide("Kephal"),
+            .dev => wide("Kephal Dev"),
         };
     }
 
@@ -183,6 +209,16 @@ const pkey_app_user_model_id = PROPERTYKEY{
     .pid = 5,
 };
 
+const pkey_app_user_model_relaunch_command = PROPERTYKEY{
+    .fmtid = pkey_app_user_model_id.fmtid,
+    .pid = 2,
+};
+
+const pkey_app_user_model_relaunch_display_name = PROPERTYKEY{
+    .fmtid = pkey_app_user_model_id.fmtid,
+    .pid = 4,
+};
+
 const vt_lpwstr: u16 = 31;
 
 const PROPVARIANT = extern struct {
@@ -224,6 +260,7 @@ fn guidEql(a: w.GUID, b: w.GUID) bool {
 // ── Layer 1: Process AUMID ──────────────────────────────────────────────────
 
 const SetAppIdFn = *const fn ([*:0]const u16) callconv(.winapi) w.HRESULT;
+const GetPropStoreForWindowFn = *const fn (w.HWND, *const w.GUID, *?*anyopaque) callconv(.winapi) w.HRESULT;
 var process_aumid_set: std.atomic.Value(bool) = .init(false);
 
 pub fn setProcessAumid() void {
@@ -232,6 +269,70 @@ pub fn setProcessAumid() void {
     const proc = w.GetProcAddress(mod, "SetCurrentProcessExplicitAppUserModelID") orelse return;
     const setter: SetAppIdFn = @ptrCast(proc);
     _ = setter(detectChannel().aumidW().ptr);
+}
+
+fn openWindowPropertyStore(hwnd: w.HWND) ?*IPropertyStore {
+    if (hwnd == null) return null;
+    const mod = w.GetModuleHandleW(wide("shell32.dll")) orelse w.LoadLibraryW(wide("shell32.dll")) orelse return null;
+    const proc = w.GetProcAddress(mod, "SHGetPropertyStoreForWindow") orelse return null;
+    const getter: GetPropStoreForWindowFn = @ptrCast(proc);
+    var raw: ?*anyopaque = null;
+    if (getter(hwnd, &iid_iproperty_store, &raw) < 0 or raw == null) return null;
+    return @ptrCast(@alignCast(raw.?));
+}
+
+fn setWindowPropString(store: *IPropertyStore, key: *const PROPERTYKEY, val_w: [*:0]const u16) void {
+    var pv = PROPVARIANT{
+        .vt = vt_lpwstr,
+        .val = .{ .pwszVal = @constCast(val_w) },
+    };
+    _ = store.lpVtbl.SetValue(store, key, &pv);
+}
+
+/// Bind the GUI HWND to its own taskbar AppUserModelID (`dev.kephal.desktop.window`)
+/// together with relaunch metadata so Windows 11's Taskbar honors live `WM_SETICON`
+/// theme icon updates instead of freezing on the static Start Menu `.lnk` icon.
+pub fn bindDynamicTaskbarWindow(hwnd: w.HWND) void {
+    const store = openWindowPropertyStore(hwnd) orelse return;
+    defer _ = store.lpVtbl.Release(store);
+    const ch = detectChannel();
+    setWindowPropString(store, &pkey_app_user_model_id, ch.windowAumidW().ptr);
+    setWindowPropString(store, &pkey_app_user_model_relaunch_display_name, ch.displayNameW().ptr);
+
+    var arena = std.heap.ArenaAllocator.init(alloc_global);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (currentExePathAlloc(a)) |exe| {
+        const dir = std.fs.path.dirname(exe) orelse "";
+        const sibling = if (dir.len > 0) std.fs.path.join(a, &.{ dir, ch.launcherExe() }) catch null else null;
+        const cmd = if (sibling) |s| (if (fileExists(a, s)) s else exe) else exe;
+        if (std.unicode.utf8ToUtf16LeAllocZ(a, cmd) catch null) |cmd_w| {
+            setWindowPropString(store, &pkey_app_user_model_relaunch_command, cmd_w.ptr);
+        }
+    }
+    _ = store.lpVtbl.Commit(store);
+}
+
+/// Clear per-HWND taskbar properties before `DestroyWindow`, per Microsoft's
+/// `SHGetPropertyStoreForWindow` lifetime contract.
+pub fn clearDynamicTaskbarWindow(hwnd: w.HWND) void {
+    const store = openWindowPropertyStore(hwnd) orelse return;
+    defer _ = store.lpVtbl.Release(store);
+    var empty = PROPVARIANT{};
+    _ = store.lpVtbl.SetValue(store, &pkey_app_user_model_id, &empty);
+    _ = store.lpVtbl.SetValue(store, &pkey_app_user_model_relaunch_command, &empty);
+    _ = store.lpVtbl.SetValue(store, &pkey_app_user_model_relaunch_display_name, &empty);
+    _ = store.lpVtbl.Commit(store);
+}
+
+pub fn readWindowAumidAlloc(a: std.mem.Allocator, hwnd: w.HWND) ?[]u8 {
+    const store = openWindowPropertyStore(hwnd) orelse return null;
+    defer _ = store.lpVtbl.Release(store);
+    var pv: PROPVARIANT = .{};
+    defer _ = PropVariantClear(&pv);
+    if (store.lpVtbl.GetValue(store, &pkey_app_user_model_id, &pv) < 0) return null;
+    if (pv.vt != vt_lpwstr or pv.val.pwszVal == null) return null;
+    return std.unicode.utf16LeToUtf8Alloc(a, std.mem.sliceTo(pv.val.pwszVal.?, 0)) catch null;
 }
 
 // ── Layer 2: HKCU AppUserModelId Registry Metadata ──────────────────────────

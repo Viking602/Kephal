@@ -271,7 +271,6 @@ fn printErr(s: []const u8) void {
     std.Io.File.stderr().writeStreamingAll(io(), line) catch {};
 }
 
-
 // -- tests ------------------------------------------------------------------
 
 test "landlock helper: parse flags like Go RunLandlockHelper" {

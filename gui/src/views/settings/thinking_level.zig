@@ -78,8 +78,6 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
     const row_height = l.num(lines) * 26 + 5;
     const area = try p.flatRow(title, description, width, row_height, false);
     if (area.intersect(p.view).isEmpty()) return null;
-    const trk = ui.glass.choiceTrackColors(c.palette);
-    try c.border(area, 16.5, trk.bg, trk.rim, 1);
     var x = area.x + 2.5;
     var y = area.y + 2.5;
     const tiles = try c.temp().alloc(ui.widgets.Rect, n);
@@ -92,21 +90,27 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
         tile.* = ui.widgets.rect(x, y, slot, 26);
         x += slot + gap;
     }
-    const choice = try ui.liquid.choose(c, id, tiles, selected, .{ .hits = hits });
+    const choice = try ui.liquid.choose(c, id, tiles, selected, .{ .bar = true, .hits = hits });
     const next_selected = choice.index;
     const pill = choice.lens.bounds;
+    try choice.paintTrack(c, area, if (lines > 1) 14 else area.h / 2);
     try choice.lens.paint(c, pill, 13, 1);
-    const tint = try c.tween(ui.widgets.childId(id, 898), if (m.equal(values[next_selected], "ultra")) 1 else 0, 0.15, .easeInOut);
+    const rest_k = 1 - std.math.clamp(@max(choice.lens.lift, choice.lens.clear), 0, 1);
+    const tint = (try c.tweenInteractive(ui.widgets.childId(id, 898), if (m.equal(values[next_selected], "ultra")) 1 else 0, 0.16, .disclosureOpen)) * rest_k;
     const pink = ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d);
-    if (tint > 0) try c.border(pill, 13, ui.theme.withAlpha(pink, 0.14 * tint), ui.theme.withAlpha(pink, 0.38 * tint), 1);
+    if (tint > 0.01) try c.border(pill, 13, ui.theme.withAlpha(pink, 0.14 * tint), ui.theme.withAlpha(pink, 0.38 * tint), 1);
+    const hov_bg = ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.06 else 0.045);
     for (tiles, hits, labels, values[0..n], 0..) |tile, input, name, key, i| {
         const ultra = m.equal(key, "ultra");
+        const active = i == next_selected;
         const ink = if (ultra) ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d) else c.palette.text;
-        if (i != next_selected and input.hovered) try l.hoverGlass(c, tile, 13);
+        const ht = try c.tweenInteractive(ui.widgets.childId(id, 920 + i), if (!active and input.hovered and c.pressed == null) 1 else 0, 0.12, .disclosureOpen);
+        if (!active and ht > 0.005) try c.box(tile, 13, ui.theme.withAlpha(hov_bg, hov_bg[3] * ht));
         if (input.focused and c.focus_visible) try c.border(tile, 13, @splat(0), c.palette.focus, 1 / c.scale);
         const content_mark = c.scene.items.items.len;
         const content_clip = c.scene.clips.items.len;
-        try c.labelWeight(tile, name, 12, ui.widgets.numericWeight(540), if (i == next_selected) ink else if (input.hovered) c.palette.text else c.palette.text_muted, true);
+        const label_ink = if (active) ink else ui.theme.mix(c.palette.text_muted, c.palette.text, ht);
+        try c.labelWeight(tile, name, 12, if (active) ui.widgets.numericWeight(600) else ui.widgets.numericWeight(540), label_ink, true);
         choice.lens.magnify(c, tile, content_mark, content_clip);
     }
     return if (choice.changed) values[next_selected] else null;

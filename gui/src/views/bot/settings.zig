@@ -428,14 +428,18 @@ fn avatar(c: *C, r: Rect, s: *bot.State) !void {
 
 fn removePrompt(c: *C, r: Rect) !void {
     const s: *bot.State = @ptrCast(@alignCast(c.user_data.?));
-    const body = r.inset(.all(12));
-    try c.labelWeight(rect(body.x, body.y, body.w, 20), s.tr("Delete this bot?", "删除这个 Bot？"), 13.5, .semibold, c.palette.text, false);
-    try c.label(rect(body.x, body.y + 22, body.w, 18), s.tr("Projects and their threads will be kept.", "项目及项目中的线程会保留。"), 12, c.palette.text_muted, false);
-    if (try controls.glassButton(c, id("bot.delete.cancel"), rect(body.right() - 153, body.bottom() - 29, 68, 29), s.tr("Cancel", "取消"), null, !s.data.busy)) {
+    const body = r.inset(.all(20));
+    const badge = rect(body.x, body.y, 28, 28);
+    try c.border(badge, 8, ui.theme.withAlpha(c.palette.danger, if (c.palette.dark) 0.18 else 0.12), ui.theme.withAlpha(c.palette.danger, 0.34), 1 / c.scale);
+    try c.icon(.trash, controls.centered(badge, 15, 15), c.palette.danger);
+    try c.labelWeight(rect(badge.right() + 10, body.y, @max(0, body.right() - badge.right() - 10), 28), s.tr("Delete this bot?", "删除这个 Bot？"), 15, w.numericWeight(640), c.palette.text, false);
+    try c.label(rect(body.x, body.y + 38, body.w, 34), s.tr("Projects and their threads will be kept.", "项目及项目中的线程会保留。"), 12.5, c.palette.text_muted, false);
+    const actions = rect(body.x, body.bottom() - w.ControlMetrics.regular, body.w, w.ControlMetrics.regular);
+    if (try controls.glassButton(c, id("bot.delete.cancel"), controls.column(actions, 0, 2, 8), s.tr("Cancel", "取消"), null, !s.data.busy)) {
         s.form.remove_open = false;
         c.requestFrame();
     }
-    if (try controls.dangerGlassButton(c, id("bot.delete.confirm"), rect(body.right() - 78, body.bottom() - 29, 78, 29), s.tr("Delete", "确认删除"), null, !s.data.busy))
+    if (try controls.dangerGlassButton(c, id("bot.delete.confirm"), controls.column(actions, 1, 2, 8), s.tr("Delete", "确认删除"), .trash, !s.data.busy))
         s.emit(.{ .delete = s.form.draft.id });
 }
 
@@ -462,7 +466,14 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
             c.requestFrame();
         }
         if (running) f.remove_open = false;
-        _ = try w.popover(c, id("bot.remove.popup"), remove, .{ .w = 268, .h = 105, .align_end = true }, &f.remove_open, removePrompt);
+        const rm_r = controls.centered(c.viewport, @min(420, c.viewport.w - 24), 166);
+        _ = try w.glassModal(c, c.viewport, rm_r, .{
+            .id = id("bot.remove.modal"),
+            .open = &f.remove_open,
+            .radius = 14,
+            .dialog_material = true,
+            .content = removePrompt,
+        });
     }
     if (try iconButton(c, id("bot.settings.close"), rect(r.right() - 26, r.y + 13, 28, 28), .x, s.tr("Close", "关闭"))) {
         s.open = false;

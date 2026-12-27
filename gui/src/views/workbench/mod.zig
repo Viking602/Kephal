@@ -19,6 +19,7 @@ pub const quota_popover = @import("quota_popover.zig");
 pub const titlebar = @import("titlebar.zig");
 pub const sidebar = @import("sidebar.zig");
 pub const sidebar_dag_tree = @import("sidebar_dag_tree.zig");
+pub const sidebar_subagent_tree = @import("sidebar_subagent_tree.zig");
 pub const cli_stage = @import("cli_stage.zig");
 pub const chat = @import("chat.zig");
 pub const chat_navigator = @import("chat_navigator.zig");
@@ -31,6 +32,8 @@ pub const image_lightbox = @import("image_lightbox.zig");
 pub const live_shimmer = @import("live_shimmer.zig");
 pub const subagent_card = @import("subagent_card.zig");
 pub const read_card = @import("read_card.zig");
+pub const cua_card = @import("cua_card.zig");
+pub const tool_classify = @import("tool_classify.zig");
 pub const ask_card = @import("ask_card.zig");
 const plan_card = @import("plan_card.zig");
 pub const telemetry = @import("telemetry.zig");
@@ -224,11 +227,23 @@ pub fn weight(comptime n: u16) w.FontWeight {
     return w.numericWeight(n);
 }
 
+pub const RunMotion = enum { activity, stream };
+
 pub fn isAnimatingRun(f: *const Frame, maybe_run: ?p.Run) bool {
+    return runAllowsMotion(f, maybe_run, .activity);
+}
+
+pub fn runAllowsMotion(f: *const Frame, maybe_run: ?p.Run, kind: RunMotion) bool {
     const run = maybe_run orelse return false;
     if (!f.store.connected or !(same(run.State, "dispatching") or same(run.State, "running") or same(run.State, "cancelling"))) return false;
     if (f.s.needs_reconcile and same(f.thread.ID, run.ThreadID)) return false;
-    return sidebar.waitBadge(f, run).len == 0;
+    // A question parks activity indicators, but received text can still
+    // finish revealing. The text pacer alone requests frames until it settles.
+    return switch (sidebar.currentWaitPhase(f, run)) {
+        .none => true,
+        .answer => kind == .stream,
+        .approval, .confirmation, .tool => false,
+    };
 }
 
 pub fn textWidth(c: *C, label: []const u8, px: f32, face_weight: w.FontWeight) !f32 {
@@ -290,6 +305,103 @@ pub fn searchField(c: *C, key: u64, r: R, editor: *core.editor_core.EditorCore, 
     return res;
 }
 
+pub const ChangesFx = struct {
+    pub const Tone = enum { neutral, added, removed };
+
+    scope_key: u64 = 0,
+    seeded: bool = false,
+    files: usize = 0,
+    added: i64 = 0,
+    removed: i64 = 0,
+    disp_files: core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    disp_added: core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    disp_removed: core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    vis: core.motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    pulse: core.motion.Tween = .init(0, 0, 0, .softEase),
+    tone: Tone = .neutral,
+
+    fn snapTo(self: *ChangesFx, scope_key: u64, files: usize, added: i64, removed: i64) void {
+        const ff: f64 = @floatFromInt(files);
+        const fa: f64 = @floatFromInt(@max(@as(i64, 0), added));
+        const fr: f64 = @floatFromInt(@max(@as(i64, 0), removed));
+        const vis_v: f64 = if (files > 0) 1 else 0;
+        self.* = .{
+            .scope_key = scope_key,
+            .seeded = true,
+            .files = files,
+            .added = added,
+            .removed = removed,
+            .disp_files = .init(ff, ff, 0, .disclosureOpen),
+            .disp_added = .init(fa, fa, 0, .disclosureOpen),
+            .disp_removed = .init(fr, fr, 0, .disclosureOpen),
+            .vis = .init(vis_v, vis_v, 0, .disclosureOpen),
+            .pulse = .init(0, 0, 0, .softEase),
+            .tone = .neutral,
+        };
+    }
+
+    pub fn update(self: *ChangesFx, f: *const Frame) void {
+        const c = f.c;
+        const ch = f.s.changes;
+        const scope_key = keyId(keyId(id("header.changes.scope"), f.project.ID), f.thread.ID);
+        const snap = c.scheduler.reduce_motion or c.instant_transition or c.paused() or c.serial <= 1 or f.store.timeline_pending;
+        if (!self.seeded or self.scope_key != scope_key or snap) {
+            self.snapTo(scope_key, ch.files, ch.added, ch.removed);
+            return;
+        }
+        var starting = false;
+        const changed = self.files != ch.files or self.added != ch.added or self.removed != ch.removed;
+        if (changed) {
+            const d_add = ch.added - self.added;
+            const d_rem = ch.removed - self.removed;
+            const was_hidden = self.files == 0;
+            const now_hidden = ch.files == 0;
+            if (was_hidden and !now_hidden) {
+                const ff: f64 = @floatFromInt(ch.files);
+                const fa: f64 = @floatFromInt(@max(@as(i64, 0), ch.added));
+                const fr: f64 = @floatFromInt(@max(@as(i64, 0), ch.removed));
+                // Seed near the settled value (72%) so large workspaces glide cleanly
+                // into focus instead of scrambling through 0->N digit widths on reveal.
+                self.disp_files = .init(ff * 0.72, ff, 0.28, .disclosureOpen);
+                self.disp_added = .init(fa * 0.72, fa, 0.28, .disclosureOpen);
+                self.disp_removed = .init(fr * 0.72, fr, 0.28, .disclosureOpen);
+                self.vis.retargetProportional(1, 0.28, 0.06, .disclosureOpen);
+                self.tone = if (ch.added >= ch.removed and ch.added > 0) .added else if (ch.removed > 0) .removed else .neutral;
+                // Keep initial appearance calm (soft rim breath); reserve full semantic pulse for live edits.
+                self.pulse = .init(0.42, 0, 0.46, .softEase);
+                starting = true;
+            } else if (!was_hidden and now_hidden) {
+                self.vis.retargetProportional(0, 0.21, 0.05, .softEase);
+                self.pulse = .init(0, 0, 0, .softEase);
+                starting = true;
+            } else if (!now_hidden) {
+                self.disp_files.retargetProportional(@floatFromInt(ch.files), 0.32, 0.08, .disclosureOpen);
+                self.disp_added.retargetProportional(@floatFromInt(@max(@as(i64, 0), ch.added)), 0.36, 0.08, .disclosureOpen);
+                self.disp_removed.retargetProportional(@floatFromInt(@max(@as(i64, 0), ch.removed)), 0.36, 0.08, .disclosureOpen);
+                self.vis.retargetProportional(1, 0.20, 0.05, .disclosureOpen);
+                self.tone = if (d_add > 0 and d_add >= d_rem) .added else if (d_rem > 0) .removed else .neutral;
+                self.pulse = .init(1, 0, 0.62, .softEase);
+                starting = true;
+            }
+            self.files = ch.files;
+            self.added = ch.added;
+            self.removed = ch.removed;
+        }
+        const dt: f64 = if (starting) @min(c.dt, 1.0 / 60.0) else c.dt;
+        var active = false;
+        if (self.disp_files.step(dt)) active = true;
+        if (self.disp_added.step(dt)) active = true;
+        if (self.disp_removed.step(dt)) active = true;
+        if (self.vis.step(dt)) active = true;
+        if (self.pulse.step(dt)) active = true;
+        if (active) c.animate();
+    }
+
+    pub fn isAnimating(self: *const ChangesFx) bool {
+        return self.disp_files.active or self.disp_added.active or self.disp_removed.active or self.vis.active or self.pulse.active;
+    }
+};
+
 pub const WorkbenchState = struct {
     allocator: std.mem.Allocator,
     chat_font_size: f32 = 15,
@@ -339,6 +451,7 @@ pub const WorkbenchState = struct {
     drawer_rect: R = .{},
     stage_rect: R = .{},
     changes: struct { files: usize = 0, added: i64 = 0, removed: i64 = 0 } = .{},
+    changes_fx: ChangesFx = .{},
     board_count: usize = 0,
     dag_count: usize = 0,
     workspace_open: bool = false,
@@ -689,6 +802,7 @@ pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
 }
 
 fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
+    try f.c.region(id("chat.header"), r, false, .default);
     if (f.s.bot_active) return bot.header(f, r, scroll_y, live_glass);
     const c = f.c;
     const s = f.s;
@@ -720,54 +834,188 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
     else
         false;
     const ink = if (f.run != null) p_pal.run_accent else if (needs_reconcile) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.accent_fill;
+    // Thread-switch choreography for header status dot + title (no animation on cold load).
+    const hdr_mem = try c.memory(id("header.thread.switch"));
+    const tid_key: usize = if (f.thread.ID.len > 0) @max(1, @as(usize, @truncate(keyId(id("header.thread.id"), f.thread.ID)))) else 0;
+    var hdr_starting = false;
+    if (tid_key != 0) {
+        if (!hdr_mem.flag) {
+            hdr_mem.flag = true;
+            hdr_mem.index = tid_key;
+            hdr_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
+        } else if (hdr_mem.index != tid_key) {
+            hdr_mem.index = tid_key;
+            hdr_starting = true;
+            if (c.scheduler.reduce_motion or c.instant_transition or c.paused()) {
+                hdr_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
+            } else {
+                hdr_mem.tween = core.motion.Tween.init(0, 1, 0.24, .disclosureOpen);
+            }
+        }
+    }
+    var hdr_p: f32 = 1.0;
+    if (hdr_mem.tween) |*tw| {
+        const hdr_dt: f64 = if (hdr_starting) @min(c.dt, 1.0 / 60.0) else c.dt;
+        if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(hdr_dt)) c.animate();
+        hdr_p = @floatCast(std.math.clamp(tw.value, 0, 1));
+    }
     const dot = rect(bar.x + 16, bar.y + (bar.h - 7) / 2, 7, 7);
+    const dot_first = c.scene.items.items.len;
+    const dot_clips = c.scene.clips.items.len;
     // Static 7x7 status dot with crisp 2px spread c@0.18 halo (MyGo `atelier-island-hdr`).
     try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
     try c.box(dot, 3.5, ink);
+    if (hdr_p < 0.999) {
+        const dot_u: f32 = @floatCast(core.motion.Easing.sample(.easeOutBack, std.math.clamp(hdr_p / 0.80, 0, 1)));
+        const dot_sc: f32 = 0.54 + 0.46 * dot_u;
+        const dot_op: f32 = std.math.clamp(hdr_p / 0.45, 0, 1);
+        c.scene.applyPoseAndOpacity(dot_first, dot_clips, 0, 0, dot_sc, dot_sc, (dot.x + dot.w * 0.5) * c.scale, (dot.y + dot.h * 0.5) * c.scale, dot_op);
+    }
     var edge = bar.right() - 14;
     const stats_first = c.scene.items.items.len;
     edge = try telemetry.paintSessionPill(f, bar, edge);
-    if (c.scene.scroll_blit) |*scroll| {
-        if (scroll.live and !scroll.sidebar and stats_first < c.scene.items.items.len)
-            scroll.header_stats = .{ .first = stats_first, .end = c.scene.items.items.len };
-    }
-    if (s.changes.files > 0 and bar.w > 230) {
+    s.changes_fx.update(f);
+    const ch_vis: f32 = @floatCast(std.math.clamp(s.changes_fx.vis.value, 0, 1));
+    if ((ch_vis > 0.005 or s.changes.files > 0) and bar.w > 230) {
+        const shown_files: usize = @max(@as(usize, 1), @as(usize, @intFromFloat(@round(@max(0, s.changes_fx.disp_files.value)))));
+        const shown_added: i64 = @intFromFloat(@round(@max(0, s.changes_fx.disp_added.value)));
+        const shown_removed: i64 = @intFromFloat(@round(@max(0, s.changes_fx.disp_removed.value)));
         const labels = [_][]const u8{
-            try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
-            try std.fmt.allocPrint(c.temp(), "+{d}", .{s.changes.added}),
-            try std.fmt.allocPrint(c.temp(), "-{d}", .{s.changes.removed}),
+            try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ shown_files, s.tr(if (shown_files == 1) "file" else "files", "个文件") }),
+            try std.fmt.allocPrint(c.temp(), "+{d}", .{shown_added}),
+            try std.fmt.allocPrint(c.temp(), "-{d}", .{shown_removed}),
         };
         const weights = [_]w.FontWeight{ .medium, .semibold, .semibold };
         var widths: [3]f32 = undefined;
-        var width: f32 = 30;
+        var shown_w: f32 = 30;
         for (labels, weights, &widths) |label, face_weight, *tw| {
-            tw.* = try textWidth(c, label, 11, face_weight);
-            width += tw.*;
+            tw.* = try tnumWidth(c, label, 11, face_weight);
+            shown_w += tw.*;
         }
-        if (edge - width >= bar.x + 80) {
-            const pill = rect(edge - width, bar.y + (bar.h - 24) / 2, width, 24);
-            const v = try c.control(id("header.changes"), pill, true);
-            const white = ui.theme.hex(0xffffff);
-            const bg = if (p_pal.dark)
-                ui.theme.withAlpha(white, if (v.hovered) 0.12 else 0.07)
-            else
-                ui.theme.withAlpha(white, if (v.hovered) 0.72 else 0.48);
-            const bd = if (c.focus_visible and v.focused)
-                p_pal.focus
-            else if (p_pal.dark)
-                ui.theme.withAlpha(white, if (v.hovered) 0.24 else 0.14)
-            else
-                ui.theme.withAlpha(white, if (v.hovered) 0.92 else 0.78);
-            try c.border(pill, 8, bg, bd, 1);
-            const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
-            var x = pill.x + 9;
-            for (labels, weights, widths, inks) |label, face_weight, tw, text_ink| {
-                try c.labelWeight(rect(x, pill.y, tw + 1, pill.h), label, 11, face_weight, text_ink, false);
-                x += tw + 6;
+        // Measure target width and fixed column widths from settled change counts so the
+        // capsule unfolds cleanly and digits never wobble sideways while rolling.
+        var goal_widths = widths;
+        var target_w = shown_w;
+        if (s.changes.files > 0) {
+            const goal_labels = [_][]const u8{
+                try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
+                try std.fmt.allocPrint(c.temp(), "+{d}", .{@max(@as(i64, 0), s.changes.added)}),
+                try std.fmt.allocPrint(c.temp(), "-{d}", .{@max(@as(i64, 0), s.changes.removed)}),
+            };
+            target_w = 30;
+            for (goal_labels, weights, &goal_widths) |label, face_weight, *gw| {
+                gw.* = try tnumWidth(c, label, 11, face_weight);
+                target_w += gw.*;
+            }
+        }
+        const width_key = id("header.changes.width");
+        const live_w: f32 = if (ch_vis < 0.995 and s.changes.files > 0) blk: {
+            (try c.memory(width_key)).tween = .init(target_w, target_w, 0, .disclosureOpen);
+            break :blk target_w;
+        } else try c.tweenInteractive(width_key, target_w, 0.22, .disclosureOpen);
+        const width = @max(shown_w, live_w);
+        const edge_key = id("header.changes.edge");
+        const raw_edge: f32 = if (hdr_starting or ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
+            (try c.memory(edge_key)).tween = .init(edge, edge, 0, .disclosureOpen);
+            break :blk edge;
+        } else try c.tweenInteractive(edge_key, edge, 0.18, .disclosureOpen);
+        const live_edge = @min(raw_edge, edge);
+        if (live_edge - width >= bar.x + 80) {
+            const entering = s.changes.files > 0;
+            const anim_unfold = ch_vis < 0.999 and !c.scheduler.reduce_motion;
+            const min_w: f32 = if (entering) @min(width, 36.0) else @min(width, width * 0.68);
+            const vis_w: f32 = if (anim_unfold) min_w + (width - min_w) * ch_vis else width;
+            const pill = rect(live_edge - width, bar.y + (bar.h - 24) / 2, width, 24);
+            const pill_vis = rect(live_edge - vis_w, pill.y, vis_w, pill.h);
+            const interactive = s.changes.files > 0;
+            const v: w.Interaction = if (interactive) try c.control(id("header.changes"), pill, true) else .{};
+            if (ch_vis > 0.005) {
+                const press = try w.ButtonPress.begin(c, id("header.changes"), v);
+                defer press.apply(c, pill_vis);
+                if (interactive) press.trackPointer(c, pill_vis);
+                // Layer 1: true-radius Liquid Glass capsule shell unfolding leftward from `live_edge`
+                // (never squashes semicircular endcaps or blurs the 1px hairline border).
+                const shell_first = c.scene.items.items.len;
+                const shell_clip = c.scene.clips.items.len;
+                try ui.glass.paintLiquidButtonEx(
+                    c,
+                    pill_vis,
+                    pill_vis.h * 0.5,
+                    .glass,
+                    v.hovered,
+                    v.pressed,
+                    v.focused,
+                    false,
+                    press.hover,
+                    press.lean(c, pill_vis),
+                    std.math.clamp(press.amount, 0, 1),
+                    press.light,
+                );
+                const pulse_v: f32 = @floatCast(std.math.clamp(s.changes_fx.pulse.value, 0, 1));
+                if (pulse_v > 0.005) {
+                    const pulse_ink = switch (s.changes_fx.tone) {
+                        .added => p_pal.ok_text,
+                        .removed => p_pal.fail_accent,
+                        .neutral => p_pal.accent,
+                    };
+                    const fill_a: f32 = (if (p_pal.dark) @as(f32, 0.11) else 0.08) * pulse_v;
+                    const edge_a: f32 = (if (p_pal.dark) @as(f32, 0.42) else 0.30) * pulse_v;
+                    try c.border(pill_vis, pill_vis.h * 0.5, ui.theme.withAlpha(pulse_ink, fill_a), ui.theme.withAlpha(pulse_ink, edge_a), 1 / c.scale);
+                    if (p_pal.glass_level > 0.005 and !ui.theme.system_high_contrast) {
+                        const sheen = if (p_pal.dark) ui.theme.rgba(255, 255, 255, 0.09 * pulse_v) else ui.theme.rgba(255, 255, 255, 0.34 * pulse_v);
+                        try ui.glass.paintGlassOpticalSheen(c, pill_vis, pill_vis.h * 0.5, sheen, ui.theme.withAlpha(pulse_ink, edge_a * 0.70));
+                    }
+                }
+                if (ch_vis < 0.999) {
+                    const shell_op: f32 = if (entering) std.math.clamp(ch_vis / 0.44, 0, 1) else std.math.clamp(ch_vis / 0.85, 0, 1);
+                    const sy: f32 = if (c.scheduler.reduce_motion) 1.0 else 0.94 + 0.06 * ch_vis;
+                    c.scene.applyPoseAndOpacity(shell_first, shell_clip, 0, 0, 1.0, sy, (pill_vis.x + pill_vis.w * 0.5) * c.scale, (pill_vis.y + pill_vis.h * 0.5) * c.scale, shell_op);
+                }
+
+                // Layer 2: staggered, jitter-free tabular counters clipped strictly inside the unfolding capsule.
+                const text_op: f32 = if (ch_vis >= 0.999) 1.0 else if (entering)
+                    std.math.clamp(std.math.clamp((ch_vis - 0.16) / 0.84, 0, 1) / 0.52, 0, 1)
+                else
+                    std.math.clamp((ch_vis - 0.25) / 0.75, 0, 1);
+                if (text_op > 0.005) {
+                    if (anim_unfold) try c.scene.pushClip(c.pixels(pill_vis.inset(.symmetric(5, 0))), 0);
+                    defer if (anim_unfold) c.scene.popClip() catch unreachable;
+                    const text_first = c.scene.items.items.len;
+                    const text_clip = c.scene.clips.items.len;
+                    const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
+                    const slot_total: f32 = 30 + goal_widths[0] + goal_widths[1] + goal_widths[2];
+                    var slot_x = pill.x + (pill.w - slot_total) * 0.5 + 9;
+                    for (labels, weights, widths, goal_widths, inks) |label, face_weight, tw, gw, text_ink| {
+                        const slot_w = @max(tw, gw);
+                        const draw_x = slot_x + (slot_w - tw);
+                        try composer.drawTnumLabel(c, rect(draw_x, pill.y, tw + 1, pill.h), label, 11, face_weight, false, text_ink);
+                        slot_x += slot_w + 6;
+                    }
+                    if (ch_vis < 0.999) {
+                        if (c.scheduler.reduce_motion) {
+                            c.scene.applyPoseAndOpacity(text_first, text_clip, 0, 0, 1, 1, 0, 0, text_op);
+                        } else if (entering) {
+                            const content_u: f32 = std.math.clamp((ch_vis - 0.16) / 0.84, 0, 1);
+                            const sc: f32 = 0.965 + 0.035 * content_u;
+                            const dx: f32 = (1.0 - content_u) * 5.0 * c.scale;
+                            c.scene.applyPoseAndOpacity(text_first, text_clip, dx, 0, sc, sc, (pill.x + pill.w * 0.5) * c.scale, (pill.y + pill.h * 0.5) * c.scale, text_op);
+                        } else {
+                            c.scene.applyPoseAndOpacity(text_first, text_clip, 0, 0, 1, 1, 0, 0, text_op);
+                        }
+                    }
+                }
+                if (v.hovered and !v.pressed) {
+                    const hover_age = c.now - c.hover_since;
+                    if (hover_age >= 0.45) try w.tooltip(c, pill_vis, s.tr("View changed files", "查看变更文件")) else c.scheduleWake(0.45 - hover_age);
+                }
             }
             if (v.clicked) try f.emit(.{ .open_changes = "" });
-            edge = pill.x - 7;
+            edge = pill_vis.x - 7;
         }
+    }
+    if (c.scene.scroll_blit) |*scroll| {
+        if (scroll.live and !scroll.sidebar and stats_first < c.scene.items.items.len)
+            scroll.header_stats = .{ .first = stats_first, .end = c.scene.items.items.len };
     }
     if (needs_reconcile and edge - bar.x > 190) {
         const lbl = s.tr("Needs reconcile", "待对账");
@@ -789,14 +1037,28 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
     const title_first_item = c.scene.items.items.len;
+    const title_first_clip = c.scene.clips.items.len;
     try c.labelWeight(rect(title_x, bar.y, title_w, bar.h), name, 13, weight(620), c.palette.text, false);
     try applyGeneratedTitleRise(f, id("header.title.rise"), f.thread, title_first_item);
+    if (hdr_p < 0.999 and title_first_item < c.scene.items.items.len) {
+        const sc: f32 = 0.962 + 0.038 * hdr_p;
+        const dy: f32 = (1.0 - hdr_p) * 3.0 * c.scale;
+        const op: f32 = std.math.clamp(hdr_p / 0.56, 0.0, 1.0);
+        c.scene.applyPoseAndOpacity(title_first_item, title_first_clip, 0, dy, sc, sc, title_x * c.scale, (bar.y + bar.h * 0.5) * c.scale, op);
+    }
     if (show_menu) {
         const button = rect(title_x + title_w + 2, bar.y + (bar.h - 24) / 2, 24, 24);
         const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
         if (hit.clicked) s.session_menu_open = !s.session_menu_open;
         if (hit.hovered and !s.session_menu_open) try w.tooltip(c, button, s.tr("Session actions", "会话操作"));
-        const choice = try w.contextMenu(c, id("header.session.menu"), button, &f.sessionActions(), std.math.maxInt(usize), &s.session_menu_open);
+        const actions = f.sessionActions();
+        const session_items = [_]w.RichMenuItem{
+            .{ .label = actions[0], .icon = .git_fork },
+            .{ .label = actions[1], .icon = .copy },
+        };
+        const choice = try w.richContextMenu(c, id("header.session.menu"), button, &session_items, &s.session_menu_open, .{
+            .opened_this_frame = hit.clicked,
+        });
         if (choice.changed) try f.sessionAction(f.thread, choice.index);
     } else s.session_menu_open = false;
 }
@@ -947,6 +1209,7 @@ fn sidebarCanCache(f: *const Frame) bool {
     if (s.side.archive_confirm_open or s.side.delete_confirm_open or s.side.presets_open) return false;
     if (s.side.rail_flyout_project != null or s.side.search_open or s.side.focus_search) return false;
     if (s.side.project_folds.count() != 0 or s.side.overflow_folds.count() != 0) return false;
+    if (s.side.subagent_tree.folds.count() != 0 or s.side.subagent_tree.menu_open) return false;
     if (s.side.list.motion != .idle or s.side.companions.motion != .idle) return false;
     if (s.side.list.fade_remaining > 0 or s.side.list.scrollbar_alpha > 0.001) return false;
     // Allow global sidebar shortcuts (e.g. Ctrl+F / Cmd+F) to bypass replay immediately.
@@ -972,7 +1235,12 @@ fn sidebarIslandSig(f: *const Frame, body_w: f32) u64 {
         @intFromBool(s.workspace_open),
         @intFromBool(s.workspace_bottom),
         @intFromBool(f.store.connected),
+        @intFromBool(s.subagent_drawer.modal_open),
     });
+    const sub_fp = s.side.subagent_tree.fingerprint();
+    h.update(std.mem.asBytes(&sub_fp));
+    h.update(std.mem.asBytes(&s.subagent_drawer.modal_key));
+    h.update(std.mem.asBytes(&f.store.dirty_chat));
     h.update(std.mem.asBytes(&body_w));
     h.update(std.mem.asBytes(&s.side.width));
     h.update(std.mem.asBytes(&s.side.list.scroll_y));
@@ -1127,7 +1395,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         s.stage_inited = true;
         s.prev_stage_mode = s.mode;
         s.prev_stage_cli = s.surface.usesSessions();
-        (try c.memory(stage_tid)).tween = core.motion.Tween.init(1, 1, 0, .softEase);
+        (try c.memory(stage_tid)).tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
     } else if (s.prev_stage_mode != s.mode or s.prev_stage_cli != s.surface.usesSessions()) {
         const prev_o = stageOrder(s.prev_stage_mode, s.prev_stage_cli);
         const cur_o = stageOrder(s.mode, s.surface.usesSessions());
@@ -1137,15 +1405,15 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         s.prev_stage_cli = s.surface.usesSessions();
         const tm = try c.memory(stage_tid);
         if (c.paused() or c.instant_transition) {
-            tm.tween = core.motion.Tween.init(1, 1, 0, .softEase);
+            tm.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
         } else {
-            tm.tween = core.motion.Tween.init(0, 1, 0.200, .softEase);
+            tm.tween = core.motion.Tween.init(0, 1, 0.240, .disclosureOpen);
             stage_started = true;
             c.animate();
         }
     }
     // The first frame's dt belongs to the previous surface.
-    const stage_p: f32 = if (stage_started) 0 else try c.tween(stage_tid, 1.0, 0.200, .softEase);
+    const stage_p: f32 = if (stage_started) 0 else try c.tween(stage_tid, 1.0, 0.240, .disclosureOpen);
 
     const stage_visible = stage.w >= 4 and stage.h >= 4;
     if (stage_visible) try ui.glass.paintIslandGlass(c, stage, 14, .stage);
@@ -1231,18 +1499,19 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             defer f.store = live;
             const anchor = try chat.prepare(&f);
             const plan = try chat.activePlan(&f);
-            const top_guard: f32 = if (plan != null) 42 else 14;
-            const avail_ask = @max(@as(f32, 0), (rest_dock.y - 8) - (pane.y + top_guard));
+            const ask_gap: f32 = 10;
+            const top_guard: f32 = (if (plan != null) @as(f32, 42) else 14) + (if (f.thread.Archived) @as(f32, 42) else 0);
+            const avail_ask = @max(@as(f32, 0), (rest_dock.y - ask_gap) - (pane.y + top_guard));
             const max_ask_h = @min(avail_ask, @max(@as(f32, 220), pane.h * 0.62));
             const ask_h = try chat.askDockHeight(&f, rest_dock.w, max_ask_h);
-            const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + 8 else 0);
+            const bottom_inset = (pane.bottom() - rest_dock.y + 10) + (if (ask_h > 0) ask_h + ask_gap else 0);
             const top_inset: f32 = if (!chat_header_rect.isEmpty()) chat_header_rect.h else 0;
             const chat_t0 = c.beginLap();
             try chat.paintWithHeader(&f, pane, top_inset, bottom_inset, plan != null, anchor);
-            if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - 8 - ask_h, rest_dock.w, ask_h));
             c.endLap(.chat, chat_t0);
-            const comp_t0 = c.beginLap();
             const dock_first = c.scene.items.items.len;
+            if (ask_h > 0) try chat.paintAskDock(&f, rect(rest_dock.x, rest_dock.y - ask_gap - ask_h, rest_dock.w, ask_h));
+            const comp_t0 = c.beginLap();
             try composer.paint(&f, dock);
             c.endLap(.composer, comp_t0);
             if (!chat_header_rect.isEmpty()) {
@@ -1265,11 +1534,18 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             s.compose.resetTransition();
         }
         if (stage_p < 0.999) {
-            const offset = (1.0 - stage_p) * 14.0 * s.stage_trans_dir * c.scale;
-            const tx: f32 = if (s.stage_trans_horiz) offset else 0;
-            const ty: f32 = if (s.stage_trans_horiz) 0 else offset;
-            const op = std.math.clamp(0.35 + 0.65 * stage_p, 0.35, 1.0);
-            c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, tx, ty, 1, 1, 0, 0, op);
+            const op = std.math.clamp(0.14 + (stage_p / 0.62) * 0.86, 0.14, 1.0);
+            if (c.scheduler.reduce_motion) {
+                c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, 0, 0, 1, 1, 0, 0, op);
+            } else {
+                const sc: f32 = 0.972 + 0.028 * stage_p;
+                const offset = (1.0 - stage_p) * 5.0 * s.stage_trans_dir * c.scale;
+                const tx: f32 = if (s.stage_trans_horiz) offset else 0;
+                const ty: f32 = if (s.stage_trans_horiz) 0 else offset;
+                const px: f32 = (stage.x + stage.w * (if (s.stage_trans_horiz) 0.5 + 0.10 * s.stage_trans_dir else 0.5)) * c.scale;
+                const py: f32 = (stage.y + stage.h * 0.48) * c.scale;
+                c.scene.applyPoseAndOpacity(stage_first_item, stage_first_clip, tx, ty, sc, sc, px, py, op);
+            }
         }
     }
     if (s.bot_active and !s.workspace_rect.isEmpty()) {
@@ -1284,6 +1560,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     try quota_popover.paint(&f);
     try runtime_monitor.popover(&f);
     try titlebar.paintOverlays(&f);
+    try subagent_card.paintModal(&f, viewport);
     if (s.images) |*cache| try image_lightbox.paintLightbox(c, cache, &s.lightbox, viewport);
     return f.actions.items;
 }
@@ -1312,8 +1589,91 @@ test "compact drawers preserve the conversation and wide windows dock both panes
     }
 }
 
+test "ChangesFx animates enter, live diff deltas, exit, caps idle dt, snaps on thread switch, and settles to 0 FPS" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try C.init(a, null);
+    defer c.deinit();
+    var s = try WorkbenchState.init(a);
+    defer s.deinit();
+    var store = try Store.init(a, "changes-fx");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p1", "t1");
+    store.timeline_pending = false;
+
+    const step = struct {
+        fn run(ctx: *C, st: *WorkbenchState, st_store: *Store, tid: []const u8, now: f64) !void {
+            try ctx.beginFrame(900, 600, 1, now);
+            var f = Frame{ .c = ctx, .s = st, .store = st_store, .snap = .{}, .project = .{ .ID = "p1" }, .thread = .{ .ID = tid } };
+            st.changes_fx.update(&f);
+            _ = try ctx.finishFrame(false);
+        }
+    }.run;
+
+    // 1. Initial mount with 0 changes snaps cleanly to 0 FPS.
+    try step(c, &s, &store, "t1", 1.0);
+    try step(c, &s, &store, "t1", 1.016);
+    try t.expect(!s.changes_fx.isAnimating());
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+
+    // 2. After a 5s idle pause, changes appear (0 -> 3 files, +120, -14): must animate smoothly,
+    //    seed calmly near target (avoiding 0->N scramble), and use a soft initial rim breath.
+    s.changes = .{ .files = 3, .added = 120, .removed = 14 };
+    try step(c, &s, &store, "t1", 6.016);
+    try t.expect(s.changes_fx.isAnimating());
+    try t.expect(s.changes_fx.vis.value > 0.0 and s.changes_fx.vis.value < 0.75);
+    try t.expect(s.changes_fx.disp_added.value >= 86.0 and s.changes_fx.disp_added.value < 100.0);
+    try t.expect(s.changes_fx.pulse.value > 0.0 and s.changes_fx.pulse.value <= 0.45);
+    try t.expectEqual(ChangesFx.Tone.added, s.changes_fx.tone);
+    try t.expect(c.animationRate() > 0);
+
+    // Settle cleanly to 0 FPS.
+    var now: f64 = 6.016;
+    for (0..45) |_| {
+        now += 0.016;
+        try step(c, &s, &store, "t1", now);
+    }
+    try t.expect(!s.changes_fx.isAnimating());
+    try t.expectApproxEqAbs(@as(f64, 120.0), s.changes_fx.disp_added.value, 0.01);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+
+    // 3. Live deletion update after another 5s idle gap: triggers `.removed` pulse & smooth number roll.
+    s.changes = .{ .files = 4, .added = 125, .removed = 88 };
+    now += 5.0;
+    try step(c, &s, &store, "t1", now);
+    try t.expect(s.changes_fx.isAnimating());
+    try t.expectEqual(ChangesFx.Tone.removed, s.changes_fx.tone);
+    try t.expect(s.changes_fx.disp_removed.value > 14.0 and s.changes_fx.disp_removed.value < 88.0);
+    try t.expect(s.changes_fx.pulse.value > 0.5);
+
+    // 4. Thread switch mid-animation snaps immediately with zero stale flash.
+    s.changes = .{ .files = 1, .added = 7, .removed = 0 };
+    now += 0.016;
+    try step(c, &s, &store, "t2", now);
+    try t.expect(!s.changes_fx.isAnimating());
+    try t.expectApproxEqAbs(@as(f64, 7.0), s.changes_fx.disp_added.value, 0.001);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+
+    // 5. Clearing all changes (1 -> 0) fades smoothly out and settles to 0 FPS.
+    s.changes = .{ .files = 0, .added = 0, .removed = 0 };
+    now += 3.0;
+    try step(c, &s, &store, "t2", now);
+    try t.expect(s.changes_fx.vis.active and s.changes_fx.vis.value > 0.2 and s.changes_fx.vis.value < 1.0);
+    for (0..25) |_| {
+        now += 0.016;
+        try step(c, &s, &store, "t2", now);
+    }
+    try t.expect(!s.changes_fx.isAnimating());
+    try t.expectApproxEqAbs(@as(f64, 0.0), s.changes_fx.vis.value, 0.001);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+}
+
 test {
     _ = chat;
+    _ = cua_card;
+    _ = tool_classify;
     _ = runtime_monitor;
     _ = attachment_names;
+    _ = sidebar_subagent_tree;
 }

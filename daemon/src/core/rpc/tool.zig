@@ -32,6 +32,7 @@ pub const methods = [_]rpc.Method{
     .{ .method = "tool.subagent_status", .handle = subagentStatus },
     .{ .method = "tool.subagent_followup", .handle = subagentFollowup },
     .{ .method = "tool.subagent_cancel", .handle = subagentCancel },
+    .{ .method = "tool.subagent_close", .handle = subagentClose },
     .{ .method = "tool.dag_node_result", .handle = dagNodeResult },
     .{ .method = "tool.dag_node_context", .handle = dagNodeContext },
 };
@@ -718,13 +719,30 @@ fn runOutputAlloc(a: Allocator, st: *Store, run_id: []const u8) ![]u8 {
     return a.dupe(u8, tailUtf8(out.items, max_output_bytes));
 }
 
+/// Proactively releases live runtime resources (warm subprocesses, file claims,
+/// CUA/PTY handles) of a completed or cancelled subagent while keeping its
+/// persisted thread history viewable in the sidebar tree and status modal.
+/// Caller holds actor_mu.
+fn closeSubagentResourcesLocked(ctx: *const rpc.Ctx, rec: *subagent.SubagentRecord) void {
+    ctx.subs.collab.closeSubagent(rec);
+    @import("../../runtime/warm_pool.zig").evictThread(rec.child_thread, "");
+    @import("../../cua/driver_mcp.zig").closeSession(rec.child_thread);
+    _ = ctx.daemon.pty.closeSession(rec.child_thread);
+}
+
 /// Status of one subagent, read from its child run. Caller holds actor_mu.
-/// Sets `done` when the child run is no longer active.
-fn subagentJsonLocked(a: Allocator, st: *Store, rec: *const subagent.SubagentRecord, rb: *RawBuilder, done: *bool) !void {
+/// Sets `done` when the child run is no longer active and proactively closes
+/// finished subagent runtime resources so slots never accumulate.
+fn subagentJsonLocked(ctx: *const rpc.Ctx, rec: *subagent.SubagentRecord, rb: *RawBuilder, done: *bool) !void {
+    const a = ctx.a;
+    const st = store(ctx);
     const run = try loadObject(a, try st.getRunJsonAlloc(rec.run_id));
     defer if (run) |r| r.deinit();
     const state = if (run) |r| getStr(r.value.object, "State") else "missing";
     done.* = !isActiveRunState(state);
+    if (done.* and !rec.closed) {
+        closeSubagentResourcesLocked(ctx, rec);
+    }
     var f = true;
     try rb.beginObject(a);
     try rb.fieldString(a, &f, "ID", rec.id);
@@ -734,6 +752,7 @@ fn subagentJsonLocked(a: Allocator, st: *Store, rec: *const subagent.SubagentRec
     try rb.fieldString(a, &f, "Model", rec.model);
     try rb.fieldString(a, &f, "Effort", rec.effort);
     try rb.fieldBool(a, &f, "ReadOnly", rec.read_only);
+    try rb.fieldBool(a, &f, "Closed", rec.closed);
     try rb.fieldString(a, &f, "State", state);
     if (run) |r| {
         const detail = getStr(r.value.object, "Detail");
@@ -761,7 +780,7 @@ fn subagentsJsonLocked(ctx: *const rpc.Ctx, parent: []const u8, ids: []const []c
             if (!first) try rb.appendByte(a, ',');
             first = false;
             var done = false;
-            try subagentJsonLocked(a, store(ctx), rec, &rb, &done);
+            try subagentJsonLocked(ctx, rec, &rb, &done);
             if (!done) done_all.* = false;
         }
     } else for (hub.subagents.items) |*rec| {
@@ -769,7 +788,7 @@ fn subagentsJsonLocked(ctx: *const rpc.Ctx, parent: []const u8, ids: []const []c
         if (!first) try rb.appendByte(a, ',');
         first = false;
         var done = false;
-        try subagentJsonLocked(a, store(ctx), rec, &rb, &done);
+        try subagentJsonLocked(ctx, rec, &rb, &done);
         if (!done) done_all.* = false;
     }
     try rb.appendRaw(a, if (done_all.*) "],\"Done\":true}" else "],\"Done\":false}");
@@ -846,6 +865,8 @@ fn subagentStart(ctx: *const rpc.Ctx) ![]u8 {
         var f = true;
         try tp.beginObject(a);
         try tp.fieldString(a, &f, "ProjectID", getStr(po, "ProjectID"));
+        try tp.fieldString(a, &f, "ParentThreadID", p.value.ThreadID);
+        try tp.fieldString(a, &f, "Role", if (p.value.read_only) "subagent-readonly" else "subagent");
         try tp.fieldString(a, &f, "Title", title);
         try tp.fieldString(a, &f, "Runtime", agent);
         try tp.fieldString(a, &f, "Model", p.value.model);
@@ -917,7 +938,7 @@ fn subagentStatus(ctx: *const rpc.Ctx) ![]u8 {
     const rec = ctx.subs.collab.findSubagent(p.value.ThreadID, p.value.id) orelse return error.NotFound;
     var rb: RawBuilder = .{};
     errdefer rb.deinit(ctx.a);
-    try subagentJsonLocked(ctx.a, store(ctx), rec, &rb, &done);
+    try subagentJsonLocked(ctx, rec, &rb, &done);
     return rb.buf.toOwnedSlice(ctx.a);
 }
 
@@ -938,11 +959,11 @@ fn subagentFollowup(ctx: *const rpc.Ctx) ![]u8 {
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);
     var done = false;
-    try subagentJsonLocked(a, store(ctx), rec, &rb, &done);
+    try subagentJsonLocked(ctx, rec, &rb, &done);
     return rb.buf.toOwnedSlice(a);
 }
 
-/// Cancel the current run of the child session (run.cancel).
+/// Cancel the current run of the child session (run.cancel) and release its runtime slot.
 fn subagentCancel(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
     const P = struct { ThreadID: []const u8 = "", id: []const u8 = "" };
@@ -955,10 +976,75 @@ fn subagentCancel(ctx: *const rpc.Ctx) ![]u8 {
     defer a.free(params);
     const res = try coreCallLocked(ctx.daemon, a, "run.cancel", params);
     a.free(res);
+    closeSubagentResourcesLocked(ctx, rec);
     var rb: RawBuilder = .{};
     errdefer rb.deinit(a);
     var done = false;
-    try subagentJsonLocked(a, store(ctx), rec, &rb, &done);
+    try subagentJsonLocked(ctx, rec, &rb, &done);
+    return rb.buf.toOwnedSlice(a);
+}
+
+/// Explicitly close one or more subagents (or all completed subagents when id/ids are omitted),
+/// releasing their warm runtime processes, file claims, and driver handles so finished subagents
+/// never exhaust concurrent runtime limits.
+fn subagentClose(ctx: *const rpc.Ctx) ![]u8 {
+    const a = ctx.a;
+    const P = struct { ThreadID: []const u8 = "", id: []const u8 = "", ids: []const []const u8 = &.{} };
+    const p = try ctx.parse(P);
+    defer p.deinit();
+    try requireThread(p.value.ThreadID);
+    if (ctx.daemon.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
+
+    const hub = &ctx.subs.collab;
+    var closed_ids: std.ArrayList([]const u8) = .empty;
+    defer closed_ids.deinit(a);
+
+    const closeOne = struct {
+        fn run(c: *const rpc.Ctx, alloc: Allocator, rec: *subagent.SubagentRecord, cancel_if_active: bool) !bool {
+            const run_obj = try loadObject(alloc, try store(c).getRunJsonAlloc(rec.run_id));
+            defer if (run_obj) |r| r.deinit();
+            const state = if (run_obj) |r| getStr(r.value.object, "State") else "missing";
+            const active = isActiveRunState(state);
+            if (active) {
+                if (!cancel_if_active) return false;
+                const params = try std.fmt.allocPrint(alloc, "{{\"RunID\":\"{s}\"}}", .{rec.run_id});
+                defer alloc.free(params);
+                if (coreCallLocked(c.daemon, alloc, "run.cancel", params)) |res| alloc.free(res) else |_| {}
+            }
+            closeSubagentResourcesLocked(c, rec);
+            return true;
+        }
+    }.run;
+
+    if (p.value.id.len > 0) {
+        const rec = hub.findSubagent(p.value.ThreadID, p.value.id) orelse return error.NotFound;
+        if (try closeOne(ctx, a, rec, true)) try closed_ids.append(a, rec.id);
+    } else if (p.value.ids.len > 0) {
+        for (p.value.ids) |id| {
+            const rec = hub.findSubagent(p.value.ThreadID, id) orelse return error.NotFound;
+            if (try closeOne(ctx, a, rec, true)) try closed_ids.append(a, rec.id);
+        }
+    } else {
+        for (hub.subagents.items) |*rec| {
+            if (!std.mem.eql(u8, rec.parent_thread, p.value.ThreadID)) continue;
+            if (rec.closed) continue;
+            if (try closeOne(ctx, a, rec, false)) try closed_ids.append(a, rec.id);
+        }
+    }
+
+    var rb: RawBuilder = .{};
+    errdefer rb.deinit(a);
+    var f = true;
+    try rb.beginObject(a);
+    try rb.fieldBool(a, &f, "ok", true);
+    try rb.fieldKey(a, &f, "Closed");
+    try rb.beginArray(a);
+    for (closed_ids.items, 0..) |cid, idx| {
+        if (idx > 0) try rb.appendByte(a, ',');
+        try rb.appendQuoted(a, cid);
+    }
+    try rb.endArray(a);
+    try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }
 

@@ -259,8 +259,9 @@ pub fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, pla
     var changed = res.changed;
     if (has_text) {
         const clear_r = rect(r.right() - 22, r.y + (r.h - 20) / 2, 20, 20);
-        const clr = try c.control(w.childId(key, 98), clear_r, true);
-        if (clr.hovered) try c.box(clear_r, 5, ui.glass.glassHoverBg(pal));
+        const clear_id = w.childId(key, 98);
+        const clr = try c.control(clear_id, clear_r, true);
+        _ = try l.hoverGlassTween(c, w.childId(clear_id, 777), clear_r, 5, clr.hovered and c.pressed == null);
         try c.icon(.x, rect(clear_r.x + 4, clear_r.y + 4, 12, 12), if (clr.hovered) pal.text else pal.text_subtle);
         if (clr.clicked) {
             try ed.setText("");
@@ -271,7 +272,7 @@ pub fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, pla
     return changed;
 }
 
-const PillTone = enum { neutral, success, danger };
+const PillTone = enum { neutral, success, warning, danger };
 
 fn statusDotPillTone(c: *w.UiContext, x: f32, y: f32, label: m.Str, tone: PillTone) !f32 {
     const pal = c.palette;
@@ -281,16 +282,19 @@ fn statusDotPillTone(c: *w.UiContext, x: f32, y: f32, label: m.Str, tone: PillTo
     const pill = rect(x, y, pw, 20);
     const fill = switch (tone) {
         .success => pal.success_surface,
+        .warning => pal.warning_surface,
         .danger => pal.danger_surface,
         .neutral => pal.surface,
     };
     const edge = switch (tone) {
         .success => alpha(pal.success, 0.28),
+        .warning => alpha(pal.warning, 0.34),
         .danger => alpha(pal.danger, 0.34),
         .neutral => pal.border_subtle,
     };
     const ink = switch (tone) {
         .success => pal.success,
+        .warning => pal.warning,
         .danger => pal.danger,
         .neutral => pal.text_subtle,
     };
@@ -319,6 +323,62 @@ fn quietBadge(c: *w.UiContext, x: f32, y: f32, label: m.Str, accent_tone: bool) 
     try c.border(pill, 6, fill, edge, 1 / c.scale);
     try c.labelWeight(pill, label, 10.5, .medium, ink, true);
     return pw;
+}
+
+/// Sleek Liquid Glass capsule badge for the active/default model ("默认" / "Default").
+fn defaultGlassPill(c: *w.UiContext, x: f32, y: f32, label: m.Str) !f32 {
+    const pal = c.palette;
+    const tw = try textWidth(c, label, 10.5, .semibold);
+    const pw = tw + 22;
+    const pill = rect(x, y, pw, 19);
+    const rad: f32 = pill.h * 0.5;
+    const fill = if (pal.dark)
+        alpha(pal.accent, 0.18)
+    else if (pal.glass_level > 0.005 and !ui.theme.system_high_contrast)
+        alpha(white, 0.68)
+    else
+        pal.accent_surface;
+    const edge = alpha(pal.accent, if (pal.dark) 0.36 else 0.28);
+    try c.border(pill, rad, fill, edge, 1 / c.scale);
+    if (pal.glass_level > 0.005 and !ui.theme.system_high_contrast) {
+        try ui.glass.paintGlassOpticalSheen(c, pill, rad, alpha(white, if (pal.dark) 0.10 else 0.42), alpha(white, if (pal.dark) 0.22 else 0.75));
+    }
+    try c.box(rect(pill.x + 6.5, pill.y + (pill.h - 5) * 0.5, 5, 5), 2.5, pal.accent);
+    try c.labelWeight(rect(pill.x + 14.5, pill.y, tw + 2, pill.h), label, 10.5, .semibold, pal.accent, false);
+    return pw;
+}
+
+/// Molded Atelier Liquid Glass active surface for the selected Model Studio card:
+/// replaces flat solid accent outlines with Kephal's theme-matched crystal cushion,
+/// floating elevation shadow, dual-direction Fresnel glass rim, subtle theme caustic
+/// contour kiss, and brief landing specular light — strictly 0 FPS at rest.
+fn paintLiquidSelectedModelCard(c: *w.UiContext, r: w.Rect, radius: f32, opacity: f32, glow: ui.liquid.LightSample) !void {
+    const op = std.math.clamp(opacity, 0, 1);
+    if (r.isEmpty() or op <= 0.01) return;
+    const pal = c.palette;
+    if (pal.glass_level <= 0.005 or ui.theme.system_high_contrast) {
+        try c.border(r, radius, alpha(pal.accent_surface, 0.72 * op), alpha(pal.accent, 0.85 * op), 1.5);
+        return;
+    }
+    // 1. Molded luminous crystal cushion + floating elevation shadow + Dinggao Fresnel rim.
+    try ui.glass.paintLiquidActivePillMotion(c, r, radius, op, 0, 0, 0);
+    // 2. Delicate inner liquid crystal caustic wash & whisper-thin theme-accent contour kiss
+    //    so the selected model reads instantaneously across dense 2-column grids without flat outlines.
+    const wash_a = (if (pal.dark) @as(f32, 0.14) else 0.085) * op;
+    try c.scene.gradient(c.pixels(r), radius * c.scale, false, .{ 0, 0, 1, 1 }, &.{
+        .{ .at = 0, .color = alpha(pal.accent, wash_a * 0.55) },
+        .{ .at = 0.55, .color = alpha(pal.accent, wash_a * 0.25) },
+        .{ .at = 1, .color = alpha(ui.glass.dinggaoCaustic(pal), wash_a * 1.15) },
+    });
+    try c.border(r, radius, @splat(0), alpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.30) * op), 1 / c.scale);
+    // 3. Soft overhead studio glass catchlight across the larger 108px card face.
+    const sheen = if (pal.dark) alpha(white, 0.08 * op) else alpha(white, 0.38 * op);
+    const spec = if (pal.dark) alpha(white, 0.22 * op) else alpha(white, 0.78 * op);
+    try ui.glass.paintGlassOpticalSheen(c, r, radius, sheen, spec);
+    // 4. Silky radial landing glow (`GLOW_BRIEF`) after 2D Liquid Glass glide settles.
+    if (glow.active() and ui.liquid.optics(c)) {
+        try ui.glass.paintPressLight(c, r, radius, glow);
+    }
 }
 
 const CapTone = enum { primary, accent, success, warning, info };
@@ -590,7 +650,7 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     if (r.intersect(p.view).isEmpty()) return false;
     const input = try c.control(prov.key, r, true);
     const active = prov.key == current or input.clicked;
-    const ht = try c.tween(w.childId(prov.key, 777), if (!active and input.hovered) 1.0 else 0.0, 0.14, .softEase);
+    const ht = try c.tweenInteractive(w.childId(prov.key, 777), if (!active and input.hovered) 1.0 else 0.0, 0.13, .disclosureOpen);
     if (active) {
         if (paint_active_bg) try ui.glass.paintLiquidActivePill(c, r, 9, 1);
     } else if (ht > 0.005) {
@@ -624,7 +684,8 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
         (runtimeAccountExpired(prov.config.id, rt) or attached_expired)
     else
         custom_expired;
-    const tile_tone: TileTone = if (is_expired) .danger else if (active) .accent else .neutral;
+    const partial = is_expired and (is_pi or is_opencode) and g.oauthSummary(rt.Account orelse .{}).count != 0;
+    const tile_tone: TileTone = if (is_expired and !partial) .danger else if (active) .accent else .neutral;
     try brandTile(c, prov.config.id, title, rect(r.x + 8, r.y + 10, 26, 26), tile_tone);
 
     const is_connected = if (is_expired)
@@ -635,7 +696,7 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
         (runtimeLoggedIn(rt) or (rt.Available and rt.Account == null))
     else
         prov.config.enabled;
-    const dot_color = if (is_expired) pal.danger else if (is_connected) pal.success else alpha(pal.text_subtle, 0.36);
+    const dot_color = if (partial) pal.warning else if (is_expired) pal.danger else if (is_connected) pal.success else alpha(pal.text_subtle, 0.36);
 
     // Title line + right-aligned 6x6 status dot
     const text_x = r.x + 42;
@@ -647,11 +708,15 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
 
     // Subtitle line (expired notice, email for logged-in subscription, or model count)
     const subtitle: m.Str = blk: {
+        if ((is_pi or is_opencode) and rt.Available) {
+            const identity = try g.oauthSummary(rt.Account orelse .{}).text(f);
+            if (identity.len > 0) break :blk identity;
+        }
         if (is_expired) {
             break :blk s.local("Expired · Sign in again", "登录已失效，请重新登录");
         }
         if (prov.builtin) {
-            if (!is_pi) {
+            if (!is_pi and !is_opencode) {
                 if (rt.Account) |acc| {
                     if (acc.isUsable()) {
                         if (acc.email.len > 0) break :blk acc.email;
@@ -681,7 +746,7 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
     };
     try c.labelStyled(rect(text_x, r.y + 24, @max(10, r.right() - text_x - 8), 16), subtitle, .{
         .px = 11,
-        .color = if (is_expired) pal.danger else pal.text_subtle,
+        .color = if (is_expired and !partial) pal.danger else pal.text_subtle,
     });
 
     if (input.clicked) {
@@ -738,7 +803,7 @@ fn addProvider(f: *m.Frame, area: w.Rect) !void {
     if (input.clicked) try startNewProvider(f);
 }
 
-fn rail(p: *l.Pane, query: m.Str) !Provider {
+fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
     const f = p.f;
     const s = f.s;
     const c = f.c;
@@ -766,6 +831,8 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
 
     var selected: Provider = undefined;
     var selected_set = false;
+    var selected_index: usize = 0;
+    var row_index: usize = 0;
 
     var order: [g.runtime_ids.len]usize = undefined;
     var order_len: usize = 0;
@@ -794,7 +861,12 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     }
 
     const rail_first = c.scene.items.items.len;
+    const orig_current = current;
     var active_rel: ?w.Rect = null;
+    const ScrubEntry = struct { prov: Provider, row_idx: usize };
+    var scrub_entries: std.ArrayList(ScrubEntry) = .empty;
+    var scrub_items: std.ArrayList(ui.liquid.ScrubItem) = .empty;
+    var active_scrub_idx: ?usize = null;
 
     // Section 1: Subscriptions & logins (logged-in / available runtimes ordered cleanly first)
     if (visible_builtins > 0 or query.len == 0) {
@@ -820,13 +892,27 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
         const hit_query = matches(display, query) or matches(label, query) or matches(rid, query) or attached_hit;
         if (hit_query) {
             const row_r = p.spacedRow(46, 3);
+            const entry_idx = scrub_entries.items.len;
+            try scrub_entries.append(c.temp(), .{ .prov = prov, .row_idx = row_index });
+            try scrub_items.append(c.temp(), .{
+                .id = prov.key,
+                .key = prov.key,
+                .index = entry_idx,
+                .doc_y = row_r.y - p.start,
+                .h = row_r.h,
+            });
             if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
-            if (prov.key == current) active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
+            if (prov.key == current) {
+                active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
+                active_scrub_idx = entry_idx;
+            }
         }
         if (!selected_set or prov.key == current) {
             selected = prov;
             selected_set = true;
+            selected_index = row_index;
         }
+        row_index += 1;
     }
 
     // Section 2: Custom providers (N) with inline quick '+' icon button
@@ -855,16 +941,75 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
         const hit_query = matches(cfg.name, query) or matches(cfg.id, query) or matches(cfg.base_url, query);
         if (hit_query) {
             const row_r = p.spacedRow(46, 3);
+            const entry_idx = scrub_entries.items.len;
+            try scrub_entries.append(c.temp(), .{ .prov = prov, .row_idx = row_index });
+            try scrub_items.append(c.temp(), .{
+                .id = prov.key,
+                .key = prov.key,
+                .index = entry_idx,
+                .doc_y = row_r.y - p.start,
+                .h = row_r.h,
+            });
             if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
-            if (prov.key == current) active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
+            if (prov.key == current) {
+                active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
+                active_scrub_idx = entry_idx;
+            }
         }
         if (current == prov.key) {
             selected = prov;
+            selected_index = row_index;
             s.new_provider = null;
         }
+        row_index += 1;
     }
-    if (active_rel) |rel| {
-        const pill_motion = try c.liquidPill(id("provider.rail.pill"), current, rel, false, 0.05, c.focus_visible);
+    const prov_scroll_y = p.view.y - p.start;
+    const prov_max_scroll = @max(@as(f32, 0), (p.y - p.start) - p.view.h);
+    const prov_scrub = try ui.liquid.scrubList(c, id("provider.rail.scrub"), scrub_items.items, .{
+        .viewport = p.view,
+        .scroll_y = prov_scroll_y,
+        .max_scroll = prov_max_scroll,
+        .active_index = active_scrub_idx,
+        .pad_x = 44,
+        .pad_y = 40,
+    });
+    if (prov_scrub.auto_scroll_dy != 0) {
+        p.scroll.offset = std.math.clamp(p.scroll.offset + prov_scrub.auto_scroll_dy, 0, prov_max_scroll);
+    }
+    if (prov_scrub.commit_index) |ci| {
+        if (ci < scrub_entries.items.len) {
+            const picked = scrub_entries.items[ci];
+            current = picked.prov.key;
+            s.provider = current;
+            s.new_provider = null;
+            selected = picked.prov;
+            selected_index = picked.row_idx;
+            active_rel = rect(0, scrub_items.items[ci].doc_y, p.body.w, scrub_items.items[ci].h);
+        }
+    } else if (prov_scrub.consumed_click and current != orig_current) {
+        current = orig_current;
+        s.provider = orig_current;
+        for (scrub_entries.items, 0..) |entry, ei| {
+            if (entry.prov.key == orig_current) {
+                selected = entry.prov;
+                selected_index = entry.row_idx;
+                active_rel = rect(0, scrub_items.items[ei].doc_y, p.body.w, scrub_items.items[ei].h);
+                break;
+            }
+        }
+    }
+    const prov_has_bud = prov_scrub.bud_amount > 0.01 and prov_scrub.bud_index != null and !prov_scrub.dragging;
+    if (prov_scrub.dragging) {
+        const drag_key: u64 = if (prov_scrub.preview_index) |pi| scrub_items.items[pi].key else current;
+        const rel = rect(0, prov_scrub.drag_doc_y.?, p.body.w, @max(10, prov_scrub.drag_h));
+        var pill_motion = try ui.liquid.travel(c, id("provider.rail.pill"), drag_key, rel, .{
+            .horizontal = false,
+            .squeeze = 0.05,
+            .held = true,
+            .dragging = true,
+            .list_pill = true,
+        });
+        pill_motion.rest_alpha = prov_scrub.rest_alpha;
         var pill = pill_motion.bounds;
         pill.x += p.body.x;
         pill.y += p.start;
@@ -873,10 +1018,35 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
             try pill_motion.paint(c, pill, 9, 1);
             const slice = c.scene.items.items[rail_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
+            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
+        }
+    } else if (active_rel) |rel| {
+        var pill_motion = try ui.liquid.travel(c, id("provider.rail.pill"), current, rel, .{
+            .horizontal = false,
+            .squeeze = 0.05,
+            .keyboard = c.focus_visible,
+            .held = prov_scrub.held,
+            .dragging = false,
+            .list_pill = true,
+        });
+        pill_motion.rest_alpha = prov_scrub.rest_alpha;
+        if (prov_has_bud) {
+            pill_motion.bud_bounds = rect(p.body.x, p.start + prov_scrub.bud_doc_y, p.body.w, prov_scrub.bud_h);
+            pill_motion.bud_amount = prov_scrub.bud_amount;
+        }
+        var pill = pill_motion.bounds;
+        pill.x += p.body.x;
+        pill.y += p.start;
+        if (!pill.intersect(p.view).isEmpty() or prov_has_bud) {
+            const before_pill = c.scene.items.items.len;
+            try pill_motion.paint(c, pill, 9, 1);
+            const slice = c.scene.items.items[rail_first..];
+            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
+            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
         }
     }
-    if (s.new_provider) |n| return wizardProvider(f, n);
-    return selected;
+    if (s.new_provider) |n| return .{ .provider = try wizardProvider(f, n), .index = row_index };
+    return .{ .provider = selected, .index = selected_index };
 }
 
 fn cloneCustomModelEntry(aa: std.mem.Allocator, entry: pcol.CustomModelEntry) !pcol.CustomModelEntry {
@@ -1145,6 +1315,10 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
     const labels = [_]m.Str{ s.local("All", "全部"), s.local("Cloud", "主流云端"), s.local("Anthropic API", "Anthropic 协议"), s.local("Gateway & local", "网关与本地") };
 
     const single_bar = p.body.w >= 640;
+    var pill_tiles: [labels.len]w.Rect = undefined;
+    var pill_ids: [labels.len]u64 = undefined;
+    var pill_hits: [labels.len]w.Interaction = @splat(.{});
+    var pill_count: usize = 0;
     if (single_bar) {
         const bar = p.spacedRow(34, 18);
         const search_w = std.math.clamp(bar.w * 0.32, 220, 280);
@@ -1154,40 +1328,13 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         }
         var x = bar.x;
         const pills_right = search_r.x - 14;
-        var pill_rects: [labels.len]?w.Rect = @splat(null);
-        var pill_hits: [labels.len]w.Interaction = @splat(.{});
-        for (labels, std.enums.values(PresetCategory), 0..) |label, cat, ci| {
+        for (labels, std.enums.values(PresetCategory)) |label, cat| {
             const width = @min(@max(0, pills_right - x), 24 + try textWidth(c, label, 11.5, .medium));
             if (width < 28) break;
-            const pill = rect(x, bar.y + 2, width, 30);
-            x += width + 8;
-            if (pill.intersect(p.view).isEmpty()) continue;
-            pill_rects[ci] = pill;
-            pill_hits[ci] = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
-            if (pill_hits[ci].clicked) {
-                category = cat;
-                (try c.memory(filter_key)).index = @backingInt(cat);
-                c.requestFrame();
-            }
-        }
-        for (labels, 0..) |_, ci| {
-            const pill = pill_rects[ci] orelse continue;
-            if (@backingInt(category) == ci) continue;
-            const hit = pill_hits[ci];
-            try c.border(pill, pill.h / 2, if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
-        }
-        if (pill_rects[@backingInt(category)]) |sel_pill| {
-            const ep_motion = try c.liquidPill(w.childId(filter_key, 99), @backingInt(category), rect(sel_pill.x - p.body.x, sel_pill.y - p.start, sel_pill.w, sel_pill.h), true, 0.08, c.focus_visible);
-            var ep = ep_motion.bounds;
-            ep.x += p.body.x;
-            ep.y += p.start;
-            if (!ep.intersect(p.view).isEmpty()) try ep_motion.paint(c, ep, ep.h / 2, 1);
-            if (!ep.intersect(p.view).isEmpty()) try c.border(ep, ep.h / 2, pal.accent_surface, alpha(pal.accent, 0.55), 1 / c.scale);
-        }
-        for (labels, 0..) |label, ci| {
-            const pill = pill_rects[ci] orelse continue;
-            const active = @backingInt(category) == ci;
-            try c.labelWeight(pill, label, 11.5, if (active) .semibold else .medium, if (active) pal.accent else pal.text_muted, true);
+            pill_tiles[pill_count] = rect(x, bar.y + 3, width, 28);
+            pill_ids[pill_count] = w.childId(filter_key, @backingInt(cat));
+            pill_count += 1;
+            x += width + 6;
         }
     } else {
         const search_r = p.spacedRow(34, 12);
@@ -1202,18 +1349,54 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
                 filters = p.spacedRow(30, 10);
                 x = filters.x;
             }
-            const pill = rect(x, filters.y, width, filters.h);
-            x += width + 8;
+            pill_tiles[pill_count] = rect(x, filters.y, width, filters.h);
+            pill_ids[pill_count] = w.childId(filter_key, @backingInt(cat));
+            pill_count += 1;
+            x += width + 6;
+        }
+    }
+    if (pill_count > 0) {
+        const cur_cat_idx = @min(@backingInt(category), pill_count - 1);
+        const choice = try ui.liquid.choose(c, w.childId(filter_key, 99), pill_tiles[0..pill_count], cur_cat_idx, .{
+            .bar = true,
+            .ids = pill_ids[0..pill_count],
+            .hits = pill_hits[0..pill_count],
+        });
+        if (choice.activated and choice.changed) {
+            category = std.enums.values(PresetCategory)[choice.index];
+            (try c.memory(filter_key)).index = choice.index;
+            c.requestFrame();
+        }
+        const active_ci = choice.index;
+        var ep_lens = choice.lens;
+        ep_lens.track_bounds = null;
+        const ep_raised = ep_lens.raised(c);
+        const ep_rest_k = 1 - ep_raised;
+        const pill_rad = pill_tiles[0].h * 0.5;
+        for (pill_tiles[0..pill_count], pill_ids[0..pill_count], pill_hits[0..pill_count]) |pill, pid, hit| {
             if (pill.intersect(p.view).isEmpty()) continue;
-            const hit = try c.control(w.childId(filter_key, @backingInt(cat)), pill, true);
-            if (hit.clicked) {
-                category = cat;
-                (try c.memory(filter_key)).index = @backingInt(cat);
-                c.requestFrame();
-            }
-            const active = category == cat;
-            try c.border(pill, pill.h / 2, if (active) pal.accent_surface else if (hit.hovered) ui.glass.glassHoverBg(pal) else ui.glass.glassControlBg(pal, false), if (active) alpha(pal.accent, 0.55) else if (hit.hovered) ui.glass.glassHoverBorder(pal) else pal.border_subtle, 1 / c.scale);
-            try c.labelWeight(pill, label, 11.5, if (active) .semibold else .medium, if (active) pal.accent else pal.text_muted, true);
+            const face = 1 - ep_lens.coverage(pill) * ep_rest_k;
+            if (face <= 0.005) continue;
+            const first = c.scene.items.items.len;
+            const clip = c.scene.clips.items.len;
+            const ht = try c.tweenInteractive(w.childId(pid, 777), if (hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+            const bg = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), ht);
+            const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
+            try c.border(pill, pill_rad, bg, edge, 1 / c.scale);
+            if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
+        }
+        if (ep_rest_k > 0.01 and !ep_lens.bounds.intersect(p.view).isEmpty()) {
+            try ep_lens.paintRest(c, ep_lens.bounds, pill_rad, 1);
+            try c.border(ep_lens.bounds, pill_rad, @splat(0), alpha(pal.border_strong, (if (pal.dark) @as(f32, 0.65) else 0.55) * ep_rest_k), 1 / c.scale);
+        }
+        for (labels[0..pill_count], pill_tiles[0..pill_count], pill_hits[0..pill_count], 0..) |label, pill, hit, ci| {
+            if (pill.intersect(p.view).isEmpty()) continue;
+            const active = active_ci == ci;
+            if (hit.focused and c.focus_visible) try c.border(pill, pill_rad, @splat(0), pal.focus, 1 / c.scale);
+            try c.labelWeight(pill, label, 11.5, if (active) .semibold else .medium, if (active or hit.hovered) pal.text else pal.text_muted, true);
+        }
+        if (!ep_lens.bounds.intersect(p.view).isEmpty()) {
+            try ep_lens.paintTravelOverlay(c, ep_lens.bounds, pill_rad, 1);
         }
     }
 
@@ -1672,11 +1855,12 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     if (!prov.creating) {
         const head_r = p.spacedRow(28, 12);
         if (!head_r.intersect(p.view).isEmpty()) {
-            try c.labelWeight(rect(head_r.x, head_r.y, @max(40, head_r.w - 130), head_r.h), s.local("Connection & protocol", "连接与协议配置"), 13.5, .semibold, c.palette.text, false);
+            const sw_w = w.ControlMetrics.switch_w;
+            try c.labelWeight(rect(head_r.x, head_r.y, @max(40, head_r.w - 138), head_r.h), s.local("Connection & protocol", "连接与协议配置"), 13.5, .semibold, c.palette.text, false);
             const en_lbl = s.local("Enabled", "启用");
             const ew = try textWidth(c, en_lbl, 12, .medium);
-            try c.label(rect(head_r.right() - 50 - ew, head_r.y, ew, head_r.h), en_lbl, 12, c.palette.text_muted, false);
-            if (try p.toggleAt(w.childId(key, 31), rect(head_r.right() - 44, head_r.y, 44, 24), enabled_val)) |v| {
+            try c.label(rect(head_r.right() - sw_w - 10 - ew, head_r.y, ew, head_r.h), en_lbl, 12, c.palette.text_muted, false);
+            if (try p.toggleAt(w.childId(key, 31), rect(head_r.right() - sw_w, head_r.y + (head_r.h - 24) / 2, sw_w, 24), enabled_val)) |v| {
                 s.provider_draft_enabled = v;
                 c.requestFrame();
             }
@@ -1818,7 +2002,10 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
         } else {
             const del_lbl = s.tr(.delete);
             const dw = @max(@as(f32, 84), try l.buttonWidth(c, del_lbl, .trash));
-            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, @min(dw, action_r.w), 32), del_lbl, .trash, true)) try f.emit(.{ .provider_delete = cfg.id });
+            if (try l.dangerGlassButton(c, w.childId(key, 8), rect(action_r.x, action_r.y, @min(dw, action_r.w), 32), del_lbl, .trash, true)) {
+                s.setProviderConfirmDelete(cfg.id, m.fallback(cfg.name, cfg.id));
+                c.requestFrame();
+            }
         }
     }
     if (!pin_footer) p.pad(16);
@@ -2209,20 +2396,17 @@ fn paintCapToggleTile(c: *w.UiContext, key: u64, r: w.Rect, icon_id: w.IconId, t
     const hit = try c.control(key, r, true);
     const press = try w.ButtonPress.begin(c, key, hit);
     const amount = try ui.liquid.selectedAmount(c, key, active);
+    const ht = try c.tweenInteractive(w.childId(key, 777), if (hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
     if (active) {
         try capIconTile(c, r, icon_id, tone);
-        if (hit.hovered) try c.border(r, 6, alpha(white, if (pal.dark) 0.08 else 0.25), pal.border_strong, 1 / c.scale);
+        if (ht > 0.005) try c.border(r, 6, alpha(white, (if (pal.dark) @as(f32, 0.08) else 0.25) * ht), alpha(pal.border_strong, pal.border_strong[3] * ht), 1 / c.scale);
     } else {
-        const bg = if (hit.hovered)
-            ui.glass.glassHoverBg(pal)
-        else if (pal.dark)
-            alpha(white, 0.03)
-        else
-            alpha(pal.surface, 0.45);
-        const bd = if (hit.hovered) pal.border else pal.border_subtle;
+        const rest_bg = if (pal.dark) alpha(white, 0.03) else alpha(pal.surface, 0.45);
+        const bg = ui.theme.mix(rest_bg, ui.glass.glassHoverBg(pal), ht);
+        const bd = ui.theme.mix(pal.border_subtle, pal.border, ht);
         try c.border(r, 6, bg, bd, 1 / c.scale);
         const isz: f32 = 12.5;
-        const fg = if (hit.hovered) pal.text_muted else alpha(pal.text_subtle, 0.48);
+        const fg = ui.theme.mix(alpha(pal.text_subtle, 0.48), pal.text_muted, ht);
         try c.icon(icon_id, rect(r.x + (r.w - isz) / 2, r.y + (r.h - isz) / 2, isz, isz), fg);
     }
     if (amount > 0.001 and amount < 0.999) try ui.glass.paintControlLens(c, r, 6, 4 * amount * (1 - amount), 2 * amount - 1, amount);
@@ -2236,129 +2420,200 @@ fn paintCapToggleTile(c: *w.UiContext, key: u64, r: w.Rect, icon_id: w.IconId, t
     return hit.clicked;
 }
 
-fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem, card_r: w.Rect) !CardEditAction {
+const ModelCardSlot = struct {
+    card_r: w.Rect = .{},
+    rel_r: w.Rect = .{},
+    target: m.Str = "",
+    in_view: bool = false,
+    can_select: bool = false,
+    editable: bool = false,
+    card_in: w.Interaction = .{},
+    del_r: w.Rect = .{},
+    del_in: w.Interaction = .{},
+    en_r: w.Rect = .{},
+    en_in: w.Interaction = .{},
+    star_r: w.Rect = .{},
+    star_in: w.Interaction = .{},
+    effort_r: w.Rect = .{},
+    effort_in: w.Interaction = .{},
+    effort_txt: m.Str = "",
+    hovered: bool = false,
+};
+
+fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Rect, rel_r: w.Rect) !ModelCardSlot {
+    const f = p.f;
+    const c = f.c;
+    const s = f.s;
+    const model = item.model;
+    const mid = item.mid;
+    const editable = item.from_custom and item.model_index != null;
+    const can_select = item.available and model.enabled;
+    const in_view = !card_r.intersect(p.view).isEmpty();
+    var slot = ModelCardSlot{
+        .card_r = card_r,
+        .rel_r = rel_r,
+        .target = target,
+        .in_view = in_view,
+        .can_select = can_select,
+        .editable = editable,
+    };
+    if (!in_view) return slot;
+
+    // Register main card hit target FIRST, then top-right / middle-right child controls ON TOP.
+    slot.card_in = try c.control(mid, card_r, can_select);
+
+    const inner_right = card_r.right() - 12;
+    var ctrl_right = inner_right;
+    if (editable) {
+        slot.del_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
+        slot.del_in = try c.control(w.childId(mid, 5), slot.del_r, true);
+        ctrl_right = slot.del_r.x - 4;
+
+        const en_lbl = if (model.enabled) s.local("On", "开") else s.local("Off", "关");
+        const en_w = @max(@as(f32, 28), (try textWidth(c, en_lbl, 10.5, .medium)) + 14);
+        slot.en_r = rect(ctrl_right - en_w, card_r.y + 11, en_w, 20);
+        slot.en_in = try c.control(w.childId(mid, 4), slot.en_r, true);
+        ctrl_right = slot.en_r.x - 4;
+    }
+
+    // Favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
+    slot.star_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
+    slot.star_in = try c.control(w.childId(mid, 0), slot.star_r, true);
+
+    // Middle-right compact Liquid Glass effort selector pill (childId(mid, 1)) when selected & supported
+    const show_effort_pill = item.selected and can_select and model.efforts.len > 0;
+    const effort_txt = if (show_effort_pill) effortLabel(s, item.effort) else "";
+    if (show_effort_pill and effort_txt.len > 0) {
+        const ew = @min(118, (try textWidth(c, effort_txt, 11.5, .medium)) + 26);
+        slot.effort_r = rect(inner_right - ew, card_r.y + 49, ew, 23);
+        slot.effort_in = try c.control(w.childId(mid, 1), slot.effort_r, true);
+        slot.effort_txt = effort_txt;
+    }
+
+    slot.hovered = slot.card_in.hovered or slot.star_in.hovered or slot.effort_in.hovered or slot.en_in.hovered or slot.del_in.hovered;
+    return slot;
+}
+
+fn paintModelCardSurface(p: *l.Pane, item: CardModelItem, slot: *const ModelCardSlot, face_opacity: f32, suppress_selected_surface: bool) !void {
+    if (!slot.in_view) return;
+    const c = p.f.c;
+    const pal = c.palette;
+    const model = item.model;
+    const mid = item.mid;
+    const card_r = slot.card_r;
+    const is_selected_card = item.selected and model.enabled;
+    const card_ht = try c.tweenInteractive(w.childId(mid, 777), if (slot.hovered and !is_selected_card and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+
+    if (!model.enabled) {
+        const muted_bg = if (pal.dark) alpha(pal.surface, 0.45) else alpha(pal.surface, 0.60);
+        try c.border(card_r, 12, muted_bg, pal.border_subtle, 1 / c.scale);
+        if (card_ht > 0.005) try l.hoverGlassAlpha(c, card_r, 12, card_ht * 0.75);
+        return;
+    }
+
+    const op = std.math.clamp(face_opacity, 0, 1);
+    if (op > 0.005) {
+        const first = c.scene.items.items.len;
+        const clips = c.scene.clips.items.len;
+        try l.glassCard(c, card_r);
+        if (card_ht > 0.005) {
+            var sh = c.pixels(card_r);
+            sh[1] += 2 * c.scale;
+            try c.scene.shadow(sh, 12 * c.scale, alpha(ui.theme.hex(0x121c2a), (if (pal.dark) @as(f32, 0.28) else 0.06) * card_ht), 7 * c.scale, c.pixels(card_r), false);
+            try l.hoverGlassAlpha(c, card_r, 12, card_ht);
+        }
+        if (op < 0.995) c.scene.applyPoseAndOpacity(first, clips, 0, 0, 1, 1, 0, 0, op);
+    }
+
+    if (!suppress_selected_surface and is_selected_card) {
+        const sel_t = try c.tweenInteractive(w.childId(mid, 780), 1.0, 0.22, .disclosureOpen);
+        if (sel_t > 0.005) try paintLiquidSelectedModelCard(c, card_r, 12, sel_t, .{});
+    }
+}
+
+fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: *const ModelCardSlot, active_selected: bool) !CardEditAction {
+    if (!slot.in_view) return .none;
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
     const model = item.model;
     const mid = item.mid;
+    const card_r = slot.card_r;
     const card_prov: Provider = if (item.from_custom) (prov.customProvider() orelse prov) else prov;
-    const editable = item.from_custom and item.model_index != null;
     var edit_action: CardEditAction = .none;
-
-    if (card_r.intersect(p.view).isEmpty()) return .none;
-
-    // 1. Register main card hit target FIRST, then top-right / middle-right child controls ON TOP.
-    const can_select = item.available and model.enabled;
-    const card_in = try c.control(mid, card_r, can_select);
 
     const pad_x: f32 = 12;
     const inner_x = card_r.x + pad_x;
     const inner_right = card_r.right() - pad_x;
+    const is_selected_card = active_selected and model.enabled;
+    const sel_t = try c.tweenInteractive(w.childId(mid, 780), if (is_selected_card) 1.0 else 0.0, 0.22, .disclosureOpen);
+    const card_light = try ui.liquid.surfaceLight(
+        c,
+        w.childId(mid, 781),
+        card_r,
+        slot.can_select and (slot.card_in.down or slot.card_in.clicked),
+        slot.can_select and slot.card_in.pressed,
+        if (c.pointer.x >= 0) c.pointer else .{ .x = card_r.x + card_r.w * 0.5, .y = card_r.y + card_r.h * 0.5 },
+        true,
+    );
+    if (card_light.active() and ui.liquid.optics(c)) try ui.glass.paintPressLight(c, card_r, 12, card_light);
+    if (slot.card_in.focused and c.focus_visible) try c.border(card_r, 12, @splat(0), pal.focus, 1.5 / c.scale);
 
-    // Top-right management controls for custom providers: [☆] [开/关] [🗑]
-    var ctrl_right = inner_right;
-    var del_r = w.Rect{};
-    var del_in = w.Interaction{};
-    var en_r = w.Rect{};
-    var en_in = w.Interaction{};
-    if (editable) {
-        del_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
-        del_in = try c.control(w.childId(mid, 5), del_r, true);
-        ctrl_right = del_r.x - 4;
-
-        const en_lbl = if (model.enabled) s.local("On", "开") else s.local("Off", "关");
-        const en_w = @max(@as(f32, 28), (try textWidth(c, en_lbl, 10.5, .medium)) + 14);
-        en_r = rect(ctrl_right - en_w, card_r.y + 11, en_w, 20);
-        en_in = try c.control(w.childId(mid, 4), en_r, true);
-        ctrl_right = en_r.x - 4;
-    }
-
-    // Favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
-    const star_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
-    const star_in = try c.control(w.childId(mid, 0), star_r, true);
-
-    // Middle-right compact effort selector pill (childId(mid, 1)) when selected & model supports efforts
-    const show_effort_pill = item.selected and can_select and model.efforts.len > 0;
-    const effort_txt = if (show_effort_pill) effortLabel(s, item.effort) else "";
-    var effort_r = w.Rect{};
-    var effort_in = w.Interaction{};
-    if (show_effort_pill and effort_txt.len > 0) {
-        const ew = @min(110, (try textWidth(c, effort_txt, 11.5, .medium)) + 16);
-        effort_r = rect(inner_right - ew, card_r.y + 50, ew, 22);
-        effort_in = try c.control(w.childId(mid, 1), effort_r, true);
-    }
-
-    const hovered = card_in.hovered or star_in.hovered or effort_in.hovered or en_in.hovered or del_in.hovered;
-
-    // 2. Card surface (crisp floating glass card; refined teal/accent border when selected)
-    if (item.selected and model.enabled) {
-        var shadow = c.pixels(card_r);
-        shadow[1] += 3 * c.scale;
-        try c.scene.shadow(shadow, 12 * c.scale, alpha(pal.accent, 0.14), 6 * c.scale, c.pixels(card_r), false);
-        try c.border(card_r, 12, alpha(pal.accent_surface, 0.55), alpha(pal.accent, 0.65), 1.5);
-    } else if (hovered) {
-        var shadow = c.pixels(card_r);
-        shadow[1] += 2 * c.scale;
-        try c.scene.shadow(shadow, 12 * c.scale, alpha(ui.theme.hex(0x121c2a), if (pal.dark) 0.28 else 0.06), 7 * c.scale, c.pixels(card_r), false);
-        const fill = if (pal.dark) alpha(pal.surface_raised, 0.72) else alpha(white, 0.94);
-        try c.border(card_r, 12, fill, pal.border_strong, 1 / c.scale);
-    } else if (!model.enabled) {
-        const muted_bg = if (pal.dark) alpha(pal.surface, 0.45) else alpha(pal.surface, 0.60);
-        try c.border(card_r, 12, muted_bg, pal.border_subtle, 1 / c.scale);
-    } else {
-        try l.glassCard(c, card_r);
-    }
-    if (card_in.focused and c.focus_visible) try c.border(card_r, 12, @splat(0), pal.focus, 1.5 / c.scale);
-
-    // 3. Top Header Row: 28x28 brand icon tile + 13.5px semibold Title + 11px mono ID + [Default] + Star + [On/Off] + [Trash]
+    // 3. Top Header Row: 28x28 crystal brand icon tile + 13.5px semibold Title + 11px mono ID + [Default] + Star + [On/Off] + [Trash]
     const icon_r = rect(inner_x, card_r.y + 12, 28, 28);
-    const tile_fill = if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.78);
-    try c.border(icon_r, 8, tile_fill, pal.border_subtle, 1 / c.scale);
-    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(card_prov.config.id, target), item.qualified, model.name);
+    const base_tile_fill = if (pal.dark) alpha(white, 0.06) else alpha(pal.surface, 0.78);
+    const sel_tile_fill = if (pal.dark) alpha(white, 0.11) else alpha(white, 0.92);
+    const tile_fill = mix(base_tile_fill, sel_tile_fill, sel_t);
+    const tile_edge = mix(pal.border_subtle, alpha(pal.accent, if (pal.dark) 0.34 else 0.24), sel_t);
+    try c.border(icon_r, 8, tile_fill, tile_edge, 1 / c.scale);
+    const brand_slug = rich.ai_logo.catalogModelBrandSlug(m.fallback(card_prov.config.id, slot.target), item.qualified, model.name);
     try c.brandSlug(brand_slug, l.centered(icon_r, 15.5, 15.5), null);
 
     // Top-right badges & controls
-    if (editable) {
-        if (del_in.hovered or del_in.pressed) try c.box(del_r, 6, pal.danger_surface);
-        try c.icon(.trash, rect(del_r.x + 3.75, del_r.y + 3.75, 12.5, 12.5), if (del_in.hovered) pal.danger else alpha(pal.icon_muted, if (hovered) 0.85 else 0.50));
-        if (del_in.hovered) {
+    if (slot.editable) {
+        if (slot.del_in.hovered or slot.del_in.pressed) try c.box(slot.del_r, 6, pal.danger_surface);
+        try c.icon(.trash, rect(slot.del_r.x + 3.75, slot.del_r.y + 3.75, 12.5, 12.5), if (slot.del_in.hovered) pal.danger else alpha(pal.icon_muted, if (slot.hovered) 0.85 else 0.50));
+        if (slot.del_in.hovered) {
             const hover_age = c.now - c.hover_since;
-            if (hover_age >= 0.4) try w.tooltip(c, del_r, s.local("Delete model", "删除模型")) else c.scheduleWake(0.4 - hover_age);
+            if (hover_age >= 0.4) try w.tooltip(c, slot.del_r, s.local("Delete model", "删除模型")) else c.scheduleWake(0.4 - hover_age);
         }
-        if (del_in.clicked) edit_action = .deleted;
+        if (slot.del_in.clicked) edit_action = .deleted;
 
         const en_lbl = if (model.enabled) s.local("On", "开") else s.local("Off", "关");
-        const en_bg = if (model.enabled) pal.success_surface else if (en_in.hovered) ui.glass.glassHoverBg(pal) else pal.surface;
-        const en_bd = if (model.enabled) alpha(pal.success, if (en_in.hovered) 0.50 else 0.28) else pal.border_subtle;
+        const en_bg = if (model.enabled) pal.success_surface else if (slot.en_in.hovered) ui.glass.glassHoverBg(pal) else pal.surface;
+        const en_bd = if (model.enabled) alpha(pal.success, if (slot.en_in.hovered) 0.50 else 0.28) else pal.border_subtle;
         const en_fg = if (model.enabled) pal.success else pal.text_subtle;
-        try c.border(en_r, 6, en_bg, en_bd, 1 / c.scale);
-        try c.labelWeight(en_r, en_lbl, 10.5, .medium, en_fg, true);
-        if (en_in.hovered) {
+        try c.border(slot.en_r, 6, en_bg, en_bd, 1 / c.scale);
+        try c.labelWeight(slot.en_r, en_lbl, 10.5, .medium, en_fg, true);
+        if (slot.en_in.hovered) {
             const hover_age = c.now - c.hover_since;
-            if (hover_age >= 0.4) try w.tooltip(c, en_r, if (model.enabled) s.local("Disable model", "停用模型") else s.local("Enable model", "启用模型")) else c.scheduleWake(0.4 - hover_age);
+            if (hover_age >= 0.4) try w.tooltip(c, slot.en_r, if (model.enabled) s.local("Disable model", "停用模型") else s.local("Enable model", "启用模型")) else c.scheduleWake(0.4 - hover_age);
         }
-        if (en_in.clicked) {
+        if (slot.en_in.clicked) {
             s.provider_models_draft.items[item.model_index.?].enabled = !model.enabled;
             edit_action = .updated;
         }
     }
 
-    var top_right_x = star_r.x - 4;
-    if (item.fav or hovered or star_in.hovered or star_in.focused) {
-        if (star_in.hovered or star_in.pressed) try c.box(star_r, 6, ui.glass.glassHoverBg(pal));
+    const show_star = item.fav or slot.hovered or slot.star_in.hovered or slot.star_in.focused;
+    var top_right_x = if (show_star or slot.editable) slot.star_r.x - 4 else inner_right;
+    if (show_star) {
+        _ = try l.hoverGlassTween(c, w.childId(mid, 778), slot.star_r, 6, slot.star_in.hovered or slot.star_in.pressed);
         try c.icon(
             if (item.fav) .star_filled else .star,
-            rect(star_r.x + 3.5, star_r.y + 3.5, 13, 13),
-            if (item.fav) pal.accent2 else alpha(pal.icon_muted, if (star_in.hovered) 0.95 else 0.65),
+            rect(slot.star_r.x + 3.5, slot.star_r.y + 3.5, 13, 13),
+            if (item.fav) pal.accent2 else alpha(pal.icon_muted, if (slot.star_in.hovered) 0.95 else 0.65),
         );
     }
-    if (item.selected and model.enabled) {
+    if (sel_t > 0.02 and model.enabled) {
         const def_lbl = s.local("Default", "默认");
-        const dw = (try textWidth(c, def_lbl, 10.5, .medium)) + 12;
+        const dw = (try textWidth(c, def_lbl, 10.5, .semibold)) + 22;
         if (top_right_x - dw > icon_r.right() + 40) {
-            _ = try quietBadge(c, top_right_x - dw, card_r.y + 12, def_lbl, true);
+            const b_first = c.scene.items.items.len;
+            const b_clips = c.scene.clips.items.len;
+            _ = try defaultGlassPill(c, top_right_x - dw, card_r.y + 12, def_lbl);
+            if (sel_t < 0.995) c.scene.applyPoseAndOpacity(b_first, b_clips, 0, (1.0 - sel_t) * 3.0 * c.scale, 1, 1, 0, 0, sel_t);
             top_right_x -= dw + 6;
         }
     }
@@ -2380,7 +2635,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         try capIconTile(c, rect(cx, cy, 24, 24), .shuffle, .info);
         cx += 29;
     }
-    if (editable) {
+    if (slot.editable) {
         const entry = &s.provider_models_draft.items[item.model_index.?];
         const reason_tip = if (entry.reasoning) s.local("Reasoning: On", "深度思考：已开启") else s.local("Reasoning: Off", "深度思考：已关闭");
         if (try paintCapToggleTile(c, w.childId(mid, 10), rect(cx, cy, 24, 24), .brain, .primary, entry.reasoning, reason_tip)) {
@@ -2423,11 +2678,29 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         cx += 29;
     }
 
-    if (!effort_r.isEmpty()) {
-        const ef_fill = if (effort_in.hovered) pal.accent_surface else pal.surface;
-        const ef_edge = if (effort_in.hovered) alpha(pal.accent, 0.36) else pal.border_subtle;
-        try c.border(effort_r, 6, ef_fill, ef_edge, 1 / c.scale);
-        try c.labelWeight(effort_r, effort_txt, 11.5, .medium, if (effort_in.hovered) pal.accent else pal.text, true);
+    if (!slot.effort_r.isEmpty() and is_selected_card) {
+        const ef_key = w.childId(mid, 1);
+        const ef_press = try w.ButtonPress.begin(c, ef_key, slot.effort_in);
+        const ef_rad = slot.effort_r.h * 0.5;
+        const menu_open = s.menu == w.childId(mid, 2);
+        try ui.glass.paintLiquidButtonEx(
+            c,
+            slot.effort_r,
+            ef_rad,
+            .subtle,
+            slot.effort_in.hovered or menu_open,
+            slot.effort_in.pressed or menu_open,
+            slot.effort_in.focused,
+            false,
+            if (menu_open) 1 else ef_press.hover,
+            ef_press.lean(c, slot.effort_r),
+            std.math.clamp(ef_press.amount, 0, 1),
+            ef_press.light,
+        );
+        const ef_ink = if (slot.effort_in.hovered or menu_open) pal.accent else pal.text;
+        try c.labelWeight(rect(slot.effort_r.x + 8, slot.effort_r.y, @max(0, slot.effort_r.w - 22), slot.effort_r.h), slot.effort_txt, 11, .medium, ef_ink, true);
+        try c.icon(.chevron_down, rect(slot.effort_r.right() - 14.5, slot.effort_r.y + (slot.effort_r.h - 9.5) * 0.5, 9.5, 9.5), alpha(ef_ink, 0.72));
+        ef_press.apply(c, slot.effort_r);
     }
 
     // 5. Bottom Footer Row (separated by 1px subtle hairline at y + 78)
@@ -2484,17 +2757,13 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         }
     }
 
-    // 6. Interactions
-    if (card_in.clicked and can_select and edit_action == .none) {
-        try saveDefault(f, item.pick);
-        c.requestFrame();
-    }
-    if (star_in.clicked) {
+    // 6. Child control interactions (card selection & 2D drag-to-select are coordinated by the grid lens)
+    if (slot.star_in.clicked) {
         try f.emit(.{ .toggle_favorite_model = if (item.available) item.pick else .{ .provider = card_prov.config.id, .model = model.key } });
         c.requestFrame();
     }
     const menu_key = w.childId(mid, 2);
-    if (effort_in.clicked and can_select and model.efforts.len > 0) {
+    if (slot.effort_in.clicked and slot.can_select and model.efforts.len > 0) {
         s.menu = menu_key;
         c.requestFrame();
     }
@@ -2502,7 +2771,7 @@ fn paintModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem
         const labels = try c.temp().alloc(m.Str, model.efforts.len);
         for (model.efforts, labels) |value, *label| label.* = effortLabel(s, value);
         var open = true;
-        const anchor = if (!effort_r.isEmpty()) effort_r else rect(inner_right - 90, card_r.y + 50, 90, 22);
+        const anchor = if (!slot.effort_r.isEmpty()) slot.effort_r else rect(inner_right - 90, card_r.y + 49, 90, 23);
         const res = try w.contextMenu(c, menu_key, anchor, labels, l.selected(model.efforts, item.effort), &open);
         if (!open) s.menu = null;
         if (res.changed) {
@@ -2564,7 +2833,8 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     };
     var filter_row = p.spacedRow(26, 10);
     var fx = filter_row.x;
-    var chip_rects: [filters.len]?w.Rect = @splat(null);
+    var chip_tiles: [filters.len]w.Rect = undefined;
+    var chip_ids: [filters.len]u64 = undefined;
     var chip_inputs: [filters.len]w.Interaction = @splat(.{});
     for (filters, 0..) |flt, i| {
         const tw = try textWidth(c, flt.label, 11.5, .medium);
@@ -2574,45 +2844,60 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
             filter_row = p.spacedRow(26, 8);
             fx = filter_row.x;
         }
-        const chip = rect(fx, filter_row.y, cw, 26);
+        chip_tiles[i] = rect(fx, filter_row.y, cw, 26);
+        chip_ids[i] = w.childId(id("models.capability"), i);
         fx += cw + 6;
+    }
+    const prev_cap = @min(s.capability_filter, filters.len - 1);
+    const cap_choice = try ui.liquid.choose(c, id("models.capability.strip"), &chip_tiles, prev_cap, .{
+        .bar = true,
+        .ids = &chip_ids,
+        .hits = &chip_inputs,
+    });
+    if (cap_choice.activated) {
+        if (cap_choice.changed) {
+            s.capability_filter = cap_choice.index;
+        } else if (prev_cap != 0 and chip_inputs[prev_cap].clicked) {
+            s.capability_filter = 0;
+        }
+        c.requestFrame();
+    }
+    const active_cap = if (cap_choice.activated) @min(s.capability_filter, filters.len - 1) else cap_choice.index;
+    const cap_rad: f32 = 13;
+    var cap_lens = cap_choice.lens;
+    cap_lens.track_bounds = null;
+    const cap_raised = cap_lens.raised(c);
+    const cap_rest_k = 1 - cap_raised;
+    for (chip_tiles, chip_inputs, 0..) |chip, input, ci| {
         if (chip.intersect(p.view).isEmpty()) continue;
-        chip_rects[i] = chip;
-        chip_inputs[i] = try c.control(w.childId(id("models.capability"), i), chip, true);
-        if (chip_inputs[i].clicked) {
-            s.capability_filter = if (i != 0 and s.capability_filter == i) 0 else i;
-            c.requestFrame();
-        }
+        const face = 1 - cap_lens.coverage(chip) * cap_rest_k;
+        if (face <= 0.005) continue;
+        const first = c.scene.items.items.len;
+        const clip = c.scene.clips.items.len;
+        const bg = if (pal.dark) alpha(white, 0.05) else alpha(white, 0.72);
+        try c.border(chip, cap_rad, bg, pal.border, 1 / c.scale);
+        _ = try l.hoverGlassTween(c, w.childId(id("models.capability.hover"), ci), chip, cap_rad, input.hovered and c.pressed == null);
+        if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
     }
-    for (filters, 0..) |_, i| {
-        const chip = chip_rects[i] orelse continue;
-        if (s.capability_filter == i) continue;
-        if (chip_inputs[i].hovered) {
-            try l.hoverGlass(c, chip, 8);
-        } else {
-            const bg = if (pal.dark) alpha(white, 0.05) else alpha(white, 0.72);
-            try c.border(chip, 8, bg, pal.border_subtle, 1 / c.scale);
-        }
+    if (cap_rest_k > 0.01 and !cap_lens.bounds.intersect(p.view).isEmpty()) {
+        try ui.glass.paintLiquidActivePill(c, cap_lens.bounds, cap_rad, cap_rest_k);
+        try c.border(cap_lens.bounds, cap_rad, @splat(0), alpha(pal.accent, (if (pal.dark) @as(f32, 0.28) else 0.20) * cap_rest_k), 1 / c.scale);
     }
-    if (chip_rects[@min(s.capability_filter, filters.len - 1)]) |sel_chip| {
-        const pill_motion = try c.liquidPill(id("models.capability.pill"), s.capability_filter, rect(sel_chip.x - p.body.x, sel_chip.y - p.start, sel_chip.w, sel_chip.h), true, 0.08, c.focus_visible);
-        var pill = pill_motion.bounds;
-        pill.x += p.body.x;
-        pill.y += p.start;
-        if (!pill.intersect(p.view).isEmpty()) try pill_motion.paint(c, pill, 8, 1);
-    }
-    for (filters, 0..) |flt, i| {
-        const chip = chip_rects[i] orelse continue;
-        const input = chip_inputs[i];
-        const active = s.capability_filter == i;
-        if (input.focused and c.focus_visible) try c.border(chip, 8, @splat(0), pal.focus, 1 / c.scale);
-        const ink = if (active) pal.accent else if (input.hovered) pal.text else pal.text_muted;
+    for (filters, chip_tiles, chip_inputs, 0..) |flt, chip, input, i| {
+        if (chip.intersect(p.view).isEmpty()) continue;
+        const active = active_cap == i;
+        if (input.focused and c.focus_visible) try c.border(chip, cap_rad, @splat(0), pal.focus, 1 / c.scale);
+        const ink = if (active or input.hovered) pal.text else pal.text_muted;
+        const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
         if (flt.icon) |ic| {
-            try c.icon(ic, rect(chip.x + 8, chip.y + (chip.h - 12) / 2, 12, 12), ink);
-            try c.labelWeight(rect(chip.x + 24, chip.y, @max(0, chip.w - 30), chip.h), flt.label, 11.5, .medium, ink, false);
+            try c.icon(ic, rect(chip.x + 8, chip.y + (chip.h - 12) / 2, 12, 12), if (active) pal.accent else ink);
+            try c.labelWeight(rect(chip.x + 24, chip.y, @max(0, chip.w - 30), chip.h), flt.label, 11.5, weight, ink, false);
         } else {
-            try c.labelWeight(chip, flt.label, 11.5, .medium, ink, true);
+            try c.labelWeight(chip, flt.label, 11.5, weight, ink, true);
         }
+    }
+    if (!cap_lens.bounds.intersect(p.view).isEmpty()) {
+        try cap_lens.paintTravelOverlay(c, cap_lens.bounds, cap_rad, 1);
     }
 
     // Sync live editable custom models draft before rendering toolbar + cards.
@@ -2762,34 +3047,280 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         };
     }
 
-    // 3. 2-Column Model Cards Grid (Responsive: 2 cols >= 460px, 1 col narrower)
+    // 3. 2-Column Model Cards Grid with 2D Traveling & Press-and-Drag Liquid Glass Selection Lens
+    const grid_rise = try l.PageSlide.beginRise(c, id("models.grid.filter.rise"), s.capability_filter, 10, 0.22);
+    defer grid_rise.finish(c);
     const cols: usize = if (p.body.w >= 460) 2 else 1;
     const col_gap: f32 = 10;
     const card_h: f32 = 108;
     const card_w = if (cols == 2) (p.body.w - col_gap) / 2 else p.body.w;
 
+    const slots = try c.temp().alloc(ModelCardSlot, visible.items.len);
+    var grid_bounds = w.Rect{};
+    var grid_doc_top: f32 = 0;
+    var grid_doc_bottom: f32 = 0;
+    var selected_idx: ?usize = null;
+    var pressed_idx: ?usize = null;
+
     var idx: usize = 0;
-    var effort_card: ?CardModelItem = null;
-    var models_dirty = false;
-    var delete_model_idx: ?usize = null;
     while (idx < visible.items.len) : (idx += cols) {
         const row_r = p.spacedRow(card_h, 10);
         const end = @min(idx + cols, visible.items.len);
         for (idx..end, 0..) |mi, ci| {
             const item = visible.items[mi];
             const card_r = rect(row_r.x + l.num(ci) * (card_w + col_gap), row_r.y, card_w, card_h);
-            const card_target = if (item.from_custom) custom_target else builtin_target;
-            switch (try paintModelCard(p, prov, card_target, item, card_r)) {
-                .none => {},
-                .updated => models_dirty = true,
-                .deleted => if (item.model_index) |del_i| {
-                    delete_model_idx = del_i;
-                },
+            const rel_r = rect(card_r.x - p.body.x, card_r.y - p.start, card_r.w, card_r.h);
+            if (mi == 0) {
+                grid_bounds = card_r;
+                grid_doc_top = rel_r.y;
+                grid_doc_bottom = rel_r.bottom();
+            } else {
+                grid_bounds = grid_bounds.united(card_r);
+                grid_doc_top = @min(grid_doc_top, rel_r.y);
+                grid_doc_bottom = @max(grid_doc_bottom, rel_r.bottom());
             }
-            if (item.selected and item.available and item.model.enabled and item.model.efforts.len > 0) {
-                effort_card = item;
+            const card_target = if (item.from_custom) custom_target else builtin_target;
+            slots[mi] = try prepareModelCard(p, card_target, item, card_r, rel_r);
+            if (item.selected and item.model.enabled and selected_idx == null) selected_idx = mi;
+            if (slots[mi].can_select and slots[mi].card_in.pressed) pressed_idx = mi;
+        }
+    }
+
+    // Coordinate 2D click, hold-to-bud (100ms), and press-and-drag Liquid Glass lens scrubbing across the grid.
+    const grid_lens_id = w.childId(id("models.grid.lens"), prov.key);
+    const capture = try c.memory(w.childId(grid_lens_id, 0x11f7));
+    const pending_mem = try c.memory(w.childId(grid_lens_id, 0x5e10));
+    const live_selected_mid: u64 = if (selected_idx) |si| visible.items[si].mid else 0;
+    if (pending_mem.scrub_id != 0) {
+        if (live_selected_mid == pending_mem.scrub_id or live_selected_mid != pending_mem.last_click_ms or c.now - pending_mem.stamp >= 1.5) {
+            pending_mem.scrub_id = 0;
+        }
+    }
+    var committed_idx: ?usize = selected_idx;
+    if (pending_mem.scrub_id != 0) {
+        for (visible.items, 0..) |it, mi| {
+            if (it.mid == pending_mem.scrub_id and it.model.enabled) {
+                committed_idx = mi;
+                break;
             }
         }
+    }
+    var committed_now = false;
+    for (c.events.items) |ev| {
+        const src = ev.target orelse continue;
+        for (visible.items, slots, 0..) |item, slot, mi| {
+            if (!slot.can_select or src != item.mid) continue;
+            switch (ev.input) {
+                .down => |pt| {
+                    capture.scroll_x = pt.x;
+                    capture.scalar = pt.y;
+                    capture.stamp = c.now;
+                    capture.flag = false;
+                    capture.scrub_id = item.mid;
+                },
+                .move => |pt| if (ev.dragging and capture.scrub_id == item.mid and
+                    @max(@abs(pt.x - capture.scroll_x), @abs(pt.y - capture.scalar)) > 4)
+                {
+                    capture.flag = true;
+                },
+                .up => |pt| if (capture.scrub_id == item.mid) {
+                    if (capture.flag and grid_bounds.outset(.all(44)).contains(pt)) {
+                        var best_idx: ?usize = null;
+                        var best_d2: f32 = std.math.inf(f32);
+                        for (slots, 0..) |cand, ci| {
+                            if (!cand.can_select or !cand.in_view) continue;
+                            const dx = pt.x - (cand.card_r.x + cand.card_r.w * 0.5);
+                            const dy = pt.y - (cand.card_r.y + cand.card_r.h * 0.5);
+                            const d2 = dx * dx + dy * dy;
+                            if (d2 < best_d2) {
+                                best_d2 = d2;
+                                best_idx = ci;
+                            }
+                        }
+                        if (best_idx) |bi| {
+                            committed_idx = bi;
+                            committed_now = true;
+                            pending_mem.scrub_id = visible.items[bi].mid;
+                            pending_mem.last_click_ms = live_selected_mid;
+                            pending_mem.stamp = c.now;
+                            try saveDefault(f, visible.items[bi].pick);
+                            c.requestFrame();
+                        }
+                    } else if (ev.clicked) {
+                        committed_idx = mi;
+                        committed_now = true;
+                        pending_mem.scrub_id = item.mid;
+                        pending_mem.last_click_ms = live_selected_mid;
+                        pending_mem.stamp = c.now;
+                        try saveDefault(f, item.pick);
+                        c.requestFrame();
+                    }
+                    capture.flag = false;
+                    capture.scrub_id = 0;
+                },
+                .blur => if (capture.scrub_id == item.mid) {
+                    capture.flag = false;
+                    capture.scrub_id = 0;
+                },
+                else => {},
+            }
+            break;
+        }
+    }
+    if (pressed_idx == null) {
+        capture.flag = false;
+        capture.scrub_id = 0;
+    }
+
+    const dragging = pressed_idx != null and capture.flag;
+    var preview_idx: ?usize = committed_idx;
+    if (dragging) {
+        // Gentle edge auto-scroll when scrubbing near top/bottom viewport boundaries
+        const edge_zone: f32 = 28;
+        const max_scroll = @max(@as(f32, 0), (p.y - p.start) - p.view.h);
+        if (c.pointer.y < p.view.y + edge_zone and p.scroll.offset > 0) {
+            const k = std.math.clamp((p.view.y + edge_zone - c.pointer.y) / edge_zone, 0, 1);
+            p.scroll.offset = @max(0, p.scroll.offset - k * 9.0);
+            c.animateVelocity(280);
+        } else if (c.pointer.y > p.view.bottom() - edge_zone and p.scroll.offset < max_scroll) {
+            const k = std.math.clamp((c.pointer.y - (p.view.bottom() - edge_zone)) / edge_zone, 0, 1);
+            p.scroll.offset = @min(max_scroll, p.scroll.offset + k * 9.0);
+            c.animateVelocity(280);
+        }
+        var best_idx: ?usize = committed_idx;
+        var best_d2: f32 = std.math.inf(f32);
+        for (slots, 0..) |cand, ci| {
+            if (!cand.can_select or !cand.in_view) continue;
+            const dx = c.pointer.x - (cand.card_r.x + cand.card_r.w * 0.5);
+            const dy = c.pointer.y - (cand.card_r.y + cand.card_r.h * 0.5);
+            const d2 = dx * dx + dy * dy;
+            if (d2 < best_d2) {
+                best_d2 = d2;
+                best_idx = ci;
+            }
+        }
+        preview_idx = best_idx;
+    }
+
+    // Hold-to-bud-apart (`HOLD = 100ms`) on an unselected model card.
+    var budding = false;
+    var bud_idx: usize = 0;
+    if (pressed_idx) |pi| {
+        if (!dragging and committed_idx != pi) {
+            if (c.now - capture.stamp >= 0.1) {
+                budding = true;
+                bud_idx = pi;
+            } else {
+                c.scheduleRefresh(0.1 - (c.now - capture.stamp));
+            }
+        }
+    }
+
+    const bud_fx_key = w.childId(grid_lens_id, 0x7ab0);
+    var bud_amount: f32 = 0;
+    var bud_vp: ?w.Rect = null;
+    var rest_alpha: f32 = 1;
+    const want_bud_fx = !c.scheduler.reduce_motion and !c.paused() and (budding or c.fxGet(bud_fx_key) != null);
+    if (want_bud_fx) {
+        const slot_fx = try c.fx(bud_fx_key, .{ .tab = .{} });
+        const fdt = slot_fx.stepDelta(c.now, false);
+        const tf = &slot_fx.payload.tab;
+        if (budding) {
+            tf.bud_index = bud_idx;
+            tf.bud_active = true;
+        } else if (tf.bud_active and (dragging or committed_now or pressed_idx == null)) {
+            tf.bud_active = false;
+        }
+        const bud_target: f32 = if (tf.bud_active) 1 else 0;
+        const bud_moving = tf.bud.step(bud_target, ui.liquid.press, fdt, 0.012);
+        if (!tf.bud_active and tf.bud.x < 0.01) tf.bud.snap(0);
+        const fade_target: f32 = if (tf.bud_active) 0 else 1;
+        const fade_step: f32 = @floatCast(@min(1.0, fdt / 0.14));
+        if (tf.highlight_fade != fade_target) {
+            if (fade_target < tf.highlight_fade) tf.highlight_fade = @max(0, tf.highlight_fade - fade_step) else tf.highlight_fade = @min(1, tf.highlight_fade + fade_step);
+        }
+        bud_amount = std.math.clamp(tf.bud.x, 0, 1.12);
+        rest_alpha = tf.highlight_fade;
+        if (bud_amount > 0.01 and tf.bud_index < slots.len) bud_vp = slots[tf.bud_index].card_r;
+        const fx_active = bud_moving or tf.highlight_fade != fade_target;
+        slot_fx.active = fx_active;
+        if (fx_active) {
+            c.animateVelocity(220);
+        } else if (!tf.bud_active and tf.bud.x == 0 and tf.highlight_fade == 1) {
+            c.removeFx(bud_fx_key);
+        }
+    }
+
+    const lens_target_idx: ?usize = if (dragging) preview_idx else committed_idx;
+    var has_lens = false;
+    var grid_lens: ui.liquid.Pose = .{ .bounds = .{} };
+    var lens_vp = w.Rect{};
+    var grid_raised: f32 = 0;
+    var grid_rest_k: f32 = 1;
+    if (lens_target_idx) |ti| {
+        has_lens = true;
+        var goal = slots[ti].rel_r;
+        if (dragging) {
+            const px = c.pointer.x - p.body.x - card_w * 0.5;
+            const py = c.pointer.y - p.start - card_h * 0.5;
+            goal.x = std.math.clamp(px, 0, @max(@as(f32, 0), p.body.w - goal.w));
+            goal.y = std.math.clamp(py, grid_doc_top, @max(grid_doc_top, grid_doc_bottom - goal.h));
+        }
+        var is_horiz = true;
+        if (c.state.getPtr(grid_lens_id)) |mem| if (mem.rect_anim) |ra| {
+            const adx = @abs(goal.x - ra.from.x);
+            const ady = @abs(goal.y - ra.from.y);
+            if (adx > 1 or ady > 1) is_horiz = adx >= ady;
+        };
+        const held = dragging or (pressed_idx != null and pressed_idx == committed_idx);
+        grid_lens = try ui.liquid.travel(c, grid_lens_id, visible.items[ti].mid, goal, .{
+            .horizontal = is_horiz,
+            .squeeze = 0.045,
+            .keyboard = c.focus_visible,
+            .held = held,
+            .dragging = dragging,
+            .bar = true,
+        });
+        grid_lens.track_bounds = null;
+        grid_lens.rest_alpha = rest_alpha;
+        if (bud_vp) |br| {
+            grid_lens.bud_bounds = br;
+            grid_lens.bud_amount = bud_amount;
+        }
+        lens_vp = rect(p.body.x + grid_lens.bounds.x, p.start + grid_lens.bounds.y, grid_lens.bounds.w, grid_lens.bounds.h);
+        grid_raised = grid_lens.raised(c);
+        grid_rest_k = 1.0 - grid_raised;
+    }
+
+    // Pass 1: Underlying frosted Atelier glass card faces (fade smoothly beneath resting Liquid Glass card).
+    for (visible.items, slots) |item, *slot| {
+        const cov = if (has_lens) grid_lens.coverage(slot.rel_r) else @as(f32, 0);
+        const face = 1.0 - cov * grid_rest_k * rest_alpha;
+        try paintModelCardSurface(p, item, slot, face, has_lens);
+    }
+
+    // Pass 2: Molded Liquid Glass active card cushion behind the selected card's content (0 FPS at rest).
+    if (has_lens and grid_rest_k * rest_alpha > 0.01 and !lens_vp.intersect(p.view).isEmpty()) {
+        try paintLiquidSelectedModelCard(c, lens_vp, 12, grid_rest_k * rest_alpha, grid_lens.glow);
+    }
+
+    // Pass 3: Crisp card typography, brand icon tiles, Liquid Glass default/effort pills, & interactive controls.
+    var models_dirty = false;
+    var delete_model_idx: ?usize = null;
+    for (visible.items, slots, 0..) |item, *slot, mi| {
+        const is_active_card = if (dragging) (preview_idx == mi) else (committed_idx == mi);
+        switch (try paintModelCardContent(p, prov, item, slot, is_active_card)) {
+            .none => {},
+            .updated => models_dirty = true,
+            .deleted => if (item.model_index) |del_i| {
+                delete_model_idx = del_i;
+            },
+        }
+    }
+
+    // Pass 4: Overhanging crystal-clear GPU refracting Liquid Glass droplet lens during 2D glide/hold/drag.
+    if (has_lens and (!lens_vp.intersect(p.view).isEmpty() or bud_amount > 0.01)) {
+        try grid_lens.paintTravelOverlay(c, lens_vp, 12, 1);
     }
     if (custom_prov != null) {
         if (delete_model_idx) |di| {
@@ -2803,16 +3334,6 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
             try f.emit(.{ .provider_save = draft_cfg.* });
             c.requestFrame();
         }
-    }
-    // Render thinking level strip cleanly BELOW the full 2-column model grid so the card grid stays uninterrupted
-    if (effort_card) |sel| {
-        try p.beginSection();
-        const sel_target = sel.pick.provider;
-        const track = m.keyed(m.keyed(id("catalog.effort"), sel_target), sel.qualified);
-        if (try @import("thinking_level.zig").control(p, track, sel.model.efforts, sel.effort)) |value| {
-            try saveDefault(f, .{ .provider = sel_target, .model = sel.qualified, .effort = value });
-        }
-        try p.endSection();
     }
 
     if (visible.items.len == 0) {
@@ -2921,7 +3442,8 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
 
     // Left 36x36 brand icon tile
     const tile_r = rect(card.x + 14, card.y + 14, 36, 36);
-    try brandTile(c, prov.config.id, title, tile_r, if (is_expired) .danger else if (is_connected) .success else .neutral);
+    const partial = is_expired and (is_pi or is_opencode) and g.oauthSummary(acc).count != 0;
+    try brandTile(c, prov.config.id, title, tile_r, if (partial) .neutral else if (is_expired) .danger else if (is_connected) .success else .neutral);
 
     // Right action controls
     var actions_left = card.right() - 14;
@@ -2948,9 +3470,9 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         // Serene built-in hero matching Screenshot 3; surface direct Re-login CTA when expired.
         const cfg_r = rect(card.right() - 40, card.y + 19, 26, 26);
         const cfg_in = try c.control(w.childId(prov.key, 12), cfg_r, true);
-        if (cfg_in.hovered or cfg_in.focused) {
-            try l.hoverGlass(c, cfg_r, 7);
-            try c.icon(.sliders, rect(cfg_r.x + 6, cfg_r.y + 6, 14, 14), pal.accent);
+        const cfg_ht = try l.hoverGlassTween(c, w.childId(prov.key, 782), cfg_r, 7, cfg_in.hovered or cfg_in.focused);
+        if (cfg_ht > 0.01) {
+            try c.icon(.sliders, rect(cfg_r.x + 6, cfg_r.y + 6, 14, 14), ui.theme.withAlpha(pal.accent, cfg_ht));
         }
         if (cfg_in.clicked) {
             s.runtime_index = l.selected(&g.runtime_ids, prov.config.id);
@@ -2959,7 +3481,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         }
         actions_left = cfg_r.x - 8;
         if (is_expired) {
-            const rel_lbl = s.local("Sign in again", "重新登录");
+            const rel_lbl = if (partial) s.local("Manage accounts", "管理账号") else s.local("Sign in again", "重新登录");
             const rel_w = @min(124, try l.buttonWidth(c, rel_lbl, null));
             const rel_r = rect(actions_left - rel_w, card.y + 19, rel_w, 26);
             if (try l.accentButton(c, w.childId(prov.key, 13), rel_r, rel_lbl, null, true)) {
@@ -2981,13 +3503,16 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     const name_w = @min(avail_w, try textWidth(c, title, 13.5, .semibold));
     try c.labelWeight(rect(text_x, card.y + 12, name_w + 4, 22), title, 13.5, .semibold, pal.text, false);
 
-    const show_account_identity = prov.builtin and !is_pi;
+    const show_account_identity = prov.builtin and !is_pi and !is_opencode;
+    const identity = if ((is_pi or is_opencode) and rt.Available) try g.oauthSummary(acc).text(f) else "";
     var bx = text_x + name_w + 8;
     if (show_account_identity and acc.isUsable() and acc.plan.len > 0 and bx + 42 < actions_left) {
         const pw = try quietBadge(c, bx, card.y + 13.5, acc.plan, true);
         bx += pw + 6;
     }
-    const status_lbl = if (is_expired)
+    const status_lbl = if (partial)
+        s.local("Some accounts expired", "部分账号失效")
+    else if (is_expired)
         (if (acc.isVerificationRequired()) s.local("Verify required", "需要验证") else s.local("Expired", "登录已失效"))
     else if (is_pi or is_opencode)
         (if (rt.Available) s.local("Ready", "已就绪") else s.local("Not installed", "未安装"))
@@ -2999,8 +3524,8 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         s.local("Enabled", "已启用")
     else
         s.local("Disabled", "已停用");
-    if (bx + 68 <= actions_left) {
-        const pill_tone: PillTone = if (is_expired) .danger else if (is_connected) .success else .neutral;
+    if (bx + @max(68, try textWidth(c, status_lbl, 11, .medium) + 25) <= actions_left) {
+        const pill_tone: PillTone = if (partial) .warning else if (is_expired) .danger else if (is_connected) .success else .neutral;
         const sw = try statusDotPillTone(c, bx, card.y + 13, status_lbl, pill_tone);
         bx += sw + 6;
     }
@@ -3018,7 +3543,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         }
     }
 
-    // Line 2: Subtitle (email for built-in subscription, version for Pi without OAuth info, or base_url for custom provider)
+    // Native OAuth accounts and attached Go credentials are separate sign-ins.
     const sub: m.Str = blk: {
         if (prov.builtin) {
             if (show_account_identity and acc.email.len > 0 and acc.workspace.len > 0 and !std.ascii.eqlIgnoreCase(acc.email, acc.workspace)) {
@@ -3031,9 +3556,11 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
                     m.fallback(oauth.?.email, m.fallback(oauth.?.org_name, s.local("Go OAuth connected", "Go OAuth 已连接")))
                 else
                     m.fallback(ac.base_url, m.fallback(ac.name, "OpenCode Go"));
+                if (identity.len > 0) break :blk try f.fmt("{s} · {s}", .{ identity, go_info });
                 if (rt.Version.len > 0) break :blk try f.fmt("{s} · {s}", .{ rt.Version, go_info });
                 break :blk go_info;
             }
+            if (identity.len > 0) break :blk if (rt.Version.len > 0) try f.fmt("{s} · {s}", .{ identity, rt.Version }) else identity;
             if (rt.Version.len > 0) break :blk rt.Version;
             break :blk if (is_pi)
                 s.local("Model catalog synced from local Pi CLI.", "模型目录来自本地 Pi CLI。")
@@ -3047,6 +3574,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     try c.labelStyled(rect(text_x, card.y + 35, if (show_copy_url) avail_w - 22 else avail_w, 16), sub, .{
         .px = 11.5,
         .mono = !prov.builtin and prov.config.base_url.len > 0,
+        .ellipsis = true,
         .color = pal.text_muted,
     });
     if (show_copy_url) {
@@ -3199,7 +3727,7 @@ pub fn paintJevIntegrationSection(p: *l.Pane, key_prefix: m.Str, show_config_cta
     const dag_r = try p.flatRow(
         s.local("DAG Judge (Jev option)", "DAG 评审节点可选用 Jev"),
         s.local("Expose Jev as an optional System One judge runner in DAG Studio workflows.", "在 DAG 工作流画布中将 Jev 作为评审节点的执行器可选项，毫秒级完成分支路由。"),
-        44,
+        w.ControlMetrics.switch_w,
         24,
         true,
     );
@@ -3211,7 +3739,7 @@ pub fn paintJevIntegrationSection(p: *l.Pane, key_prefix: m.Str, show_config_cta
     const handoff_r = try p.flatRow(
         s.local("Agent switch context pruning", "切换 Agent 上下文裁剪判断"),
         s.local("Use Jev System One to judge historical turn relevance and prune unrelated context when switching agents.", "在跨 Agent 切换会话时，用 Jev 并行评估历史轮次相关性并智能裁剪无关上下文。"),
-        44,
+        w.ControlMetrics.switch_w,
         24,
         true,
     );
@@ -3223,7 +3751,7 @@ pub fn paintJevIntegrationSection(p: *l.Pane, key_prefix: m.Str, show_config_cta
     const bot_r = try p.flatRow(
         s.local("Bot autonomous approval", "Bot 自动审批能力"),
         s.local("Use Jev System One to evaluate Bot file edits and dispatched agent approval requests.", "使用 Jev 对 Bot 文件编辑与派发智能体的审批请求进行毫秒级安全裁判（高风险拦截、低置信回退）。"),
-        44,
+        w.ControlMetrics.switch_w,
         24,
         false,
     );
@@ -3234,13 +3762,13 @@ pub fn paintJevIntegrationSection(p: *l.Pane, key_prefix: m.Str, show_config_cta
     try p.endSection();
 }
 
-fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
+fn stage(p: *l.Pane, prov: Provider, prov_index: usize, fill_height: bool) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
 
-    // 1. Floating Provider Hero Header Card
-    const slide = try l.PageSlide.begin(c, id("provider.detail.slide"), prov.key, 12, 0.21);
+    // 1. Floating Provider Hero Header Card — pure vertical glide matching vertical provider sidebar order
+    const slide = try l.PageSlide.beginVerticalKeyed(c, id("provider.detail.slide"), prov.key, prov_index, 18, 0.25);
     defer slide.finish(c);
     const hero_act = try paintProviderHero(p, prov);
 
@@ -3336,19 +3864,28 @@ fn compactProviders(p: *l.Pane) !void {
         try p.note(s.local("No matching providers", "没有匹配的供应商"));
         return;
     }
-    var current = for (cards.items) |prov| {
-        if (prov.key == s.provider) break prov;
-    } else cards.items[0];
+    var current = cards.items[0];
+    var current_idx: usize = 0;
+    for (cards.items, 0..) |prov, i| {
+        if (prov.key == s.provider) {
+            current = prov;
+            current_idx = i;
+            break;
+        }
+    }
     const cols = @min(2, cards.items.len);
     var row: w.Rect = undefined;
     for (cards.items, 0..) |prov, i| {
         if (i % cols == 0) row = p.spacedRow(58, 8);
         const tile = l.column(row, i % cols, cols, 8);
         if (!tile.intersect(p.view).isEmpty()) try l.glassCard(c, tile);
-        if (try providerCard(p, prov, current.key, tile)) current = prov;
+        if (try providerCard(p, prov, current.key, tile)) {
+            current = prov;
+            current_idx = i;
+        }
     }
     p.y += 6;
-    try stage(p, current, false);
+    try stage(p, current, current_idx, false);
 }
 
 pub fn paint(p: *l.Pane) !void {
@@ -3363,7 +3900,7 @@ pub fn paint(p: *l.Pane) !void {
             break;
         };
     }
-    const mode_tr = try l.ViewTransition.begin(c, id("provider.mode.transition"), @intFromBool(s.new_provider != null), p.view, 22, 0.24, 0.20);
+    const mode_tr = try l.ViewTransition.beginVertical(c, id("provider.mode.transition"), @intFromBool(s.new_provider != null), p.view, 16, 0.24, 0.20);
     defer mode_tr.finish(c);
     if (s.new_provider) |number| {
         _ = try editor(p, try wizardProvider(f, number));
@@ -3386,7 +3923,7 @@ pub fn paint(p: *l.Pane) !void {
     // Pinned bottom full-width bordered "+ Add provider" button (bottom == rail_inner.bottom() - 1 == stage.bottom() - 1)
     try addProvider(f, rect(rail_inner.x, rail_inner.bottom() - 31, rail_inner.w, 30));
 
-    const prov = blk: {
+    const picked = blk: {
         const list = rail_inner.inset(.{ .top = 38, .bottom = 38 });
         var scroll = try l.Pane.begin(f, list, list.w, id("provider.list"), &s.provider_scroll);
         defer scroll.restore();
@@ -3401,10 +3938,41 @@ pub fn paint(p: *l.Pane) !void {
         const inner = rect(left.right() + 14, left.y, p.body.right() - left.right() - 14, height - 8);
         var body = try l.Pane.begin(f, inner, inner.w, id("model.stage"), &s.model_scroll);
         defer body.restore();
-        try stage(&body, prov, true);
+        try stage(&body, picked.provider, picked.index, true);
         try body.finish();
         p.y = left.bottom();
     }
+}
+
+test "a default model with thinking levels adds no extra row below the provider grid" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 660, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.provider = providerId("codex", true);
+    var models: [9]pcol.ModelInfo = undefined;
+    inline for (&models, 0..) |*model, i| model.* = .{ .id = std.fmt.comptimePrint("model-{d}", .{i}), .is_default = i == 0 };
+    state.data.runtimes = &.{.{ .ID = "codex", .Available = true, .Models = &models }};
+    tester.setView(struct {
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            _ = try m.paintSettingsModal(c, r, @ptrCast(@alignCast(c.user_data.?)));
+        }
+    }.paint, &state);
+    try tester.frame();
+    const grid_height = state.model_scroll.height;
+    models[0].efforts = &.{ "low", "medium", "high" };
+    models[0].default_effort = "medium";
+    tester.ctx.requestFrame();
+    try tester.frame();
+    const pill = w.childId(modelId(providerId("codex", true), models[0].id), 1);
+    for (tester.ctx.layout.regions.items) |region| {
+        if (region.id == pill) break;
+    } else return error.MissingCardEffortPicker;
+    try t.expectEqual(grid_height, state.model_scroll.height);
 }
 
 test "custom provider model management works directly on model cards without duplicate list or inline status banner" {
@@ -3965,34 +4533,194 @@ test "switching to Add Provider and wizard steps animates smoothly and settles t
     // Warm up at rest in provider list mode (index = 0).
     try tester.frame();
     try tester.frame();
-    const mode_mem = try tester.ctx.memory(id("provider.mode.transition"));
-    try t.expectEqual(@as(usize, 0), mode_mem.index);
-    try t.expectApproxEqAbs(@as(f64, 1.0), mode_mem.tween.?.value, 0.001);
+    const mode_key = id("provider.mode.transition");
+    try t.expectEqual(@as(usize, 0), tester.ctx.state.getPtr(mode_key).?.index);
+    try t.expectApproxEqAbs(@as(f64, 1.0), tester.ctx.state.getPtr(mode_key).?.tween.?.value, 0.001);
 
     // Click "+ 添加供应商" -> transitions smoothly from 0 -> 1 with active tween.
     const add_btn = Host.region(tester.ctx, id("provider.header.add")) orelse return error.MissingHeaderAddButton;
     try tester.click(add_btn.x + add_btn.w / 2, add_btn.y + add_btn.h / 2);
     try tester.advance(16);
     try t.expect(state.new_provider != null);
-    try t.expectEqual(@as(usize, 1), mode_mem.index);
-    try t.expect(mode_mem.tween.?.value < 1.0);
-    try t.expect(mode_mem.tween.?.active);
+    try t.expectEqual(@as(usize, 1), tester.ctx.state.getPtr(mode_key).?.index);
+    try t.expect(tester.ctx.state.getPtr(mode_key).?.tween.?.value < 1.0);
+    try t.expect(tester.ctx.state.getPtr(mode_key).?.tween.?.active);
 
     // After 300ms elapsed, mode transition settles cleanly to 1.0 (0 FPS at rest).
     try tester.advance(300);
-    try t.expectApproxEqAbs(@as(f64, 1.0), mode_mem.tween.?.value, 0.001);
-    try t.expect(!mode_mem.tween.?.active);
+    try t.expectApproxEqAbs(@as(f64, 1.0), tester.ctx.state.getPtr(mode_key).?.tween.?.value, 0.001);
+    try t.expect(!tester.ctx.state.getPtr(mode_key).?.tween.?.active);
 
     // Clicking a preset advances wizard step 0 -> 1 with active step transition animation.
     const key = providerId("custom-1", false);
+    const step_key = w.childId(key, id("provider.wizard.step"));
     const card0 = Host.region(tester.ctx, w.childId(id("provider.preset"), 0)) orelse return error.MissingPresetCard;
     try tester.click(card0.x + card0.w / 2, card0.y + card0.h / 2);
     try tester.frame();
     try t.expectEqual(@as(u8, 1), state.provider_wizard_step);
     try tester.advance(16);
-    const step_mem = try tester.ctx.memory(w.childId(key, id("provider.wizard.step")));
-    try t.expectEqual(@as(usize, 1), step_mem.index);
-    try t.expect(step_mem.tween.?.active);
+    try t.expectEqual(@as(usize, 1), tester.ctx.state.getPtr(step_key).?.index);
+    try t.expect(tester.ctx.state.getPtr(step_key).?.tween.?.active);
     try tester.advance(300);
-    try t.expect(!step_mem.tween.?.active);
+    try t.expect(!tester.ctx.state.getPtr(step_key).?.tween.?.active);
+}
+
+test "vertical provider sidebar switches along vertical display order with zero horizontal drift" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 760, false);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+
+    const runtimes = [_]pcol.RuntimeInfo{
+        .{ .ID = "codex", .Name = "Codex", .Available = true },
+        .{ .ID = "agy", .Name = "AGY", .Available = true },
+        .{ .ID = "claude", .Name = "Claude Code", .Available = true },
+    };
+    state.data.runtimes = &runtimes;
+    state.provider = providerId("codex", true);
+
+    const Host = struct {
+        s: *m.SettingsState,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, r, h.s);
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    try tester.frame();
+
+    const slide_key = id("provider.detail.slide");
+    const agy_key = providerId("agy", true);
+    const claude_key = providerId("claude", true);
+    const agy_r = Host.region(tester.ctx, agy_key) orelse return error.MissingAgyRow;
+    try tester.click(agy_r.x + agy_r.w / 2, agy_r.y + agy_r.h / 2);
+    try tester.advance(16);
+    const mem_down = tester.ctx.state.getPtr(slide_key) orelse return error.MissingSlideMem;
+    try t.expectEqual(@as(f32, 1.0), mem_down.scalar);
+    try t.expect(mem_down.tween.?.active);
+
+    const claude_r = Host.region(tester.ctx, claude_key) orelse return error.MissingClaudeRow;
+    try tester.click(claude_r.x + claude_r.w / 2, claude_r.y + claude_r.h / 2);
+    try tester.advance(16);
+    try t.expectEqual(@as(f32, 1.0), tester.ctx.state.getPtr(slide_key).?.scalar);
+
+    // Clicking back UP to AGY must reverse vertically (`scalar == -1`), independent of hash values.
+    try tester.click(agy_r.x + agy_r.w / 2, agy_r.y + agy_r.h / 2);
+    try tester.advance(16);
+    try t.expectEqual(@as(f32, -1.0), tester.ctx.state.getPtr(slide_key).?.scalar);
+
+    // Settle cleanly to 0 FPS.
+    for (0..35) |_| try tester.advance(16);
+    try t.expect(!tester.ctx.state.getPtr(slide_key).?.tween.?.active);
+}
+
+test "model studio grid selection glides with 2D Liquid Glass lens, supports drag-to-select, isolates child controls, and settles to 0 FPS" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 820, false);
+    defer tester.deinit();
+    tester.ctx.palette = ui.theme.palette(.spring_missive, false);
+    tester.ctx.palette.glass_level = 0.65;
+
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+
+    const models = [_]pcol.ModelInfo{
+        .{ .id = "gpt-6.3-astra", .name = "GPT-6.3-Astra", .efforts = &.{ "low", "medium", "high" }, .default_effort = "medium", .is_default = true },
+        .{ .id = "gpt-6.2-astra", .name = "GPT-6.2-Astra", .efforts = &.{ "low", "medium", "high" } },
+        .{ .id = "gpt-6.2-sol", .name = "GPT-6.2-Sol", .efforts = &.{ "low", "medium", "high" } },
+        .{ .id = "gpt-6.1-terra", .name = "GPT-6.1 Terra", .efforts = &.{ "low", "medium", "high" } },
+    };
+    const runtimes = [_]pcol.RuntimeInfo{
+        .{ .ID = "codex", .Name = "Codex", .Available = true, .Models = &models },
+    };
+    state.data.runtimes = &runtimes;
+    state.prefs.LastRuntime = "codex";
+    state.prefs.LastModel = "gpt-6.3-astra";
+    state.prefs.LastEffort = "medium";
+    const prov_key = providerId("codex", true);
+    state.provider = prov_key;
+
+    const Host = struct {
+        s: *m.SettingsState,
+        last_model: m.Str = "",
+        fav_toggles: usize = 0,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            const acts = try m.paintSettingsModal(c, r, h.s);
+            for (acts) |act| {
+                switch (act) {
+                    .select_model_default => |pick| {
+                        h.last_model = pick.model;
+                        h.s.prefs.LastModel = pick.model;
+                    },
+                    .runtime_set_default => |rd| {
+                        h.last_model = rd.model;
+                        h.s.prefs.LastModel = rd.model;
+                    },
+                    .toggle_favorite_model => h.fav_toggles += 1,
+                    else => {},
+                }
+            }
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |rg| if (rg.id == key) return rg.rect.intersect(rg.clip);
+            return null;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    for (0..45) |_| try tester.advance(16);
+    try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+
+    const mid0 = modelId(prov_key, "gpt-6.3-astra");
+    const mid1 = modelId(prov_key, "gpt-6.2-astra");
+    const mid3 = modelId(prov_key, "gpt-6.1-terra");
+    const lens_key = w.childId(id("models.grid.lens"), prov_key);
+
+    // 1. Clicking card 1 (right column) commits it, launches 2D traveling Liquid Glass lens, and settles to 0 FPS.
+    const r1 = Host.region(tester.ctx, mid1) orelse return error.MissingCard1;
+    try tester.click(r1.x + r1.w * 0.5, r1.y + r1.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqualStrings("gpt-6.2-astra", host.last_model);
+    try t.expect(ui.liquid.inFlight(tester.ctx, lens_key));
+    for (0..80) |_| try tester.advance(16);
+    try t.expect(!ui.liquid.inFlight(tester.ctx, lens_key));
+    try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+
+    // 2. Pressing card 1 and dragging diagonally to card 3 commits card 3 on release and settles to 0 FPS.
+    const r1_now = Host.region(tester.ctx, mid1) orelse return error.MissingCard1Now;
+    const r3 = Host.region(tester.ctx, mid3) orelse return error.MissingCard3;
+    try tester.mouseDown(r1_now.x + r1_now.w * 0.5, r1_now.y + r1_now.h * 0.5);
+    try tester.advance(16);
+    try tester.moveMouse(r3.x + r3.w * 0.5, r3.y + r3.h * 0.5);
+    try tester.advance(16);
+    try t.expect(ui.liquid.inFlight(tester.ctx, lens_key));
+    try tester.mouseUp(r3.x + r3.w * 0.5, r3.y + r3.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqualStrings("gpt-6.1-terra", host.last_model);
+    for (0..80) |_| try tester.advance(16);
+    try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+
+    // 3. Clicking card 0's favorite star toggles favorite without changing the selected model.
+    const star0 = Host.region(tester.ctx, w.childId(mid0, 0)) orelse return error.MissingStar0;
+    try tester.click(star0.x + star0.w * 0.5, star0.y + star0.h * 0.5);
+    try tester.advance(16);
+    try t.expectEqual(@as(usize, 1), host.fav_toggles);
+    try t.expectEqualStrings("gpt-6.1-terra", host.last_model);
 }

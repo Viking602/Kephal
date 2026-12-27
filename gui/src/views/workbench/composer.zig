@@ -932,7 +932,7 @@ pub fn animatedBounds(f: *b.Frame, pane: b.R, target: b.R) b.R {
         if (motion_ok and !s.dock_rect.isEmpty()) {
             s.dock_transition = .{
                 .start = c.now,
-                .duration = if (is_new) 0.30 else 0.26,
+                .duration = if (is_new) 0.36 else 0.26,
                 .from_y = s.dock_rect.y,
                 .from_w = s.dock_rect.w,
                 .to_new_session = is_new,
@@ -1020,20 +1020,66 @@ pub fn steerHint(f: *const b.Frame, shortcut: bool) []const u8 {
         f.s.tr("Send guidance to the active turn", "向当前回合发送引导消息");
 }
 
+fn submitBot(f: *b.Frame) !void {
+    const editor = &f.s.compose.draft().editor;
+    const text = std.mem.trim(u8, editor.text(), " \n\r\t");
+    if (editor.composition() != null or text.len == 0 or f.s.bots.pending) return;
+    if (!f.s.bots.canSend()) return f.emit(.{ .bot_panel = .settings });
+    b.chat.recordLaunch(f, f.s.compose.editor_rect, text);
+    return f.emit(.{ .bot_send = .{
+        .id = f.s.bots.state.bot_id,
+        .conversation = f.thread.ID,
+        .text = try f.c.temp().dupe(u8, editor.text()),
+    } });
+}
+
+test "Bot sends always address the conversation, including while busy" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "bot-chat");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    state.bot_active = true;
+    state.bots.state = .{
+        .bot_id = "pilot",
+        .busy = true,
+        .active_message = "current",
+        .bots = &.{.{ .id = "pilot", .conversation_id = "chat", .model = .{ .model_id = "model" } }},
+    };
+    try c.beginFrame(740, 560, 1, 1);
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .thread = .{ .ID = "chat", .Runtime = "bot", .Title = "Pilot" } };
+    try state.compose.bind(&f);
+    const placeholder = composerPlaceholder(&f);
+    f.run = .{ .ID = "current", .ThreadID = "chat", .Runtime = "bot", .State = "running" };
+    try t.expectEqualStrings(placeholder, composerPlaceholder(&f));
+    try state.compose.draft().editor.setText("只看测试");
+    state.compose.send_on_enter = true;
+    try t.expect(try intercept(&f, .enter, .{}));
+    try t.expect(try intercept(&f, .enter, .{ .alt = true }));
+    try t.expect(!try intercept(&f, .enter, .{ .shift = true }));
+    f.run = null;
+    state.bots.state.busy = false;
+    state.bots.state.active_message = "";
+    try submitMode(&f, false);
+    state.bots.pending = true;
+    try submitMode(&f, false);
+    try t.expectEqual(3, f.actions.items.len);
+    for (f.actions.items) |action| {
+        const msg = action.bot_send;
+        try t.expectEqualStrings("pilot", msg.id);
+        try t.expectEqualStrings("chat", msg.conversation);
+        try t.expectEqualStrings("只看测试", msg.text);
+    }
+    _ = try c.finishFrame(false);
+}
+
 fn submitMode(f: *b.Frame, force_steer: bool) !void {
+    if (f.s.bot_active) return submitBot(f);
     const d = f.s.compose.draft();
     if (d.editor.composition() != null) return;
     const raw_src = std.mem.trim(u8, d.editor.text(), " \n\r\t");
-    if (f.s.bot_active) {
-        if (raw_src.len == 0 or f.s.bots.pending) return;
-        if (!f.s.bots.canSend()) return f.emit(.{ .bot_panel = .settings });
-        b.chat.recordLaunch(f, f.s.compose.editor_rect, raw_src);
-        return f.emit(.{ .bot_send = .{
-            .id = f.s.bots.state.bot_id,
-            .conversation = f.thread.ID,
-            .text = try f.c.temp().dupe(u8, d.editor.text()),
-        } });
-    }
     const has_ann = f.s.timeline.annotations.items.items.len > 0;
     if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
     const steer = f.run != null and force_steer;
@@ -1268,7 +1314,6 @@ fn intercept(f: *b.Frame, k: w.Key, mods: w.Mods) !bool {
 
 fn composerPlaceholder(f: *b.Frame) []const u8 {
     if (f.s.bot_active) {
-        if (f.run != null) return f.s.tr("Queue a message…", "排队发送下一条消息…");
         return std.fmt.allocPrint(f.c.temp(), "{s}{s}{s}", .{ f.s.tr("Message ", "给 "), f.thread.Title, f.s.tr("", " 发消息") }) catch f.s.tr("Message your bot…", "给 Bot 发消息…");
     }
     if (f.run == null) return f.s.tr("Ask anything…", "想问什么都可以…");
@@ -1417,7 +1462,7 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
     const m_anim = try c.memory(b.id("composer.suggestions.enter"));
     const m_snap = c.paused() or c.instant_transition or c.serial <= 1;
     if (m_anim.tween == null) {
-        m_anim.tween = .init(0, 1, 0.15, .softEase);
+        m_anim.tween = .init(0, 1, 0.185, .disclosureOpen);
     } else _ = m_anim.tween.?.step(c.dt);
     if (m_snap) m_anim.tween.?.snap();
     const m_p: f32 = @floatCast(m_anim.tween.?.value);
@@ -1449,8 +1494,16 @@ fn mentionMenu(f: *b.Frame, anchor: b.R) !void {
     }
     try c.label(rect(menu.x + 12, menu.bottom() - 25, menu.w - 24, 22), "↑↓ · Enter/Tab · Esc", 11, c.palette.text_muted, false);
     if (m_p < 0.999) {
-        const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else (1 - m_p) * 5 * c.scale;
-        c.scene.applyPoseAndOpacity(m_first, m_clips, 0, dy, 1, 1, 0, 0, m_p);
+        const op = std.math.clamp(m_p / 0.62, 0, 1);
+        if (c.scheduler.reduce_motion) {
+            c.scene.applyPoseAndOpacity(m_first, m_clips, 0, 0, 1, 1, 0, 0, op);
+        } else {
+            const sc: f32 = 0.945 + 0.055 * m_p;
+            const above = menu.y < anchor.y;
+            const dy = (1 - m_p) * (if (above) @as(f32, 4.0) else -4.0) * c.scale;
+            const py = (if (above) menu.bottom() else menu.y) * c.scale;
+            c.scene.applyPoseAndOpacity(m_first, m_clips, 0, dy, sc, sc, (menu.x + menu.w * 0.22) * c.scale, py, op);
+        }
     }
 }
 
@@ -1810,7 +1863,7 @@ fn paintRichMenu(
     }
     const trap = b.keyId(menu_id, "backdrop");
     if (open.*) for (c.events.items) |ev| {
-        if ((ev.target == trap and ev.input == .down) or
+        if ((ev.target == trap and (ev.input == .down or ev.input == .context)) or
             (c.layout.focus_trap == trap and ev.input == .key and ev.input.key.code == .escape))
         {
             open.* = false;
@@ -1842,7 +1895,7 @@ fn paintRichMenu(
         try c.region(trap, c.viewport, false, .default);
         try c.region(menu_id, pop, false, .default);
     }
-    const panel_r: f32 = 18;
+    const panel_r: f32 = 22;
     const geom = trans.stretchGeometry(c, anchor, pop, panel_r);
     if (geom.panel_alpha > 0.01 and geom.live_panel.w > 6 and geom.live_panel.h > 6) {
         const glass_first = c.scene.items.items.len;
@@ -1851,9 +1904,9 @@ fn paintRichMenu(
             const env_x = @min(anchor.x, pop.x);
             const env_y = @min(anchor.y, pop.y);
             const env = rect(env_x, env_y, @max(anchor.right(), pop.right()) - env_x, @max(anchor.bottom(), pop.bottom()) - env_y);
-            try b.ui.glass.paintOverlayGlassAnchored(c, geom.live_panel, geom.live_radius, env, .popover);
+            try b.ui.glass.paintOverlayGlassAnchored(c, geom.live_panel, geom.live_radius, env, .dropdown);
         } else {
-            try b.ui.glass.paintOverlayGlass(c, geom.live_panel, geom.live_radius, .popover);
+            try b.ui.glass.paintOverlayGlass(c, geom.live_panel, geom.live_radius, .dropdown);
         }
         if (geom.panel_alpha < 0.999) {
             c.scene.applyPoseAndOpacity(glass_first, glass_clip, 0, 0, 1, 1, 0, 0, geom.panel_alpha);
@@ -1905,7 +1958,7 @@ fn paintRichMenu(
             defer if (geom.animating) c.scene.popClip() catch unreachable;
             if (hl.alpha > 0.01 and !hl.r.isEmpty()) {
                 const hl_r = rect(pop.x + hl.r.x, pop.y + hl.r.y, hl.r.w, hl.r.h);
-                try b.ui.glass.paintGlassRowHighlight(c, hl_r, 12, 0, hl.alpha);
+                try b.ui.glass.paintLiquidMenuHighlight(c, hl_r, 16, 0, hl.alpha);
             }
             for (items, 0..) |item, i| {
                 const row_r = rect(pop.x + 6, pop.y + 6 + row_h * b.num(i), pop.w - 12, row_h);
@@ -1915,15 +1968,21 @@ fn paintRichMenu(
                 const is_sel = i == selected;
                 const accent = item.tint orelse p.accent;
                 if (is_sel) {
-                    try c.border(row_r, 12, b.ui.theme.withAlpha(accent, if (p.dark) 0.14 else 0.09), b.ui.theme.withAlpha(accent, 0.30), 1);
+                    const sel_bg = if (item.tint) |t|
+                        b.ui.theme.withAlpha(t, if (p.dark) 0.14 else 0.09)
+                    else if (p.dark)
+                        b.ui.theme.rgba(255, 255, 255, 0.08)
+                    else
+                        b.ui.theme.rgba(0, 0, 0, 0.055);
+                    try c.box(row_r, 16, sel_bg);
                 }
-                if (hit.focused and c.focus_visible) try c.border(row_r, 12, @splat(0), p.focus, 1);
-                const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.icon_muted;
-                const title_ink = if (item.tint) |t| t else if (is_sel) p.text else p.text;
-                try c.icon(item.icon, rect(row_r.x + 9, row_r.y + 14, 14, 14), icon_ink);
-                try c.labelWeight(rect(row_r.x + 31, row_r.y + 5, @max(0, row_r.w - 56), 17), item.title, 12, .medium, title_ink, false);
-                try c.label(rect(row_r.x + 31, row_r.y + 22, @max(0, row_r.w - 56), 15), item.subtitle, 10.5, p.text_subtle, false);
-                if (is_sel) try c.icon(.check, rect(row_r.right() - 21, row_r.y + 14.5, 13, 13), accent);
+                if (hit.focused and c.focus_visible) try c.border(row_r, 16, @splat(0), p.focus, 1);
+                const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.text;
+                const title_ink = if (item.tint) |t| t else p.text;
+                try c.icon(item.icon, rect(row_r.x + 11, row_r.y + 13.5, 15, 15), icon_ink);
+                try c.labelWeight(rect(row_r.x + 35, row_r.y + 5, @max(0, row_r.w - 60), 17), item.title, 12.5, .medium, title_ink, false);
+                try c.label(rect(row_r.x + 35, row_r.y + 22, @max(0, row_r.w - 60), 15), item.subtitle, 10.5, p.text_subtle, false);
+                if (is_sel) try c.icon(.check, rect(row_r.right() - 23, row_r.y + 14, 14, 14), accent);
                 trans.applyRow(c, pop, anchor, i, items.len, row_first, row_clip);
             }
             if (trans.list_out < 0.999 or @abs(geom.list_ride_y) > 0.05) {
@@ -2049,21 +2108,40 @@ const Toolbar = struct {
     }
 
     fn surface(c: *b.C, r: b.R, hit: w.Interaction, press: w.ButtonPress) !void {
-        if (press.hover > 0.001) {
-            const bg = b.ui.theme.mix(c.palette.surface_hover, c.palette.surface_pressed, std.math.clamp(press.amount, 0, 1));
-            try c.box(r, radius, b.ui.theme.withAlpha(bg, bg[3] * press.hover));
-            try press.lens(c, r, radius, 0);
-        }
-        if (hit.focused and c.focus_visible) try c.border(r, radius, @splat(0), c.palette.focus, 1.5);
+        press.trackPointer(c, r);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            r,
+            radius,
+            .subtle,
+            hit.hovered,
+            hit.pressed,
+            hit.focused,
+            false,
+            false,
+            press.hover,
+            press.lean(c, r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
     }
 
-    const menu_pad: f32 = 47; // icon inset 8 + icon 15 + gap 4 + trailing chevron and padding 20
+    const menu_pad: f32 = 54; // symmetric pad_x 10 + icon 15 + gap 5 + gap 4 + chevron 10 + pad_x 10
     fn menu(c: *b.C, r: b.R, icon: w.IconId, label: []const u8, ink: w.Color, key: u64, open: bool) !void {
-        if (r.w == height) return c.icon(icon, centered(r, icon_size), ink);
-        try c.icon(icon, glyph(r, r.x + 8, icon_size), ink);
-        try c.labelWeight(rect(r.x + 27, r.y, r.w - menu_pad, r.h), label, 12, .medium, ink, false);
+        if (r.w <= height + 0.5) return c.icon(icon, centered(r, icon_size), ink);
+        const pad_x: f32 = 10;
+        const inner = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
+        const gap_l: f32 = 5;
+        const gap_r: f32 = 4;
+        const chev_w: f32 = 10;
+        const avail_tw = @max(0, inner.w - icon_size - gap_l - gap_r - chev_w);
+        const tw = @min(avail_tw, try b.textWidth(c, label, 12, .medium));
+        const content_w = icon_size + gap_l + tw + gap_r + chev_w;
+        const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+        try c.icon(icon, glyph(r, start_x, icon_size), ink);
+        try c.labelWeight(rect(start_x + icon_size + gap_l, r.y, @min(avail_tw, tw + 1), r.h), label, 12, .medium, ink, false);
         const turn = try c.tweenInteractive(key, if (open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, glyph(r, r.right() - 16, 10), turn, ink);
+        try b.live_shimmer.paintDownChevron(c, glyph(r, start_x + icon_size + gap_l + tw + gap_r, chev_w), turn, ink);
     }
 
     // Reserve each menu's hit target before fitting long model names. A compact
@@ -2154,40 +2232,27 @@ fn paintUnifiedCapsule(
         .clicked = left_hit.clicked or right_hit.clicked,
     });
     defer group.apply(c, capsule);
-    // 1. Single liquid-glass capsule shell: soft shadow + 100° gradient + 1px bright rim.
+    group.trackPointer(c, capsule);
+    // 1. Unified whisper-soft translucent capsule shell matching titlebar pills.
     const q = c.pixels(capsule);
     const rad = Toolbar.radius * c.scale;
-    try c.scene.shadow(
-        .{ q[0], q[1] + 1 * c.scale, q[2], q[3] },
-        rad,
-        b.ui.theme.rgba(18, 24, 34, if (p.dark) 0.16 else 0.06),
-        2 * c.scale,
-        q,
+    const capsule_open = s.picker_open or s.effort_open or s.orch_open;
+    try b.ui.glass.paintSoftCapsule(
+        c,
+        capsule,
+        left_hit.hovered or right_hit.hovered,
+        left_hit.pressed or right_hit.pressed,
         false,
+        false,
+        capsule_open,
+        group.hover,
+        group.lean(c, capsule),
+        std.math.clamp(group.amount, 0, 1),
+        group.light,
     );
-    const grad_a = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.10) else switch (p.preset) {
-        .graphite => b.ui.theme.rgba(255, 255, 255, 0.68),
-        else => b.ui.theme.rgba(255, 255, 255, 0.72),
-    };
-    const grad_b = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.05) else switch (p.preset) {
-        .spring_missive => b.ui.theme.rgba(234, 246, 242, 0.54),
-        .nebula => b.ui.theme.rgba(238, 234, 255, 0.52),
-        .graphite => b.ui.theme.rgba(238, 244, 246, 0.48),
-        .velvet_eclipse => b.ui.theme.rgba(248, 234, 238, 0.54),
-        .glacier_violet => b.ui.theme.rgba(234, 238, 252, 0.54),
-        .wonder_horizon => b.ui.theme.rgba(248, 234, 244, 0.54),
-        .aurora_slate => b.ui.theme.rgba(230, 246, 248, 0.54),
-    };
-    if (p.glass_level <= 0.005 or b.ui.theme.system_high_contrast)
-        try c.box(capsule, Toolbar.radius, b.ui.theme.withAlpha(p.surface_raised, 1))
-    else
-        try c.scene.linearOklab(q, rad, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] * 0.18 }, &.{
-            .{ .at = 0, .color = grad_a },
-            .{ .at = 1, .color = grad_b },
-        });
 
-    // Subtle zone hover highlight clipped inside the capsule pill (white frosted wash in light mode).
-    const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.09) else b.ui.theme.rgba(255, 255, 255, 0.44);
+    // Subtle zone hover highlight clipped inside the capsule pill.
+    const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.09) else b.ui.theme.rgba(255, 255, 255, 0.36);
     const left_wash = try c.tweenInteractive(b.id("composer.model.wash"), if (left_hit.hovered or s.picker_open) 1 else 0, 0.12, .easeOutCubic);
     const right_wash = try c.tweenInteractive(b.id("composer.option.wash"), if (has_right and (right_hit.hovered or s.effort_open or s.orch_open)) 1 else 0, 0.12, .easeOutCubic);
     if (left_wash > 0.001 or right_wash > 0.001) {
@@ -2198,14 +2263,10 @@ fn paintUnifiedCapsule(
     }
 
     const expired = models.selectionAccountExpired(f, selected);
-    const rim = if (expired)
-        b.ui.theme.withAlpha(p.danger, if (p.dark) 0.72 else 0.65)
-    else if (p.dark)
-        b.ui.theme.rgba(255, 255, 255, 0.16)
-    else
-        b.ui.theme.rgba(255, 255, 255, 0.84);
-    try c.border(capsule, Toolbar.radius, if (expired) b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06) else @splat(0), rim, 1);
-    try group.lens(c, capsule, Toolbar.radius, 0.64);
+    if (expired) {
+        const rim = b.ui.theme.withAlpha(p.danger, if (p.dark) 0.72 else 0.65);
+        try c.border(capsule, Toolbar.radius, b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06), rim, 1);
+    }
     if ((left_hit.focused or right_hit.focused) and c.focus_visible) {
         try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), p.focus, 1.5);
     }
@@ -2358,6 +2419,7 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 25, 1);
     state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
     try textArea(f, state.editor_rect);
+    const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
     const plus = Toolbar.button(r.x + 10, r.bottom() - 10 - Toolbar.height, Toolbar.height);
     try c.box(plus, Toolbar.radius, c.palette.surface_hover);
     if ((try w.iconButton(c, b.id("bot.assign"), plus, .plus, .{
@@ -2365,7 +2427,6 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
         .tooltip = f.s.tr("Delegate a task", "派发任务"),
         .disabled = bot.invalidated or f.s.bots.pending or f.run != null,
     })).clicked) try f.emit(.{ .bot_panel = .dispatch });
-    const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
     const stop = f.run != null and !ready;
     const send = Toolbar.button(r.right() - 10 - Toolbar.height, plus.y, Toolbar.height);
     const hit = try c.control(b.id("send"), send, !f.s.bots.pending and (ready or stop));
@@ -2379,11 +2440,7 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     if (hit.clicked) {
         if (stop) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } }) else try submitMode(f, false);
     }
-    if (hit.hovered) try tooltipDelayed(c, send, if (stop) f.s.tr("Stop", "停止") else if (f.run != null) f.s.tr("Queue message", "排队发送") else f.s.tr("Send", "发送"), 0.35);
-    if (f.s.bots.state.queued > 0) {
-        const count = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("Queued", "排队中"), f.s.bots.state.queued });
-        try drawTnumLabel(c, rect(r.x + 8, r.y - 29, r.w - 16, 24), count, 12, .medium, false, c.palette.text_muted);
-    }
+    if (hit.hovered) try tooltipDelayed(c, send, if (stop) f.s.tr("Stop", "停止") else f.s.tr("Send", "发送"), 0.35);
 }
 
 pub fn paint(f: *b.Frame, r: b.R) !void {
@@ -2556,22 +2613,21 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         if (charge > 0) {
             const face = c.scene.items.items.len;
             const clip = c.scene.clips.items.len;
-            const sq = c.pixels(send_r);
-            try c.scene.shadow(
-                .{ sq[0], sq[1] + 2 * c.scale, sq[2], sq[3] },
-                (send_r.w / 2) * c.scale,
-                b.ui.theme.withAlpha(p.primary_fill, if (p.dark) 0.32 else 0.24),
-                4 * c.scale,
-                sq,
+            if (ready) press.trackPointer(c, send_r);
+            try b.ui.glass.paintLiquidButtonEx(
+                c,
+                send_r,
+                send_r.w * 0.5,
+                .accent,
+                send_hit.hovered,
+                send_hit.pressed,
+                send_hit.focused,
                 false,
+                press.hover,
+                press.lean(c, send_r),
+                std.math.clamp(press.amount, 0, 1),
+                press.light,
             );
-            const g0 = if (send_hit.pressed) b.ui.theme.mix(p.send_grad[0], b.ui.theme.hex(0x000000), 0.12) else if (send_hit.hovered) b.ui.theme.mix(p.send_grad[0], b.ui.theme.hex(0xffffff), 0.10) else p.send_grad[0];
-            const g1 = if (send_hit.pressed) b.ui.theme.mix(p.send_grad[1], b.ui.theme.hex(0x000000), 0.12) else if (send_hit.hovered) b.ui.theme.mix(p.send_grad[1], b.ui.theme.hex(0xffffff), 0.10) else p.send_grad[1];
-            try c.scene.linearOklab(sq, (send_r.w / 2) * c.scale, .{ sq[0], sq[1], sq[0] + sq[2], sq[1] + sq[3] }, &.{
-                .{ .at = 0, .color = g0 },
-                .{ .at = 1, .color = g1 },
-            });
-            try press.lens(c, send_r, (send_r.w / 2), 0.65);
             if (charge < 1) c.scene.applyPoseAndOpacity(face, clip, 0, 0, 1, 1, 0, 0, charge);
         }
         const arrow = Toolbar.centered(send_r, (Toolbar.icon_size - 2 * (1 - charge)) * send_alpha);
@@ -2597,10 +2653,25 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const stop_r = circles.stop;
         const stop_hit = if (f.run != null and stop_r.w >= 20) try c.control(b.id("stop"), stop_r, !cancelling) else w.Interaction{};
         const press = try w.ButtonPress.begin(c, b.id("stop"), stop_hit);
-        const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.pressed) 0.28 else if (stop_hit.hovered) 0.20 else 0.12);
-        const stop_rim = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.48 else 0.34);
-        try c.border(stop_r, (stop_r.w / 2), stop_bg, stop_rim, 1);
-        try press.lens(c, stop_r, (stop_r.w / 2), 0.45);
+        if (!cancelling) press.trackPointer(c, stop_r);
+        const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.pressed) 0.24 else if (stop_hit.hovered) 0.18 else 0.11);
+        const stop_rim = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.46 else 0.30);
+        try c.border(stop_r, stop_r.w * 0.5, stop_bg, stop_rim, 1);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            stop_r,
+            stop_r.w * 0.5,
+            .subtle,
+            stop_hit.hovered,
+            stop_hit.pressed,
+            stop_hit.focused,
+            cancelling,
+            false,
+            press.hover,
+            press.lean(c, stop_r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
         if (stop_hit.focused and c.focus_visible) try c.border(stop_r, (stop_r.w / 2), @splat(0), p.focus, 1.5);
         if (cancelling and stop_r.w >= 20) {
             try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(stop_r, 14), p.danger, f.store.connected);
@@ -2614,44 +2685,51 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     if (pose.steer > 0.001) {
         const steer_lbl = f.s.tr("Steer", "引导");
-        const steer_w = 40 + try b.textWidth(c, steer_lbl, 12, b.weight(540));
+        const steer_tw = try b.textWidth(c, steer_lbl, 12, b.weight(540));
+        const steer_pad_x: f32 = 11;
+        const steer_gap: f32 = 5.5;
+        const steer_w = @ceil(steer_tw) + Toolbar.icon_size + steer_gap + steer_pad_x * 2;
         const visible_w = steer_w * pose.steer;
         const h = @min(Toolbar.height, visible_w);
         const steer_r = rect(right_x - visible_w, toolbar_y + (Toolbar.height - h) / 2, visible_w, h);
         const disabled = !f.store.connected or d.editor.text().len > 32 * 1024;
         const sh = if (steer and visible_w >= Toolbar.height) try c.control(b.id("composer.steer"), steer_r, !disabled) else w.Interaction{};
         const press = try w.ButtonPress.begin(c, b.id("composer.steer"), sh);
+        if (!disabled) press.trackPointer(c, steer_r);
         const theme = b.ui.theme;
-        const white = theme.hex(0xffffff);
-        const fill = if (disabled)
-            b.chat_annotations.settingsGlassTint(c, 0.44, 0.36)
-        else if (sh.hovered)
-            b.chat_annotations.settingsGlassTint(c, 0.84, 0.64)
-        else
-            b.chat_annotations.settingsGlassTint(c, 0.64, 0.48);
-        const border = if (disabled) p.border_subtle else if (sh.focused and c.focus_visible) p.focus else if (sh.hovered) p.border_strong else if (p.glass_level <= 0.005) p.border else theme.mix(p.border, theme.withAlpha(white, if (p.dark) 0.24 else 0.78), if (p.dark) 0.34 else 0.38);
         const first = c.scene.items.items.len;
         const first_clip = c.scene.clips.items.len;
         const radius = @min(visible_w / 2, Toolbar.radius);
-        if (!disabled and p.glass_level > 0.005) {
-            var shadow = c.pixels(steer_r);
-            shadow[1] += c.scale;
-            try c.scene.shadow(shadow, radius * c.scale, if (p.dark) theme.rgba(0, 0, 0, 0.26) else theme.rgba(18, 28, 42, 0.045), 2 * c.scale, c.pixels(steer_r), false);
-        }
-        try c.border(steer_r, radius, fill, border, if (sh.focused and c.focus_visible) 1.5 else 1);
-        try press.lens(c, steer_r, radius, 0.58);
-        if (visible_w > 8) {
-            const size = Toolbar.icon_size * h / Toolbar.height;
-            const gx = steer_r.x + @min(10, (visible_w - size) / 2);
-            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, gx, size), if (sh.hovered and !disabled) p.accent else p.icon_muted);
-        }
+        try b.ui.glass.paintLiquidButtonEx(
+            c,
+            steer_r,
+            radius,
+            .glass,
+            sh.hovered,
+            sh.pressed,
+            sh.focused,
+            disabled,
+            press.hover,
+            press.lean(c, steer_r),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
         // Do not draw a clipped label into a partly opened pill.
         const label_alpha = std.math.clamp(1 - (steer_w - visible_w) / 9, 0, 1);
-        if (label_alpha > 0) {
-            const ink = if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20);
-            try c.labelWeight(rect(steer_r.x + 29, steer_r.y, steer_w - 40, steer_r.h), steer_lbl, 12, b.weight(540), theme.withAlpha(ink, ink[3] * label_alpha), false);
+        if (visible_w > 8) {
+            const size = Toolbar.icon_size * h / Toolbar.height;
+            const inner = steer_r.inset(.symmetric(@min(steer_pad_x, visible_w * 0.25), 0));
+            const avail_tw = @max(0, inner.w - size - steer_gap);
+            const tw = @min(avail_tw, steer_tw);
+            const content_w = if (label_alpha > 0) size + steer_gap + tw else size;
+            const start_x = if (label_alpha > 0) inner.x + @max(0, (inner.w - content_w) * 0.5) else steer_r.x + (visible_w - size) * 0.5;
+            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, start_x, size), if (sh.hovered and !disabled) p.accent else p.icon_muted);
+            if (label_alpha > 0) {
+                const ink = if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20);
+                try c.labelWeight(rect(start_x + size + steer_gap, steer_r.y, @min(avail_tw, tw + 1), steer_r.h), steer_lbl, 12, b.weight(540), theme.withAlpha(ink, ink[3] * label_alpha), false);
+            }
         }
-        const opacity = @min(1, pose.steer * 2) * (if (disabled) @as(f32, 0.45) else 1);
+        const opacity = @min(1, pose.steer * 2);
         if (opacity < 1) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, opacity);
         press.apply(c, steer_r);
         if (sh.hovered) try tooltipDelayed(c, steer_r, steerHint(f, true), 0.35);

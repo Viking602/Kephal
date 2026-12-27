@@ -1,4 +1,4 @@
-//! Exercise real Bot RPCs, provider HTTP, dispatch, queue, store and summary.
+//! Exercise real Bot RPCs, provider HTTP, continuous chat, dispatch and storage.
 //! Only the provider and the external agent executable are replaced.
 const std = @import("std");
 const testing = std.testing;
@@ -85,10 +85,12 @@ fn serve(listener: *std.Io.net.Server) !void {
         .{ .input = "fixture-diff-ok", .output = try functionCall(ar, "list_files", .{ .project_id = "p-bot", .path = "" }) },
         .{ .input = "note.txt", .output = try functionCall(ar, "read_file", .{ .project_id = "p-bot", .path = "note.txt", .offset = "" }) },
         .{ .input = "before", .output = edit },
-        .{ .input = "queued question", .output = summary ++ "\n\n" },
+        .{ .input = "what did you find", .output = summary ++ "\n\n" },
+        .{ .input = "check before writing", .output = edit },
+        .{ .input = "keep the original", .output = summary ++ "\n\n" },
         .{ .input = "approve this", .output = edit },
         .{ .input = "written", .output = summary ++ "\n\n" },
-        .{ .input = "resume waiting", .output = summary ++ "\n\n" },
+        .{ .input = "include the summary", .output = summary ++ "\n\n" },
         .{ .input = "scheduled review", .output = summary ++ "\n\n" },
         .{ .input = "scheduled review", .output = summary ++ "\n\n" },
     };
@@ -254,17 +256,39 @@ test "bot integration: scoped decision model dispatches to a human thread then s
     try testing.expectEqual(1, pending.dispatches.len);
     try testing.expectError(error.ApprovalExpired, rpc(d, ar, "bot.decide", .{ .bot_id = id, .approval_id = "wrong", .decision = "accept" }));
     try testing.expectError(error.BotChanged, rpc(d, ar, "bot.stop", .{ .bot_id = id, .run_id = "old" }));
-    const queued: protocol.BotRequest = .{ .bot_id = id, .client_id = "next", .text = "queued question" };
-    for (0..2) |_| try testing.expectEqual(1, (try rpc(d, ar, "bot.send", queued)).queued);
     try testing.expectError(error.BotBusy, rpc(d, ar, "bot.save", .{ .bot = created.bots[0] }));
     _ = try rpc(d, ar, "bot.decide", .{ .bot_id = id, .approval_id = pending.approval.?.id, .decision = "decline" });
-    const drained = try waitForIdle(d, ar, id);
-    try testing.expectEqual(0, drained.queued);
-    const tail = drained.messages[drained.messages.len - 3 ..];
+    const declined = try waitForIdle(d, ar, id);
+    try testing.expectEqualStrings("Declined", declined.messages[declined.messages.len - 1].content);
+    // A regular send is valid even if the Bot finished since the GUI last refreshed.
+    const followup = try runTurn(d, ar, .{ .bot_id = id, .client_id = "question", .text = "what did you find" });
+    try testing.expectEqual(0, followup.queued);
+    const tail = followup.messages[followup.messages.len - 3 ..];
     try testing.expectEqualStrings("Declined", tail[0].content);
-    try testing.expectEqualStrings("queued question", tail[1].content);
+    try testing.expectEqualStrings("what did you find", tail[1].content);
     try testing.expectEqualStrings("assistant", tail[2].role);
     try testing.expectEqualStrings("before", try tmp.dir.readFileAlloc(testing.io, "note.txt", ar, .limited(128)));
+    const editing = try waitForEdit(d, ar, .{ .bot_id = id, .client_id = "edit-steer", .text = "check before writing" });
+    var update = protocol.BotRequest{ .bot_id = id, .client_id = "correction", .text = "keep the original", .run_id = pending.active_message };
+    try testing.expectError(error.BotTurnChanged, rpc(d, ar, "bot.send", update));
+    update.run_id = "";
+    const steered = try rpc(d, ar, "bot.send", update);
+    try testing.expect(steered.busy and steered.approval == null and steered.queued == 0);
+    try testing.expectEqualStrings(editing.active_message, steered.active_message);
+    try testing.expectError(error.ApprovalExpired, rpc(d, ar, "bot.decide", .{ .bot_id = id, .approval_id = editing.approval.?.id, .decision = "accept" }));
+    const revised = try waitForIdle(d, ar, id);
+    const last = revised.messages[revised.messages.len - 4 ..];
+    for (last) |msg| try testing.expectEqualStrings(editing.active_message, msg.turn_id);
+    try testing.expectEqualStrings("skipped", last[1].status);
+    try testing.expectEqualStrings("steer", last[2].role);
+    try testing.expectEqualStrings("assistant", last[3].role);
+    try testing.expectEqualStrings("before", try tmp.dir.readFileAlloc(testing.io, "note.txt", ar, .limited(128)));
+    try testing.expectEqual(revised.messages.len, (try rpc(d, ar, "bot.send", update)).messages.len);
+    update.run_id = editing.active_message;
+    try testing.expectError(error.CommandConflict, rpc(d, ar, "bot.send", update));
+    const history = try store.history(ar, &d.store, created.bots[0], "");
+    try testing.expectEqualStrings("user", history[history.len - 2].role);
+    try testing.expectEqualStrings("keep the original", history[history.len - 2].content);
     const next = try waitForEdit(d, ar, .{ .bot_id = id, .client_id = "edit-2", .text = "approve this" });
     try testing.expectError(error.ApprovalExpired, rpc(d, ar, "bot.decide", .{ .bot_id = id, .approval_id = pending.approval.?.id, .decision = "accept" }));
     _ = try rpc(d, ar, "bot.decide", .{ .bot_id = id, .approval_id = next.approval.?.id, .decision = "accept" });
@@ -272,25 +296,49 @@ test "bot integration: scoped decision model dispatches to a human thread then s
     try testing.expectEqual(1, done.dispatches.len);
     try testing.expectEqualStrings("after", try tmp.dir.readFileAlloc(testing.io, "note.txt", ar, .limited(128)));
 
-    // Simulate a crash between claiming a turn and finishing it. Only the untouched request is dequeued.
+    // A crash must not repeat started work. A chat awaiting capacity is
+    // visible, accepts edits, and resumes with all of them in one request.
     try store.send(&d.store, created.bots[0], "unfinished", "unfinished", "never replay", "send/test");
     try store.exec(&d.store, "UPDATE bot_messages SET role='user' WHERE id='unfinished'", &.{});
+    try store.steer(ar, &d.store, created.bots[0], "unfinished", 0, "before-crash", "still unfinished", "steer/test");
     {
         // Occupy the worker slots without starting unrelated provider requests.
         const slots = "0123456789abcdef";
         var occupied: @import("engine.zig").Job = undefined;
         defer subs.bots.jobs.clearRetainingCapacity();
         for (0..slots.len) |i| try subs.bots.jobs.put(a, slots[i..][0..1], &occupied);
+        const paused = try rpc(d, ar, "bot.send", .{ .bot_id = id, .client_id = "before-stop", .text = "stop before starting" });
+        try testing.expect(paused.busy and paused.active_message.len != 0 and paused.queued == 0);
+        try testing.expectError(error.BotChanged, rpc(d, ar, "bot.stop", .{ .bot_id = id, .run_id = "stale" }));
+        const stopped = try rpc(d, ar, "bot.stop", .{ .bot_id = id, .run_id = paused.active_message });
+        try testing.expect(!stopped.busy and stopped.queued == 0);
+        try testing.expectEqualStrings("Canceled", stopped.messages[stopped.messages.len - 1].content);
         const waiting: protocol.BotRequest = .{ .bot_id = id, .client_id = "waiting", .text = "resume waiting" };
-        for (0..2) |_| try testing.expectEqual(1, (try rpc(d, ar, "bot.send", waiting)).queued);
+        const first = try rpc(d, ar, "bot.send", waiting);
+        try testing.expect(first.busy and first.queued == 0 and first.bots[0].running);
+        try testing.expectEqualStrings(waiting.text, first.messages[first.messages.len - 1].content);
+        const detail: protocol.BotRequest = .{ .bot_id = id, .client_id = "more", .text = "include the summary" };
+        for (0..2) |_| {
+            const updated = try rpc(d, ar, "bot.send", detail);
+            try testing.expectEqualStrings(first.active_message, updated.active_message);
+            try testing.expectEqual(0, updated.queued);
+            try testing.expectEqual(first.messages.len + 1, updated.messages.len);
+            try testing.expectEqualStrings(detail.text, updated.messages[updated.messages.len - 1].content);
+        }
+        try testing.expectEqual(1, try store.queued(ar, &d.store, created.bots[0]));
     }
     try subs.bots.recover(d);
     const recovered = try waitForIdle(d, ar, id);
     try testing.expectEqual(0, recovered.queued);
-    try testing.expectEqualStrings("BotInterrupted", recovered.messages[recovered.messages.len - 3].content);
-    const resumed = recovered.messages[recovered.messages.len - 2];
+    const restored = recovered.messages[recovered.messages.len - 7 ..];
+    try testing.expectEqualStrings("steer", restored[0].role);
+    try testing.expectEqualStrings("BotInterrupted", restored[1].content);
+    try testing.expectEqualStrings("Canceled", restored[3].content);
+    const resumed = restored[4];
     try testing.expectEqualStrings("resume waiting", resumed.content);
-    try testing.expectEqualStrings("assistant", recovered.messages[recovered.messages.len - 1].role);
+    try testing.expectEqualStrings("include the summary", restored[5].content);
+    try testing.expectEqualStrings("assistant", restored[6].role);
+    for (restored[4..]) |msg| try testing.expectEqualStrings(resumed.id, msg.turn_id);
     for (0..50) |i| {
         const key = try std.fmt.allocPrint(ar, "page-{d}", .{i});
         try store.send(&d.store, created.bots[0], key, key, "question", "manual/test");
@@ -435,7 +483,7 @@ fn runAgentWithApprovals(_: ?*anyopaque, d: *Daemon, turn: *Turn) void {
     d.event_cv.broadcast(io);
 }
 
-fn serveGrokBotFlow(listener: *std.Io.net.Server) !void {
+fn serveGrokBotFlow(listener: *std.Io.net.Server, d: *Daemon, bot_id: Str) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const ar = arena.allocator();
@@ -502,7 +550,26 @@ fn serveGrokBotFlow(listener: *std.Io.net.Server) !void {
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"{\\\"decision\\\":\\\"accept\\\",\\\"reason\\\":\\\"requested test command\\\"}\"}]}]}}\n\n";
     const dispatch_final = try functionCall(ar, "send_message", .{ .text = "代理已经完成检查。", .final = "true" });
 
-    const exchanges = [_]struct { input: Str, tools: bool, output: Str }{
+    // The test releases this command only after receiving the interim answer.
+    const hold = if (@import("builtin").os.tag == .windows)
+        "powershell.exe -NoProfile -NonInteractive -Command \"while (-not (Test-Path ready)) { Start-Sleep -Milliseconds 50 }; Write-Output done\""
+    else
+        "while [ ! -f ready ]; do sleep 0.05; done; echo done";
+    var slow = run_cmd_item;
+    slow.arguments = try std.json.Stringify.valueAlloc(ar, .{ .project_id = "p-seg", .command = hold }, .{});
+    const stale = .{
+        .type = "function_call",
+        .name = "run_command",
+        .call_id = "stale",
+        .arguments = try std.json.Stringify.valueAlloc(ar, .{ .project_id = "p-seg", .command = "echo stale > stale.txt" }, .{}),
+    };
+    const command_batch = try std.fmt.allocPrint(ar, "data: {s}\n\n", .{try std.json.Stringify.valueAlloc(ar, .{
+        .type = "response.completed",
+        .response = .{ .status = "completed", .output = .{ slow, stale } },
+    }, .{})});
+    const interim = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"working on it\"}]}]}}\n\n";
+    const detail = try std.mem.replaceOwned(u8, ar, interim, "working on it", "checking the first command");
+    const exchanges = [_]struct { input: Str, tools: bool, output: Str = "", steer: Str = "", latest_user: Str = "" }{
         .{ .input = "check direct tools", .tools = true, .output = round1 },
         .{ .input = "hello-direct-bot", .tools = true, .output = round2 },
         .{ .input = "silent tool rounds", .tools = true, .output = silent1 },
@@ -510,13 +577,28 @@ fn serveGrokBotFlow(listener: *std.Io.net.Server) !void {
         .{ .input = "<system_reminder>", .tools = true, .output = after_reminder },
         .{ .input = "\\\"sent\\\":true", .tools = true, .output = pass_reply },
         .{ .input = "dispatch with approvals", .tools = true, .output = dispatch_round },
-        .{ .input = "zig build test", .tools = false, .output = judge_reply },
+        .{ .input = "zig build test", .tools = false, .steer = "report progress now" },
+        .{ .input = "run checks and tests", .tools = true, .latest_user = "report progress now", .output = try functionCall(ar, "send_message", .{ .text = "still checking", .final = "true" }) },
+        .{ .input = "report progress now", .tools = false, .output = judge_reply },
         .{ .input = "both-approvals-passed", .tools = true, .output = dispatch_final },
+        .{ .input = "new request", .tools = true, .output = try functionCall(ar, "send_message", .{ .text = "starting", .final = "false" }) },
+        .{ .input = "starting", .tools = true, .steer = "only Zig" },
+        .{ .input = "starting", .tools = true, .latest_user = "only Zig", .steer = "keep it short" },
+        .{ .input = "only Zig", .tools = true, .latest_user = "keep it short", .output = try functionCall(ar, "send_message", .{ .text = "short Zig answer", .final = "true" }) },
+        .{ .input = "hold this command", .tools = true, .output = command_batch },
+        .{ .input = "skipped", .tools = false, .latest_user = "skip the next command", .output = interim },
+        .{ .input = "working on it", .tools = false, .latest_user = "what are you checking", .output = detail },
+        .{ .input = "exit_code", .tools = true, .latest_user = "what are you checking", .output = try functionCall(ar, "send_message", .{ .text = "one command ran", .final = "true" }) },
     };
 
+    // Keep superseded HTTP requests open until the end. Waiting for an old
+    // response or starting a second FIFO turn cannot satisfy this script.
+    var stalled: std.ArrayList(std.Io.net.Stream) = .empty;
+    defer for (stalled.items) |conn| conn.close(testing.io);
     for (exchanges) |exchange| {
         const conn = try listener.accept(testing.io);
-        defer conn.close(testing.io);
+        var held = false;
+        defer if (!held) conn.close(testing.io);
         var in_buffer: [4096]u8 = undefined;
         var out_buffer: [4096]u8 = undefined;
         var in = conn.reader(testing.io, &in_buffer);
@@ -530,6 +612,33 @@ fn serveGrokBotFlow(listener: *std.Io.net.Server) !void {
         defer value.deinit();
         try testing.expectEqual(exchange.tools, value.value.object.contains("tools"));
         try testing.expect(std.mem.indexOf(u8, body, exchange.input) != null);
+        if (exchange.latest_user.len != 0) {
+            const inputs = value.value.object.get("input").?.array.items;
+            const last = inputs[inputs.len - 1].object;
+            try testing.expectEqualStrings("user", last.get("role").?.string);
+            try testing.expectEqualStrings(exchange.latest_user, last.get("content").?.string);
+            try testing.expectEqual(1, std.mem.count(u8, body, exchange.latest_user));
+            if (std.mem.eql(u8, exchange.latest_user, "what are you checking")) {
+                const previous = inputs[inputs.len - 2].object;
+                try testing.expectEqualStrings("assistant", previous.get("role").?.string);
+                try testing.expectEqualStrings("working on it", previous.get("content").?.string);
+            }
+        }
+        if (exchange.steer.len != 0) {
+            const before = try rpc(d, ar, "bot.state", .{ .bot_id = bot_id });
+            try testing.expect(before.busy and before.active_message.len != 0);
+            const req = protocol.BotRequest{ .bot_id = bot_id, .conversation_id = before.bots[0].conversation_id, .text = exchange.steer, .client_id = exchange.steer };
+            for (0..2) |_| {
+                const updated = try rpc(d, ar, "bot.send", req);
+                try testing.expectEqualStrings(before.active_message, updated.active_message);
+                try testing.expectEqual(0, updated.queued);
+                try testing.expectEqual(before.messages.len + 1, updated.messages.len);
+                try testing.expectEqualStrings("steer", updated.messages[updated.messages.len - 1].role);
+            }
+            try stalled.append(ar, conn);
+            held = true;
+            continue;
+        }
         try request.respond(exchange.output, .{
             .keep_alive = false,
             .extra_headers = &.{.{ .name = "Content-Type", .value = "text/event-stream" }},
@@ -537,7 +646,7 @@ fn serveGrokBotFlow(listener: *std.Io.net.Server) !void {
     }
 }
 
-test "bot integration: Grok-Bot send_message bubbles, direct tools, silent-tool reminder, and autonomous approval" {
+test "bot integration: steer during inference, command execution and dispatch approval without losing results" {
     const a = testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -575,7 +684,7 @@ test "bot integration: Grok-Bot send_message bubbles, direct tools, silent-tool 
         .project_id = "p-seg",
         .model = .{ .provider_id = "local-bot", .model_id = "team/fast" },
     } });
-    var provider = try testing.io.concurrent(serveGrokBotFlow, .{&listener});
+    var provider = try testing.io.concurrent(serveGrokBotFlow, .{ &listener, d, created.bot_id });
     defer provider.cancel(testing.io) catch {};
 
     // Turn 1: send_message bubbles are intentionally emitted by tool calls; private prose never leaks!
@@ -609,7 +718,48 @@ test "bot integration: Grok-Bot send_message bubbles, direct tools, silent-tool 
     try testing.expectEqual(@as(usize, 1), state3.dispatches.len);
     try testing.expectEqualStrings("completed", state3.dispatches[0].state);
     try testing.expectEqualStrings("both-approvals-passed", state3.dispatches[0].result);
+    try testing.expectEqualStrings("still checking", state3.messages[state3.messages.len - 2].content);
     try testing.expectEqualStrings("代理已经完成检查。", state3.messages[state3.messages.len - 1].content);
 
+    const state4 = try runTurn(d, ar, .{ .bot_id = created.bot_id, .client_id = "seg-4", .text = "new request" });
+    const turn = state4.messages[state3.messages.len..];
+    try testing.expectEqual(5, turn.len);
+    for (turn, [_]Str{ "new request", "starting", "only Zig", "keep it short", "short Zig answer" }) |msg, expected| {
+        try testing.expectEqualStrings(turn[0].id, msg.turn_id);
+        try testing.expectEqualStrings(expected, msg.content);
+    }
+    const running = try rpc(d, ar, "bot.send", .{ .bot_id = created.bot_id, .client_id = "seg-5", .text = "hold this command" });
+    const started = std.Io.Clock.awake.now(testing.io);
+    const followups = [_]Str{ "skip the next command", "what are you checking" };
+    for ([_]Str{ "run_command", "working on it", "checking the first command" }, 0..) |expected, i| {
+        while (true) {
+            if (started.untilNow(testing.io, .awake).toMilliseconds() > 8000) return error.SteeringTimeout;
+            try testing.io.sleep(.fromMilliseconds(10), .awake);
+            var poll = std.heap.ArenaAllocator.init(a);
+            defer poll.deinit();
+            const state = try rpc(d, poll.allocator(), "bot.state", .{ .bot_id = created.bot_id });
+            try testing.expectEqualStrings(running.active_message, state.active_message);
+            const last = state.messages[state.messages.len - 1];
+            if (std.mem.eql(u8, expected, if (i == 0) last.tool else last.content)) break;
+        }
+        if (i < followups.len) {
+            const update = try rpc(d, ar, "bot.send", .{ .bot_id = created.bot_id, .client_id = followups[i], .text = followups[i] });
+            try testing.expectEqualStrings(running.active_message, update.active_message);
+            try testing.expectEqual(0, update.queued);
+        }
+    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ready", .data = "" });
+    const done = try waitForIdle(d, ar, created.bot_id);
+    const tail = done.messages[state4.messages.len..];
+    try testing.expectEqual(7, tail.len);
+    try testing.expectEqualStrings("completed", tail[1].status);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "stale.txt", .{}));
+    const history = try store.history(ar, &d.store, created.bots[0], "");
+    const order = [_]Str{ followups[0], "working on it", followups[1], "checking the first command", "one command ran" };
+    for (tail[2..], history[history.len - order.len ..], order) |visible, recorded, expected| {
+        try testing.expectEqualStrings(running.active_message, visible.turn_id);
+        try testing.expectEqualStrings(expected, visible.content);
+        try testing.expectEqualStrings(expected, recorded.content);
+    }
     try provider.await(testing.io);
 }

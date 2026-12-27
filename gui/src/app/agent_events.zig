@@ -115,7 +115,7 @@ pub fn classify(kind: Str, title: Str, text: Str) Event {
     if (oneOf(name, &.{ "send_message", "message_send" })) return .peer;
     if (oneOf(name, &.{ "wait", "wait_agent", "subagent_wait" })) return .wait;
     if (nameIs(name, "subagent_status")) return .status;
-    if (collab or oneOf(name, &.{ "list_agents", "subagent_cancel", "subagent_followup", "close_agent", "send_input", "taskoutput" })) return .control;
+    if (collab or oneOf(name, &.{ "list_agents", "subagent_cancel", "subagent_close", "subagent_followup", "close_agent", "manage_subagents", "send_input", "taskoutput" })) return .control;
     return .none;
 }
 
@@ -141,5 +141,7 @@ test "only tool identities can delegate, never command text, output, argument na
     try expect(Event.delegate, classify("tool", "call_tool", "{\"name\":\"kephal.delegate_task\"}\n{\"result\":true}"));
     try expect(Event.wait, classify("tool", "tool", "{\"toolName\":\"subagent_wait\"}"));
     try expect(Event.status, classify("tool", "mcp__kephal__subagent_status", ""));
+    try expect(Event.control, classify("tool", "mcp__kephal__subagent_close", ""));
+    try expect(Event.control, classify("tool", "manage_subagents", "{\"Action\":\"kill\",\"ConversationIds\":[\"c1\"]}"));
     try expect(Event.none, classify("tool", "call_mcp_tool", "{\"Arguments\":"));
 }

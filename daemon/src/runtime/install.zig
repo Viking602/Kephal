@@ -24,6 +24,7 @@ pub const Params = struct {
 
 const Result = struct {
     state: State = .idle,
+    exit_code: ?i32 = null,
     message: Str = "",
     output: [2048]u8 = undefined,
     output_len: usize = 0,
@@ -54,6 +55,7 @@ const Job = struct {
     method: Method = .official,
     upgrade: bool = false,
     result: Result = .{},
+    progress: native.Progress = .{},
 };
 
 pub const Manager = struct {
@@ -102,6 +104,7 @@ pub const Manager = struct {
             defer self.mu.unlock(io);
             if (j.result.state == .running) return error.InstallAlreadyRunning;
             j.cancel.store(false, .release);
+            j.progress = .{};
             j.method = method;
             j.upgrade = params.Upgrade;
             j.thread = try std.Thread.spawn(@import("shared").worker_thread, worker, .{ self, daemon, rt, settings });
@@ -135,7 +138,7 @@ pub const Manager = struct {
     }
 
     pub fn statusJsonAlloc(self: *Manager, a: Allocator) ![]u8 {
-        const Info = struct { runtime: Str, action: Str, method: Str, state: Str, version: Str, message: Str, output: Str };
+        const Info = @import("shared").protocol.RuntimeInstallJob;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
@@ -152,14 +155,36 @@ pub const Manager = struct {
                 .action = if (j.upgrade) "update" else "install",
                 .method = @tagName(j.method),
                 .state = @tagName(r.state),
+                .stage = if (r.state == .running and j.cancel.load(.acquire)) "cancelling" else @tagName(j.progress.stage.load(.acquire)),
+                .downloaded_bytes = j.progress.downloaded.load(.acquire),
+                .total_bytes = j.progress.total.load(.acquire),
+                .http_status = j.progress.http_error.load(.acquire),
+                .exit_code = r.exit_code,
                 .version = r.ver[0..r.ver_len],
                 .message = r.message,
-                .output = if (r.state == .failed) try discover.dupeUtf8Sanitized(tmp, std.mem.trim(u8, r.output[0..r.output_len], " \r\n\t")) else "",
+                .output = if (r.state == .failed) try diagnosticTail(tmp, r.output[0..r.output_len]) else "",
             });
         }
         return std.json.Stringify.valueAlloc(a, .{ .jobs = jobs, .options = struct {}{} }, .{});
     }
 };
+
+// A package manager may echo a registry URL or environment variable on error.
+// Keep useful lines, never surface a credential-bearing line in the GUI.
+fn diagnosticTail(a: Allocator, raw: Str) !Str {
+    const text = try discover.dupeUtf8Sanitized(a, std.mem.trim(u8, raw, " \r\n\t"));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| {
+        if (out.items.len != 0) try out.append(a, '\n');
+        const sensitive = for ([_]Str{ "://", "authorization", "token", "password", "secret", "api_key", "api-key", "apikey", "_auth", "bearer ", "cookie", "sk-", "ghp_", "npm_" }) |word| {
+            if (std.ascii.findIgnoreCase(line, word) != null) break true;
+        } else false;
+        try out.appendSlice(a, if (sensitive) "[redacted]" else line);
+    }
+    return out.toOwnedSlice(a);
+}
 
 fn cachedOpenCodeVersion(daemon: *Daemon) ?[]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -196,6 +221,7 @@ fn resolve(a: Allocator, data_dir: Str, env: *const discover.Env, settings: std.
 
 fn stopDimDaemons(a: Allocator, gpa: Allocator, data_dir: Str, exe: Str, env: *std.process.Environ.Map, job: *Job, result: *Result) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
+    job.progress.enter(.stopping);
     const legacy = if (std.mem.eql(u8, std.fs.path.basename(data_dir), ".kephal"))
         try std.fs.path.join(a, &.{ std.fs.path.dirname(data_dir) orelse ".", ".vortex", "runtime-profiles", "dim", "home" })
     else
@@ -286,7 +312,9 @@ fn upgradeNpmPi(a: Allocator, gpa: Allocator, data_dir: Str, prefix: Str, npm: S
     const flags = [_]Str{ "install", "-g", "--ignore-scripts", "--no-fund", "--no-audit" };
     const fetch_args = flags ++ [_]Str{npmPackage(.pi).?};
     const fetch = try discover.fixedCliArgv(a, npm, &fetch_args, env);
+    job.progress.enter(.downloading);
     try runCommand(gpa, fetch, env, &job.cancel, result, download_timeout_ms);
+    job.progress.enter(.verifying);
     const staged = try std.fs.path.join(a, &.{ stage, if (windows) "pi.cmd" else "bin/pi" });
     const check = try discover.verifyExecutableAlloc(a, staged, 8000, env);
     const target = version.extractSemver(check.version);
@@ -302,6 +330,7 @@ fn upgradeNpmPi(a: Allocator, gpa: Allocator, data_dir: Str, prefix: Str, npm: S
     if (job.cancel.load(.acquire)) return error.Canceled;
     const committing: std.atomic.Value(bool) = .init(false);
     result.output_len = 0;
+    job.progress.enter(.installing);
     try runCommand(gpa, install, env, &committing, result, command_timeout_ms);
 }
 
@@ -328,11 +357,12 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
 
     // Automatic installs and upgrades use a private release, even if PATH points at npm.
     if (managed) {
-        const stage = try native.prepare(a, data_dir, rt, before, &probe_env, &job.cancel, result);
+        const stage = try native.prepare(a, data_dir, rt, before, &probe_env, &job.cancel, &job.progress, result);
         errdefer stage.discard();
         const path = try gpa.dupe(u8, stage.exe);
         errdefer gpa.free(path);
         if (rt == .dim and job.upgrade) try stopDimDaemons(a, gpa, data_dir, exe.?, &probe_env, job, result);
+        job.progress.enter(.activating);
         try stage.activate(&job.cancel);
         installed_path.* = path;
         result.setVersion(stage.ver);
@@ -370,6 +400,7 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
         try upgradeNpmPi(a, gpa, data_dir, prefix, cmd, before, &child_env, job, result);
     } else {
         const timeout_ms: i64 = if (rt == .pi or rt == .opencode) download_timeout_ms else command_timeout_ms;
+        job.progress.enter(.installing);
         const argv = try discover.fixedCliArgv(a, cmd, args, &child_env);
         runCommand(gpa, argv, &child_env, &job.cancel, result, timeout_ms) catch |err| {
             if (err != error.CommandFailed or npm or !job.upgrade) return err;
@@ -387,6 +418,7 @@ fn execute(gpa: Allocator, data_dir: Str, rt: Runtime, settings_json: Str, lates
         };
     }
 
+    job.progress.enter(.verifying);
     const installed = try resolve(a, data_dir, &env, settings, rt, false) orelse return error.RuntimeNotFound;
     const after = try discover.verifyExecutableAlloc(a, installed, 8000, &probe_env);
     if (!after.available or version.extractSemver(after.version).len == 0) return error.VerificationFailed;
@@ -403,13 +435,17 @@ fn runCommand(a: Allocator, argv: []const Str, env: *const std.process.Environ.M
 /// Drain both pipes as the installer writes them. A log sink can retain
 /// partial lines independently for stdout (0) and stderr (1).
 pub fn runStreaming(a: Allocator, argv: []const Str, env: *const std.process.Environ.Map, cancel: *const std.atomic.Value(bool), sink: anytype, timeout_ms: i64) !void {
+    if (@TypeOf(sink) == *Result) sink.exit_code = null;
     const result = try @import("command_process.zig").run(a, .{
         .argv = argv,
         .environ_map = env,
         .cancel = cancel,
         .timeout_ms = timeout_ms,
     }, sink);
-    if (result.term != .exited or result.term.exited != 0) return error.CommandFailed;
+    if (result.term != .exited or result.term.exited != 0) {
+        if (@TypeOf(sink) == *Result and result.term == .exited) sink.exit_code = @intCast(result.term.exited);
+        return error.CommandFailed;
+    }
 }
 
 test "live installer can be cancelled on first output even after both pipes close" {
@@ -588,4 +624,30 @@ test "Windows Dim stops current and legacy homes and only retries a missing npm 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "node_modules/dimcode-alpha/bin/dimcode.mjs", .data = "" });
     try t.expect(try dimNpmPrefix(a, exe, result.output[0..result.output_len]) == null);
     try t.expectEqualStrings(std.fs.path.dirname(exe).?, (try dimNpmPrefix(a, exe, missing)).?);
+}
+
+test "install status tracks each stage and keeps diagnostics safe" {
+    const t = std.testing;
+    var mgr: Manager = .{};
+    const j = &mgr.jobs[@backingInt(Runtime.codex)];
+    j.upgrade = true;
+    j.result.state = .running;
+    j.progress.enter(.downloading);
+    j.progress.total.store(400, .release);
+    j.progress.downloaded.store(100, .release);
+    const running = try mgr.statusJsonAlloc(t.allocator);
+    defer t.allocator.free(running);
+    try t.expect(std.mem.indexOf(u8, running, "\"stage\":\"downloading\"") != null);
+    try t.expect(std.mem.indexOf(u8, running, "\"downloaded_bytes\":100") != null);
+    try mgr.cancel("codex");
+    const stopping = try mgr.statusJsonAlloc(t.allocator);
+    defer t.allocator.free(stopping);
+    try t.expect(std.mem.indexOf(u8, stopping, "\"stage\":\"cancelling\"") != null);
+    j.result = .{ .state = .failed, .message = "CommandFailed", .exit_code = 23 };
+    j.result.append("EACCES\nhttps://user:secret@example.invalid/registry\n_authToken=private");
+    const failure = try mgr.statusJsonAlloc(t.allocator);
+    defer t.allocator.free(failure);
+    try t.expect(std.mem.indexOf(u8, failure, "EACCES") != null);
+    try t.expect(std.mem.indexOf(u8, failure, "\"exit_code\":23") != null);
+    try t.expect(std.mem.indexOf(u8, failure, "private") == null and std.mem.indexOf(u8, failure, "secret") == null);
 }

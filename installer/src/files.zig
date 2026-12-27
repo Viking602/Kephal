@@ -8,6 +8,15 @@ const Allocator = std.mem.Allocator;
 const join = std.fs.path.join;
 const manifest = ".kephal-files";
 
+// Compare the spellings Windows resolves to the same installed path.
+// Keep original spellings for the inventory and all filesystem operations.
+fn inventoryKey(a: Allocator, rel: []const u8) ![]const u8 {
+    if (!archive.isSafeRelPath(rel) or !std.unicode.wtf8ValidateSlice(rel)) return error.UnsafeArchivePath;
+    const wide = try std.unicode.wtf8ToWtf16LeAlloc(a, rel);
+    for (wide) |*unit| unit.* = if (unit.* == '/') '\\' else std.os.windows.toUpperWtf16(unit.*);
+    return std.mem.sliceAsBytes(wide);
+}
+
 const Change = struct {
     dest: []const u8,
     backup: []const u8,
@@ -83,9 +92,10 @@ pub fn install(a: Allocator, io: std.Io, exe: []const u8, dir: []const u8, shell
 
     const old = try readManifest(a, io, dir);
     var names: std.StringHashMapUnmanaged(void) = .empty;
+    try names.put(a, try inventoryKey(a, manifest), {});
     for (stage.files.items) |file| {
-        const entry = try names.getOrPut(a, file);
-        if (entry.found_existing or std.mem.eql(u8, file, manifest)) return error.DuplicateArchivePath;
+        const entry = try names.getOrPut(a, try inventoryKey(a, file));
+        if (entry.found_existing) return error.DuplicateArchivePath;
     }
     const inventory = try std.mem.join(a, "\n", stage.files.items);
     try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ pending, manifest }), .data = inventory });
@@ -95,7 +105,8 @@ pub fn install(a: Allocator, io: std.Io, exe: []const u8, dir: []const u8, shell
     // that doesn't have a direct replacement in this package.
     var lines = std.mem.tokenizeAny(u8, old, "\r\n");
     while (lines.next()) |rel| {
-        if (!names.contains(rel)) try stage.files.append(a, rel);
+        const entry = try names.getOrPut(a, try inventoryKey(a, rel));
+        if (!entry.found_existing) try stage.files.append(a, rel);
     }
     for (stage.files.items) |rel| _ = try checkedPath(a, dir, rel);
     try sys.closeApps(a, dir, hwnd, silent);
@@ -130,10 +141,10 @@ pub fn uninstall(a: Allocator, io: std.Io, dir: []const u8, shell: sys.Shell, si
     var lines = std.mem.tokenizeAny(u8, list, "\r\n");
     var launcher_present = false;
     while (lines.next()) |rel| {
-        if (std.mem.eql(u8, rel, sys.launcher)) launcher_present = true;
+        if (std.ascii.eqlIgnoreCase(rel, sys.launcher)) launcher_present = true;
         try paths.append(a, try checkedPath(a, dir, rel));
     }
-    if (!launcher_present or !std.mem.eql(u8, std.fs.path.basename(paths.items[paths.items.len - 1]), "uninstall.exe")) return error.MissingManifest;
+    if (!launcher_present or !std.ascii.eqlIgnoreCase(std.fs.path.basename(paths.items[paths.items.len - 1]), "uninstall.exe")) return error.MissingManifest;
     try sys.closeApps(a, dir, null, silent);
     // Remove only files listed by Setup and directories made empty by this uninstall.
     for (paths.items[0 .. paths.items.len - 1]) |path| {

@@ -8,6 +8,7 @@ const icons = @import("rich").icons;
 const w = ui.widgets;
 pub const protocol = app.protocol;
 pub const model_name = app.model_name;
+pub const runtime_ops = @import("runtime_ops.zig");
 pub const model_studio = @import("model_studio.zig");
 pub const model_picker = @import("model_picker.zig");
 pub const controls = @import("controls.zig");
@@ -654,6 +655,8 @@ pub const SettingsState = struct {
     wp_thumb_cache: std.AutoHashMapUnmanaged(u64, ui.scene.Rect) = .empty,
     wp_thumb_engine: usize = 0,
     runtime_index: usize = 0,
+    runtime_feedback: [runtime_count]runtime_ops.Feedback = @splat(.{}),
+    runtime_refresh_ticket: ?u64 = null,
     runtime_subtab: usize = 0,
     runtime_env_expanded: [runtime_count]bool = @splat(false),
     runtime_install_method: [runtime_count]usize = @splat(0),
@@ -667,6 +670,10 @@ pub const SettingsState = struct {
     project_archive_target: ?u64 = null,
     project_exit: ?struct { key: u64, frame: u64, tween: core.motion.Tween } = null,
     project_confirm_delete: ?u64 = null,
+    provider_confirm_delete_id: [128]u8 = @splat(0),
+    provider_confirm_delete_id_len: usize = 0,
+    provider_confirm_delete_name: [128]u8 = @splat(0),
+    provider_confirm_delete_name_len: usize = 0,
     menu: ?u64 = null,
     confirm_restart: bool = false,
     confirm_shutdown: bool = false,
@@ -711,6 +718,28 @@ pub const SettingsState = struct {
         s.picker_dir_entries.deinit(s.allocator);
         s.clearWorkspaceDraft();
         s.ws_folders.deinit(s.allocator);
+    }
+
+    pub fn setProviderConfirmDelete(s: *SettingsState, provider_id: Str, provider_name: Str) void {
+        const id_n = @min(provider_id.len, s.provider_confirm_delete_id.len);
+        @memcpy(s.provider_confirm_delete_id[0..id_n], provider_id[0..id_n]);
+        s.provider_confirm_delete_id_len = id_n;
+        const name_n = @min(provider_name.len, s.provider_confirm_delete_name.len);
+        @memcpy(s.provider_confirm_delete_name[0..name_n], provider_name[0..name_n]);
+        s.provider_confirm_delete_name_len = name_n;
+    }
+
+    pub fn clearProviderConfirmDelete(s: *SettingsState) void {
+        s.provider_confirm_delete_id_len = 0;
+        s.provider_confirm_delete_name_len = 0;
+    }
+
+    pub fn providerConfirmDeleteId(s: *const SettingsState) Str {
+        return s.provider_confirm_delete_id[0..s.provider_confirm_delete_id_len];
+    }
+
+    pub fn providerConfirmDeleteName(s: *const SettingsState) Str {
+        return s.provider_confirm_delete_name[0..s.provider_confirm_delete_name_len];
     }
 
     pub const OwnedWsFolder = struct { alias: []u8, path: []u8 };

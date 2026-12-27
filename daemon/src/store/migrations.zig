@@ -477,6 +477,10 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
     // Pending DAG node attention (agent soft timeout), additive like summary_json.
     try addColumnIfMissing(db, a, "dag_node_states", "attention_json", "TEXT NOT NULL DEFAULT ''");
     try execMigration(db, "sql_011", sql_011);
+    // Both startup recovery and every idle send look for pending work.
+    try execMigration(db, "queued_runs_by_thread",
+        \\CREATE INDEX IF NOT EXISTS queued_runs_by_thread ON runs(thread_id, ordinal) WHERE state='queued';
+    );
     try execMigration(db, "sql_012", sql_012);
     try addColumnIfMissing(db, a, "timeline_markers", "started_at", "TEXT NOT NULL DEFAULT ''");
     try execMigration(db, "sql_013", sql_013);

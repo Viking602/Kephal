@@ -99,10 +99,12 @@ pub fn summaries(ar: Allocator, st: *Store) ![]wire.Bot {
         \\ SELECT substr(replace(replace(coalesce(nullif(m.routine_name,''),nullif(j.result,''),m.content),char(10),' '),char(13),' '),1,100)
         \\ FROM bot_messages m LEFT JOIN bot_dispatches j ON j.bot_id=m.bot_id AND j.message_id=m.id AND m.fingerprint LIKE 'manual/%'
         \\ WHERE m.bot_id=b.id AND m.conversation_id=json_extract(b.data,'$.conversation_id')
-        \\ AND m.role IN ('user','assistant') ORDER BY m.rowid DESC LIMIT 1),''),
+        \\ AND (m.role IN ('user','steer','assistant') OR (m.role='queued' AND m.routine_id='')) ORDER BY m.rowid DESC LIMIT 1),''),
         \\ '$.running',json(CASE WHEN EXISTS(
         \\ SELECT 1 FROM bot_dispatches j JOIN runs r ON r.id=j.run_id WHERE j.bot_id=b.id
         \\ AND r.state IN ('running','queued','dispatching','cancelling','needs_reconcile'))
+        \\ OR EXISTS(SELECT 1 FROM bot_messages m WHERE m.bot_id=b.id AND m.conversation_id=json_extract(b.data,'$.conversation_id')
+        \\ AND m.role='queued' AND m.routine_id='')
         \\ THEN 'true' ELSE 'false' END)) FROM bots b ORDER BY b.rowid
     , &.{});
     defer st.allocator.free(rows);
@@ -112,6 +114,31 @@ pub fn summaries(ar: Allocator, st: *Store) ![]wire.Bot {
 pub fn queued(ar: Allocator, st: *Store, bot: wire.Bot) !usize {
     const count = try query(usize, ar, st, "SELECT count(*) FROM bot_messages WHERE bot_id=? AND conversation_id=? AND role='queued'", &.{ bot.id, bot.conversation_id });
     return count[0];
+}
+
+/// At the global worker limit, keep one open chat per Bot. Scheduled
+/// prompts have their own identity and cannot absorb a user's message.
+pub fn waitingChat(ar: Allocator, st: *Store, bot: wire.Bot) !?Str {
+    const rows = try query(Str, ar, st,
+        \\SELECT json_quote(id) FROM bot_messages WHERE bot_id=? AND conversation_id=?
+        \\AND role='queued' AND routine_id='' ORDER BY rowid LIMIT 1
+    , &.{ bot.id, bot.conversation_id });
+    return if (rows.len == 0) null else rows[0];
+}
+
+pub fn updates(ar: Allocator, st: *Store, bot: wire.Bot, parent: Str) ![]const Str {
+    return query(Str, ar, st,
+        \\SELECT json_quote(content) FROM bot_messages WHERE bot_id=? AND conversation_id=?
+        \\AND parent_id=? AND role='steer' ORDER BY rowid
+    , &.{ bot.id, bot.conversation_id, parent });
+}
+
+pub fn stopWaiting(ar: Allocator, st: *Store, bot: wire.Bot, message: Str) !void {
+    try sql.exec(st.db, "BEGIN IMMEDIATE");
+    errdefer sql.exec(st.db, "ROLLBACK") catch {};
+    try exec(st, "UPDATE bot_messages SET role='user' WHERE id=? AND role='queued'", &.{message});
+    try reply(ar, st, bot, message, "error", "Canceled");
+    try sql.exec(st.db, "COMMIT");
 }
 
 const run_result =
@@ -148,11 +175,15 @@ const manual_replies =
 ;
 
 pub fn history(ar: Allocator, st: *Store, bot: wire.Bot, message_id: Str) ![]const wire.BotMessage {
+    // Keep chat history in the same order as messages(), including updates
+    // received while the scheduler was persisting routine prompts.
     return query(wire.BotMessage, ar, st,
-        \\WITH turns AS (SELECT rowid AS n,id,role,content,fingerprint,created_at FROM bot_messages
-        \\ WHERE bot_id=? AND conversation_id=? AND role IN ('user','assistant') AND id<>? ORDER BY rowid DESC LIMIT 40)
+        \\WITH turns AS (SELECT rowid AS n,id,content,fingerprint,created_at FROM bot_messages
+        \\ WHERE bot_id=?1 AND conversation_id=?2 AND role='user' AND id<>?3 ORDER BY rowid DESC LIMIT 40)
         \\SELECT json_object('id',id,'role',role,'content',content,'tool',tool,'status',status) FROM (
-        \\ SELECT n,0 AS step,0 AS sub,id,id AS turn_id,role,content,'' AS tool,'' AS status,'' AS created_at FROM turns
+        \\ SELECT n,-1 AS step,0 AS sub,id,id AS turn_id,'user' AS role,content,'' AS tool,'' AS status,'' AS created_at FROM turns
+        \\ UNION ALL SELECT t.n,m.segment_step,m.rowid,m.id,t.id,CASE m.role WHEN 'steer' THEN 'user' ELSE m.role END,m.content,'','',m.created_at
+        \\ FROM turns t JOIN bot_messages m ON m.bot_id=?1 AND m.parent_id=t.id AND m.role IN ('steer','assistant')
     ++ manual_replies ++
         \\ ORDER BY n DESC,step DESC,sub DESC LIMIT 40) ORDER BY n,step,sub
     , &.{ bot.id, bot.conversation_id, message_id });
@@ -161,7 +192,7 @@ pub fn history(ar: Allocator, st: *Store, bot: wire.Bot, message_id: Str) ![]con
 pub fn messages(ar: Allocator, st: *Store, bot: wire.Bot, before: Str, live: ?wire.BotMessage, result: *wire.BotState) !void {
     const recent = try query(wire.BotMessage, ar, st,
         \\WITH page AS (SELECT id,rowid AS n,content,created_at,fingerprint FROM bot_messages
-        \\ WHERE bot_id=?1 AND conversation_id=?2 AND role='user' AND rowid <
+        \\ WHERE bot_id=?1 AND conversation_id=?2 AND (role='user' OR (role='queued' AND id=?4)) AND rowid <
         \\ CASE WHEN ?3='' THEN 9223372036854775807 ELSE (SELECT rowid FROM bot_messages
         \\ WHERE id=?3 AND bot_id=?1 AND conversation_id=?2 AND role='user') END
         \\ ORDER BY rowid DESC LIMIT 51), turns AS (SELECT * FROM page ORDER BY n DESC LIMIT 50)
@@ -178,7 +209,7 @@ pub fn messages(ar: Allocator, st: *Store, bot: wire.Bot, before: Str, live: ?wi
         \\ UNION ALL SELECT t.n, m.segment_step, m.rowid, m.id, t.id, m.role, m.content, '', '', m.created_at FROM turns t JOIN bot_messages m ON m.bot_id=?1 AND m.parent_id=t.id
         \\ UNION ALL SELECT 0, 0, 0, '', '', 'cursor', '', '', '', '' WHERE (SELECT count(*) FROM page)>50
         \\) e LEFT JOIN bot_messages src ON e.role='user' AND src.id=e.id ORDER BY n, step, sub
-    , &.{ bot.id, bot.conversation_id, before });
+    , &.{ bot.id, bot.conversation_id, before, result.active_message });
     result.has_older = recent.len > 0 and std.mem.eql(u8, recent[0].role, "cursor");
     const rows = recent[@intFromBool(result.has_older)..];
     result.messages = if (live) |msg| try std.mem.concat(ar, wire.BotMessage, &.{ rows, &.{msg} }) else rows;
@@ -211,6 +242,15 @@ pub fn previouslySent(ar: Allocator, st: *Store, bot: wire.Bot, client_id: Str, 
 pub fn send(st: *Store, bot: wire.Bot, message_id: Str, client_id: Str, text: Str, fingerprint: Str) !void {
     const role: Str = if (std.mem.startsWith(u8, fingerprint, "send/")) "queued" else "user";
     try exec(st, "INSERT INTO bot_messages(id,bot_id,conversation_id,role,content,client_id,fingerprint,created_at) VALUES(?,?,?,?,?,?,?,strftime('%Y-%m-%dT%H:%M:%SZ','now'))", &.{ message_id, bot.id, bot.conversation_id, role, text, client_id, fingerprint });
+}
+
+/// A steer is a child of the running turn. At the same step, rowid orders it
+/// between bubbles that were already visible and the next model response.
+pub fn steer(ar: Allocator, st: *Store, bot: wire.Bot, parent: Str, step: usize, client_id: Str, text: Str, fingerprint: Str) !void {
+    try exec(st,
+        \\INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content,client_id,fingerprint,segment_step,created_at)
+        \\VALUES(?,?,?,?,'steer',?,?,?,CAST(? AS INTEGER)-0.5,strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+    , &.{ try id(ar), bot.id, bot.conversation_id, parent, text, client_id, fingerprint, try std.fmt.allocPrint(ar, "{d}", .{step}) });
 }
 
 pub fn reply(ar: Allocator, st: *Store, bot: wire.Bot, message_id: Str, role: Str, text: Str) !void {

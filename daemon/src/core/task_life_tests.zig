@@ -449,7 +449,6 @@ test "startup reconcile cancels a task whose worker turn was interrupted" {
     try std.testing.expectEqualStrings("Interrupted by previous daemon shutdown", field(t, "Detail"));
 }
 
-
 /// Waits until run id reaches state want.
 fn waitRun(env: *Env, id: []const u8, want: []const u8) !void {
     var n: usize = 0;

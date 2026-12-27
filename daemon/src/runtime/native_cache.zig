@@ -11,6 +11,7 @@
 //! AGY is not resumed here: it already rebuilds history itself (runner handoff).
 const std = @import("std");
 const Store = @import("../store/db.zig").Store;
+const Pass = @import("../store/maintenance.zig").Pass;
 const warm_pool = @import("warm_pool.zig");
 const executor = @import("executor.zig");
 const Daemon = @import("../core/actor.zig").Daemon;
@@ -62,14 +63,6 @@ const str = @import("shared").fields.trimmedString;
 pub const GcResult = struct {
     evicted: i64 = 0,
     freed_bytes: i64 = 0,
-    /// Threads whose session was evicted. Owned; call deinit.
-    thread_ids: []const []const u8 = &.{},
-
-    pub fn deinit(self: *GcResult, a: Allocator) void {
-        for (self.thread_ids) |t| a.free(t);
-        if (self.thread_ids.len > 0) a.free(self.thread_ids);
-        self.thread_ids = &.{};
-    }
 };
 
 /// The session ID that a thread binds for rt: RuntimeSessions[rt], else ProviderID
@@ -117,23 +110,25 @@ fn listThreadsWithSessions(a: Allocator, st: *Store, rt: []const u8) ![]Candidat
         if (sid.len == 0) continue;
         const id = try a.dupe(u8, sqlite.columnSlice(stmt.?, 0));
         errdefer a.free(id);
-        try out.append(a, .{ .id = id, .sid = try a.dupe(u8, sid) });
+        const session = try a.dupe(u8, sid);
+        errdefer a.free(session);
+        try out.append(a, .{ .id = id, .sid = session });
     }
     return out.toOwnedSlice(a);
 }
 
-/// One GC pass over every runtime. The caller holds actor_mu.
-pub fn gcPass(a: Allocator, st: *Store, data_dir: []const u8, cfg: Config) !GcResult {
+/// Scan and summarize on the worker. Commit the unbind only if no foreground
+/// writer has changed the candidate list since we checked active runs.
+pub fn gcPass(a: Allocator, pass: Pass, cfg: Config) !GcResult {
+    const st = pass.st;
+    const data_dir = st.dir;
     var res: GcResult = .{};
     if (cfg.disabled) return res;
-    var ids: std.ArrayList([]const u8) = .empty;
-    errdefer {
-        for (ids.items) |t| a.free(t);
-        ids.deinit(a);
-    }
     const max_bytes = cfg.max_mb << 20;
     const real_dir = !(data_dir.len == 0 or std.mem.eql(u8, data_dir, ":memory:"));
     for (gc_runtimes) |rt| {
+        if (pass.stopped()) break;
+        const version = pass.version();
         const list = try listThreadsWithSessions(a, st, rt);
         defer {
             for (list) |c| {
@@ -145,7 +140,7 @@ pub fn gcPass(a: Allocator, st: *Store, data_dir: []const u8, cfg: Config) !GcRe
         if (list.len <= 1) continue;
         const rt_dir = try std.fs.path.join(a, &.{ data_dir, "runtime-profiles", rt });
         defer a.free(rt_dir);
-        var cur_bytes: i64 = if (real_dir) dirSizeBytes(a, rt_dir) else 0;
+        var cur_bytes: i64 = if (real_dir) scanSize(a, rt_dir, pass) orelse break else 0;
         var remaining: usize = list.len;
         for (list) |c| {
             // Keep at least the newest thread, and stop once both budgets hold.
@@ -153,31 +148,39 @@ pub fn gcPass(a: Allocator, st: *Store, data_dir: []const u8, cfg: Config) !GcRe
             const over_count = remaining > @as(usize, @intCast(cfg.max_sessions));
             const over_bytes = max_bytes > 0 and cur_bytes > max_bytes;
             if (!over_count and !over_bytes) break;
-            remaining -= 1;
-            const summary = buildSummaryForThreadAlloc(a, st, c.id) catch try a.dupe(u8, "");
+            if (pass.stopped() or pass.version() != version) break;
+            const summary = buildSummaryForThreadAlloc(a, st, c.id) catch continue;
             defer a.free(summary);
-            warm_pool.evictThread(c.id, c.sid);
-            markEvicted(a, st, c.id, rt, summary) catch continue;
+            const updated = evictionJsonAlloc(a, st, c, rt, summary) catch continue;
+            defer a.free(updated);
+            const detached = blk: {
+                if (!pass.lockCurrent(version)) break;
+                defer pass.unlock();
+                st.updateThreadJson(c.id, updated) catch continue;
+                pass.threadChanged(c.id);
+                break :blk warm_pool.detachRuntimeThread(rt, c.id, c.sid);
+            };
+            detached.destroy();
             const freed: i64 = if (real_dir) reclaimSession(a, data_dir, rt, c.sid) else 0;
+            remaining -= 1;
             res.evicted += 1;
             res.freed_bytes += freed;
             cur_bytes = @max(0, cur_bytes - freed);
-            try ids.append(a, try a.dupe(u8, c.id));
         }
     }
-    res.thread_ids = try ids.toOwnedSlice(a);
     return res;
 }
 
 /// Go MarkNativeSessionEvicted: unbind the rt session and keep the summary.
-fn markEvicted(a: Allocator, st: *Store, thread_id: []const u8, rt: []const u8, summary: []const u8) !void {
-    const raw = (try st.getThreadJsonAlloc(thread_id)) orelse return error.NotFound;
+fn evictionJsonAlloc(a: Allocator, st: *Store, candidate: Candidate, rt: []const u8, summary: []const u8) ![]u8 {
+    const raw = (try st.getThreadJsonAlloc(candidate.id)) orelse return error.NotFound;
     defer st.allocator.free(raw);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidState;
     const ar = parsed.arena.allocator();
     const obj = &parsed.value.object;
+    if (!std.mem.eql(u8, sessionFor(obj.*, rt), candidate.sid)) return error.SessionChanged;
     if (std.ascii.eqlIgnoreCase(str(obj.*, "Runtime"), rt)) try obj.put(ar, "ProviderID", .{ .string = "" });
     inline for (.{ "RuntimeSessions", "RuntimeSessionSeqs", "RuntimeSessionTokens" }) |field| {
         if (obj.getPtr(field)) |v| if (v.* == .object) {
@@ -189,9 +192,7 @@ fn markEvicted(a: Allocator, st: *Store, thread_id: []const u8, rt: []const u8, 
     try obj.put(ar, "NativeEvicted", .{ .bool = true });
     const s = std.mem.trim(u8, summary, " \t\r\n");
     if (s.len > 0) try obj.put(ar, "HandoffSummary", .{ .string = s });
-    const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
-    defer a.free(updated);
-    try st.updateThreadJson(thread_id, updated);
+    return std.json.Stringify.valueAlloc(a, parsed.value, .{});
 }
 
 // ── Checkpoint summary (Go BuildArchiveHandoffSummary) ───────────────────────
@@ -323,12 +324,21 @@ fn removeFile(path: []const u8) i64 {
 }
 
 pub fn dirSizeBytes(a: Allocator, root: []const u8) i64 {
+    return scanSize(a, root, null) orelse 0;
+}
+
+fn scanSize(a: Allocator, root: []const u8, pass: ?Pass) ?i64 {
     var dir = std.Io.Dir.cwd().openDir(io(), root, .{ .iterate = true }) catch return 0;
     defer dir.close(io());
     var w = dir.walk(a) catch return 0;
     defer w.deinit();
     var total: i64 = 0;
+    var count: usize = 0;
     while (w.next(io()) catch null) |e| {
+        count += 1;
+        if (count % 128 == 0) {
+            if (pass) |p| if (p.stopped()) return null;
+        }
         if (e.kind != .file) continue;
         const st = e.dir.statFile(io(), e.basename, .{ .follow_symlinks = false }) catch continue;
         total += @intCast(st.size);

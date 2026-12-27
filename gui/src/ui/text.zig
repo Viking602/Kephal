@@ -21,7 +21,14 @@ pub const FontSpec = struct {
 const Key = struct { face: u16, glyph: u32, size_64: u32, synth: bool, oblique: bool, phase: u3 = 0 };
 const Coverage = struct { base: u16, cp: u21, weight: FontWeight, italic: bool, mono: bool };
 const CoverageEntry = struct { face: u16, glyph: u32 };
-pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u32, bearing: [2]f32, advance: f32, scale: f32, is_color: bool };
+// CPU shape and layout caches keep a copy per glyph. Atlas coordinates fit
+// in 16 bits even at maximum extent. GPU vertices still use the same floats.
+pub const Glyph = struct { face_idx: u16, glyph_id: u32, rect: [4]u16, bearing: [2]f32, advance: f32, scale: f32, is_color: bool };
+
+fn glyphRect(width: u32, height: u32) ![4]u16 {
+    if (width > 16382 or height > 16382) return error.GlyphTooLarge;
+    return .{ 0, 0, @intCast(width), @intCast(height) };
+}
 const Atlas = struct {
     const shared = @hasDecl(R, "bindGlyphAtlas");
     storage: if (shared) ?*R.GlyphStorage else void = if (shared) null else {},
@@ -85,7 +92,7 @@ const Atlas = struct {
     }
 
     fn reserve(at: *Atlas, a: A, w: u32, h: u32) ![2]u32 {
-        if (w + 2 > 16384 or h + 2 > 16384) return error.GlyphTooLarge;
+        if (w > 16382 or h > 16382) return error.GlyphTooLarge;
         var x = at.x;
         var y = at.y;
         var strip = at.strip_x;
@@ -98,7 +105,12 @@ const Atlas = struct {
             x = strip;
         }
         while (nw < x + w + 1 and nw < 16384) nw *= 2;
-        while (nh < y + h + 1 and nh < 16384) nh *= 2;
+        // Each extra row is resident on the CPU and (outside CA) the GPU.
+        // Double small atlases, then grow by at most 1/8 of the height limit.
+        while (nh < y + h + 1 and nh < 16384) {
+            const step = if (nh < 2048) nh else if (nh < 4096) @as(u32, 1024) else 2048;
+            nh = @min(16384, nh + step);
+        }
         if (nh < y + h + 1 or nw < x + w + 1) {
             // Existing glyphs retain their pixel coordinates when growth opens a new strip.
             strip = at.width + 1;
@@ -110,17 +122,28 @@ const Atlas = struct {
         }
         if (at.pixels.len == 0 or nw != at.width or nh != at.height) {
             const len = @as(usize, nw) * nh * at.bpp;
-            const storage = if (shared) try R.GlyphStorage.create(len) else {};
-            const bytes = if (shared) storage.pixels else try a.alloc(u8, len);
-            @memset(bytes, 0);
-            if (at.pixels.len > 0) {
+            const old_len = at.pixels.len;
+            if (!shared and old_len != 0 and nw == at.width) {
+                // Same stride. Keep the old prefix and clear only new rows.
+                at.pixels = try a.realloc(at.pixels, len);
+                @memset(at.pixels[old_len..], 0);
+            } else {
+                const storage = if (shared) try R.GlyphStorage.create(len) else {};
+                const bytes = if (shared) storage.pixels else try a.alloc(u8, len);
+                const stride = nw * at.bpp;
                 const row = at.width * at.bpp;
-                for (0..at.height) |j| @memcpy(bytes[j * nw * at.bpp ..][0..row], at.pixels[j * row ..][0..row]);
+                const rows = if (old_len == 0) 0 else at.height;
+                for (0..rows) |j| {
+                    const dst = bytes[j * stride ..][0..stride];
+                    @memcpy(dst[0..row], at.pixels[j * row ..][0..row]);
+                    @memset(dst[row..], 0);
+                }
+                @memset(bytes[@as(usize, rows) * stride ..], 0);
                 at.releasePixels(a);
-                at.replace = true;
+                if (shared) at.storage = storage;
+                at.pixels = bytes;
             }
-            if (shared) at.storage = storage;
-            at.pixels = bytes;
+            if (old_len > 0) at.replace = true;
             at.width = nw;
             at.height = nh;
             if (at.replace) at.addDirty(.{ .x = 0, .y = 0, .w = nw, .h = nh });
@@ -218,11 +241,17 @@ fn TextCache(comptime Entry: type, comptime sets: usize, comptime limit: usize) 
 }
 
 pub const Engine = struct {
-    const shape_budget = if (builtin.os.tag == .macos) 640 << 10 else 1 << 20;
-    // A streaming line changes its layout key on every append. Limit
-    // retained versions alongside the macOS shared scroll surfaces.
-    const layout_budget = if (builtin.os.tag == .macos) 640 << 10 else 4 << 20;
-    const inline_budget = 2 << 20;
+    // With compact glyphs, 896 KiB retains the Windows 4K scroll working
+    // set. Smaller budgets start evicting runs reused by the next viewport.
+    const shape_budget = switch (builtin.os.tag) {
+        .macos => 640 << 10,
+        .windows => 896 << 10,
+        else => 1 << 20,
+    };
+    // Count canonical storage once. Mutable copies have a separate, bounded
+    // pool shared by both caches, independent of the number of text keys.
+    const layout_budget = if (builtin.os.tag == .macos) 320 << 10 else 2 << 20;
+    const inline_budget = 1 << 20;
     a: A,
     lib: ft.FT_Library,
     fonts: *catalog.Catalog,
@@ -232,6 +261,7 @@ pub const Engine = struct {
     shape_clock: u64 = 0,
     layouts: TextCache(CachedLayout, 512, layout_budget) = .{},
     inline_layouts: TextCache(CachedLayout, 64, inline_budget) = .{},
+    layout_pool: LayoutPool = .{},
     layout_clock: u64 = 0,
     buffer: *hb.hb_buffer_t,
     inline_bytes: std.ArrayList(u8) = .empty,
@@ -273,12 +303,14 @@ pub const Engine = struct {
         e.color.releasePixels(e.a);
     }
     pub fn trimShapeCache(e: *Engine) void {
+        e.layout_pool.trim(e.a, 0);
         e.layouts.trim(0);
         e.inline_layouts.trim(0);
         e.shapes.trim(0);
         e.trimScratch(0);
     }
     pub fn trimIdle(e: *Engine) void {
+        e.layout_pool.trim(e.a, 64 << 10);
         e.layouts.trim(layout_budget / 4);
         e.inline_layouts.trim(inline_budget / 4);
         e.shapes.trim(shape_budget / 4);
@@ -612,7 +644,7 @@ pub const Engine = struct {
         var g = Glyph{
             .face_idx = key.face,
             .glyph_id = key.glyph,
-            .rect = .{ 0, 0, bmp.width, bmp.height },
+            .rect = try glyphRect(bmp.width, bmp.height),
             .bearing = .{ num(bmp.left) - phase, -num(bmp.top) },
             .advance = bmp.advance,
             .scale = 1,
@@ -620,8 +652,8 @@ pub const Engine = struct {
         };
         if (bmp.pixels.len != 0) {
             const pos = try e.mask.reserve(e.a, bmp.width, bmp.height);
-            g.rect[0] = pos[0];
-            g.rect[1] = pos[1];
+            g.rect[0] = @intCast(pos[0]);
+            g.rect[1] = @intCast(pos[1]);
             for (0..bmp.height) |y| {
                 const start = (y + pos[1]) * e.mask.width + pos[0];
                 @memcpy(e.mask.pixels[start..][0..bmp.width], bmp.pixels[y * bmp.width ..][0..bmp.width]);
@@ -680,12 +712,12 @@ pub const Engine = struct {
         const bmp = slot.*.bitmap;
         const color = bmp.pixel_mode == ft.FT_PIXEL_MODE_BGRA;
         const at = if (color) &e.color else &e.mask;
-        var g = Glyph{ .face_idx = key.face, .glyph_id = key.glyph, .scale = scale, .rect = .{ 0, 0, bmp.width, bmp.rows }, .bearing = .{ num(slot.*.bitmap_left) * scale, num(slot.*.bitmap_top) * scale }, .advance = num(slot.*.advance.x) * scale / 64, .is_color = color };
+        var g = Glyph{ .face_idx = key.face, .glyph_id = key.glyph, .scale = scale, .rect = try glyphRect(bmp.width, bmp.rows), .bearing = .{ num(slot.*.bitmap_left) * scale, num(slot.*.bitmap_top) * scale }, .advance = num(slot.*.advance.x) * scale / 64, .is_color = color };
         g.bearing[0] -= num(key.phase) / 8;
         if (bmp.width > 0 and bmp.rows > 0) {
             const pos = try at.reserve(e.a, bmp.width, bmp.rows);
-            g.rect[0] = pos[0];
-            g.rect[1] = pos[1];
+            g.rect[0] = @intCast(pos[0]);
+            g.rect[1] = @intCast(pos[1]);
             const stride = @abs(bmp.pitch);
             for (0..bmp.rows) |y| {
                 const sy = if (bmp.pitch >= 0) y else bmp.rows - 1 - y;
@@ -1302,7 +1334,7 @@ pub const Engine = struct {
         errdefer e.a.free(text_copy);
         var canonical = try e.wrapLines(e.a, bytes, spec, max_width, wrap, ellipsis);
         errdefer canonical.deinit();
-        entry.* = .{ .key = key, .hash = h, .text = text_copy, .used = e.layout_clock, .canonical = canonical, .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height } };
+        entry.* = .{ .key = key, .hash = h, .text = text_copy, .used = e.layout_clock, .canonical = canonical };
         entry.retired = !e.layouts.insert(replace, entry);
         return entry;
     }
@@ -1310,7 +1342,7 @@ pub const Engine = struct {
     pub fn layoutLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
         if (bytes.len > 16384) return e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis);
         const entry = try e.lookupOrInsertLayout(bytes, spec, max_width, wrap, ellipsis);
-        return entry.take(a);
+        return entry.take(&e.layout_pool, a);
     }
 
     /// Borrow a cached layout without copying cells, lines, or stops.
@@ -1446,7 +1478,7 @@ pub const Engine = struct {
                     entry.used = e.layout_clock;
                     entry.recent = true;
                     e.layout_hits +|= 1;
-                    return entry.take(a);
+                    return entry.take(&e.layout_pool, a);
                 }
                 if (replace.*) |old| if (entry.used < old.used) {
                     replace = slot;
@@ -1468,12 +1500,11 @@ pub const Engine = struct {
                     .styles = styles_copy,
                     .used = e.layout_clock,
                     .canonical = canonical,
-                    .scratch = .{ .a = e.a, .metrics = canonical.metrics, .line_height = canonical.line_height },
                 };
                 break :blk new;
             };
             entry.retired = !e.inline_layouts.insert(replace, entry);
-            return entry.take(a);
+            return entry.take(&e.layout_pool, a);
         }
         return e.wrapInlineLines(a, bytes, styles, base_spec, max_width, wrap);
     }
@@ -1989,25 +2020,18 @@ const CachedLayout = struct {
     used: u64,
     recent: bool = false,
     canonical: Layout,
-    scratch: Layout,
-    leased: bool = false,
     read_refs: usize = 0,
     retired: bool = false,
 
     fn cacheBytes(entry: *const CachedLayout) usize {
-        // Reserve space for the mutable lease even while it is checked out.
-        // Read-only callers never need to allocate this second copy.
-        const l = &entry.canonical;
-        const arrays = l.cells.capacity * @sizeOf(Cell) + l.stops.capacity * @sizeOf(Stop) + l.lines.capacity * @sizeOf(Line);
-        return @sizeOf(CachedLayout) + entry.text.len + entry.styles.len * @sizeOf(Style) + 2 * arrays;
+        return @sizeOf(CachedLayout) + entry.text.len + entry.styles.len * @sizeOf(Style) + entry.canonical.storageBytes();
     }
 
     fn evict(entry: *CachedLayout) void {
         entry.retired = true;
-        if (entry.leased or entry.read_refs > 0) return;
+        if (entry.read_refs > 0) return;
         const a = entry.canonical.a;
         entry.canonical.deinit();
-        entry.scratch.deinit();
         if (entry.styles.len > 0) a.free(entry.styles);
         a.free(entry.text);
         a.destroy(entry);
@@ -2016,35 +2040,73 @@ const CachedLayout = struct {
         entry.read_refs += 1;
         return .{ .entry = entry };
     }
-    fn take(entry: *CachedLayout, a: A) !Layout {
+    fn take(entry: *CachedLayout, pool: *LayoutPool, a: A) !Layout {
         // An oversized layout bypasses the cache. Transfer the only copy
         // directly to the caller instead of cloning all glyph positions.
         if (entry.retired) {
-            std.debug.assert(!entry.leased and entry.read_refs == 0);
+            std.debug.assert(entry.read_refs == 0);
             const owned = entry.canonical;
             entry.canonical = .{ .a = owned.a, .metrics = owned.metrics, .line_height = owned.line_height };
             entry.evict();
             return owned;
         }
-        // Layout callers may adjust tracking, tab stops and glyph positions.
-        // Hand out a private reusable copy, preserving outstanding leases on eviction.
-        var copy: Layout = if (entry.leased)
-            .{ .a = a, .metrics = entry.canonical.metrics, .line_height = entry.canonical.line_height }
-        else
-            entry.scratch;
-        errdefer if (entry.leased) copy.deinit() else {
-            entry.scratch = copy;
-        };
+        return pool.copy(&entry.canonical, a);
+    }
+};
+
+// A lease owns its arrays, so it can survive eviction of the canonical layout.
+// The small heap slot remains valid even if an Engine is moved or destroyed.
+const LayoutPool = struct {
+    const max_bytes = 256 << 10;
+    const Slot = struct {
+        spare: ?Layout = null, // null while checked out
+        retired: bool = false,
+    };
+    slots: [4]?*Slot = @splat(null),
+
+    fn trim(pool: *LayoutPool, a: A, keep: usize) void {
+        for (&pool.slots) |*place| {
+            const slot = place.* orelse continue;
+            if (slot.spare) |*spare| {
+                if (keep != 0 and spare.storageBytes() <= keep) continue;
+                spare.deinit();
+                a.destroy(slot);
+            } else {
+                if (keep != 0) continue;
+                slot.retired = true;
+            }
+            place.* = null;
+        }
+    }
+
+    fn copy(pool: *LayoutPool, src: *const Layout, fallback: A) !Layout {
+        var dst = Layout{ .a = fallback, .metrics = src.metrics, .line_height = src.line_height };
+        if (src.storageBytes() <= max_bytes) {
+            for (&pool.slots) |*place| {
+                if (place.*) |slot| {
+                    const spare = slot.spare orelse continue;
+                    dst = spare;
+                    dst.metrics = src.metrics;
+                    dst.line_height = src.line_height;
+                    slot.spare = null;
+                } else {
+                    const slot = try src.a.create(Slot);
+                    slot.* = .{};
+                    place.* = slot;
+                    dst.a = src.a;
+                }
+                dst.owner = place.*;
+                break;
+            }
+        }
+        errdefer dst.deinit();
         inline for (.{ "cells", "lines", "stops" }) |field| {
-            const list = &@field(copy, field);
+            const list = &@field(dst, field);
+            const items = @field(src, field).items;
             list.clearRetainingCapacity();
-            try list.appendSlice(copy.a, @field(entry.canonical, field).items);
+            try list.appendSlice(dst.a, items);
         }
-        if (!entry.leased) {
-            entry.leased = true;
-            copy.owner = entry;
-        }
-        return copy;
+        return dst;
     }
 };
 
@@ -2059,7 +2121,7 @@ pub const LayoutRef = struct {
     pub fn deinit(r: *LayoutRef) void {
         if (r.entry) |entry| {
             entry.read_refs -= 1;
-            if (entry.retired and !entry.leased and entry.read_refs == 0) entry.evict();
+            if (entry.retired and entry.read_refs == 0) entry.evict();
         } else if (r.owned) |*owned| {
             owned.deinit();
         }
@@ -2068,23 +2130,31 @@ pub const LayoutRef = struct {
 };
 
 pub const Layout = struct {
-    owner: ?*CachedLayout = null,
+    owner: ?*LayoutPool.Slot = null,
     a: A,
     cells: std.ArrayList(Cell) = .empty,
     stops: std.ArrayList(Stop) = .empty,
     lines: std.ArrayList(Line) = .empty,
     metrics: Metrics,
     line_height: f32,
+    fn storageBytes(l: *const Layout) usize {
+        return l.cells.capacity * @sizeOf(Cell) + l.stops.capacity * @sizeOf(Stop) + l.lines.capacity * @sizeOf(Line);
+    }
+
     pub fn deinit(l: *Layout) void {
-        if (l.owner) |entry| {
-            l.metrics = entry.canonical.metrics;
-            l.line_height = entry.canonical.line_height;
+        if (l.owner) |slot| {
             l.owner = null;
-            entry.scratch = l.*;
-            entry.leased = false;
-            if (entry.retired) entry.evict();
-            l.* = undefined;
-            return;
+            if (!slot.retired) {
+                if (l.storageBytes() > LayoutPool.max_bytes) {
+                    l.cells.clearAndFree(l.a);
+                    l.lines.clearAndFree(l.a);
+                    l.stops.clearAndFree(l.a);
+                }
+                slot.spare = l.*;
+                l.* = undefined;
+                return;
+            }
+            l.a.destroy(slot);
         }
         l.cells.deinit(l.a);
         l.lines.deinit(l.a);
@@ -2556,6 +2626,28 @@ test "warm wrapped layouts reuse storage and retain independent editable positio
     try std.testing.expectEqual(original, next.cells.items[0].x);
 }
 
+test "mutable layouts share storage across different keys but never across live leases" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e = try Engine.init(a);
+    var active = true;
+    defer if (active) e.deinit();
+    var first = try e.layoutLines(a, "first message", .{}, 90, .word, false);
+    const ptr = first.cells.items.ptr;
+    first.deinit();
+    var second = try e.layoutLines(a, "two", .{}, 220, .word, false);
+    defer second.deinit();
+    try t.expectEqual(ptr, second.cells.items.ptr);
+    var same = try e.layoutLines(a, "two", .{}, 220, .word, false);
+    defer same.deinit();
+    try t.expect(same.cells.items.ptr != second.cells.items.ptr);
+    second.cells.items[0].x += 20;
+    e.trimIdle();
+    e.deinit();
+    active = false;
+    try t.expectEqual(same.cells.items[0].x + 20, second.cells.items[0].x);
+}
+
 test "byte eviction preserves a mutable lease and its independent read-only layout" {
     const t = std.testing;
     const a = t.allocator;
@@ -2789,6 +2881,32 @@ test "layoutLinesReadOnly and layoutInlineLines hit cache without allocations an
     var in2 = try e.layoutInlineLines(std.testing.failing_allocator, &spans, spec, 200, .word);
     defer in2.deinit();
     try std.testing.expectEqual(in_ptr, in2.cells.items.ptr);
+}
+
+test "glyph atlases keep old coordinates and clear padding across height and width growth" {
+    const t = std.testing;
+    const a = t.allocator;
+    try t.expectError(error.GlyphTooLarge, glyphRect(1, 16383));
+    for ([_]u32{ 1, 4 }) |bpp| {
+        var at = Atlas{ .width = 16, .bpp = bpp };
+        defer at.releasePixels(a);
+        const first = try at.reserve(a, 12, 4094);
+        const mark = first[1] * at.width + first[0];
+        at.pixels[mark * bpp] = 123;
+        const second = try at.reserve(a, 12, 4100);
+        try t.expect(at.height >= second[1] + 4101 and at.height <= 10240);
+        try t.expectEqual(123, at.pixels[mark * bpp]);
+        try t.expectEqual(0, at.pixels[at.pixels.len - 1]);
+        at.pixels[(second[1] * at.width + second[0]) * bpp] = 234;
+        _ = try at.reserve(a, 30, 4);
+        try t.expectEqual(32, at.width);
+        try t.expectEqual(123, at.pixels[(first[1] * at.width + first[0]) * bpp]);
+        try t.expectEqual(234, at.pixels[(second[1] * at.width + second[0]) * bpp]);
+        try t.expectEqual(0, at.pixels[(second[1] * at.width + 20) * bpp]);
+        try t.expect(at.replace and at.dirty_count == 1);
+        try t.expectEqual(at.width, at.dirty_rects[0].w);
+        try t.expectEqual(at.height, at.dirty_rects[0].h);
+    }
 }
 
 test "shared glyph storage survives resize and either owner releasing first" {

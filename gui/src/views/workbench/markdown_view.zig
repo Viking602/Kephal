@@ -21,6 +21,7 @@ const DocScanMeta = struct {
 };
 
 const DocBlockLayoutConfig = struct {
+    references: u64,
     width_q: i32,
     base_q: i32,
     line_h_q: i32,
@@ -49,6 +50,10 @@ const DocBlockLayout = struct {
     fn deinit(self: *DocBlockLayout, a: std.mem.Allocator) void {
         self.offsets.deinit(a);
         self.estimated.deinit(a);
+    }
+
+    fn retainedBytes(self: *const DocBlockLayout) usize {
+        return self.offsets.capacity * @sizeOf(f32) + self.estimated.capacity * @sizeOf(bool);
     }
 
     // Only call after validating the settled block range. The offset index
@@ -203,6 +208,29 @@ pub const MarkdownState = struct {
         var it = self.doc_layouts.valueIterator();
         while (it.next()) |dl| dl.deinit(allocator);
         self.doc_layouts.clearRetainingCapacity();
+    }
+    // Geometry can be reused when a parsed reply is evicted and reloaded.
+    // Keep it through a scroll, then bound the independent offset arrays at
+    // rest. The current viewport must still resume at exactly the same height.
+    pub fn trimColdLayouts(self: *MarkdownState, a: std.mem.Allocator, serial: u64, budget: usize) void {
+        var bytes: usize = 0;
+        var layouts = self.doc_layouts.valueIterator();
+        while (layouts.next()) |layout| bytes += layout.retainedBytes();
+        while (bytes > budget) {
+            var victim: ?u64 = null;
+            var oldest = serial;
+            var it = self.doc_layouts.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.touched >= oldest) continue;
+                oldest = entry.value_ptr.touched;
+                victim = entry.key_ptr.*;
+            }
+            const key = victim orelse break;
+            var gone = self.doc_layouts.fetchRemove(key).?;
+            bytes -= gone.value.retainedBytes();
+            gone.value.deinit(a);
+            _ = self.doc_scans.remove(key);
+        }
     }
     fn clearCodeTokens(self: *MarkdownState, allocator: std.mem.Allocator) void {
         var it = self.code_tokens.valueIterator();
@@ -572,7 +600,11 @@ fn decodeLocalFileUrl(a: std.mem.Allocator, url: []const u8) ![]const u8 {
     if (@import("builtin").os.tag == .windows and std.mem.indexOfScalar(u8, decoded, '"') != null) return error.InvalidFilePath;
     if (std.mem.startsWith(u8, decoded, "~/")) {
         const home = std.c.getenv(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse return error.InvalidFilePath;
-        return std.fs.path.resolveAlloc(a, &.{ std.mem.span(home), std.mem.trimStart(u8, decoded[2..], "/") });
+        const resolved = try std.fs.path.resolveAlloc(a, &.{ std.mem.span(home), std.mem.trimStart(u8, decoded[2..], "/") });
+        for (resolved) |*ch| if (ch.* == '\\') {
+            ch.* = '/';
+        };
+        return resolved;
     }
     return decoded;
 }
@@ -1348,7 +1380,7 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
     const cell_w = @max(0, width - 16);
     const aligns = block.alignments.slice(doc.alignments);
     // Link definitions outside the table can change the displayed labels.
-    const references = if (doc.definitions.items.len == 0) 0 else std.hash.Wyhash.hash(1, doc.source);
+    const references = doc.reference_signature;
     var local = TableIndex{};
     defer local.rows.deinit(a);
     const index = if (state) |ms| blk: {
@@ -1722,13 +1754,39 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     {
         const press = try b.w.ButtonPress.begin(c, copy_id, v);
         defer press.apply(c, copy);
-        if (v.hovered or (v.focused and c.focus_visible)) try c.box(copy, copy.h * 0.5, if (light_spring) b.ui.theme.hex(0xEEEBE0) else c.palette.surface_hover);
+        press.trackPointer(c, copy);
+        try b.ui.glass.paintHoverLiquidButton(
+            c,
+            copy,
+            b.w.ControlMetrics.radius(copy.h),
+            .subtle,
+            v.hovered,
+            v.pressed,
+            v.focused,
+            false,
+            false,
+            press.hover,
+            press.lean(c, copy),
+            std.math.clamp(press.amount, 0, 1),
+            press.light,
+        );
         const idle_ink = if (light_spring) b.ui.theme.hex(0x60697A) else c.palette.text_muted;
         const ok_ink = if (light_spring) b.ui.theme.hex(0x117A6D) else c.palette.ok_text;
-        const ink = if (copied) ok_ink else idle_ink;
-        const copy_side: f32 = if (light_spring) 11 else 14;
-        try b.w.liquid.iconMorph(c, copy_id, rect(copy.x + 7, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), .copy, .check, copied, idle_ink, ok_ink, 1);
-        if (!compact and !light_spring) try c.labelWeight(rect(copy.x + 27, copy.y, copy.w - 29, copy.h), if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制"), 12, .medium, ink, false);
+        const ink = if (copied) ok_ink else if (v.hovered or v.pressed) c.palette.text else idle_ink;
+        const copy_side: f32 = if (light_spring) 11.5 else 13.5;
+        if (compact or light_spring) {
+            try b.w.liquid.iconMorph(c, copy_id, rect(copy.x + (copy.w - copy_side) / 2, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), .copy, .check, copied, idle_ink, ok_ink, 1);
+        } else {
+            const copy_lbl = if (copied) f.s.tr("Copied", "已复制") else f.s.tr("Copy", "复制");
+            const gap: f32 = 5.5;
+            const inner = copy.inset(.symmetric(@min(10, copy.w * 0.25), 0));
+            const avail_tw = @max(0, inner.w - copy_side - gap);
+            const tw = @min(avail_tw, try b.textWidth(c, copy_lbl, 12, .medium));
+            const content_w = copy_side + gap + tw;
+            const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+            try b.w.liquid.iconMorph(c, copy_id, rect(start_x, copy.y + (copy.h - copy_side) / 2, copy_side, copy_side), .copy, .check, copied, idle_ink, ok_ink, 1);
+            try c.labelWeight(rect(start_x + copy_side + gap, copy.y, @min(avail_tw, tw + 1), copy.h), copy_lbl, 12, .medium, ink, false);
+        }
     }
 
     if (diagram) {
@@ -2191,7 +2249,7 @@ fn displayDocument(f: *b.Frame, key: u64, doc: *const md.Document, state: ?*Mark
             if (last_block.kind != .code_block and last_block.kind != .frontmatter) {
                 const end = @min(limit, last_block.source.end);
                 if (end == limit) {
-                    var i = last_block.source.start;
+                    var i: usize = last_block.source.start;
                     while (i < end) {
                         const ch = src[i];
                         if (ch == '\\') {
@@ -2357,7 +2415,6 @@ fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSp
                     error.OutOfMemory => return perr,
                     else => return null,
                 };
-                if (file.project_root_len == 0) return null;
                 project_root_len = file.project_root_len;
                 break :blk file.path;
             },
@@ -2634,6 +2691,60 @@ test "image-only links separated by a middle dot render once, while mixed prose 
     try std.testing.expect(mixed.has_text and mixed.gallery.items.len == 1);
 }
 
+test "explicit absolute local images and bullet image links render inline while traversals stay blocked" {
+    const a = std.testing.allocator;
+    const tester = try b.ui.tester.Tester.init(a, 600, 400, false);
+    defer tester.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    var store = try b.Store.init(a, "test");
+    defer store.deinit();
+    const is_win = @import("builtin").os.tag == .windows;
+    const root = if (is_win) "D:/code/project" else "/code/project";
+    var f = b.Frame{
+        .c = tester.ctx,
+        .s = &work,
+        .store = &store,
+        .thread = .{ .Worktree = root },
+        .snap = .{ .Projects = &.{.{ .Path = root }} },
+    };
+    const src = if (is_win)
+        \\![probe](file:///C:/Users/tester/.gemini/scratch/probe%201.png)
+        \\
+        \\- Preview: [probe.png](file:///C:/Users/tester/.gemini/scratch/probe.png)
+        \\
+        \\![blocked](../../secret.png)
+        \\
+        \\![unc](file://server/share/shot.png)
+    else
+        \\![probe](file:///tmp/scratch/probe%201.png)
+        \\
+        \\- Preview: [probe.png](file:///tmp/scratch/probe.png)
+        \\
+        \\![blocked](../../secret.png)
+        \\
+        \\![unc](file://server/share/shot.png)
+    ;
+    var doc = try md.parse(a, src);
+    defer doc.deinit();
+    const img_only = try collectImages(&f, 1, &doc, doc.blocks[0]);
+    try std.testing.expectEqual(@as(usize, 1), img_only.gallery.items.len);
+    try std.testing.expect(!img_only.has_text);
+    try std.testing.expectEqual(@as(usize, 0), img_only.gallery.items[0].project_root_len);
+    const expected = if (is_win) "C:\\Users\\tester\\.gemini\\scratch\\probe 1.png" else "/tmp/scratch/probe 1.png";
+    try std.testing.expectEqualStrings(expected, img_only.gallery.items[0].path);
+
+    const bullet = try collectImages(&f, 2, &doc, doc.blocks[1]);
+    try std.testing.expectEqual(@as(usize, 1), bullet.gallery.items.len);
+    try std.testing.expect(bullet.has_text);
+
+    const rel_escape = try collectImages(&f, 3, &doc, doc.blocks[2]);
+    try std.testing.expectEqual(@as(usize, 0), rel_escape.gallery.items.len);
+
+    const unc = try collectImages(&f, 4, &doc, doc.blocks[3]);
+    try std.testing.expectEqual(@as(usize, 0), unc.gallery.items.len);
+}
+
 test "Markdown thumbnail bounds preserve aspect and badge radius" {
     const single = imageDimensions(1000, 500, 600, false);
     try std.testing.expectEqual(@as(f32, 480), single.w);
@@ -2873,7 +2984,7 @@ fn paintSingleBlock(
                     }
                 }
                 if (state) |ms| if (opts.blockCanCache(block.source.end, last)) {
-                    var bh = std.hash.Wyhash.init(0xbf10c4);
+                    var bh = std.hash.Wyhash.init(0xbf10c4 ^ doc.reference_signature);
                     bh.update(&.{ @backingInt(block.kind), block.level, @backingInt(weight) });
                     bh.update(std.mem.asBytes(&size));
                     const src_end = @min(doc.source.len, block.source.end);
@@ -2959,9 +3070,10 @@ fn paintSingleBlock(
     return .{ .height = y - y_start, .has_dynamic = has_dynamic };
 }
 
-fn makeDocBlockLayoutConfig(c: *const b.C, area_w: f32, base: f32, opts: ProseOptions) DocBlockLayoutConfig {
+fn makeDocBlockLayoutConfig(c: *const b.C, area_w: f32, base: f32, opts: ProseOptions, references: u64) DocBlockLayoutConfig {
     const sans, const mono = c.text.fontKeys();
     return .{
+        .references = references,
         .width_q = @intFromFloat(@round(@max(0, area_w) * 4)),
         .base_q = @intFromFloat(@round(@max(0, base) * 4)),
         .line_h_q = @intFromFloat(@round(@max(0, opts.line_height) * 16)),
@@ -3009,6 +3121,9 @@ fn estimateBlockHeight(doc: *const md.Document, block: md.Block, width: f32, bas
             var lines: f32 = 0;
             var advance: f32 = 0;
             for (block.spans.slice(doc.spans)) |span| {
+                if (span.url) |ref| {
+                    if (isSafeImageUrl(doc.text(ref))) return null;
+                }
                 switch (span.kind) {
                     .image => return null,
                     .hard_break => {
@@ -3163,7 +3278,7 @@ fn paintBlocks(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: boo
         const use_settled = !opts.streaming and opts.reveal == null and doc.blocks.len >= settled_threshold;
         const use_streaming = opts.streaming and doc.blocks.len >= stream_threshold;
         if (use_settled or use_streaming) {
-            const cfg = makeDocBlockLayoutConfig(c, r.w, base, opts);
+            const cfg = makeDocBlockLayoutConfig(c, r.w, base, opts, doc.reference_signature);
             const cur_doc_sig = if (use_settled) docLayoutSig(doc) else 0;
             // While streaming, keep the last 2 blocks unfrozen so growing tails,
             // setext-heading lookahead, and trailing-gap trimming stay 100% live.
@@ -3926,6 +4041,14 @@ test "long Markdown document skips off-screen blocks via O(log B) prefix-sum cac
     var frame = b.Frame{ .c = t.ctx, .s = &fixture.work, .store = &fixture.store, .snap = .{} };
     const measured_h = try paintWithState(&frame, 888, &fixture.doc, rect(12, 0, 560, 0), false, &fixture.md_state);
     try std.testing.expectEqual(full_h, measured_h);
+
+    fixture.md_state.trimColdLayouts(a, t.ctx.serial, 0);
+    try std.testing.expect(fixture.md_state.doc_layouts.contains(888));
+    fixture.md_state.trimColdLayouts(a, t.ctx.serial + 1, 0);
+    try std.testing.expect(!fixture.md_state.doc_layouts.contains(888));
+    t.ctx.requestFrame();
+    try t.frame();
+    try std.testing.expectEqual(full_h, fixture.last_h);
 }
 
 test "theme changes repaint visible Markdown and adjust offscreen code headers without reshaping the whole reply" {

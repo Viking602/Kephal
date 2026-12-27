@@ -8,7 +8,7 @@
       "project_id": "project_a",
       "invalidated": false,
       "conversation_id": "history_review",
-      "preview": "Update the label in the project file.",
+      "preview": "Only change the label in label.txt.",
       "running": true,
       "model": { "source": "provider", "provider_id": "magpie", "model_id": "team/reviewer" },
       "effort": "medium",
@@ -65,6 +65,7 @@
     { "id": "msg_1/0", "turn_id": "msg_1", "role": "tool", "tool": "dispatch", "content": "pi", "status": "completed" },
     { "id": "msg_2", "turn_id": "msg_1", "role": "assistant", "content": "Pi reported that the release tests passed." },
     { "id": "msg_3", "turn_id": "msg_3", "created_at": "2026-12-18T02:45:00Z", "role": "user", "content": "Update the label in the project file." },
+    { "id": "msg_4", "turn_id": "msg_3", "created_at": "2026-12-18T02:45:02Z", "role": "steer", "content": "Only change the label in label.txt." },
     { "id": "msg_3/0", "turn_id": "msg_3", "role": "tool", "tool": "edit_file", "content": "label.txt", "status": "running" }
   ],
   "has_older": true,

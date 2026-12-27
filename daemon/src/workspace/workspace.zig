@@ -1822,12 +1822,52 @@ pub const FileContent = struct {
     }
 };
 
+pub const FileView = struct {
+    text: []u8 = &.{},
+    digest: [64]u8 = @splat(0),
+    has_digest: bool = false,
+    binary: bool = false,
+
+    pub fn deinit(self: FileView, a: Allocator) void {
+        if (self.text.len > 0) a.free(self.text);
+    }
+};
+
+pub const max_view_file_bytes: usize = 16 << 20;
+
 pub fn readFileChecked(a: Allocator, root: []const u8, rel: []const u8) !FileContent {
     const full = try resolveJailedPath(a, root, rel);
     defer a.free(full);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(16 << 20));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(max_view_file_bytes));
     return .{ .text = bytes, .digest = sha256Hex(bytes) };
+}
+
+/// Read a workspace file for the editor/viewer without failing with `StreamTooLong`
+/// on large build artifacts or binaries exceeding `max_view_file_bytes`.
+pub fn readFileForView(a: Allocator, root: []const u8, rel: []const u8) !FileView {
+    return readFileForViewLimit(a, root, rel, max_view_file_bytes);
+}
+
+fn readFileForViewLimit(a: Allocator, root: []const u8, rel: []const u8, max_bytes: usize) !FileView {
+    const full = try resolveJailedPath(a, root, rel);
+    defer a.free(full);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = try std.Io.Dir.cwd().openFile(io, full, .{ .allow_directory = false });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file) return error.InvalidFilePath;
+    if (stat.size > max_bytes) {
+        return .{ .text = &.{}, .has_digest = false, .binary = true };
+    }
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(max_bytes));
+    const digest = sha256Hex(bytes);
+    const binary = std.mem.indexOfScalar(u8, bytes, 0) != null;
+    if (binary) {
+        a.free(bytes);
+        return .{ .text = &.{}, .digest = digest, .has_digest = true, .binary = true };
+    }
+    return .{ .text = bytes, .digest = digest, .has_digest = true, .binary = false };
 }
 
 pub fn saveFileChecked(a: Allocator, root: []const u8, rel: []const u8, expected_digest: []const u8, new_text: []const u8) ![64]u8 {
@@ -2223,4 +2263,37 @@ test "full Git engine: log with refs/branches/query/skip, commit detail/diff, ch
     const ren_br = try gitActionJsonAlloc(a, repo, .{ .action = "rename_branch", .target = "feat/demo", .new_name = "feat/renamed" });
     defer a.free(ren_br);
     try std.testing.expect(std.mem.indexOf(u8, ren_br, "\"branch\":\"feat/renamed\"") != null);
+}
+
+test "readFileForView reports oversized and binary files cleanly without StreamTooLong" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = t.allocator;
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "note.txt", .data = "hello world" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "small.bin", .data = "MZ\x90\x00\x03" });
+    var big_buf: [68]u8 = @splat('x');
+    @memcpy(big_buf[0..4], "MZ\x90\x00");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "big.exe", .data = &big_buf });
+
+    const text_v = try readFileForViewLimit(a, root, "note.txt", 32);
+    defer text_v.deinit(a);
+    try t.expect(!text_v.binary);
+    try t.expect(text_v.has_digest);
+    try t.expectEqualStrings("hello world", text_v.text);
+
+    const bin_v = try readFileForViewLimit(a, root, "small.bin", 32);
+    defer bin_v.deinit(a);
+    try t.expect(bin_v.binary);
+    try t.expect(bin_v.has_digest);
+    try t.expectEqual(@as(usize, 0), bin_v.text.len);
+
+    const big_v = try readFileForViewLimit(a, root, "big.exe", 32);
+    defer big_v.deinit(a);
+    try t.expect(big_v.binary);
+    try t.expect(!big_v.has_digest);
+    try t.expectEqual(@as(usize, 0), big_v.text.len);
 }

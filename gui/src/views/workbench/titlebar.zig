@@ -34,28 +34,6 @@ fn maximized(c: *b.C) bool {
     return false;
 }
 
-fn topbarSoftPillColors(p: b.ui.theme.Palette) struct { bg: w.Color, hov: w.Color, proj_bd: w.Color } {
-    if (p.dark) {
-        return .{
-            .bg = b.ui.theme.rgba(255, 255, 255, 0.08),
-            .hov = b.ui.theme.rgba(255, 255, 255, 0.13),
-            .proj_bd = b.ui.theme.rgba(255, 255, 255, 0.16),
-        };
-    }
-    if (p.preset == .graphite) {
-        return .{
-            .bg = b.ui.theme.rgba(255, 255, 255, 0.36),
-            .hov = b.ui.theme.rgba(255, 255, 255, 0.58),
-            .proj_bd = b.ui.theme.rgba(255, 255, 255, 0.62),
-        };
-    }
-    return .{
-        .bg = b.ui.theme.rgba(255, 255, 255, 0.44),
-        .hov = b.ui.theme.rgba(255, 255, 255, 0.68),
-        .proj_bd = b.ui.theme.rgba(255, 255, 255, 0.70),
-    };
-}
-
 fn monoTextWidth(c: *b.C, label: []const u8, px: f32, weight: w.FontWeight) !f32 {
     if (label.len == 0) return 0;
     const m = try c.text.measure(label, .{ .px = px * c.scale, .weight = weight, .mono = true }, 0);
@@ -72,22 +50,35 @@ fn paintBrand(c: *b.C, x: f32, bar: b.R) !f32 {
 
 fn projectChip(f: *b.Frame, r: b.R, label: []const u8, named: bool) !bool {
     const c = f.c;
-    const soft = topbarSoftPillColors(c.palette);
     const v: w.Interaction = if (named) .{} else try c.control(b.id("project.picker"), f.s.chrome.hit(r), true);
     const press = try w.ButtonPress.begin(c, b.id("project.picker"), v);
     defer press.apply(c, r);
-    if (!named) {
-        press.trackPointer(c, r);
-        try b.ui.glass.paintLiquidButton(c, r, r.h * 0.5, .subtle, v.hovered, v.pressed, v.focused, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
-    } else {
-        try c.border(r, r.h * 0.5, @splat(0), soft.proj_bd, 1);
-    }
-    const side: f32 = if (named) 12 else 12.5;
+    if (!named) press.trackPointer(c, r);
+    try b.ui.glass.paintSoftCapsule(
+        c,
+        r,
+        !named and v.hovered,
+        !named and v.pressed,
+        v.focused,
+        false,
+        false,
+        if (named) 0 else press.hover,
+        if (named) 0 else press.lean(c, r),
+        if (named) 0 else std.math.clamp(press.amount, 0, 1),
+        if (named) .{} else press.light,
+    );
+    const side: f32 = if (named) 12.5 else 13;
+    const gap: f32 = 5.5;
+    const pad_x: f32 = 10;
+    const inner = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
+    const avail_w = @max(0, inner.w - side - gap);
+    const tw = @min(avail_w, try b.textWidth(c, label, 12, b.weight(560)));
+    const content_w = side + gap + tw;
+    const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
     const chip_icon: w.IconId = if (!named) .folder_plus else if (f.project.isWorkspace()) .layers else .folder;
     const icon_col = if (named and f.project.isWorkspace()) c.palette.accent else c.palette.text_muted;
-    try c.icon(chip_icon, rect(r.x + 10, r.y + (r.h - side) / 2, side, side), icon_col);
-    const offset = 10 + side + 5.5;
-    try c.labelWeight(rect(r.x + offset, r.y, @max(0, r.w - offset - 10), r.h), label, 12, b.weight(560), c.palette.text, false);
+    try c.icon(chip_icon, rect(start_x, r.y + (r.h - side) / 2, side, side), icon_col);
+    try c.labelWeight(rect(start_x + side + gap, r.y, @min(avail_w, tw + 1), r.h), label, 12, b.weight(560), c.palette.text, false);
     return v.clicked;
 }
 
@@ -97,20 +88,33 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
     const v = try c.control(b.id("branch.picker"), s.chrome.hit(r), true);
     const press = try w.ButtonPress.begin(c, b.id("branch.picker"), v);
     press.trackPointer(c, r);
-    try b.ui.glass.paintSelectPill(c, r, v.hovered, open, v.focused, false, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
+    try b.ui.glass.paintSoftCapsule(c, r, v.hovered, v.pressed, v.focused, false, open, press.hover, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
+    const pad_x: f32 = 10;
+    const inner = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
+    const icon_side: f32 = 12;
+    const gap_l: f32 = 5.5;
+    const show_chev = r.w >= 56;
+    const chev_w: f32 = if (show_chev) 10.5 else 0;
+    const gap_r: f32 = if (show_chev) 4.5 else 0;
+    const avail_w = @max(0, inner.w - icon_side - gap_l - gap_r - chev_w);
+    const tw = @min(avail_w, try monoTextWidth(c, label, 11.5, b.weight(560)));
+    const content_w = icon_side + gap_l + tw + gap_r + chev_w;
+    const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+    const icon_r = rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
     if (s.branches_loading and s.branch_head == null) {
-        try b.live_shimmer.paintSpinningLoader(f, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted, f.store.connected);
+        try b.live_shimmer.paintSpinningLoader(f, icon_r, c.palette.text_muted, f.store.connected);
     } else {
-        try c.icon(.git_branch, rect(r.x + 10, r.y + (r.h - 12) / 2, 12, 12), c.palette.text_muted);
+        try c.icon(.git_branch, icon_r, c.palette.text_muted);
     }
-    const trail: f32 = if (r.w >= 54) 22 else 8;
-    try c.labelStyled(rect(r.x + 27.5, r.y, @max(0, r.w - 27.5 - trail), r.h), label, .{
+    try c.labelStyled(rect(start_x + icon_side + gap_l, r.y, @min(avail_w, tw + 1), r.h), label, .{
         .px = 11.5,
         .weight = b.weight(560),
         .mono = true,
         .color = c.palette.text,
     });
-    if (r.w >= 54) try c.icon(.chevron_down, rect(r.right() - 19, r.y + (r.h - 10.5) / 2, 10.5, 10.5), b.ui.theme.withAlpha(c.palette.text, 0.56));
+    if (show_chev) {
+        try c.icon(.chevron_down, rect(start_x + icon_side + gap_l + tw + gap_r, r.y + (r.h - 10.5) / 2, 10.5, 10.5), b.ui.theme.withAlpha(c.palette.text, 0.56));
+    }
     press.apply(c, r);
     if (v.hovered and !open and !v.focused) {
         const elapsed = c.now - c.hover_since;
@@ -122,9 +126,23 @@ fn branchChip(f: *b.Frame, r: b.R, label: []const u8, open: bool) !bool {
 fn dockToggleButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, active: bool, tip: []const u8) !w.Interaction {
     const v = try c.control(key, r, true);
     const press = try w.ButtonPress.begin(c, key, v);
-    try w.liquid.latch(c, key, r, 8, active, v);
-    try press.lens(c, r, 8, 0);
-    const fg = if (active or v.hovered) c.palette.text else c.palette.text_muted;
+    press.trackPointer(c, r);
+    try b.ui.glass.paintHoverLiquidButton(
+        c,
+        r,
+        w.ControlMetrics.radius(r.h),
+        if (active) .accent_subtle else .subtle,
+        v.hovered,
+        v.pressed,
+        v.focused,
+        false,
+        active,
+        press.hover,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    const fg = if (active) c.palette.accent else if (v.hovered or v.pressed) c.palette.text else c.palette.text_muted;
     try c.icon(icon, rect(r.x + (r.w - 15) / 2, r.y + (r.h - 15) / 2, 15, 15), fg);
     press.apply(c, r);
     if (v.hovered and !v.focused and tip.len > 0) {
@@ -150,12 +168,13 @@ fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !voi
     const outdated = f.store.connected and f.store.outdated_version and b.same(daemon.Backend, "kephal");
     const restarting = f.s.restarting;
     if (!outdated and !restarting) return;
-    if (edge.* - 26 - 6 < min_x) return;
+    if (edge.* - 28 - 6 < min_x) return;
 
     const c = f.c;
     const s = f.s;
     const p = c.palette;
-    const r = s.chrome.hit(rect(edge.* - 26, bar_y + 7, 26, 26));
+    const r = s.chrome.hit(rect(edge.* - 28, bar_y + 6, 28, 28));
+    const rad = w.ControlMetrics.radius(r.h);
     if (restarting) {
         const key = b.id("restart.progress");
         const v = try c.control(key, r, false);
@@ -163,9 +182,8 @@ fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !voi
         const moving = !c.scheduler.reduce_motion and !c.paused();
         const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0.5;
         const ink = if (outdated) p.warning else p.accent;
-        const bg = b.ui.theme.withAlpha(ink, 0.14 + 0.10 * pulse);
-        const rim = b.ui.theme.withAlpha(ink, 0.36 + 0.22 * pulse);
-        try c.border(r, 8, bg, rim, 1);
+        try b.ui.glass.paintLiquidButtonEx(c, r, rad, .subtle, false, false, false, false, 0, 0, 0, .{});
+        try c.border(r, rad, b.ui.theme.withAlpha(ink, 0.12 + 0.08 * pulse), b.ui.theme.withAlpha(ink, 0.36 + 0.20 * pulse), 1);
         const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
         try paintRotatedIcon(c, .refresh_cw, rect(r.x + (r.w - 14) / 2, r.y + (r.h - 14) / 2, 14, 14), ink, angle);
         if (moving) c.animateAmbient();
@@ -183,22 +201,21 @@ fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !voi
     const v = try c.control(key, r, idle);
     const hovered = v.hovered or c.hovered == key;
     const ink = p.warning;
-    const bg = if (idle)
-        b.ui.theme.withAlpha(ink, if (hovered) 0.20 else 0.11)
-    else
-        b.ui.theme.withAlpha(p.surface, if (p.dark) 0.55 else 0.72);
-    const rim = if (idle)
-        b.ui.theme.withAlpha(ink, if (hovered) 0.48 else 0.30)
-    else
-        p.border_subtle;
-    try c.border(r, 8, bg, rim, 1);
-    if (v.focused and c.focus_visible) try c.border(r, 8, .{ 0, 0, 0, 0 }, p.focus, 1.5);
-    try c.icon(.refresh_cw, rect(r.x + (r.w - 14) / 2, r.y + (r.h - 14) / 2, 14, 14), if (idle) ink else p.text_muted);
+    {
+        const press = try w.ButtonPress.begin(c, key, v);
+        defer press.apply(c, r);
+        if (idle) press.trackPointer(c, r);
+        try b.ui.glass.paintLiquidButtonEx(c, r, rad, .subtle, idle and hovered, idle and v.pressed, v.focused, !idle, press.hover, press.lean(c, r), std.math.clamp(press.amount, 0, 1), press.light);
+        if (idle) {
+            try c.border(r, rad, b.ui.theme.withAlpha(ink, if (hovered) 0.14 else 0.08), b.ui.theme.withAlpha(ink, if (hovered) 0.44 else 0.28), 1);
+        }
+        try c.icon(.refresh_cw, rect(r.x + (r.w - 14) / 2, r.y + (r.h - 14) / 2, 14, 14), if (idle) ink else p.text_muted);
 
-    // Compact amber notification dot at the top-right corner of the icon button.
-    const dot_r = rect(r.right() - 6.5, r.y + 3, 5.5, 5.5);
-    try c.box(dot_r.inset(.all(-1)), 3.75, if (p.dark) p.panel_opaque else p.surface_raised);
-    try c.box(dot_r, 2.75, ink);
+        // Compact amber notification dot at the top-right corner of the icon button.
+        const dot_r = rect(r.right() - 6.5, r.y + 3, 5.5, 5.5);
+        try c.box(dot_r.inset(.all(-1)), 3.75, if (p.dark) p.panel_opaque else p.surface_raised);
+        try c.box(dot_r, 2.75, ink);
+    }
 
     if (hovered and !v.focused) {
         const tip = if (idle)
@@ -237,20 +254,44 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
         break :blk if (clean_ver.len > 0) try std.fmt.allocPrint(c.temp(), "{s} v{s}", .{ s.tr("Update", "更新"), clean_ver }) else s.tr("Update available", "有新版本");
     } else s.tr("Update available", "有新版本");
 
-    const width = @min(172, 30 + try b.textWidth(c, label, 11.5, b.weight(600)));
+    const icon_side: f32 = 12.5;
+    const gap: f32 = 5.5;
+    const pad_x: f32 = 10;
+    const label_tw = try b.textWidth(c, label, 11.5, b.weight(600));
+    const width = @min(180, @ceil(label_tw) + icon_side + gap + pad_x * 2);
     if (edge.* - width - 6 < min_x) return;
     const r = s.chrome.hit(rect(edge.* - width, bar_y + 6, width, 28));
     const hit = try c.control(b.id("updater.pill"), r, true);
     const press = try w.ButtonPress.begin(c, b.id("updater.pill"), hit);
     defer press.apply(c, r);
     press.trackPointer(c, r);
+    const rad = r.h * 0.5;
     const ink = if (ready or downloaded) p.ok_text else p.accent;
-    const bg = if (hit.hovered) b.ui.theme.withAlpha(ink, 0.22) else b.ui.theme.withAlpha(ink, 0.13);
-    try c.border(r, 14, bg, b.ui.theme.withAlpha(ink, 0.36), 1);
-    try press.lens(c, r, 14, 0.42);
+    try b.ui.glass.paintLiquidButtonEx(
+        c,
+        r,
+        rad,
+        if (ready or downloaded) .subtle else .accent_subtle,
+        hit.hovered,
+        hit.pressed,
+        hit.focused,
+        false,
+        press.hover,
+        press.lean(c, r),
+        std.math.clamp(press.amount, 0, 1),
+        press.light,
+    );
+    if (ready or downloaded) {
+        try c.border(r, rad, b.ui.theme.withAlpha(ink, if (hit.hovered) 0.14 else 0.08), b.ui.theme.withAlpha(ink, 0.36), 1);
+    }
+    const inner = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
+    const avail_tw = @max(0, inner.w - icon_side - gap);
+    const tw = @min(avail_tw, label_tw);
+    const content_w = icon_side + gap + tw;
+    const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
     const icon: w.IconId = if (ready) .rotate_cw else if (downloaded) .external_link else .arrow_up_circle;
     const spinning_upd = b.same(job.status, "restarting") or (ready and s.restarting);
-    const icon_r = rect(r.x + 8.5, r.y + (r.h - 12.5) / 2, 12.5, 12.5);
+    const icon_r = rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
     if (spinning_upd) {
         const moving = !c.scheduler.reduce_motion and !c.paused();
         const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
@@ -259,7 +300,7 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     } else {
         try c.icon(icon, icon_r, ink);
     }
-    try b.composer.drawTnumLabel(c, rect(r.x + 25, r.y, @max(0, r.w - 33), r.h), label, 11.5, b.weight(600), false, ink);
+    try b.composer.drawTnumLabel(c, rect(start_x + icon_side + gap, r.y, @min(avail_tw, tw + 1), r.h), label, 11.5, b.weight(600), false, ink);
     if (hit.hovered and !hit.focused) {
         const tip = if (ready)
             s.tr("Restart Kephal to apply the downloaded update", "重启 Kephal 以应用已下载的更新")
@@ -567,32 +608,41 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             const btn_rect = s.chrome.hit(rect(edge, cap_y, 32, 28));
             if (is_max) s.chrome.maximize_rect = btn_rect;
             const v = try c.control(b.id(spec[0]), btn_rect, true);
-            if (is_close) {
-                const hover_bg = if (v.pressed) b.ui.theme.withAlpha(b.ui.theme.hex(0xC42B1C), 0.84) else if (v.hovered) b.ui.theme.hex(0xC42B1C) else b.ui.theme.Color{ 0, 0, 0, 0 };
-                if (hover_bg[3] > 0) try c.box(btn_rect, 8, hover_bg);
-                if (v.focused and c.focus_visible) try c.border(btn_rect, 8, hover_bg, c.palette.focus, 1.5);
-                const fg = if (v.hovered or v.pressed) b.ui.theme.Color{ 1, 1, 1, 1 } else idle_fg;
-                try c.icon(.window_close, rect(btn_rect.x + 10.25, btn_rect.y + 8.25, 11.5, 11.5), fg);
-                if (v.hovered and !v.pressed) {
-                    const elapsed = c.now - c.hover_since;
-                    if (elapsed >= 0.5) try w.tooltip(c, btn_rect, tip) else c.scheduleWake(0.5 - elapsed);
-                }
-                if (v.clicked) try f.emit(.close);
-            } else {
-                const hov_bg = if (c.palette.dark) b.ui.theme.rgba(255, 255, 255, 0.11) else b.ui.theme.rgba(20, 24, 34, 0.075);
-                const prs_bg = if (c.palette.dark) b.ui.theme.rgba(255, 255, 255, 0.17) else b.ui.theme.rgba(20, 24, 34, 0.13);
-                const bg = if (v.pressed) prs_bg else if (v.hovered) hov_bg else b.ui.theme.Color{ 0, 0, 0, 0 };
-                if (bg[3] > 0) try c.box(btn_rect, 8, bg);
-                if (v.focused and c.focus_visible) try c.border(btn_rect, 8, bg, c.palette.focus, 1.5);
-                const fg = if (v.hovered or v.pressed) c.palette.text else idle_fg;
-                try c.icon(icon, rect(btn_rect.x + 10.25, btn_rect.y + 8.25, 11.5, 11.5), fg);
-                if (v.hovered and !v.pressed) {
-                    const elapsed = c.now - c.hover_since;
-                    if (elapsed >= 0.5) try w.tooltip(c, btn_rect, tip) else c.scheduleWake(0.5 - elapsed);
-                }
-                if (v.clicked) try f.emit(@unionInit(b.WorkbenchAction, spec[0], {}));
+            {
+                const press = try w.ButtonPress.begin(c, b.id(spec[0]), v);
+                defer press.apply(c, btn_rect);
+                press.trackPointer(c, btn_rect);
+                const cap_rad = w.ControlMetrics.rectRadius(btn_rect.h);
+                const tone: b.ui.glass.ButtonTone = if (is_close and (v.hovered or v.pressed)) .danger else .subtle;
+                try b.ui.glass.paintHoverLiquidButton(
+                    c,
+                    btn_rect,
+                    cap_rad,
+                    tone,
+                    v.hovered,
+                    v.pressed,
+                    v.focused,
+                    false,
+                    false,
+                    press.hover,
+                    press.lean(c, btn_rect),
+                    std.math.clamp(press.amount, 0, 1),
+                    press.light,
+                );
+                const fg = if (is_close and (v.hovered or v.pressed))
+                    b.ui.theme.Color{ 1, 1, 1, 1 }
+                else if (v.hovered or v.pressed)
+                    c.palette.text
+                else
+                    idle_fg;
+                try c.icon(icon, rect(btn_rect.x + (btn_rect.w - 11.5) / 2, btn_rect.y + (btn_rect.h - 11.5) / 2, 11.5, 11.5), fg);
             }
-            edge -= 2;
+            if (v.hovered and !v.pressed) {
+                const elapsed = c.now - c.hover_since;
+                if (elapsed >= 0.5) try w.tooltip(c, btn_rect, tip) else c.scheduleWake(0.5 - elapsed);
+            }
+            if (v.clicked) try f.emit(@unionInit(b.WorkbenchAction, spec[0], {}));
+            edge -= 4;
         }
         // Leading 1×14px vertical divider before Windows caption controls
         edge -= 5;
@@ -601,14 +651,14 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     }
 
     {
-        const slot = rect(edge - 56, bar.y + (bar.h - 28) / 2, 56, 28);
+        const slot = rect(edge - 60, bar.y + (bar.h - 28) / 2, 60, 28);
         const show_right = workspaceTarget(f) and s.surface.chrome().workspace_pane;
         if (!s.bot_active and f.thread.ID.len != 0 and s.mode == .chat and s.surface.chrome().drawer) {
-            const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 26, slot.y + 1, 26, 26));
+            const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 28, slot.y, 28, 28));
             if ((try dockToggleButton(c, b.id("drawer.toggle"), drawer_r, .panel_bottom, s.drawer_open, s.tr("Toggle Git log (Ctrl+J)", "切换 Git 提交记录 (Ctrl+J)"))).clicked) try f.emit(.toggle_drawer);
         }
         if (show_right) {
-            const ws_r = s.chrome.hit(rect(slot.right() - 26, slot.y + 1, 26, 26));
+            const ws_r = s.chrome.hit(rect(slot.right() - 28, slot.y, 28, 28));
             if ((try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, if (s.bot_active) s.bot_details_visible else s.workspace_open, if (s.bot_active) s.tr("Bot details", "Bot 详情") else s.tr("Toggle workspace panel (Ctrl+\\)", "切换工作区 (Ctrl+\\)"))).clicked) try f.emit(.toggle_workspace_pane);
         }
         edge = slot.x - 8;
@@ -661,14 +711,14 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         const named = project_name.len != 0;
         const name = if (named) project_name else s.tr("Open project", "打开项目");
         const label_cap: f32 = if (view.w < 920) 112 else 168;
-        const width = @min(edge - x, (if (named) @as(f32, 37.5) else 38) + @min(label_cap, try b.textWidth(c, name, 12, b.weight(560))));
-        if (try projectChip(f, rect(x, bar.y + (bar.h - 26) / 2, width, 26), name, named)) try f.emit(.open_project_picker);
+        const width = @min(edge - x, (if (named) @as(f32, 38) else 38.5) + @ceil(@min(label_cap, try b.textWidth(c, name, 12, b.weight(560)))));
+        if (try projectChip(f, rect(x, bar.y + (bar.h - 28) / 2, width, 28), name, named)) try f.emit(.open_project_picker);
         x += width + 8;
         if (s.surface.chrome().branch_chip and (branch_name.len > 0 or checking_branch) and edge - x >= 58) {
             const shown = if (branch_name.len > 0) branch_name else "…";
             const branch_cap: f32 = if (view.w < 920) 92 else 148;
-            const bw = @min(edge - x, 50 + @min(branch_cap, try monoTextWidth(c, shown, 11.5, .medium)));
-            const br_rect = rect(x, bar.y + (bar.h - 26) / 2, bw, 26);
+            const bw = @min(edge - x, 53 + @ceil(@min(branch_cap, try monoTextWidth(c, shown, 11.5, b.weight(560)))));
+            const br_rect = rect(x, bar.y + (bar.h - 28) / 2, bw, 28);
             s.chrome.branch_rect = br_rect;
             if (try branchChip(f, br_rect, shown, s.chrome.branch_open)) {
                 s.chrome.branch_open = !s.chrome.branch_open;

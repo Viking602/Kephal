@@ -65,6 +65,14 @@ const EventQueue = struct {
     cv: std.Io.Condition = .init,
     items: std.ArrayList(LoopEvent) = .empty,
     stopping: bool = false,
+    readers: usize = 0,
+
+    fn readerDone(self: *EventQueue) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.readers -= 1;
+        if (self.readers == 0) self.cv.broadcast(self.io);
+    }
 
     fn push(self: *EventQueue, ev: LoopEvent) void {
         self.mu.lockUncancelable(self.io);
@@ -94,9 +102,10 @@ const EventQueue = struct {
         self.mu.unlock(self.io);
     }
 
-    fn drainWait(self: *EventQueue, out: *std.ArrayList(LoopEvent), wait_ms: i64) void {
+    fn drainWait(self: *EventQueue, out: *std.ArrayList(LoopEvent), wait_ms: i64) !void {
         out.clearRetainingCapacity();
         self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
         if (self.items.items.len == 0 and !self.stopping and wait_ms > 0) {
             self.cv.waitTimeout(self.io, &self.mu, .{
                 .duration = .{ .raw = .fromMilliseconds(wait_ms), .clock = .awake },
@@ -104,7 +113,7 @@ const EventQueue = struct {
         }
         const take = @min(self.items.items.len, max_events_per_turn);
         if (take > 0) {
-            out.appendSlice(self.a, self.items.items[0..take]) catch {};
+            try out.appendSlice(self.a, self.items.items[0..take]);
             if (take == self.items.items.len) {
                 self.items.clearRetainingCapacity();
             } else {
@@ -113,13 +122,13 @@ const EventQueue = struct {
                 self.items.shrinkRetainingCapacity(rem);
             }
         }
-        self.mu.unlock(self.io);
     }
 
     fn deinit(self: *EventQueue) void {
         self.mu.lockUncancelable(self.io);
         self.stopping = true;
         self.cv.broadcast(self.io);
+        while (self.readers != 0) self.cv.waitUncancelable(self.io, &self.mu);
         for (self.items.items) |*ev| ev.deinit();
         self.items.deinit(self.a);
         self.mu.unlock(self.io);
@@ -136,7 +145,13 @@ const AcceptCtx = struct {
     io: std.Io,
     listener: *LocalServer,
     queue: *EventQueue,
-    next_id: std.atomic.Value(u64) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    fn stop(self: *AcceptCtx, thread: std.Thread) void {
+        self.stopping.store(true, .release);
+        self.listener.stopAccepting();
+        thread.join();
+    }
 };
 
 const ReaderCtx = struct {
@@ -148,44 +163,48 @@ const ReaderCtx = struct {
 };
 
 fn acceptLoop(ctx: *AcceptCtx) void {
-    while (true) {
-        const conn = ctx.listener.accept() catch return;
-        const cid = ctx.next_id.fetchAdd(1, .monotonic) + 1;
+    var cid: u64 = 0;
+    while (!ctx.stopping.load(.acquire)) {
+        var conn = ctx.listener.accept() catch return;
+        if (ctx.stopping.load(.acquire)) {
+            conn.close();
+            return;
+        }
+        cid += 1;
         const ch = ConnHandle.create(ctx.a, conn) catch {
-            var c = conn;
-            c.close();
+            conn.close();
             continue;
         };
         platform.debugLog(ctx.a, "client connected cid={d}", .{cid});
-
-        ch.acquire(); // ref for Hub (via .connected event)
         ctx.queue.push(.{ .kind = .connected, .client_id = cid, .conn_handle = ch });
-
-        const rctx = ctx.a.create(ReaderCtx) catch {
-            ch.shutdown();
-            ch.release();
-            ctx.queue.push(.{ .kind = .disconnected, .client_id = cid });
-            continue;
-        };
-        rctx.* = .{
-            .a = ctx.a,
-            .io = ctx.io,
-            .client_id = cid,
-            .ch = ch,
-            .queue = ctx.queue,
-        };
-        if (std.Thread.spawn(shared.worker_thread, readClientLoop, .{rctx})) |th| {
-            th.detach();
-        } else |_| {
-            ctx.a.destroy(rctx);
-            ch.shutdown();
-            ch.release();
-            ctx.queue.push(.{ .kind = .disconnected, .client_id = cid });
-        }
     }
 }
 
+// Start readers only after their connection is tracked. Every blocked read
+// can then be interrupted by Hub.deinit, including on early CEF shutdown.
+fn connectClient(queue: *EventQueue, hub: *hub_mod.Hub, item: *LoopEvent) !void {
+    const ch = item.conn_handle orelse return error.MissingConnection;
+    const rctx = try queue.a.create(ReaderCtx);
+    errdefer queue.a.destroy(rctx);
+    rctx.* = .{ .a = queue.a, .io = queue.io, .client_id = item.client_id, .ch = ch, .queue = queue };
+    ch.acquire();
+    hub.add(item.client_id, ch) catch |err| {
+        ch.release();
+        return err;
+    };
+    errdefer hub.remove(item.client_id);
+    queue.mu.lockUncancelable(queue.io);
+    queue.readers += 1;
+    queue.mu.unlock(queue.io);
+    errdefer queue.readerDone();
+    const th = try std.Thread.spawn(shared.worker_thread, readClientLoop, .{rctx});
+    item.conn_handle = null; // Transferred the original reference to the reader.
+    th.detach();
+}
+
 fn readClientLoop(ctx: *ReaderCtx) void {
+    const queue = ctx.queue;
+    defer queue.readerDone();
     defer {
         platform.debugLog(ctx.a, "client disconnected cid={d}", .{ctx.client_id});
         ctx.ch.shutdown();
@@ -249,6 +268,7 @@ pub fn coalesceLoopEvents(items: []LoopEvent) usize {
         if (out_len != (@intFromPtr(ev) - @intFromPtr(items.ptr)) / @sizeOf(LoopEvent)) {
             items[out_len] = ev.*;
             ev.parsed_msg = null;
+            ev.conn_handle = null;
         }
         out_len += 1;
     }
@@ -272,11 +292,10 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
     var listener = try LocalServer.bind(a, opts.socket_path);
     defer listener.close();
 
-    var hub = hub_mod.Hub.init(a, io);
-    defer hub.deinit();
-
     var queue: EventQueue = .{ .a = a, .io = io };
     defer queue.deinit();
+    var hub = hub_mod.Hub.init(a, io);
+    defer hub.deinit();
 
     var backend = try cef_backend.CefBackend.init(a, io, args, opts.profile_dir, opts.language, &hub);
     defer backend.close();
@@ -294,7 +313,7 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
         .queue = &queue,
     };
     const accept_thread = try std.Thread.spawn(shared.worker_thread, acceptLoop, .{&accept_ctx});
-    accept_thread.detach();
+    defer accept_ctx.stop(accept_thread);
 
     const start_ms = platform.nowMs(io);
     var no_clients_since: ?i64 = start_ms;
@@ -338,7 +357,7 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
             delay = base_delay;
         }
 
-        queue.drainWait(&batch, delay);
+        try queue.drainWait(&batch, delay);
         if (batch.items.len == 0) {
             backend.pumpWork();
             next_pump_ms = platform.nowMs(io) + base_delay;
@@ -352,14 +371,8 @@ pub fn run(a: Allocator, io: std.Io, args: []const []const u8, opts: Options) !v
                 active_until_ms = platform.nowMs(io) + active_burst_window_ms;
             }
             switch (item.kind) {
-                .connected => {
-                    if (item.conn_handle) |ch| {
-                        if (hub.add(item.client_id, ch)) |_| {
-                            item.conn_handle = null;
-                        } else |_| {
-                            ch.shutdown();
-                        }
-                    }
+                .connected => connectClient(&queue, &hub, item) catch |err| {
+                    platform.debugLog(a, "client startup failed cid={d} err={s}", .{ item.client_id, @errorName(err) });
                 },
                 .disconnected => hub.remove(item.client_id),
                 .host => {
@@ -407,4 +420,58 @@ test "coalesceLoopEvents collapses mouse_move, accumulates wheel, keeps latest r
     try std.testing.expectEqual(@as(f32, 3), evs[1].parsed_msg.?.value.dx);
     try std.testing.expectEqual(@as(f32, -12), evs[1].parsed_msg.?.value.dy);
     try std.testing.expectEqual(@as(f32, 1000), evs[2].parsed_msg.?.value.width_pt);
+}
+
+test "coalescing transfers each pending connection exactly once, including on early exit" {
+    const t = std.testing;
+    const payload =
+        \\{"type":"mouse_move","tab_id":7}
+    ;
+    var ch: ConnHandle = .{ .a = t.allocator, .conn = undefined };
+    var events = [_]LoopEvent{
+        .{ .kind = .host, .parsed_msg = try std.json.parseFromSlice(wire.HostMsg, t.allocator, payload, .{}) },
+        .{ .kind = .host, .parsed_msg = try std.json.parseFromSlice(wire.HostMsg, t.allocator, payload, .{}) },
+        .{ .kind = .connected, .conn_handle = &ch },
+    };
+    defer for (&events) |*ev| {
+        ev.conn_handle = null;
+        ev.deinit();
+    };
+    const n = coalesceLoopEvents(&events);
+    try t.expectEqual(2, n);
+    try t.expect(events[1].conn_handle == &ch and events[2].conn_handle == null);
+}
+
+test "engine shutdown drains blocked accepts, readers and writers with clients still connected" {
+    const t = std.testing;
+    var nonce: [8]u8 = undefined;
+    t.io.random(&nonce);
+    const path = "/tmp/kephal-engine-" ++ std.fmt.bytesToHex(nonce, .lower) ++ ".sock";
+    var listener = try LocalServer.bind(t.allocator, path);
+    defer listener.close();
+    var client = try local_stream.Conn.connect(t.allocator, path);
+    defer client.close();
+    {
+        var queue: EventQueue = .{ .a = t.allocator, .io = t.io };
+        defer queue.deinit();
+        var hub = hub_mod.Hub.init(t.allocator, t.io);
+        defer hub.deinit();
+        var ctx = AcceptCtx{ .a = t.allocator, .io = t.io, .listener = &listener, .queue = &queue };
+        const accept_thread = try std.Thread.spawn(shared.worker_thread, acceptLoop, .{&ctx});
+        defer ctx.stop(accept_thread);
+        var batch: std.ArrayList(LoopEvent) = .empty;
+        defer {
+            for (batch.items) |*item| item.deinit();
+            batch.deinit(t.allocator);
+        }
+        try queue.drainWait(&batch, 5000);
+        try t.expectEqual(1, batch.items.len);
+        try connectClient(&queue, &hub, &batch.items[0]);
+        hub.sendTo(1, "ready\n");
+        var lr = local_stream.LineReader.init(t.allocator, &client, 64);
+        defer lr.deinit();
+        try t.expectEqualStrings("ready", (try lr.nextLine()).?);
+    }
+    var byte: [1]u8 = undefined;
+    try t.expectEqual(0, try client.readSome(&byte));
 }

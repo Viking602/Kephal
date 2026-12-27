@@ -44,9 +44,9 @@ pub fn tempImageName(a: std.mem.Allocator, id: []const u8, ext: []const u8, unix
     const md = yd.calculateMonthDay();
     const ds = es.getDaySeconds();
     return std.fmt.allocPrint(a, "image-{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}-{s}{s}{s}", .{
-        yd.year,                  md.month.numeric(),      @as(u32, md.day_index) + 1,
-        ds.getHoursIntoDay(),     ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-        suffix[0..n],             sep,                     dot,
+        yd.year,              md.month.numeric(),      @as(u32, md.day_index) + 1,
+        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
+        suffix[0..n],         sep,                     dot,
     });
 }
 

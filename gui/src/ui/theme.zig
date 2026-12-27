@@ -1007,11 +1007,19 @@ const light_palettes = [7]Palette{
         .highlight_bg = rgba(43, 139, 132, 0.11),
     },
 };
+/// 0..1 ramp above the 60% frosted default toward 100% completely clear Liquid Glass.
+pub fn glassClearMix(level: f32) f32 {
+    const l = std.math.clamp(level, 0, 1);
+    if (l <= 0.6) return 0;
+    if (l >= 0.995) return 1;
+    return (l - 0.6) / 0.4;
+}
 pub fn glassTint(base: f32, level: f32) f32 {
     const l = std.math.clamp(level, 0, 1);
     if (l <= 0.005) return 1;
     if (l <= 0.6) return std.math.lerp(@as(f32, 1), base, l / 0.6);
-    return std.math.lerp(base, @min(base, @max(base * 0.25, 0.04)), (l - 0.6) / 0.4);
+    if (l >= 0.995) return 0;
+    return std.math.lerp(base, @as(f32, 0), (l - 0.6) / 0.4);
 }
 pub fn glassClarity(base: f32, level: f32) f32 {
     const l = std.math.clamp(level, 0, 1);
@@ -1021,8 +1029,9 @@ pub fn glassClarity(base: f32, level: f32) f32 {
 }
 pub fn glassBlur(base: f32, level: f32) f32 {
     const l = std.math.clamp(level, 0, 1);
-    if (l <= 0.005) return 0;
-    return base * (if (l <= 0.6) 0.45 + 0.55 * l / 0.6 else 1 - 0.15 * (l - 0.6) / 0.4);
+    if (l <= 0.005 or l >= 0.995) return 0;
+    if (l <= 0.6) return base * (0.45 + 0.55 * l / 0.6);
+    return base * (1.0 - (l - 0.6) / 0.4);
 }
 pub const GlassMaterial = struct {
     tint: Color,
@@ -1030,6 +1039,12 @@ pub const GlassMaterial = struct {
     tone: [4]f32,
     blur: f32,
     sheen: Color,
+    /// Normalized rim-specular direction (defaults to vertical for frosted panels).
+    light_dir: [2]f32 = .{ 0, 1 },
+    /// > 0.5 selects circular-dome meniscus edge glassification + luminous crystal rim.
+    crystal: f32 = 0,
+    /// Relative spectral chromatic dispersion along the curved rim (`0` = 1-tap fast path).
+    dispersion: f32 = 0,
 };
 fn paneTone(levels: [3]f32, clarity: f32, weight: f32) f32 {
     const value = if (clarity <= 0.5) std.math.lerp(levels[0], levels[1], clarity * 2) else std.math.lerp(levels[1], levels[2], 2 * clarity - 1);
@@ -1038,26 +1053,54 @@ fn paneTone(levels: [3]f32, clarity: f32, weight: f32) f32 {
 /// Regular Liquid Glass settings sheet. The shader takes device pixels.
 pub fn settingsGlass(p: Palette, short_px: f32, scale: f32) GlassMaterial {
     const l = std.math.clamp(p.glass_level, 0, 1);
+    const clear_u = glassClearMix(l);
     const base: f32 = if (p.preset == .graphite) (if (p.dark) @as(f32, 0.56) else 0.66) else if (p.dark) 0.50 else 0.60;
     const tint = withAlpha(settingsSheetBase(p), glassTint(base, l));
     const sheen_alpha = quantize(quantize(if (p.dark) 0.036 else 0.22) * 0.55);
-    const sheen_scale = if (l <= 0.6) l / 0.6 else 1 + 0.18 * (l - 0.6) / 0.4;
+    const sheen_scale = (if (l <= 0.6) l / 0.6 else 1.0) * (1.0 - clear_u);
     return regularGlass(p, short_px, scale, tint, 0.42, rgba(255, 255, 255, sheen_alpha * sheen_scale));
 }
 
-/// Regular lens shared by the settings sheet, dropdowns and popovers.
+/// Regular Liquid Glass lens shared by sheets, dropdowns, popovers, and floating docks.
+/// Morphs continuously from solid (0%) -> frosted Liquid Glass (60% default) ->
+/// completely transparent crystal Liquid Glass (100%: zero blur, zero veil, 1:1 interior).
 pub fn regularGlass(p: Palette, short_px: f32, scale: f32, tint: Color, clarity: f32, sheen: Color) GlassMaterial {
     const m = short_px / scale;
     const t = std.math.clamp((m - 100) / 100, 0, 1);
     const weight = t * t * (3 - 2 * t);
     const k = glassClarity(clarity, p.glass_level);
-    const bezel = @min(paneTone(.{ 36, 48, 48 }, k, weight), m / 2) * scale;
+    const clear_u = glassClearMix(p.glass_level);
+    const live = p.glass_level > 0.005;
+    // Sleek circular-dome curved rim band (12..20 DIP frosted, 12..15 DIP crystal clear)
+    // so edge glassification wraps passing content cleanly around rounded corners.
+    const frosted_bezel = @min(paneTone(.{ 16, 20, 21 }, k, weight), m * 0.23) * scale;
+    const crystal_bezel = @min(@as(f32, 15.0), m * 0.23) * scale;
+    const bezel = std.math.lerp(frosted_bezel, crystal_bezel, clear_u);
+    const refract_k = std.math.lerp(@min(2.05 * bezel, short_px * 0.40), @min(1.72 * bezel, short_px * 0.40), clear_u);
+    const frosted_rim: f32 = if (!live) 0 else if (p.dark) paneTone(.{ 0.36, 0.44, 0.48 }, k, weight) else paneTone(.{ 0.42, 0.50, 0.54 }, k, weight);
+    const crystal_rim: f32 = if (!live) 0 else if (p.dark) 0.34 else 0.42;
+    const rim_strength = std.math.lerp(frosted_rim, crystal_rim, clear_u);
+    const frosted_tone: [4]f32 = if (p.dark)
+        .{ paneTone(.{ 0.12, 0.11, 0.08 }, k, weight), paneTone(.{ 0.56, 0.66, 0.88 }, k, weight), 1.85, 2.25 }
+    else
+        .{ paneTone(.{ 0.32, 0.18, 0.10 }, k, weight), 1.0, 1.15, 1.52 };
+    const tone: [4]f32 = .{
+        std.math.lerp(frosted_tone[0], 0.0, clear_u),
+        std.math.lerp(frosted_tone[1], 1.0, clear_u),
+        std.math.lerp(frosted_tone[2], 1.0, clear_u),
+        std.math.lerp(frosted_tone[3], 1.0, clear_u),
+    };
+    const frosted_disp: f32 = if (live) std.math.clamp(0.24 + 0.10 * k, 0.22, 0.32) else 0.0;
+    const dispersion: f32 = if (live) std.math.lerp(frosted_disp, 0.22, clear_u) else 0.0;
     return .{
         .tint = tint,
-        .lens = .{ bezel, 1.6 * bezel, paneTone(.{ 0.35, 0.5, 0.5 }, k, weight), 1 },
-        .tone = if (p.dark) .{ paneTone(.{ 0.15, 0.15, 0.1 }, k, weight), paneTone(.{ 0.51, 0.6, 0.85 }, k, weight), 2, 2.2 } else .{ paneTone(.{ 0.541, 0.35, 0.2 }, k, weight), 1, 1.2, 1 },
-        .blur = glassBlur(std.math.clamp(m * 0.10, 3, 20), p.glass_level) * scale,
-        .sheen = sheen,
+        .lens = .{ bezel, refract_k, rim_strength, @max(1.25, 1.70 * scale) },
+        .tone = tone,
+        .blur = glassBlur(std.math.clamp(m * 0.055, 4.75, 8.5), p.glass_level) * scale,
+        .sheen = withAlpha(sheen, sheen[3] * (1.0 - clear_u)),
+        .light_dir = .{ 0.4629, -0.8864 },
+        .crystal = if (live) 1.0 else 0.0,
+        .dispersion = dispersion,
     };
 }
 fn bezier(t: f32, a: f32, b: f32) f32 {
@@ -1151,4 +1194,32 @@ test "system high contrast and the light Graphite sheet use MyGo palette tokens"
     try std.testing.expectEqual(mix(regular.multiplier_text, regular.text, 0.24), high.multiplier_text);
     try std.testing.expectEqual(high.text, high.focus);
     try std.testing.expectEqual(withAlpha(hex(0xf8f9fb), 0.66), settingsGlass(high, 350, 1).tint);
+}
+
+test "glass transparency spans 0 percent solid, 60 percent frosted default, and 100 percent pure clear Liquid Glass" {
+    const t = std.testing;
+    try t.expectEqual(@as(f32, 1.0), glassTint(0.60, 0.0));
+    try t.expectApproxEqAbs(@as(f32, 0.60), glassTint(0.60, 0.60), 0.0001);
+    try t.expectEqual(@as(f32, 0.0), glassTint(0.60, 1.0));
+
+    try t.expectEqual(@as(f32, 0.0), glassBlur(8.0, 0.0));
+    try t.expectApproxEqAbs(@as(f32, 8.0), glassBlur(8.0, 0.60), 0.0001);
+    try t.expectEqual(@as(f32, 0.0), glassBlur(8.0, 1.0));
+
+    try t.expectEqual(@as(f32, 0.0), glassClearMix(0.0));
+    try t.expectEqual(@as(f32, 0.0), glassClearMix(0.60));
+    try t.expectApproxEqAbs(@as(f32, 0.5), glassClearMix(0.80), 0.0001);
+    try t.expectEqual(@as(f32, 1.0), glassClearMix(1.0));
+
+    for ([_]bool{ false, true }) |dark| {
+        var p = palette(.spring_missive, dark);
+        p.glass_level = 1.0;
+        const m = settingsGlass(p, 400, 2);
+        try t.expectEqual(@as(f32, 0.0), m.tint[3]);
+        try t.expectEqual(@as(f32, 0.0), m.blur);
+        try t.expectEqual([4]f32{ 0, 1, 1, 1 }, m.tone);
+        try t.expectEqual(@as(f32, 0.0), m.sheen[3]);
+        try t.expect(m.crystal > 0.5);
+        try t.expect(m.dispersion > 0.18);
+    }
 }

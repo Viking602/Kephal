@@ -30,6 +30,7 @@ pub const partial_sample = draw.partial_sample;
 pub const fast_ui_batch = draw.fast_ui_batch;
 pub const fast_grad_batch = draw.fast_grad_batch;
 pub const fast_shadow_batch = draw.fast_shadow_batch;
+pub const liquid_button_batch = draw.liquid_button_batch;
 const sampleRegion = draw.sampleRegion;
 fn asVkRect(a: Scissor) vk.VkRect2D {
     return .{
@@ -1090,6 +1091,8 @@ pub const Renderer = struct {
                 try r.shaders.getFastGrad(if (b.flags & 2 != 0) .hole else if (b.flags & 4 != 0) .none else .over)
             else if (b.flags & fast_shadow_batch != 0)
                 try r.shaders.getFastShadow()
+            else if (b.flags & liquid_button_batch != 0)
+                try r.shaders.getLiquidButton(if (b.flags & 2 != 0) .hole else if (b.flags & 4 != 0) .none else .over)
             else
                 try r.shaders.get(.{
                     .classes = b.classes,
