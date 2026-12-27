@@ -125,6 +125,7 @@ pub const Models = struct {
     catalog_refresh: bool = false,
     backends: []const p.SandboxBackendOption = &.{},
     sandbox_policy_preview: Str = "",
+    tailnet: @import("tailnet.zig").Model = .{},
     relay: ?p.RelayStatus = null,
     provider_status: Str = "",
     settings_json: ?[]u8 = null,
@@ -219,6 +220,7 @@ pub const Models = struct {
     subagent_bytes: ?u64 = null,
     subagent_refresh_at: f64 = 0,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
+        m.tailnet.deinit(a);
         if (m.surface) |s| s.close();
         m.project_tabs.deinit(a);
         m.projected_providers.deinit(a);
@@ -356,6 +358,7 @@ pub fn project(d: *D) void {
     view.sandbox_status = m.sandbox_status;
     view.sandbox_test_result = m.sandbox_test_result;
     view.sandbox_policy_preview = m.sandbox_policy_preview;
+    view.tailnet = m.tailnet.view();
     view.relay = m.relay;
     view.provider_status = m.provider_status;
     view.updater = m.updater;
@@ -969,7 +972,10 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
             try d.rpc("computer.check_update", .{ .force = false });
             try d.rpc("computer.list_tools", null);
         },
-        .relay => try d.rpc("relay.status", null),
+        .relay => {
+            try @import("tailnet.zig").refresh(d);
+            try d.rpc("relay.status", null);
+        },
         .sandbox => {
             if (d.catalog.backends.len == 0) {
                 d.catalog.sandbox_status = "";
@@ -2016,6 +2022,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("computer.status", null) catch {};
             d.rpc("computer.check_update", .{ .force = false }) catch {};
             d.rpc("relay.status", null) catch {};
+            if (d.modal.open and d.modal.tab == .relay) @import("tailnet.zig").refresh(d) catch {};
             d.rpc("sandbox.config.get", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
             if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
@@ -2685,6 +2692,7 @@ fn consume(d: *D, node: *const Item) !void {
         if (document == null or document.?.ticket != node.ticket or node.ticket < d.scope_start) return;
         d.file_request = null;
     }
+    if (std.mem.startsWith(u8, method, "tailnet.")) return @import("tailnet.zig").complete(d, node);
     if (std.mem.startsWith(u8, method, "bot.")) return bots.complete(d, node);
     const m = &d.catalog;
     const settings_patch = same(method, "settings.patch") or same(method, "runtimes.save") or

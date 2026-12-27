@@ -13,6 +13,20 @@
 - **macOS**: Unix domain socket (`/tmp/kephal-<uid>/<sha256[:28]>.sock`), peer PID verified via `LOCAL_PEERPID`.
 - **Linux**: Unix domain socket (`/tmp/kephal-<uid>/<sha256[:28]>.sock`), peer PID verified via `SO_PEERCRED`.
 
+## Tailscale remote access
+
+The [tailnet fixtures](rpc-fixtures/tailnet.json) use [shared types](../shared/src/tailnet.zig) on the local IPC connection. The daemon owns both network connections. Only local callers can invoke `tailnet.status`, `tailnet.config`, `tailnet.login`, `tailnet.logout`, `tailnet.invite`, `tailnet.pair`, `tailnet.revoke`, `tailnet.enqueue`, `tailnet.outbox` and `tailnet.call`. An invitation must specify exactly one scope, either a nonempty `thread_id` or `all_threads: true` for current and future threads. The default status omits authorization links. Treat the explicit `include_login` result, invitation response and pairing request as secrets.
+
+`tailnet.enqueue` durably stores a normal message on the sending machine under `(peer_id, command_id)`. The same ID must refer to the same binding, thread and text. `queued` acknowledges the local save. `accepted` means the host recorded a run and returned its ID. `tailnet.outbox` takes `peer_id`, `thread_id`, an `action` of `list`, `retry`, `cancel` or `dismiss`, and a `command_id` (optional for `list`). A retry preserves the command ID. After an ambiguous send the sender queries `command.receipt` before considering another submission. The queue never replays approvals, steering or run cancellation.
+
+`tailnet.call` selects an outgoing grant by `peer_id`. The remote envelope binds the protocol version, both application node IDs, the grant, the method and a command ID to the authenticated session. A host projects only the permitted conversation data. See the [access table and recovery rules](../docs/tailnet.md).
+
+Each remote frame carries a 4-byte big-endian length including an 8-byte big-endian request ID, followed by up to 16 MiB of payload. Match responses by ID, as they may arrive out of order. QUIC stream 0 carries the v1 UTF-8 JSON envelopes for commands, receipts and all traffic with a single-stream peer. When both peers support a second bidirectional stream, sending a read on stream 4 opts into bulk replies on that stream. These replies can carry plain JSON or the ASCII marker `KZ01` followed by a Zstandard frame containing the JSON. Limit decompressed output to 16 MiB.
+
+A sync cursor is the tuple `(CursorNodeID, CursorPeerID, CursorThreadID, Cursor)`. An invalid selection requires a new baseline. Replace the timeline on a full response, upsert entries by ID when `TimelineDelta` is true, and keep the previous state on `Unchanged`. Store the new `CutoffSeq` only after accepting the response. History pagination uses the exclusive entry sequence `Before` and never moves this event cursor. Keep live edits when merging a late page.
+
+For a matching cursor, a client that retained the previous `StateID` may send `Reuse.StateID` with `sync`. On a timeline delta, `SameState` permits reuse of `Projects`, `Threads`, `Runs` and `Approvals` after matching that ID. Optional `Reuse.Tail` contains the last message’s `ID`, UTF-8 byte count `Bytes` (at least 1024) and lowercase hexadecimal `SHA256` of its unescaped text. When the host returns `AppendTo`, verify the retained bytes and digest, message ID, thread and sequence, then append the returned `Text` suffix to that message. If the base is missing or inconsistent, discard the delta and request a full snapshot without moving the cursor.
+
 ## Browser handoff
 
 On startup and conversation switches a hidden pane asks for `browser.status` with `handoff_only` and the current `thread_id`. If no handoff is pending for the thread the daemon returns JSON `null` and the client keeps its existing browser state.

@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="zh-Hans" data-theme="light" data-motion="on" data-net="weak">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Kephal · 远程会话</title>
+<style>
+:root {
+  color-scheme: light;
+  scrollbar-gutter: stable;
+  --canvas: #f6f5f0;
+  --wash: #d5ede7;
+  --wash2: #e5e0f2;
+  --panel: #ffffffbf;
+  --base: #fff;
+  --soft: #2027340a;
+  --ink: #19232e;
+  --sub: #576575;
+  --line: #1621341c;
+  --accent: #107769;
+  --button: #126f63;
+  --warning: #955207;
+  --success: #08734d;
+  --danger: #bb3545;
+  --frost: #ffffffa6;
+  --shadow: 0 12px 36px #253b4710, 0 2px 4px #253b4705;
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --canvas: #111827;
+  --wash: #173937;
+  --wash2: #29233f;
+  --panel: #20283be6;
+  --base: #263043;
+  --soft: #ffffff0c;
+  --ink: #f1f5fb;
+  --sub: #b1bdcf;
+  --line: #edf4ff23;
+  --accent: #67d6bf;
+  --button: #136f65;
+  --warning: #ffbf74;
+  --success: #6adbad;
+  --danger: #ff96a8;
+  --frost: #f2f9ff0d;
+  --shadow: 0 12px 32px #0002;
+}
+* { box-sizing:border-box }
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(ellipse 62vw 50vh at 4% 1%, var(--wash), transparent),
+    radial-gradient(ellipse 55vw 56vh at 98% 100%, var(--wash2), transparent),
+    var(--canvas);
+  background-attachment: fixed;
+  color: var(--ink);
+  font: 14px/1.5 system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+button, textarea { color: inherit; font: inherit }
+button {
+  display: inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:6px;
+  background:var(--base);
+  border:1px solid var(--line);
+  border-radius:10px;
+  padding:7px 12px;
+  font-weight:550;
+  cursor:pointer;
+  white-space:nowrap;
+  transition: background-color .16s ease-out, transform .16s ease-out, box-shadow .16s ease-out;
+}
+button:not(:disabled):hover { box-shadow:0 2px 10px #132f4512; background-color:color-mix(in srgb,var(--accent) 7%,var(--base)) }
+button:not(:disabled):active { transform: translateY(1px) }
+button:disabled { opacity:.5; cursor:default }
+button:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+button.subtle { background:transparent; border-color:transparent; color:var(--sub) }
+button.strong { background:var(--button); color:white; border-color: transparent }
+button.strong:not(:disabled):hover { background:color-mix(in srgb,var(--button),black 10%) }
+button.square { padding:0; width:34px; height:34px; border-radius:50%; font-size:12px }
+button.small { font-size:12px; padding:5px 9px }
+button[aria-pressed=true].square { color: var(--accent); border-color:var(--accent) }
+svg.i { display:inline-block; width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; flex-shrink:0 }
+p, h1, h2, h3, ol { margin:0 }
+h1 { font-size:clamp(22px,2.2vw,29px); line-height:1.25; font-weight:680; letter-spacing:-.025em }
+h2 { font-size:16px; font-weight:650; letter-spacing:-.015em }
+h3, strong { font-size:14px; font-weight:620 }
+small, time, .meta { font-size:12px; color:var(--sub) }
+code { color:var(--sub); font:12px/1.4 ui-monospace,Consolas,monospace }
+[hidden] { display:none!important }
+.app { width:min(1160px,94vw); margin:auto; padding:28px 0 25px }
+.top, .flex, .between { display:flex; align-items:center; gap:10px }
+.between, .top { justify-content:space-between }
+.brand { display:flex; align-items:center; gap:9px; font-size:19px; font-weight:700; letter-spacing:-.03em }
+.brand svg { width:44px; height:25px }
+.preview { padding-left:14px; margin-left:6px; border-left:1px solid var(--line); font-weight:500; color:var(--sub); font-size:13px; letter-spacing:0 }
+.top { padding:0 2px 24px }
+main { display:grid; grid-template-columns:minmax(0, 1.42fr) minmax(360px, 1fr); align-items:start; gap:16px }
+.pane {
+  min-width:0;
+  background:var(--panel);
+  border-radius:18px;
+  box-shadow:var(--shadow),inset 0 1px 0 var(--frost);
+  border:1px solid var(--line);
+  padding:22px;
+}
+.chip { display:inline-flex; align-items:center; gap:6px; font-size:12px; white-space:nowrap; border-radius:30px; padding:4px 10px; background:color-mix(in srgb,currentColor 8%,transparent); font-weight:600 }
+.dot { width:7px; height:7px; border-radius:50%; background:currentColor; display:inline-block; flex-shrink:0 }
+.good { color:var(--success) }
+.warn { color:var(--warning) }
+.accent { color:var(--accent) }
+#scope { margin-top:6px; font-size:13px; color:var(--sub) }
+#scope svg { width:16px; height:16px }
+#scope .meta { margin-left:auto }
+.controls { display:flex; flex-direction:column; gap:16px }
+.switcher { display:grid; grid-template-columns:repeat(4,1fr); gap:3px; padding:4px; border-radius:12px; background:var(--soft); border:1px solid var(--line) }
+.switcher button { background:transparent; box-shadow:none; border:0; border-radius:9px; padding:8px 5px; font-size:13px; color:var(--sub) }
+.switcher button[aria-pressed=true] { background:var(--base); color:var(--ink); box-shadow:0 2px 7px #172d3e12, 0 0 0 1px var(--line) }
+.route {
+  position: relative; padding:16px 0 10px;
+  border-radius:12px;
+  background-image:radial-gradient(circle, var(--line) .7px, transparent .85px);
+  background-size:13px 13px;
+}
+.device { display:grid; width:78px; justify-items:center; flex-shrink:0; gap:5px }
+.device .glyph { display:grid; place-items:center; width:54px; height:51px; border-radius:14px; box-shadow:inset 0 1px var(--frost),0 3px 10px #2337480c; background:var(--base); border:1px solid var(--line) }
+.device .glyph svg { width:27px; height:27px; stroke-width:1.55 }
+.device span { font-size:12px; color:var(--sub); font-weight:550 }
+.link { flex:1; height:90px; position:relative; display:grid; align-items:center; justify-items:center; margin:-14px -9px 0 }
+.link svg { width:100%; height:62px; color:var(--accent); overflow:visible }
+.rail { fill:none; stroke:currentColor; stroke-width:1.5; stroke-dasharray:3 4; opacity:.48; vector-effect:non-scaling-stroke }
+#route-label { grid-area:1/1; border:1px solid var(--line); color:var(--accent); font-size:11px; font-weight:600; padding:1px 9px; border-radius:20px; background:var(--base); z-index:1; text-align:center; white-space:nowrap }
+.link svg { grid-area:1/1 }
+[data-net=offline] .link svg, [data-net=offline] #route-label { color:var(--warning) }
+[data-net=offline] .rail { opacity:.36 }
+.route .between { gap:0 }
+#explain { color:var(--sub); font-size:13px; min-height:43px }
+.metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:0; padding:14px 0; border-block:1px solid var(--line); text-align:center }
+.metric + .metric { border-left:1px solid var(--line) }
+.metric span { display:block; color:var(--sub); font-size:12px }
+.metric b { font-size:24px; font-weight:600; line-height:1.4 }
+#activity { display:grid; gap:10px; list-style:none; padding:0; font-size:13px }
+#activity li { display:grid; grid-template-columns:8px 1fr auto; gap:10px; align-items:baseline }
+#activity li .dot { position:relative; top:-1px }
+#activity time { white-space:nowrap }
+.actions > button { flex:1; font-size:13px; min-height:38px }
+input,textarea { appearance:none }
+form { margin-top:20px }
+textarea {
+  background:var(--base);
+  padding:14px;
+  display:block;
+  resize:vertical;
+  border:1px solid var(--line);
+  border-radius:12px;
+  font-size:15px;
+  width:100%;
+  min-height:82px;
+  max-height:180px;
+  line-height:1.65;
+}
+textarea::placeholder { color:var(--sub) }
+.send { padding:8px 20px; min-width:102px }
+.send-row { margin-top:10px; min-height:40px }
+#save { font-size:12px; gap:7px }
+#queue { display:grid; gap:6px }
+.journal { display:grid; align-items:center; grid-template-columns:1fr auto; gap:10px; padding:10px 12px; font-size:13px; background:color-mix(in srgb, var(--warning) 9%, transparent); border-radius:10px }
+.journal .state { font-size:12px; margin-bottom:2px; font-weight:600 }
+.journal p, .message p { overflow-wrap:anywhere; white-space:pre-wrap }
+.journal .actions { gap:4px }
+.journal .actions button { min-height:30px }
+#queue:not(:empty) { margin-top:12px; max-height:180px; overflow:auto }
+.timeline { margin-top:21px; border-top:1px solid var(--line); padding-top:18px }
+#messages { display:grid; align-content:start; gap:8px; list-style:none; margin:14px 0 0; padding:0 3px 0 0; max-height:365px; overflow:auto; scrollbar-width:thin }
+.message { padding:12px 14px; border-radius:12px; line-height:1.65; font-size:14px }
+.message.mine { background:color-mix(in srgb,var(--accent) 8%,transparent) }
+.message .author { display:flex; gap:9px; align-items:center; font-size:12px; color:var(--sub); margin-bottom:5px; font-weight:570 }
+.mine .author { color:var(--accent) }
+.message time { font-weight:400 }
+.foot { padding:17px 4px; color:var(--sub); gap:7px; font-size:12px }
+.enter { animation:arrive 200ms cubic-bezier(.15,.85,.36,1) both }
+@keyframes arrive { from { opacity:.4; transform:translateY(5px) } to { opacity:1; transform:none } }
+[data-motion=off] *, [data-motion=off] *::after { animation:none!important; transition:none!important }
+@media (prefers-reduced-motion:reduce) { *, *::after { animation:none!important; transition:none!important } }
+@media (prefers-reduced-transparency:reduce), (prefers-contrast:more), (forced-colors:active) {
+  .pane { background:var(--base); border-color:var(--sub) }
+  .message.mine, .journal, button { border:1px solid currentColor }
+  .enter { animation:none }
+}
+@media (max-width:940px) {
+  .app { width:96vw; padding:17px 0 }
+  main { gap:10px; grid-template-columns:minmax(0,1.22fr) minmax(320px,1fr) }
+  .pane { padding:16px }
+  .actions { gap:7px }
+  .actions > button { padding-inline:7px }
+  .switcher button { padding-inline:2px }
+  .meta { font-size:11px }
+  .device { width:68px }
+}
+@media (max-width:730px) {
+  .app { width: min(96%,560px) }
+  main { grid-template-columns:1fr }
+  .top { padding:0 4px 15px }
+  .preview { display:none }
+  .controls { display:contents }
+  .net-top { grid-row:1 }
+  .net-bottom { grid-row:3 }
+  .conversation { grid-row:2 }
+  .route { padding-block:4px }
+  .link { height:70px }
+  .device .glyph { width:42px; height:39px; border-radius:11px }
+  .device .glyph svg { width:23px; height:23px }
+  .actions > button { font-size:12px }
+  #explain { min-height:0 }
+  .brand { font-size:17px }
+  .brand svg { width:36px }
+  .pane { border-radius:14px; padding:14px }
+  textarea { font-size:16px; min-height:68px; padding:10px }
+  form { margin-top:12px }
+  #scope { flex-wrap:wrap; gap:6px }
+  #scope .meta { margin-left:0 }
+  .send-row { gap:5px }
+  .journal { grid-template-columns:1fr }
+  .message { padding:10px }
+  .foot { align-items:start }
+}
+@media (max-width:380px) {
+  .top .flex, .brand { gap:5px }
+  #reset { width:32px; height:34px; padding:0 }
+  #reset span { display:none }
+  .switcher button { font-size:12px }
+  .actions { gap:5px }
+  .actions > button { padding-inline:5px }
+  .send { min-width:90px; padding-inline:12px }
+}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+ <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+ <symbol id="moon" viewBox="0 0 24 24"><path d="M21 14A9.4 9.4 0 0 1 10 3a9.3 9.3 0 1 0 11 11Z"/></symbol>
+ <symbol id="motion" viewBox="0 0 24 24"><path d="M2 5h5M2 12h3M2 19h5M11 4l11 8-11 8z"/></symbol>
+ <symbol id="laptop" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="13" rx="2"/><path d="M2 20h20"/></symbol>
+ <symbol id="host" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4M8 21h8M6 13h4"/></symbol>
+ <symbol id="send" viewBox="0 0 24 24"><path d="M12 20V4M5 11l7-7 7 7"/></symbol>
+ <symbol id="refresh" viewBox="0 0 24 24"><path d="M4 4v6h6M4.6 9.4A8.3 8.3 0 1 1 4.2 15"/></symbol>
+ <symbol id="chat" viewBox="0 0 24 24"><path d="M21 14a4 4 0 0 1-4 4H9l-5 3 1-4a4 4 0 0 1-2-3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z"/><path d="M8 9h8m-8 4h5"/></symbol>
+ <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.4"/></symbol>
+</svg>
+<div class="app">
+ <header class="top">
+  <div class="brand"><span aria-hidden="true" style="line-height:0"><!-- assets/brand/mark-small-color-onlight.svg -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="100" height="50"><defs><linearGradient id="vxaccentsm-g" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#257C4F"/><stop offset="0.5" stop-color="#229D7D"/><stop offset="1" stop-color="#40B1A4"/></linearGradient></defs><path d="M45.41,17.43 43.74,16.10 41.97,14.79 40.25,13.64 38.41,12.54 36.66,11.61 34.78,10.75 32.76,9.98 30.88,9.39 28.90,8.92 27.11,8.62 25.24,8.43 23.31,8.37 21.32,8.45 20.31,8.56 19.28,8.71 18.26,8.90 17.22,9.14 15.50,9.66 14.47,10.04 13.46,10.47 11.79,11.32 10.82,11.90 10.18,12.32 9.25,13.00 8.65,13.48 7.78,14.26 7.23,14.80 6.43,15.66 5.93,16.27 5.22,17.22 4.78,17.88 4.18,18.90 3.81,19.61 3.32,20.70 3.03,21.45 2.56,22.98 2.30,24.16 2.17,24.96 2.02,26.57 2.02,28.19 2.08,29.00 2.23,30.21 2.38,31.01 2.67,32.19 2.91,32.97 3.33,34.12 3.66,34.87 4.20,35.96 4.60,36.67 5.26,37.70 5.73,38.36 6.48,39.31 7.02,39.92 7.86,40.79 8.44,41.34 9.36,42.12 10.31,42.84 11.29,43.51 11.96,43.92 12.98,44.49 14.02,45.01 15.08,45.46 16.15,45.87 17.22,46.21 18.30,46.51 19.37,46.75 20.45,46.95 21.52,47.09 22.58,47.19 23.97,47.26 26.02,47.22 27.03,47.14 28.34,46.99 30.24,46.64 32.06,46.19 33.80,45.63 35.73,44.88 37.54,44.02 39.25,43.08 40.85,42.07 42.56,40.86 44.16,39.58 45.65,38.27 47.04,36.92 48.50,35.37 49.00,34.80 48.65,33.88 48.17,32.90 47.62,32.03 47.00,31.26 46.31,30.56 45.53,29.95 44.66,29.40 44.19,29.15 43.40,28.80 41.24,30.51 39.14,32.00 37.16,33.23 36.15,33.79 35.12,34.31 34.08,34.78 33.19,35.14 32.12,35.52 31.21,35.80 30.10,36.08 29.16,36.26 28.02,36.42 27.06,36.50 26.09,36.53 25.12,36.50 24.15,36.41 23.18,36.27 22.22,36.06 21.45,35.84 20.51,35.51 19.77,35.20 18.86,34.74 18.16,34.32 17.16,33.61 16.37,32.94 15.50,32.05 14.85,31.24 14.16,30.18 13.68,29.24 13.29,28.25 12.99,27.23 12.80,26.18 12.71,25.10 12.73,24.02 12.87,22.94 13.11,21.87 13.46,20.82 13.91,19.81 14.46,18.84 15.11,17.91 15.84,17.05 16.65,16.25 17.52,15.52 18.46,14.86 19.45,14.28 20.48,13.77 21.76,13.26 22.86,12.92 24.20,12.61 25.33,12.42 26.68,12.29 28.04,12.25 29.39,12.30 30.73,12.42 32.04,12.62 33.12,12.83 34.18,13.09 35.23,13.39 36.46,13.79 37.46,14.16 38.64,14.65 39.79,15.17 40.92,15.72 43.28,17.02 45.89,18.64 46.96,19.37 47.26,19.02ZM59.83,30.25 61.66,31.63 63.60,32.94 65.48,34.05 67.29,34.96 69.20,35.77 71.01,36.39 72.92,36.87 73.92,37.06 74.94,37.21 76.78,37.36 77.86,37.38 78.69,37.36 79.80,37.28 80.65,37.18 82.38,36.87 83.53,36.57 84.41,36.30 85.28,36.00 86.15,35.64 87.58,34.95 88.99,34.14 90.36,33.20 91.41,32.35 92.66,31.18 93.59,30.15 94.46,29.05 95.25,27.88 95.79,26.97 96.12,26.34 96.71,25.04 97.19,23.69 97.57,22.31 97.83,20.91 97.97,19.49 97.99,18.08 97.89,16.67 97.66,15.28 97.50,14.60 97.21,13.60 96.97,12.95 96.57,12.00 96.27,11.38 95.76,10.48 94.99,9.35 94.57,8.81 93.90,8.05 93.43,7.56 92.68,6.88 92.16,6.45 91.34,5.85 90.78,5.48 89.91,4.97 88.39,4.24 86.82,3.66 85.21,3.22 83.57,2.93 82.58,2.82 81.59,2.76 79.95,2.75 78.97,2.80 77.99,2.90 76.39,3.14 74.51,3.55 72.69,4.09 70.94,4.73 69.25,5.47 67.37,6.42 65.60,7.47 63.92,8.58 62.33,9.74 60.63,11.12 59.04,12.53 57.38,14.14 55.63,15.98 56.14,17.21 56.39,17.68 56.93,18.55 57.23,18.95 57.89,19.68 58.62,20.33 59.02,20.63 59.89,21.18 60.54,21.51 62.65,19.45 64.78,17.51 66.81,15.84 67.93,14.99 68.91,14.31 69.91,13.66 70.92,13.07 71.94,12.52 72.99,12.03 74.04,11.60 74.93,11.29 76.01,10.99 77.09,10.77 78.18,10.63 79.07,10.58 80.14,10.62 81.01,10.72 82.03,10.95 82.85,11.22 83.63,11.57 84.37,11.99 85.06,12.50 85.69,13.08 86.25,13.73 86.74,14.45 87.14,15.23 87.46,16.07 87.72,17.14 87.82,18.07 87.81,19.22 87.69,20.20 87.40,21.38 87.05,22.35 86.61,23.30 85.95,24.41 85.31,25.28 84.44,26.27 83.64,27.03 82.60,27.86 81.48,28.60 80.31,29.24 79.09,29.78 77.84,30.22 76.77,30.52 75.49,30.78 74.20,30.96 72.91,31.05 71.63,31.05 70.15,30.97 68.91,30.82 67.48,30.56 66.09,30.23 64.72,29.82 63.40,29.36 61.63,28.62 60.86,28.92 60.36,29.15 59.89,29.40 59.27,29.78Z" fill="url(#vxaccentsm-g)" fill-rule="evenodd"/><path d="M52.28,14.29 52.44,15.05 52.62,15.78 52.83,16.48 53.07,17.16 53.34,17.82 53.62,18.44 53.94,19.04 54.28,19.62 54.65,20.17 55.04,20.69 55.46,21.19 55.91,21.66 56.38,22.11 56.88,22.53 57.40,22.92 57.95,23.29 58.52,23.63 59.12,23.94 59.75,24.23 60.41,24.50 61.08,24.73 61.79,24.95 62.52,25.13 63.28,25.29 62.52,25.45 61.79,25.64 61.08,25.85 60.41,26.09 59.75,26.35 59.12,26.64 58.52,26.95 57.95,27.30 57.40,27.66 56.88,28.06 56.38,28.48 55.91,28.92 55.46,29.39 55.04,29.89 54.65,30.41 54.28,30.96 53.94,31.54 53.62,32.14 53.34,32.77 53.07,33.42 52.83,34.10 52.62,34.80 52.44,35.53 52.28,36.29 52.12,35.53 51.93,34.80 51.72,34.10 51.48,33.42 51.22,32.77 50.93,32.14 50.61,31.54 50.27,30.96 49.91,30.41 49.51,29.89 49.09,29.39 48.65,28.92 48.18,28.48 47.68,28.06 47.16,27.66 46.61,27.30 46.03,26.95 45.43,26.64 44.80,26.35 44.15,26.09 43.47,25.85 42.77,25.64 42.03,25.45 41.28,25.29 42.03,25.13 42.77,24.95 43.47,24.73 44.15,24.50 44.80,24.23 45.43,23.94 46.03,23.63 46.61,23.29 47.16,22.92 47.68,22.53 48.18,22.11 48.65,21.66 49.09,21.19 49.51,20.69 49.91,20.17 50.27,19.62 50.61,19.04 50.93,18.44 51.22,17.82 51.48,17.16 51.72,16.48 51.93,15.78 52.12,15.05Z" fill="#096949"/></svg></span>Kephal<span class="preview" data-i="preview"></span></div>
+  <div class="flex">
+   <button id="motion-mode" class="square" aria-pressed="false" data-label="motion"><svg class="i"><use href="#motion"/></svg></button>
+   <button id="theme" class="square" data-label="theme"><svg class="i"><use href="#moon"/></svg></button>
+   <button id="language" class="square" data-label="language">EN</button>
+   <button id="reset" class="subtle small" data-label="reset"><svg class="i"><use href="#refresh"/></svg><span data-i="reset"></span></button>
+  </div>
+ </header>
+ <main>
+  <section class="pane conversation">
+   <div class="between">
+    <h1 data-i="title"></h1>
+    <div class="chip good" id="status" role="status"><i class="dot"></i><span></span></div>
+   </div>
+   <div class="flex" id="scope"><svg class="i"><use href="#host"/></svg>studio-pc <span>·</span><span data-i="scope"></span><span class="meta" id="last"></span></div>
+   <form>
+    <textarea id="draft" rows="2" maxlength="4000" data-label="placeholder"></textarea>
+    <div class="between send-row">
+     <div class="flex meta" id="save" role="status"></div>
+     <button class="strong send" type="submit"><svg class="i"><use href="#send"/></svg><span></span></button>
+    </div>
+   </form>
+   <div id="queue" aria-live="polite"></div>
+   <div class="timeline">
+    <div class="between"><h2 data-i="messages"></h2><small data-i="order"></small></div>
+    <ol id="messages" role="log" aria-relevant="additions"></ol>
+   </div>
+  </section>
+  <aside class="controls">
+   <section class="pane controls-inner net-top">
+    <div class="between" style="margin-bottom:14px"><h2 data-i="network"></h2><small data-i="simulation"></small></div>
+    <div class="switcher" role="group" data-label="network">
+     <button data-mode="good" data-i="good"></button>
+     <button data-mode="weak" data-i="weak"></button>
+     <button data-mode="offline" data-i="offline"></button>
+     <button data-mode="lost" data-i="lost"></button>
+    </div>
+    <div class="route" aria-hidden="true">
+     <div class="between">
+      <div class="device">
+       <div class="glyph"><svg class="i"><use href="#laptop"/></svg></div><span data-i="local"></span>
+      </div>
+      <div class="link">
+       <svg viewBox="0 0 200 62" preserveAspectRatio="none">
+        <path class="rail" id="out" d="M0 28Q100 -18 200 28"/>
+        <path class="rail" id="back" d="M200 34Q100 80 0 34"/>
+        <g id="packet"></g>
+       </svg>
+       <span id="route-label">Tailscale</span>
+      </div>
+      <div class="device">
+       <div class="glyph"><svg class="i"><use href="#host"/></svg></div><span>studio-pc</span>
+      </div>
+     </div>
+    </div>
+    <p id="explain"></p>
+    <div class="flex actions" style="margin-top:12px">
+     <button id="host-message"><svg class="i"><use href="#chat"/></svg><span data-i="generate"></span></button>
+     <button id="restore"><svg class="i"><use href="#refresh"/></svg><span></span></button>
+    </div>
+   </section>
+   <section class="pane net-bottom">
+    <div class="between" style="margin-bottom:14px"><h2 data-i="stats"></h2><code id="reference"></code></div>
+    <div class="metrics">
+     <div class="metric"><span data-i="localCount"></span><b id="pending-count">0</b></div>
+     <div class="metric"><span data-i="hostCount"></span><b id="host-count">0</b></div>
+     <div class="metric"><span data-i="cursor"></span><b id="cursor">0</b></div>
+    </div>
+    <div style="margin:17px 0 10px"><h3 data-i="events"></h3></div>
+    <ol id="activity" aria-live="polite"></ol>
+   </section>
+  </aside>
+ </main>
+ <footer class="flex foot"><svg class="i"><use href="#info"/></svg><span data-i="disclaimer"></span></footer>
+</div>
+<script>
+"use strict"
+const $ = selector => document.querySelector(selector)
+const root = document.documentElement
+const draft = $("#draft")
+const systemMotion = matchMedia("(prefers-reduced-motion: reduce)")
+let lang = 0
+const strings = {
+  preview: ["远程会话 · 交互预览","Remote messages · Preview"],
+  title: ["远程会话","Remote messages"],
+  scope: ["构建结果同步","Build results"],
+  messages: ["消息","Messages"], order: ["从新到旧","Newest first"],
+  placeholder: ["给远程主机发送消息","Message the remote host"],
+  network: ["网络环境","Connection"], simulation: ["交互模拟","Simulation"],
+  good: ["稳定","Online"], weak: ["弱网","Slow"], offline: ["离线","Offline"], lost: ["回执丢失","Lost ACK"],
+  goodHint: ["消息按顺序送往主机。主机确认接收后，这里会显示回执。","Each message waits its turn. The host confirms receipt after accepting it."],
+  weakHint: ["发送一条消息，观察本机先保存，再等待主机确认。读消息和发送可以同时进行。","Send a message to see it saved locally before the host responds. You can still read while sending."],
+  offlineHint: ["已读内容仍可查看。试着在两端各发一条，再恢复连接，观察收发进度。","Earlier messages are still here. Add a message on each device, then reconnect to catch up."],
+  lostHint: ["主机已接收，回执却没到。用原命令 ID 核对结果，主机接收次数只增加一次。","The receipt gets lost after delivery. The original ID lets the sender check without starting a second run."],
+  local: ["本机","This device"], generate: ["模拟主机新消息","Add host message"],
+  restore: ["恢复连接","Reconnect"], sync: ["立即同步","Sync now"],
+  stats: ["同步进度","Sync progress"], events: ["最近活动","Recent activity"],
+  localCount: ["本机待送达","Pending"], hostCount: ["主机已接收","Accepted"], cursor: ["已读 / 总数","Read / total"],
+  motion: ["减少动态效果","Reduce motion"], theme: ["切换明暗外观","Toggle dark mode"], language: ["English","简体中文"],
+  reset: ["重置","Reset"], disclaimer: ["仅在页面内模拟，不连接真实设备。等待时间已缩短，刷新页面会清空示例。","Runs entirely on this page with shortened delays. No real devices are contacted. Reload to clear the demo."],
+  draft: ["请检查最新的构建结果。","Please check the latest build."],
+  seed1: ["今天的构建完成了吗？","Is today's build ready?"],
+  seed2: ["构建已经完成，测试报告正在生成。","The build is complete. The test report is being generated."],
+  incoming1: ["最新的测试报告已生成，可以查看了。","The latest test report is ready to review."],
+  incoming2: ["已同步桌面端的测试记录。","Desktop test results have been synced."],
+  incoming3: ["本次构建的日志也已保存。","The build log has been saved, too."],
+  me: ["我","You"], assistant:["助手","Assistant"],
+  send: ["发送到主机","Send to host"], queue: ["排队发送","Queue message"], cancel: ["撤回","Cancel"], confirm: ["确认撤回","Confirm"],
+  retry: ["重试","Retry"], verify: ["核对","Check"],
+  queued: ["已存本机","Saved locally"], sending: ["正在发送","Sending"],
+  confirming: ["等待核对回执","Waiting to check"], checking: ["核对回执","Checking receipt"],
+  accepted: ["主机已接收","Received by host"],
+  standby: ["Enter 发送，Shift + Enter 换行","Enter to send, Shift + Enter for a new line"],
+  pending: ["条待送达","pending"], cached: ["离线副本","Offline copy"], online: ["主机在线","Host online"], slow: ["网络较慢","Slow network"],
+  synced: ["上次同步","Last sync"], reading:["同步中","Syncing"],
+  offlineRoute: ["连接中断","Disconnected"], reply:["回执返回","Receipt"], lostRoute:["回执丢失","Lost ACK"],
+  opened: ["已读取最近的会话","Loaded recent messages"], appended:["主机新增一条消息","New message on the host"],
+  read: ["收到新消息","New messages synced"], checked: ["核对成功，未重复发送","Verified without resending"],
+  checkMissing:["主机未收到，沿用原 ID 发送","Missing on host, reusing the original ID"],
+  canceled:["已从本机撤回","Removed from local outbox"],
+  sent:["消息已送达主机","Message delivered to host"],
+  dropped:["回执丢失，保留原命令 ID","Receipt lost, keeping original ID"],
+  disconnected:["已暂停传输","Transfer paused"], connected:["连接已恢复","Reconnected"],
+  manual:["同步完成","Up to date"]
+}
+const tr = key => strings[key][lang]
+const stamp = () => new Date().toTimeString().slice(0,8)
+const node = (tag, css, text = "") => {
+  const n = document.createElement(tag)
+  n.className = css
+  n.textContent = text
+  return n
+}
+let mode, nextId, queue, host, accepted, cursor, activity, lastSync, latest, armed, remoteCount
+let timer, reader, frame, phase, active
+function reduced() {
+  return root.dataset.motion === "off" || systemMotion.matches
+}
+function log(key, tone = "accent", id = "") {
+  activity.unshift({key, tone, id, when: stamp()})
+  if (activity.length > 4) activity.pop()
+  drawLog()
+}
+function drawLog() {
+  const list = $("#activity")
+  list.replaceChildren()
+  for (const item of activity) {
+    const li = node("li", "")
+    li.append(node("i", "dot " + item.tone), node("span", "", (item.id ? item.id + " · " : "") + tr(item.key)), node("time", "", item.when))
+    list.append(li)
+  }
+}
+function renderMessages(previous = cursor) {
+  const list = $("#messages")
+  const scroll = list.scrollTop, oldHeight = list.scrollHeight
+  list.replaceChildren()
+  for (let i = cursor - 1; i >= 0; i--) {
+    const entry = host[i]
+    const li = node("li", "message" + (entry.mine ? " mine" : "") + (i >= previous ? " enter" : ""))
+    const author = node("div", "author", tr(entry.mine ? "me" : "assistant"))
+    author.append(node("time", "", entry.when))
+    li.append(author, node("p", "", entry.key ? tr(entry.key) : entry.text))
+    list.append(li)
+  }
+  if (scroll > 8) list.scrollTop = scroll + list.scrollHeight - oldHeight
+}
+function action(label, fn) {
+  const button = node("button", "small", tr(label))
+  button.type = "button"
+  button.addEventListener("click", fn)
+  return button
+}
+function drawQueue() {
+  // Keep an in-progress keyboard confirmation focused across receipt changes.
+  const focus = document.activeElement?.dataset.delivery
+  const box = $("#queue")
+  box.replaceChildren()
+  for (const item of queue) {
+    const row = node("div", "journal")
+    const content = node("div", "")
+    content.append(node("div", "state warn", item.id + "  ·  " + tr(item.state)), node("p", "", item.text))
+    const actions = node("div", "flex actions")
+    if (item === queue[0] && (item.state === "queued" || item.state === "confirming") && mode !== "offline") {
+      actions.append(action(item.uncertain ? "verify" : "retry", () => {
+        clearTimeout(timer)
+        timer = 0
+        run()
+      }))
+    }
+    if (item.state === "queued" && !item.uncertain) {
+      actions.append(action(armed === item.id ? "confirm" : "cancel", () => {
+        if (armed !== item.id) {
+          armed = item.id
+          drawQueue()
+          return
+        }
+        armed = ""
+        queue.splice(queue.indexOf(item), 1)
+        log("canceled", "warn", item.id)
+        draw()
+        run()
+      }))
+    }
+    Array.from(actions.children).forEach((button,i) => button.dataset.delivery = item.id + '-' + i)
+    row.append(content, actions)
+    box.append(row)
+  }
+  if (focus) Array.from(box.querySelectorAll("button")).find(b => b.dataset.delivery === focus)?.focus({preventScroll:true})
+}
+function draw() {
+  const offline = mode === "offline"
+  root.dataset.net = mode
+  document.querySelectorAll("[data-mode]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)))
+  $("#explain").textContent = tr(mode + "Hint")
+  $("#status").className = "chip " + (offline || mode === "weak" ? "warn" : "good")
+  $("#status span").textContent = tr(offline ? "cached" : mode === "weak" ? "slow" : "online")
+  $("#last").textContent = tr("synced") + " " + lastSync
+  $("#restore span").textContent = tr(mode === "good" ? "sync" : "restore")
+  $("#route-label").textContent = offline ? tr("offlineRoute") : phase ? tr(phase) : reader ? tr("reading") : "Tailscale"
+  $(".send span").textContent = tr(offline ? "queue" : "send")
+  $(".send").disabled = !draft.value.trim()
+  $("#pending-count").textContent = queue.length
+  $("#host-count").textContent = accepted.size
+  $("#cursor").textContent = cursor + " / " + host.length
+  $("#reference").textContent = latest || ""
+  const note = $("#save")
+  note.className = "flex " + (queue.length ? "warn" : accepted.size ? "good" : "meta")
+  note.textContent = queue.length ? queue.length + " " + tr("pending") : accepted.size ? "✓ " + tr("accepted") : tr("standby")
+  drawQueue()
+}
+function translate() {
+  root.lang = lang ? "en" : "zh-Hans"
+  document.title = "Kephal · " + tr("title")
+  document.querySelectorAll("[data-i]").forEach(n => n.textContent = tr(n.dataset.i))
+  document.querySelectorAll("[data-label]").forEach(n => {
+    n.title = tr(n.dataset.label)
+    n.setAttribute("aria-label", n.title)
+  })
+  draft.placeholder = tr("placeholder")
+  $("#language").textContent = lang ? "中" : "EN"
+  renderMessages()
+  drawLog()
+  draw()
+}
+function stopPacket() {
+  cancelAnimationFrame(frame)
+  $("#packet").replaceChildren()
+}
+function packet(pathId, ms, drop = false) {
+  stopPacket()
+  if (reduced() || mode === "offline") return
+  const path = $("#" + pathId)
+  const length = path.getTotalLength()
+  const start = performance.now()
+  const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle")
+  circle.setAttribute("r", 4.5)
+  circle.setAttribute("fill", drop ? "var(--warning)" : "currentColor")
+  $("#packet").append(circle)
+  function paint(now) {
+    const p = Math.min(1, (now - start) / ms)
+    const point = path.getPointAtLength(length * (drop ? p * .58 : p))
+    circle.setAttribute("cx", point.x)
+    circle.setAttribute("cy", point.y)
+    if (p < 1 && !reduced()) frame = requestAnimationFrame(paint)
+    else circle.remove()
+  }
+  frame = requestAnimationFrame(paint)
+}
+function sync(delay, manual = false) {
+  if (mode === "offline") return
+  clearTimeout(reader)
+  if (!active) packet("back", delay)
+  reader = setTimeout(() => {
+    reader = 0
+    const old = cursor
+    cursor = host.length
+    lastSync = stamp()
+    if (old !== cursor) {
+      renderMessages(old)
+      log("read", "good")
+    } else if (manual) log("manual", "good")
+    draw()
+  }, delay)
+  draw()
+}
+function wait(ms, fn) {
+  clearTimeout(timer)
+  timer = setTimeout(() => {
+    timer = 0
+    fn()
+  }, ms)
+}
+function finish(item, key) {
+  queue.shift()
+  active = false
+  phase = ""
+  latest = item.id
+  log(key, "good", item.id)
+  draw()
+  run()
+}
+function check(item) {
+  const delay = mode === "weak" ? 1550 : 700
+  active = true
+  item.state = phase = "checking"
+  draw()
+  packet("out", delay)
+  wait(delay, () => {
+    phase = "reply"
+    draw()
+    packet("back", delay)
+    wait(delay, () => {
+      if (accepted.has(item.id)) return finish(item, "checked")
+      log("checkMissing", "warn", item.id)
+      item.state = "queued"
+      active = false
+      transmit(item)
+    })
+  })
+}
+function transmit(item) {
+  const delay = mode === "weak" ? 1850 : mode === "lost" ? 850 : 450
+  active = true
+  item.state = phase = "sending"
+  draw()
+  packet("out", delay)
+  wait(delay, () => {
+    if (!accepted.has(item.id)) {
+      accepted.add(item.id)
+      host.push({mine:true, text:item.text, when:stamp()})
+      log("sent", "good", item.id)
+    }
+    phase = "reply"
+    draw()
+    sync(mode === "weak" ? 720 : 350)
+    packet("back", delay, mode === "lost")
+    wait(delay, () => {
+      if (mode !== "lost") return finish(item, "accepted")
+      item.uncertain = true
+      item.state = "confirming"
+      phase = "lostRoute"
+      active = false
+      log("dropped", "warn", item.id)
+      draw()
+      wait(1250, run)
+    })
+  })
+}
+function run() {
+  if (active || mode === "offline" || !queue.length || timer) return
+  const item = queue[0]
+  latest = item.id
+  if (item.uncertain) check(item)
+  else transmit(item)
+}
+function setMode(next) {
+  if (next === mode) return
+  const offline = mode === "offline"
+  if (active || timer) {
+    clearTimeout(timer)
+    timer = 0
+    if (active && queue.length) {
+      queue[0].uncertain = true
+      queue[0].state = "confirming"
+    }
+  }
+  active = false
+  phase = armed = ""
+  stopPacket()
+  clearTimeout(reader)
+  reader = 0
+  mode = next
+  if (next === "offline") log("disconnected", "warn")
+  else {
+    if (offline) log("connected", "good")
+    if (offline || host.length > cursor) sync(next === "weak" ? 1200 : 420)
+  }
+  draw()
+  run()
+}
+function resetDemo() {
+  clearTimeout(timer)
+  clearTimeout(reader)
+  stopPacket()
+  timer = reader = remoteCount = 0
+  nextId = 1
+  mode = "weak"
+  phase = armed = latest = ""
+  active = false
+  queue = []
+  activity = []
+  accepted = new Set()
+  lastSync = stamp()
+  host = [{mine:true, key:"seed1", when:lastSync}, {key:"seed2", when:lastSync}]
+  cursor = host.length
+  draft.value = tr("draft")
+  log("opened", "good")
+  translate()
+}
+document.querySelectorAll("[data-mode]").forEach(button => button.addEventListener("click", () => setMode(button.dataset.mode)))
+$("form").addEventListener("submit", event => {
+  event.preventDefault()
+  if (!draft.value.trim()) return
+  const item = {id:"M" + String(nextId++).padStart(3,"0"), text:draft.value, state:"queued", uncertain:false}
+  draft.value = ""
+  latest = item.id
+  queue.push(item)
+  log("queued", "accent", item.id)
+  draw()
+  if (mode !== "offline" && !active && !timer) wait(390, run)
+})
+draft.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault()
+    $("form").requestSubmit()
+  }
+})
+draft.addEventListener("input", () => $(".send").disabled = !draft.value.trim())
+$("#host-message").addEventListener("click", () => {
+  host.push({key:"incoming" + (1 + (remoteCount++ % 3)), when:stamp()})
+  log("appended")
+  draw()
+  sync(mode === "weak" ? 1600 : 500)
+})
+$("#restore").addEventListener("click", () => {
+  if (mode === "good") sync(400, true)
+  else setMode("good")
+})
+$("#reset").addEventListener("click", resetDemo)
+$("#language").addEventListener("click", () => {
+  const useExample = draft.value === tr("draft")
+  lang = 1 - lang
+  if (useExample) draft.value = tr("draft")
+  translate()
+})
+function applyTheme(theme) {
+  root.dataset.theme = theme
+  $("#theme use").setAttribute("href", theme === "dark" ? "#sun" : "#moon")
+}
+function motion() {
+  if (reduced()) stopPacket()
+  $("#motion-mode").setAttribute("aria-pressed", String(reduced()))
+  $("#motion-mode").disabled = systemMotion.matches
+}
+$("#theme").addEventListener("click", () => applyTheme(root.dataset.theme === "light" ? "dark" : "light"))
+$("#motion-mode").addEventListener("click", () => {
+  root.dataset.motion = root.dataset.motion === "off" ? "on" : "off"
+  motion()
+})
+systemMotion.addEventListener("change", motion)
+applyTheme(matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+motion()
+resetDemo()
+</script>
+</body>
+</html>

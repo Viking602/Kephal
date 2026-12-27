@@ -32,6 +32,7 @@ const files = .{
     @import("guard_desktop_input.zig"),
     @import("ctl.zig"),
     @import("relay.zig"),
+    @import("tailnet.zig"),
     @import("history.zig"),
     @import("flow.zig"),
     @import("dag.zig"),

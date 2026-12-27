@@ -348,10 +348,22 @@ fn isGitHubMethod(method: []const u8) bool {
     return std.mem.startsWith(u8, method, "github.");
 }
 
-const Lane = enum { fg, snapshot, history, detail, query, workspace, bg, title, github, input };
+const Lane = enum { fg, snapshot, history, detail, query, workspace, bg, title, github, tailnet, tailnet_watch, tailnet_page, tailnet_local, input };
 
 fn classifyLane(method: []const u8, params_json: []const u8, streaming: bool) Lane {
     if (streaming) return .fg;
+    if (std.mem.startsWith(u8, method, "tailnet.")) {
+        // Never wait on a remote request or a long poll to save a draft
+        // locally. Order journal writes and receipt reads on the same lane.
+        if (std.mem.eql(u8, method, "tailnet.enqueue") or std.mem.eql(u8, method, "tailnet.outbox")) return .tailnet_local;
+        // The event wait uses its own connection. It must not delay a send,
+        // a revoke, or an unrelated local operation.
+        if (std.mem.eql(u8, method, "tailnet.call")) {
+            if (std.mem.indexOf(u8, params_json, "\"method\":\"sync\"") != null) return .tailnet_watch;
+            if (std.mem.indexOf(u8, params_json, "\"method\":\"history\"") != null) return .tailnet_page;
+        }
+        return .tailnet;
+    }
     if (std.mem.eql(u8, method, "snapshot")) return .snapshot;
     if (std.mem.eql(u8, method, "thread.generate_title")) return .title;
     if (isTerminalInputMethod(method)) return .input;
@@ -419,6 +431,12 @@ test "Issue #61: slow network, maintenance, git, and GitHub RPCs stay off Lane.f
     for ([_][]const u8{ "github.pr.list", "github.pr.merge", "github.issue.comment", "github.pr.check_log" }) |gh_rpc| {
         try std.testing.expectEqual(Lane.github, classifyLane(gh_rpc, "{}", false));
     }
+    try std.testing.expectEqual(Lane.tailnet_local, classifyLane("tailnet.enqueue", "{}", false));
+    try std.testing.expectEqual(Lane.tailnet_local, classifyLane("tailnet.outbox", "{}", false));
+    try std.testing.expectEqual(Lane.tailnet, classifyLane("tailnet.status", "{}", false));
+    try std.testing.expectEqual(Lane.tailnet, classifyLane("tailnet.call", "{\"method\":\"run.send\"}", false));
+    try std.testing.expectEqual(Lane.tailnet_page, classifyLane("tailnet.call", "{\"method\":\"history\"}", false));
+    try std.testing.expectEqual(Lane.tailnet_watch, classifyLane("tailnet.call", "{\"method\":\"sync\"}", false));
     try std.testing.expectEqual(Lane.snapshot, classifyLane("snapshot", "{}", false));
     try std.testing.expectEqual(Lane.query, classifyLane("providers.quotas", "{\"cached_only\":true}", false));
     try std.testing.expectEqual(Lane.bg, classifyLane("providers.quotas", "{\"force\":true}", false));
@@ -528,6 +546,57 @@ test "workspace git reads stay off fg and coalesce redundant queued refreshes" {
     try std.testing.expect(q.head == null and q.len == 0);
 }
 
+/// A long remote read must be interruptible when the selection changes.
+/// The worker mutex guards the queue and stop handle. Only this lane's
+/// worker replaces its handle, after the previous IPC call has returned.
+const RemoteRead = struct {
+    pending: Queue = .{},
+    thread: ?std.Thread = null,
+    busy: bool = false,
+    cancel: ?rpc.Stop = null,
+
+    fn begin(r: *RemoteRead) ?*const rpc.Stop {
+        if (r.cancel) |*flag| {
+            if (!flag.isSet()) return flag;
+            flag.deinit();
+        }
+        r.cancel = rpc.Stop.init() catch null;
+        return if (r.cancel) |*flag| flag else null;
+    }
+
+    fn interrupt(r: *RemoteRead, io: std.Io) void {
+        if (r.busy) {
+            if (r.cancel) |*flag| flag.set(io);
+        }
+        while (r.pending.pop()) |old| old.deinit();
+    }
+
+    fn join(r: *RemoteRead) void {
+        if (r.thread) |thread| thread.join();
+        if (r.cancel) |*flag| flag.deinit();
+    }
+};
+
+test "switching a remote conversation interrupts the active read and starts the next one with a fresh handle" {
+    const t = std.testing;
+    var watch: RemoteRead = .{};
+    defer watch.join();
+    var page: RemoteRead = .{};
+    defer page.join();
+    const old = watch.begin() orelse return error.NoHandle;
+    const other = page.begin() orelse return error.NoHandle;
+    watch.busy = true;
+    const node = try t.allocator.create(Completion);
+    node.* = .{ .allocator = t.allocator };
+    watch.pending.push(node);
+    watch.interrupt(t.io);
+    try t.expect(old.isSet());
+    try t.expect(!other.isSet());
+    try t.expect(watch.pending.len == 0);
+    const next = watch.begin() orelse return error.NoHandle;
+    try t.expect(!next.isSet());
+}
+
 pub const AsyncWorker = struct {
     allocator: Allocator,
     client: rpc.Client,
@@ -543,6 +612,10 @@ pub const AsyncWorker = struct {
     // Entries also track the lifetime of the short-lived title workers.
     title_queues: std.StringHashMapUnmanaged(Queue) = .empty,
     github_pending: Queue = .{},
+    tailnet_pending: Queue = .{},
+    tailnet_watch: RemoteRead = .{},
+    tailnet_page: RemoteRead = .{},
+    tailnet_local_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
     stopping: rpc.Stop,
@@ -558,6 +631,8 @@ pub const AsyncWorker = struct {
     workspace_busy: bool = false,
     bg_busy: bool = false,
     github_busy: bool = false,
+    tailnet_busy: bool = false,
+    tailnet_local_busy: bool = false,
     input_busy: bool = false,
     rpc_thread: std.Thread,
     snapshot_thread: ?std.Thread = null,
@@ -567,6 +642,8 @@ pub const AsyncWorker = struct {
     workspace_thread: ?std.Thread = null,
     bg_thread: ?std.Thread,
     github_thread: ?std.Thread = null,
+    tailnet_thread: ?std.Thread = null,
+    tailnet_local_thread: ?std.Thread = null,
     input_thread: ?std.Thread,
     event_thread: ?std.Thread,
     wake_fn: ?WakeFn,
@@ -640,6 +717,8 @@ pub const AsyncWorker = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.stopping.set(io);
+        self.tailnet_watch.interrupt(io);
+        self.tailnet_page.interrupt(io);
         self.cancelHistory();
         self.cv.broadcast(io);
     }
@@ -654,6 +733,10 @@ pub const AsyncWorker = struct {
         if (self.workspace_thread) |thread| thread.join();
         if (self.bg_thread) |thread| thread.join();
         if (self.github_thread) |thread| thread.join();
+        if (self.tailnet_thread) |thread| thread.join();
+        self.tailnet_watch.join();
+        self.tailnet_page.join();
+        if (self.tailnet_local_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
         const io = self.client.io;
@@ -670,6 +753,8 @@ pub const AsyncWorker = struct {
         while (self.workspace_pending.pop()) |node| node.deinit();
         while (self.bg_pending.pop()) |node| node.deinit();
         while (self.github_pending.pop()) |node| node.deinit();
+        while (self.tailnet_pending.pop()) |node| node.deinit();
+        while (self.tailnet_local_pending.pop()) |node| node.deinit();
         while (self.input_pending.pop()) |node| node.deinit();
         while (self.ready.pop()) |node| node.deinit();
         self.allocator.free(self.client.data_dir);
@@ -710,6 +795,16 @@ pub const AsyncWorker = struct {
         }, .{ .emit_null_optional_fields = false });
         defer self.allocator.free(params);
         return self.enqueue("history", "", params, 10000, .{ .detail = seq + 1 });
+    }
+
+    /// Detach only read-only work. Sends, local saves and receipts retain
+    /// their own connection and completion even across a selection change.
+    pub fn cancelTailnetReads(self: *AsyncWorker) void {
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.tailnet_watch.interrupt(io);
+        self.tailnet_page.interrupt(io);
     }
 
     pub fn cancelHistory(self: *AsyncWorker) void {
@@ -793,6 +888,27 @@ pub const AsyncWorker = struct {
                     self.workspace_pending.push(node);
                 } else {
                     self.pending.push(node);
+                }
+            },
+            .tailnet_watch, .tailnet_page => {
+                if (self.bg_thread == null) {
+                    self.pending.push(node);
+                } else {
+                    const read = if (route == .tailnet_watch) &self.tailnet_watch else &self.tailnet_page;
+                    if (read.thread == null) read.thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, route });
+                    read.interrupt(io);
+                    read.pending.push(node);
+                }
+            },
+            .tailnet, .tailnet_local => {
+                if (self.bg_thread == null) {
+                    self.pending.push(node);
+                } else {
+                    const local = route == .tailnet_local;
+                    const slot = if (local) &self.tailnet_local_thread else &self.tailnet_thread;
+                    const queue = if (local) &self.tailnet_local_pending else &self.tailnet_pending;
+                    if (slot.* == null) slot.* = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, route });
+                    queue.push(node);
                 }
             },
             .github => {
@@ -999,6 +1115,10 @@ pub const AsyncWorker = struct {
             .bg => &self.bg_pending,
             .title => unreachable, // Per-conversation workers use titleLoop.
             .github => &self.github_pending,
+            .tailnet => &self.tailnet_pending,
+            .tailnet_watch => &self.tailnet_watch.pending,
+            .tailnet_page => &self.tailnet_page.pending,
+            .tailnet_local => &self.tailnet_local_pending,
             .input => &self.input_pending,
         };
         const busy = switch (lane) {
@@ -1011,6 +1131,10 @@ pub const AsyncWorker = struct {
             .bg => &self.bg_busy,
             .title => unreachable,
             .github => &self.github_busy,
+            .tailnet => &self.tailnet_busy,
+            .tailnet_watch => &self.tailnet_watch.busy,
+            .tailnet_page => &self.tailnet_page.busy,
+            .tailnet_local => &self.tailnet_local_busy,
             .input => &self.input_busy,
         };
         while (true) {
@@ -1019,6 +1143,11 @@ pub const AsyncWorker = struct {
                 self.cv.waitUncancelable(io, &self.mutex);
             const node = if (self.stopping.isSet()) null else queue.pop();
             busy.* = node != null;
+            if (node != null) switch (lane) {
+                .tailnet_watch => conn.stop = self.tailnet_watch.begin() orelse self.client.stop,
+                .tailnet_page => conn.stop = self.tailnet_page.begin() orelse self.client.stop,
+                else => {},
+            };
             self.mutex.unlock(io);
             const job = node orelse return;
             defer {

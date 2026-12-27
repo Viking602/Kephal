@@ -1,6 +1,7 @@
 //! JSON field names mirror the daemon. A Go nil slice or map may arrive as null.
 const std = @import("std");
 const wire = @import("shared").protocol;
+pub const Tailnet = wire.Tailnet;
 pub const String = []const u8;
 pub const BotModelRef = wire.BotModelRef;
 pub const BotModel = wire.BotModel;

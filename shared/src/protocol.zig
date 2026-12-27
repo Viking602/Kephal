@@ -4,6 +4,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const Tailnet = @import("tailnet.zig");
 pub const String = []const u8;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;

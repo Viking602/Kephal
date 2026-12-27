@@ -9,7 +9,7 @@ else
   ZIG_FLAGS :=
 endif
 
-.PHONY: build build-release build-daemon build-browser-engine build-installer build-gui dev-macos shared-macos test test-shared test-daemon test-browser-engine test-installer test-gui smoke-gui clean
+.PHONY: build build-release build-daemon build-browser-engine build-installer build-gui dev-macos shared-macos test test-shared test-tailnet test-daemon test-browser-engine test-installer test-gui smoke-gui clean
 
 # Default local builds use fast hybrid mode (<30s); pass OPT=ReleaseFast for full LLVM -O3.
 OPT ?= fast
@@ -83,7 +83,10 @@ test:
 test-shared:
 	cd shared && zig build test test-h3 --test-timeout $(TEST_TIMEOUT)
 
-test-daemon:
+test-tailnet:
+	cd zig-tailnet && zig build test --test-timeout $(TEST_TIMEOUT)
+
+test-daemon: test-tailnet
 	cd daemon && zig build test --test-timeout $(TEST_TIMEOUT)
 
 test-browser-engine:

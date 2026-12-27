@@ -1,0 +1,10 @@
+.{
+    .name = .zig_tailnet,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0xdd0a208b225a0f35,
+    .dependencies = .{
+        .shared = .{ .path = "../shared" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

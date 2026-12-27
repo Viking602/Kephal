@@ -1,0 +1,65 @@
+{
+  "status": {
+    "node_id": "viewer-node",
+    "networks": [
+      { "mode": "system", "enabled": true, "state": "online", "local_id": "nViewer", "ipv4": "100.64.1.2", "port": 48172,
+        "peers": [{ "id": "nHost", "name": "workstation", "ipv4": "100.64.1.1", "online": true, "usable": true }] },
+      { "mode": "embedded", "enabled": true, "state": "login_required", "hostname": "kephal" }
+    ],
+    "peers": [
+      { "peer_id": "grant-1", "mode": "system", "device_id": "nHost", "node_id": "host-node", "name": "workstation", "outgoing": true, "thread_id": "thread-1", "control": true, "approve": false }
+    ]
+  },
+  "config": { "mode": "embedded", "enabled": true, "hostname": "kephal", "direct": false },
+  "invite": { "mode": "embedded", "device_id": "nViewer", "thread_id": "thread-1", "control": true },
+  "invite_all": { "mode": "system", "device_id": "nViewer", "all_threads": true },
+  "call": {
+    "peer_id": "grant-1",
+    "method": "sync",
+    "params": { "ThreadID": "thread-1", "Cursor": 41, "CursorNodeID": "host-node", "CursorPeerID": "grant-1", "CursorThreadID": "thread-1", "WaitMillis": 3200 }
+  },
+  "sync_base": {
+    "ThreadID": "thread-1", "Cursor": 42, "CursorNodeID": "host-node", "CursorPeerID": "grant-1", "CursorThreadID": "thread-1",
+    "Reuse": {
+      "StateID": "86afa0f4523ab4c2795ba5e78232910d834716ad3a55b963a8e42a43b9f6d601",
+      "Tail": { "ID": "message-1", "Bytes": 1024, "SHA256": "2edc986847e209b4016e141a6dc8716d3207350f416969382d431539bf292e4a" }
+    }
+  },
+  "append": {
+    "NodeID": "host-node", "PeerID": "grant-1", "ThreadID": "thread-1", "CutoffSeq": 43, "TimelineDelta": true,
+    "StateID": "86afa0f4523ab4c2795ba5e78232910d834716ad3a55b963a8e42a43b9f6d601", "SameState": true,
+    "AppendTo": { "ID": "message-1", "Bytes": 1024, "SHA256": "2edc986847e209b4016e141a6dc8716d3207350f416969382d431539bf292e4a" },
+    "Timeline": [{ "ID": "message-1", "ThreadID": "thread-1", "Seq": 3, "Kind": "assistant", "Text": " more" }]
+  },
+  "snapshot": {
+    "NodeID": "host-node", "PeerID": "grant-1", "ThreadID": "thread-1", "CutoffSeq": 42, "TimelineDelta": true,
+    "Projects": [{ "ID": "project-1", "Name": "Remote project" }],
+    "Threads": [{ "ID": "thread-1", "ProjectID": "project-1", "Title": "Plan" }],
+    "Timeline": [{ "ID": "message-1", "ThreadID": "thread-1", "Seq": 3, "Kind": "assistant", "Text": "Updated text" }]
+  },
+  "history": {
+    "NodeID": "host-node", "PeerID": "grant-1", "ThreadID": "thread-1",
+    "Entries": [{ "ID": "message-0", "ThreadID": "thread-1", "Seq": 2, "Kind": "user", "Text": "Continue" }]
+  },
+  "enqueue": {
+    "peer_id": "grant-1", "thread_id": "thread-1", "command_id": "command-2", "text": "Check the build"
+  },
+  "check": {
+    "peer_id": "grant-1", "thread_id": "thread-1", "command_id": "command-2", "action": "retry"
+  },
+  "delivery": {
+    "peer_id": "grant-1", "thread_id": "thread-1", "command_id": "command-2", "text": "Check the build",
+    "state": "queued", "created_ms": 1700000000000, "expires_ms": 1700001800000
+  },
+  "outbox": {
+    "peer_id": "grant-1", "thread_id": "thread-1",
+    "items": [{
+      "peer_id": "grant-1", "thread_id": "thread-1", "command_id": "command-2", "text": "Check the build",
+      "state": "confirming", "attempts": 1, "uncertain": true, "detail": "DeliveryUnknown",
+      "created_ms": 1700000000000, "expires_ms": 1700001800000, "retry_at_ms": 1700000010550
+    }]
+  },
+  "receipt": {
+    "command_id": "command-1", "method": "run.send", "state": "accepted", "thread_id": "thread-1", "run_id": "run-1"
+  }
+}

@@ -26,7 +26,7 @@ const subtitles = [14][2]m.Str{
     .{ "New sessions use project settings first, then your global defaults.", "新会话优先使用项目设置，未设置的选项沿用全局默认值。" },
     .{ "Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation.", "统一管理各 Agent 的技能、MCP、插件与生命周期钩子，并以纯净启动隔离运行。" },
     .{ "Let connected agents inspect and interact with desktop apps safely.", "让智能体在安全护栏下查看并操作桌面应用。" },
-    .{ "Zero-account end-to-end encrypted relay for mobile and peer PC access.", "零账号端到端加密中继，支持手机与远程电脑安全访问本机 Kephal。" },
+    .{ "Connect devices over Tailscale, follow remote conversations or set up Relay.", "通过 Tailscale 连接设备、同步远程会话，或配置中继访问。" },
     .{ "Choose a terminal host and default shell, and customize the built-in terminal.", "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。" },
     .{ "Connect custom or preset model providers, inspect capabilities in cards, and route to agents by protocol.", "接入任意自定义或预设模型供应商，以卡片直观查看模型能力，并按协议动态分配执行 Agent。" },
     .{ "Restore projects to the sidebar or browse archived sessions by project.", "恢复已归档项目，或按项目查看和恢复会话。" },
@@ -432,7 +432,7 @@ fn compactTabs(f: *m.Frame, r: w.Rect) !void {
     try lens.paintTravelOverlay(c, lens.bounds, pill_h / 2, 1);
 }
 
-const RailMeta = struct { text: m.Str = "", tone: enum { subtle, accent, online } = .subtle };
+const RailMeta = struct { text: m.Str = "", tone: enum { subtle, accent, online, warning } = .subtle };
 fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
     const d = &f.s.data;
     return switch (tab) {
@@ -501,6 +501,11 @@ fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
             break :blk .{ .text = lbl };
         },
         .relay => blk: {
+            if (d.tailnet.sync_error.len > 0 and d.tailnet.peer_id.len > 0 and f.s.remote_page == 1)
+                break :blk .{ .text = f.s.local("Offline", "离线"), .tone = .warning };
+            for (d.tailnet.status.networks) |network| {
+                if (m.equal(network.state, "online")) break :blk .{ .text = f.s.local("Online", "在线"), .tone = .online };
+            }
             const r = d.relay orelse break :blk .{};
             if (std.ascii.eqlIgnoreCase(r.status, "online") or std.ascii.eqlIgnoreCase(r.status, "connected") or r.connected_count > 0)
                 break :blk .{ .text = f.s.local("Online", "在线"), .tone = .online };
@@ -649,7 +654,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
                     const measured = try c.text.measure(meta.text, .{ .px = 11 * c.scale, .mono = true, .weight = .medium, .tnum = true }, 0);
                     const bw = @min(row.w * 0.34, @max(18, 6 + measured.width / c.scale));
                     const badge = rect(row.right() - 8 - bw, row.y + 8, bw, 18);
-                    const badge_ink = if (active or meta.tone == .accent) pal.accent else if (meta.tone == .online) pal.success else pal.text_subtle;
+                    const badge_ink = if (meta.tone == .warning) pal.warning else if (active or meta.tone == .accent) pal.accent else if (meta.tone == .online) pal.success else pal.text_subtle;
                     try c.labelStyled(badge, meta.text, .{ .px = 11, .mono = true, .weight = .medium, .color = badge_ink, .align_x = .right });
                     right += bw + 6;
                 }
@@ -852,7 +857,7 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
                 const relay_snapshot = if (s.data.relay) |relay| @intFromPtr(relay.status.ptr) else 0;
                 if (s.tab == .relay) {
                     if (!s.data.connected or s.relay_refresh_snapshot != relay_snapshot) s.relay_refresh_deadline = 0;
-                    loading = s.data.relay_loading or c.now < s.relay_refresh_deadline;
+                    loading = s.data.relay_loading or s.data.tailnet.loading or c.now < s.relay_refresh_deadline;
                 } else if (s.tab == .usage) {
                     loading = s.data.quotas_loading;
                 }
