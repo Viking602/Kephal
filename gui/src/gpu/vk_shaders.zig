@@ -55,6 +55,7 @@ pub const Shaders = struct {
     fast_fs: vk.VkShaderModule = null,
     fast_grad_fs: vk.VkShaderModule = null,
     fast_shadow_fs: vk.VkShaderModule = null,
+    liquid_button_fs: vk.VkShaderModule = null,
     down_pipe: vk.VkPipeline = null,
     blur_pipe: vk.VkPipeline = null,
     blit_pipe: vk.VkPipeline = null,
@@ -66,6 +67,7 @@ pub const Shaders = struct {
     fast_ui_pipe: [3]vk.VkPipeline = @splat(null),
     fast_grad_pipe: [3]vk.VkPipeline = @splat(null),
     fast_shadow_pipe: vk.VkPipeline = null,
+    liquid_button_pipe: [3]vk.VkPipeline = @splat(null),
     standard: std.AutoHashMapUnmanaged(PipeKey, vk.VkPipeline) = .empty,
     effect_modules: std.AutoHashMapUnmanaged(u64, Effect) = .empty,
     effects: std.AutoHashMapUnmanaged(EffectKey, vk.VkPipeline) = .empty,
@@ -120,6 +122,7 @@ pub const Shaders = struct {
         s.fast_fs = try s.module(embedded("fast_ui.frag"));
         s.fast_grad_fs = try s.module(embedded("fast_grad"));
         s.fast_shadow_fs = try s.module(embedded("fast_shadow"));
+        s.liquid_button_fs = try s.module(embedded("liquid_button"));
         return s;
     }
 
@@ -299,6 +302,14 @@ pub const Shaders = struct {
         return p;
     }
 
+    pub fn getLiquidButton(s: *Shaders, mode: BlendMode) !vk.VkPipeline {
+        const idx: usize = @backingInt(mode);
+        if (s.liquid_button_pipe[idx]) |p| return p;
+        const p = try s.pipeline(s.vs, s.liquid_button_fs, s.main_layout, mode, null);
+        s.liquid_button_pipe[idx] = p;
+        return p;
+    }
+
     pub fn getEffect(s: *Shaders, id: u64, continuous: bool, transformed: bool) !vk.VkPipeline {
         const key = EffectKey{ .id = id, .continuous = continuous, .transformed = transformed };
         if (s.effects.get(key)) |p| return p;
@@ -432,13 +443,14 @@ pub const Shaders = struct {
         }
         s.effect_modules.deinit(alloc);
         for ([_]vk.VkPipeline{
-            s.down_pipe,         s.blur_pipe,         s.blit_pipe,        s.scroll_copy_pipe, s.down_comp_pipe,  s.blur_fused_pipe,
-            s.mask_pipe[0],      s.mask_pipe[1],      s.fast_ui_pipe[0],  s.fast_ui_pipe[1],  s.fast_ui_pipe[2], s.fast_grad_pipe[0],
-            s.fast_grad_pipe[1], s.fast_grad_pipe[2], s.fast_shadow_pipe, s.scroll_pipe[0],   s.scroll_pipe[1],  s.scroll_pipe[2],
+            s.down_pipe,             s.blur_pipe,             s.blit_pipe,             s.scroll_copy_pipe, s.down_comp_pipe,  s.blur_fused_pipe,
+            s.mask_pipe[0],          s.mask_pipe[1],          s.fast_ui_pipe[0],       s.fast_ui_pipe[1],  s.fast_ui_pipe[2], s.fast_grad_pipe[0],
+            s.fast_grad_pipe[1],     s.fast_grad_pipe[2],     s.fast_shadow_pipe,      s.scroll_pipe[0],   s.scroll_pipe[1],  s.scroll_pipe[2],
+            s.liquid_button_pipe[0], s.liquid_button_pipe[1], s.liquid_button_pipe[2],
         }) |p| {
             if (p != null) d.d.vkDestroyPipeline(d.handle, p, null);
         }
-        for ([_]vk.VkShaderModule{ s.vs, s.fs, s.fast_vs, s.fast_fs, s.fast_grad_fs, s.fast_shadow_fs }) |m| {
+        for ([_]vk.VkShaderModule{ s.vs, s.fs, s.fast_vs, s.fast_fs, s.fast_grad_fs, s.fast_shadow_fs, s.liquid_button_fs }) |m| {
             if (m != null) d.d.vkDestroyShaderModule(d.handle, m, null);
         }
         for ([_]vk.VkPipelineLayout{ s.main_layout, s.pass_layout, s.compute_layout }) |l| d.d.vkDestroyPipelineLayout(d.handle, l, null);

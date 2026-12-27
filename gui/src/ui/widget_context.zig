@@ -84,6 +84,9 @@ pub const Layer = struct {
     pivot_x: f32 = 0,
     pivot_y: f32 = 0,
     motion_layer: core.motion.Layer = .workbench,
+    // A translucent sheet can leave live output visible. Keep its input
+    // regions and pointer lighting on the occluded workbench layer.
+    live_backdrop: bool = false,
     clip: Rect,
     // A translucent overlay may need more of the layer painted than is interactive.
     hit_clip: ?Rect = null,
@@ -341,6 +344,8 @@ pub const Memory = struct {
     caret_blink_origin: ?f64 = null,
     caret_focused: bool = false,
     caret_last: usize = 0,
+    scrub_id: u64 = 0,
+    scrub_grab_y: f32 = 0,
 };
 pub fn childId(parent: u64, index: usize) u64 {
     return std.hash.Wyhash.hash(parent, std.mem.asBytes(&index));
@@ -455,6 +460,7 @@ pub const UiContext = struct {
     mods: Mods = .{},
     foremost_trap: ?*Layer = null,
     has_modal: bool = false,
+    prev_has_modal: bool = false,
     caret_screen_rect: ?draw.Rect = null,
     ime_target: ?platform.ImeTarget = null,
     ime_hidden_caret: ?u64 = null,
@@ -545,13 +551,25 @@ pub const UiContext = struct {
     pub fn needsFrame(c: *const UiContext) bool {
         return c.requested or c.animationRate() != 0;
     }
+    // Only real content transitions behind the sheet may request frames.
+    // Merge with, never throttle, an interactive foreground animation.
+    fn backdropFrame(c: *UiContext) bool {
+        if (!c.layer.live_backdrop) return false;
+        if (!c.paused()) {
+            const slot = &c.rate_demand[@backingInt(core.motion.Layer.overlay)];
+            slot.* = slot.merge(core.motion.FrameRateRange.ambient(30, c.refreshRate()));
+        }
+        return true;
+    }
     pub fn requestFrameRate(c: *UiContext, range: core.motion.FrameRateRange) void {
         c.animation_marks +%= 1;
+        if (c.backdropFrame()) return;
         const slot = &c.rate_demand[@backingInt(c.layer.motion_layer)];
         slot.* = slot.merge(range);
     }
     pub fn animate(c: *UiContext) void {
         c.animation_marks +%= 1;
+        if (c.backdropFrame()) return;
         c.active[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames scaled dynamically to visual velocity (DIP/s) for ProMotion VRR.
@@ -561,12 +579,14 @@ pub const UiContext = struct {
     /// Request continuous frames at the scroll inertia cadence (`scroll_frame_hz`, 120 Hz).
     pub fn animateScroll(c: *UiContext) void {
         c.animation_marks +%= 1;
+        if (c.backdropFrame()) return;
         c.scroll[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames at the lower ambient/streaming cadence (`ambient_frame_hz`)
     /// so text streaming, shimmers, and spinners stay smooth with ~1% GPU usage.
     pub fn animateAmbient(c: *UiContext) void {
         c.animation_marks +%= 1;
+        if (c.backdropFrame()) return;
         c.ambient[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames at a subtle 24 Hz cadence (evenly dividing 120 Hz ProMotion)
@@ -602,7 +622,7 @@ pub const UiContext = struct {
         if (c.next_wake_at == 0 or at < c.next_wake_at) c.next_wake_at = at;
     }
     pub fn paused(c: *UiContext) bool {
-        return c.scheduler.isPaused(c.layer.motion_layer);
+        return c.scheduler.isPaused(if (c.layer.live_backdrop) .overlay else c.layer.motion_layer);
     }
     pub fn memory(c: *UiContext, id: u64) !*Memory {
         if (c.island_recording) try c.recording_mem_ids.append(c.a, id);
@@ -916,6 +936,11 @@ pub const UiContext = struct {
         if ((move_p < 1 and !c.scheduler.reduce_motion and !c.instant_transition and !c.paused()) or a.alpha.active) c.animate();
         return .{ .r = cur_r, .alpha = @floatCast(a.alpha.value) };
     }
+    /// True whenever a modal overlay is active (either already pushed this frame,
+    /// active during the previous frame's hit-testing, or occluding the workbench).
+    pub fn hasModal(c: *const UiContext) bool {
+        return c.has_modal or c.prev_has_modal or c.scheduler.modal_occludes_workbench;
+    }
     pub fn hitIdAt(c: *const UiContext, x: f32, y: f32) ?u64 {
         return if (c.layout.hitTest(x, y)) |h| h.id else null;
     }
@@ -933,6 +958,7 @@ pub const UiContext = struct {
         while (i > 0) {
             i -= 1;
             const reg = c.layout.regions.items[i];
+            if (!reg.opaque_hit) continue;
             if (reg.document_index >= trap_start and reg.document_index < trap_end) continue;
             const vis = reg.rect.intersect(reg.clip);
             if (!vis.isEmpty() and vis.contains(.{ .x = x, .y = y })) return reg.id;
@@ -1449,6 +1475,7 @@ pub const UiContext = struct {
         c.rate_demand = .{ .idle, .idle };
         c.next_wake_at = 0;
         c.completion_editor = null;
+        c.prev_has_modal = c.has_modal;
         c.has_modal = false;
         c.foremost_trap = null;
         c.caret_screen_rect = null;
@@ -2108,5 +2135,31 @@ test "Island Retained Display List replays stationary items and regions, keeps m
     c.pointer = .{ .x = 50, .y = 36 };
     try c.beginFrame(800, 600, 1, 1.032);
     try t.expect(!try c.tryReplayIsland(island_id, bounds, 42));
+    _ = try c.finishFrame(false);
+}
+
+test "hasModal remains true across beginFrame while a modal was active on the prior frame" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+
+    // Frame 1: modal overlay is mounted after root content.
+    try c.beginFrame(400, 300, 1, 1.0);
+    try t.expect(!c.hasModal());
+    try c.pushOverlay(900, true);
+    try c.region(900, rect(0, 0, 400, 300), false, .default);
+    c.popOverlay();
+    try t.expect(c.hasModal());
+    _ = try c.finishFrame(false);
+    try t.expect(c.has_modal);
+
+    // Frame 2: immediately after beginFrame (before modal paints again), hasModal() stays true.
+    try c.beginFrame(400, 300, 1, 1.016);
+    try t.expect(c.hasModal());
+    _ = try c.finishFrame(false);
+
+    // Frame 3: modal is now closed -> hasModal() returns false.
+    try c.beginFrame(400, 300, 1, 1.032);
+    try t.expect(!c.hasModal());
     _ = try c.finishFrame(false);
 }

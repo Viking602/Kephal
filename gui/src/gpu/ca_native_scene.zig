@@ -383,7 +383,9 @@ pub const TextSurfaceCache = struct {
         inst.transform1[3] = 3;
         inst.transform0 = .{ 1, 0, 0, 0 };
         inst.transform1 = .{ 0, 1, 0, 3 };
-        inst.transform2 = .{ 0, 0, 0, 0 };
+        inst.transform2[0] = 0;
+        inst.transform2[1] = 0;
+        inst.transform2[2] = 0;
         const box = Box{ .left = min_x, .top = min_y, .right = min_x + @as(i32, @intCast(w)), .bottom = min_y + @as(i32, @intCast(h)) };
         var batch = batch_in;
         batch.start = 0;
@@ -1377,6 +1379,89 @@ pub const CaLayerTree = struct {
                 };
             },
         };
+    }
+
+    fn emitLiquidButtonNode(
+        self: *CaLayerTree,
+        inst: *const Instance,
+        batch: *const Batch,
+        list: *const List,
+        clip_ctx: ClipContext,
+        scale: f64,
+        order_counter: *usize,
+        lookup: ResourceLookup,
+        text_cache: *TextSurfaceCache,
+        frame: u64,
+        pool: *surface.SurfacePool,
+    ) !void {
+        const q = inst.rect;
+        if (q[2] <= 0.01 or q[3] <= 0.01 or inst.params[3] <= 0.0001) return;
+        const transformed = inst.transform0[3] >= 0.5;
+        const min_x: i32 = @intFromFloat(@floor(q[0] - 1.0));
+        const min_y: i32 = @intFromFloat(@floor(q[1] - 1.0));
+        const max_x: i32 = @intFromFloat(@ceil(q[0] + q[2] + 1.0));
+        const max_y: i32 = @intFromFloat(@ceil(q[1] + q[3] + 1.0));
+        const w: u32 = @intCast(@max(1, max_x - min_x));
+        const h: u32 = @intCast(@max(1, max_y - min_y));
+        if (@as(u64, w) * h > 512 * 1024) return;
+
+        var xform_inst = inst.*;
+        xform_inst.rect[0] = @floatFromInt(min_x);
+        xform_inst.rect[1] = @floatFromInt(min_y);
+        const xform = if (transformed) computeTransform3D(&xform_inst, clip_ctx.ox_px, clip_ctx.oy_px, scale) else surface.CATransform3D{};
+
+        // Shift into local sprite origin so scrolling/moving buttons reuse cached IOSurfaces.
+        var local_inst = inst.*;
+        local_inst.rect[0] = q[0] - @as(f32, @floatFromInt(min_x));
+        local_inst.rect[1] = q[1] - @as(f32, @floatFromInt(min_y));
+        local_inst.params[3] = 1.0;
+
+        var kh = std.hash.Wyhash.init(0x11c0_b770);
+        kh.update(std.mem.asBytes(&w));
+        kh.update(std.mem.asBytes(&h));
+        kh.update(std.mem.asBytes(&local_inst.rect));
+        kh.update(std.mem.asBytes(&local_inst.radii));
+        kh.update(std.mem.asBytes(&local_inst.inner));
+        kh.update(std.mem.asBytes(&local_inst.color));
+        kh.update(std.mem.asBytes(&local_inst.color2));
+        kh.update(std.mem.asBytes(&local_inst.border));
+        kh.update(std.mem.asBytes(&local_inst.grad));
+        kh.update(std.mem.asBytes(&local_inst.uv));
+        kh.update(std.mem.asBytes(&local_inst.params[1]));
+        kh.update(std.mem.asBytes(&local_inst.params[2]));
+        kh.update(std.mem.asBytes(&local_inst.transform2[3]));
+        const skey = kh.final();
+        const cs = try text_cache.getOrRasterizeSprite(skey, 0, 0, w, h, local_inst, batch.*, list, lookup, frame, pool);
+
+        const pos = if (transformed) surface.CGPoint{ .x = 0, .y = 0 } else surface.CGPoint{
+            .x = (@as(f64, @floatFromInt(min_x)) - clip_ctx.ox_px) / scale,
+            .y = (@as(f64, @floatFromInt(min_y)) - clip_ctx.oy_px) / scale,
+        };
+        const bounds_rect = surface.CGRect{
+            .origin = .{ .x = 0, .y = 0 },
+            .size = .{ .width = @as(f64, @floatFromInt(w)) / scale, .height = @as(f64, @floatFromInt(h)) / scale },
+        };
+        try self.desired.append(alloc, .{
+            .class = .plain,
+            .parent_idx = clip_ctx.node_idx,
+            .stable_key = try self.uniqueKey(skey),
+            .z_pos = @floatFromInt(order_counter.*),
+            .pos = pos,
+            .bounds = bounds_rect,
+            .has_transform = transformed,
+            .transform = xform,
+            .opacity = inst.params[3],
+            .contents_surf = cs.surf,
+            .contents_rect = .{
+                .origin = .{ .x = 0, .y = 0 },
+                .size = .{
+                    .width = @as(f64, @floatFromInt(w)) / @as(f64, @floatFromInt(cs.sw)),
+                    .height = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(cs.sh)),
+                },
+            },
+            .contents_scale = scale,
+        });
+        order_counter.* += 1;
     }
 
     fn emitBoxNode(
@@ -2506,6 +2591,8 @@ pub const CaLayerTree = struct {
                     try self.emitShadowNode(&inst, clip_ctx, scale, &order_counter);
                 } else if (kind < 4.5) {
                     try self.emitImageNode(&inst, b, list, clip_ctx, scale, &order_counter, lookup, image_cache, text_cache, frame, pool);
+                } else if (kind >= 6.5 and kind < 7.5) {
+                    try self.emitLiquidButtonNode(&inst, b, list, clip_ctx, scale, &order_counter, lookup, text_cache, frame, pool);
                 }
                 idx += 1;
             }

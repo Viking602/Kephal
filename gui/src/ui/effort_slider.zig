@@ -38,9 +38,9 @@ pub const EffortSliderState = struct {
     index: usize = 0,
     position: motion.Spring = liquid.range.motion(0, 0.004),
     press: motion.Spring = liquid.press.motion(0, 0.008),
-    hover: motion.Tween = .init(0, 0, 0, .easeOutCubic),
-    ultra: motion.Tween = .init(0, 0, 0, .easeOutCubic),
-    stretch: motion.Tween = .init(0, 0, 0, .easeOutCubic),
+    hover: motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    ultra: motion.Tween = .init(0, 0, 0, .disclosureOpen),
+    stretch: motion.Tween = .init(0, 0, 0, .disclosureOpen),
     last_vendor: Vendor = .agy,
     switch_at: f64 = -2,
     burst_until: f64 = -1,
@@ -86,13 +86,17 @@ fn stateFor(c: *C, id: u64, external: ?*EffortSliderState) !*EffortSliderState {
     return s;
 }
 fn advanceSpring(c: *C, s: *motion.Spring, target: f32, snap: bool) f32 {
+    const starting = !s.active and @abs(s.target - @as(f64, target)) > 1e-6;
     s.setTarget(target);
-    if (snap or c.instant_transition or c.scheduler.reduce_motion) s.snap() else if (!c.paused() and s.step(c.dt)) c.animate();
+    const step_dt: f64 = if (starting) @min(c.dt, 1.0 / 60.0) else @min(c.dt, 0.1);
+    if (snap or c.instant_transition or c.scheduler.reduce_motion) s.snap() else if (!c.paused() and s.step(step_dt)) c.animate();
     return @floatCast(s.value);
 }
 fn tween(c: *C, tr: *motion.Tween, target: f32, duration: f64, snap: bool) f32 {
-    if (tr.to != target) tr.retarget(target, duration, .easeOutCubic);
-    if (snap or c.scheduler.reduce_motion) tr.snap() else if (!c.paused() and tr.step(c.dt)) c.animate();
+    const starting = !tr.active and tr.to != target;
+    if (tr.to != target) tr.retarget(target, duration, .disclosureOpen);
+    const step_dt: f64 = if (starting) @min(c.dt, 1.0 / 60.0) else c.dt;
+    if (snap or c.scheduler.reduce_motion) tr.snap() else if (!c.paused() and tr.step(step_dt)) c.animate();
     return @floatCast(tr.value);
 }
 

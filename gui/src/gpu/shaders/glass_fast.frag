@@ -8,7 +8,7 @@ struct Instance {
     vec4 inner;      // bezel, refract, rim_strength, rim_width
     vec4 color;      // tint rgba
     vec4 color2;     // tone: low, high, curve, sat
-    vec4 border;     // light_dir.xy, ...
+    vec4 border;     // xy=light_dir, z=crystal_dome (>0.5), w=chromatic_dispersion
     vec4 grad;
     vec4 uv;         // backdrop origin.xy, size.zw
     vec4 clip;
@@ -73,6 +73,18 @@ float snellLens(float t, float bezel) {
     return (s * ct - c * st) / (c * ct + s * st) / 1.118034;
 }
 
+float domeLens(float t, float bezel) {
+    if (bezel <= 0.0 || t >= bezel) return 0.0;
+    float x = clamp(t / bezel, 0.0, 1.0);
+    return 1.0 - sqrt(x * (2.0 - x));
+}
+
+vec3 sampleBackdrop(vec2 pos, vec2 uv_origin, vec2 uv_size, float down, vec2 inv_tex) {
+    vec2 bcoord = (pos - uv_origin) / down;
+    vec2 clamped = clamp(bcoord, vec2(0.5), uv_size - vec2(0.5));
+    return textureLod(backdrop_tex, clamped * inv_tex, 0.0).rgb;
+}
+
 vec3 glassTone(vec3 c, vec4 tone) {
     float l = c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722;
     float inv = max(1.0 - l, 0.0);
@@ -101,6 +113,10 @@ void main() {
     } else if (clip_mode < 1.5) {
         vec2 cuv = (p - inst.clip.xy) / inst.clip.zw;
         clip_cov = textureLod(clip_mask_tex, cuv, 0.0).a;
+    } else if (clip_mode < 2.5) {
+        clip_cov = clamp(0.5 - sdRoundRect(p, inst.clip, vec4(0.0)), 0.0, 1.0);
+        vec2 cuv = (p - inst.clip_radii.xy) / max(inst.clip_radii.zw, vec2(1e-4));
+        clip_cov *= textureLod(clip_mask_tex, cuv, 0.0).a;
     }
     float final_a = cov * clip_cov * inst.params.w;
     if (final_a <= 0.0) {
@@ -113,30 +129,73 @@ void main() {
     float refract_k = inst.inner.y;
     float rim_strength = inst.inner.z;
     float rim_width = inst.inner.w;
+    float crystal = inst.border.z;
+    float disp_k = inst.border.w;
 
-    vec2 sample_pos = p;
+    vec2 inv_tex = 1.0 / vec2(textureSize(backdrop_tex, 0));
     vec2 n = vec2(0.0);
-    if (t < bezel || (rim_strength > 0.0 && t < 3.0 * rim_width)) {
+    bool in_refract = (t < bezel && bezel > 0.0 && refract_k > 0.0);
+    bool in_rim = (rim_strength > 0.0 && rim_width > 0.0 && t < 3.0 * rim_width);
+    if (in_refract || in_rim) {
         n = glassNormal(p, inst.rect, radii);
-        if (t < bezel) {
-            sample_pos = p - n * (refract_k * snellLens(t, bezel));
-        }
     }
 
-    // 1 hardware bilinear fetch instead of 4 software texelFetch calls.
-    vec2 inv_tex = 1.0 / vec2(textureSize(backdrop_tex, 0));
-    vec2 bcoord = (sample_pos - inst.uv.xy) / inst.params.z;
-    vec2 clamped = clamp(bcoord, vec2(0.5), inst.uv.zw - vec2(0.5));
-    vec3 rgb = textureLod(backdrop_tex, clamped * inv_tex, 0.0).rgb;
+    vec3 raw_rgb;
+    float edge_prof = 0.0;
+    if (in_refract) {
+        edge_prof = (crystal > 0.5) ? domeLens(t, bezel) : snellLens(t, bezel);
+        float base_disp = refract_k * edge_prof;
+        if (disp_k > 0.0001 && base_disp > 0.05) {
+            // 5-tap normalized prism along the curved glass rim normal:
+            // R bends deepest inward and B bends least, matching iOS 26 crystal rim
+            // dispersion (cyan/blue inner -> magenta mid -> warm gold/orange outer lip)
+            // while keeping flat/solid areas 100% neutral (column weights sum to 1.0).
+            float delta = base_disp * disp_k;
+            vec3 c0 = sampleBackdrop(p - n * (base_disp + delta),       inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+            vec3 c1 = sampleBackdrop(p - n * (base_disp + 0.5 * delta), inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+            vec3 c2 = sampleBackdrop(p - n * base_disp,                 inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+            vec3 c3 = sampleBackdrop(p - n * (base_disp - 0.5 * delta), inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+            vec3 c4 = sampleBackdrop(p - n * (base_disp - delta),       inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+            raw_rgb = vec3(
+                0.55 * c0.r + 0.45 * c1.r,
+                0.25 * c1.g + 0.50 * c2.g + 0.25 * c3.g,
+                0.45 * c3.b + 0.55 * c4.b
+            );
+        } else {
+            raw_rgb = sampleBackdrop(p - n * base_disp, inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+        }
+    } else {
+        // 1 hardware bilinear fetch for the planar interior.
+        raw_rgb = sampleBackdrop(p, inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
+    }
 
-    rgb = glassTone(rgb, inst.color2);
-    rgb = rgb + (inst.color.rgb - rgb) * inst.color.a;
+    vec3 toned = glassTone(raw_rgb, inst.color2);
+    vec3 rgb = toned + (inst.color.rgb - toned) * inst.color.a;
 
-    if (rim_strength > 0.0 && t < 3.0 * rim_width) {
+    // Frosted Liquid Glass edge glassification (`crystal > 0.5` on tinted frosted surfaces):
+    // Keeps the planar reading interior (`edge_prof == 0`) at full frosted veil opacity while
+    // opening the curved circular-dome bevel (`edge_prof: 0 -> 1`) into polished optical glass
+    // so refracted shapes & spectral dispersion read crisply around the perimeter, with only
+    // a whisper meniscus thickness cue (never turning light-mode vertical edges muddy gray).
+    if (crystal > 0.5 && edge_prof > 0.001 && inst.color.a > 0.005) {
+        float clear_k = 0.62 * edge_prof;
+        rgb = mix(rgb, raw_rgb, clear_k);
+        float luma = rgb.r * 0.2126 + rgb.g * 0.7152 + rgb.b * 0.0722;
+        float glass_depth = smoothstep(0.60, 0.96, luma) * edge_prof * (1.0 - edge_prof) * 0.045;
+        rgb = rgb * (1.0 - glass_depth);
+    }
+
+    if (in_rim) {
         float u = t / rim_width;
         float rw = rim_strength * exp(-u * u);
-        float light = abs(n.x * inst.border.x + n.y * inst.border.y);
-        rgb = rgb + (vec3(light) - rgb) * rw;
+        if (crystal > 0.5) {
+            float ndl = abs(n.x * inst.border.x + n.y * inst.border.y);
+            float spec = 0.54 + 0.46 * pow(ndl, 1.25);
+            rgb = rgb + (vec3(1.0) - rgb) * (rw * spec);
+        } else {
+            float light = abs(n.x * inst.border.x + n.y * inst.border.y);
+            rgb = rgb + (vec3(light) - rgb) * rw;
+        }
     }
 
     out_color = vec4(rgb * final_a, final_a);

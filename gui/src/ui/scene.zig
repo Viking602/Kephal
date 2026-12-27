@@ -744,6 +744,50 @@ pub const Scene = struct {
         it.stops_start = first;
         it.stops_len = colors.len;
     }
+    pub const LiquidButtonDesc = struct {
+        color: Vec4,
+        color2_rgb: [3]f32,
+        rim_strength: f32 = 0.55,
+        border: Vec4 = @splat(0),
+        border_width_px: f32 = 0,
+        surface_rgb: [3]f32 = .{ 1, 1, 1 },
+        light_mix: f32 = 0,
+        light_dir: [2]f32 = .{ 0.707, -0.707 },
+        scale: f32 = 1,
+        press: f32 = 0,
+        clear_hybrid: bool = false,
+        dark: bool = false,
+        inner_strength: f32 = 0.10,
+        caustic_strength: f32 = 0.08,
+        press_local: [2]f32 = .{ 0, 0 },
+        glow_radius_px: f32 = 1,
+        glow_amount: f32 = 0,
+        light_radius_px: f32 = 1,
+        light_alpha: f32 = 0,
+    };
+
+    /// Analytical Liquid Glass button/pill primitive (`params[0] == 7`),
+    /// rendered in 1 draw call across D3D11, Vulkan, and macOS Core Animation.
+    pub fn liquidButton(s: *Scene, q: Rect, radius: f32, desc: LiquidButtonDesc) !void {
+        const it = try s.item(q, radius, desc.color, 256);
+        it.flags |= gpu.liquid_button_batch;
+        it.i.radii = .{ radius, desc.press_local[0], desc.press_local[1], @max(desc.light_radius_px, 1) };
+        it.i.inner = .{
+            @max(desc.scale, 0.5),
+            std.math.clamp(desc.press, 0, 1),
+            if (desc.clear_hybrid) 1 else 0,
+            if (desc.clear_hybrid) (if (desc.dark) @as(f32, 1) else 0) else desc.inner_strength,
+        };
+        it.i.color = desc.color;
+        it.i.color2 = .{ desc.color2_rgb[0], desc.color2_rgb[1], desc.color2_rgb[2], desc.rim_strength };
+        it.i.border = desc.border;
+        it.i.grad = .{ desc.surface_rgb[0], desc.surface_rgb[1], desc.surface_rgb[2], std.math.clamp(desc.light_mix, 0, 1) };
+        it.i.uv = .{ desc.light_dir[0], desc.light_dir[1], @max(desc.glow_radius_px, 1), @max(desc.glow_amount, 0) };
+        it.i.params = .{ 7, @max(desc.light_alpha, 0), @max(desc.border_width_px, 0), 1 };
+        it.i.transform2 = .{ 0, 0, 0, @max(desc.caustic_strength, 0) };
+        it.area = bounds(q, 2);
+    }
+
     pub fn shadow(s: *Scene, q: Rect, radius: f32, ink: Vec4, sigma: f32, cutout: Rect, inset: bool) !void {
         const it = try s.item(q, radius, ink, 8);
         it.i.inner = @splat(radius);
@@ -887,6 +931,102 @@ pub const Scene = struct {
         }
     }
 
+    /// Apply a button liquid swell/stretch pose to analytical surfaces (SDF glass,
+    /// shadows, borders, gradients) while keeping pre-rasterized text glyphs and icons
+    /// (`params[0] == 2 | 3`) at exact 1:1 native pixel scale with integer-snapped
+    /// translation so hovering, pressing, or pulling never blurs button typography.
+    pub fn applySharpContentPose(
+        s: *Scene,
+        first_item: usize,
+        first_clip: usize,
+        tx: f32,
+        ty: f32,
+        sx: f32,
+        sy: f32,
+        pivot_x: f32,
+        pivot_y: f32,
+    ) void {
+        const has_pose = tx != 0 or ty != 0 or sx != 1 or sy != 1;
+        if (!has_pose) return;
+        const ox = pivot_x * (1 - sx) + tx;
+        const oy = pivot_y * (1 - sy) + ty;
+        const rad_scale = @min(@abs(sx), @abs(sy));
+        const rdx: i32 = @intFromFloat(@round(tx));
+        const rdy: i32 = @intFromFloat(@round(ty));
+        const clip_sx = @max(@as(f32, 1), sx);
+        const clip_sy = @max(@as(f32, 1), sy);
+        const clip_ox = pivot_x * (1 - clip_sx) + number(rdx);
+        const clip_oy = pivot_y * (1 - clip_sy) + number(rdy);
+        const full = Box.full(s.width, s.height);
+        for (s.clips.items[first_clip..]) |*clip| {
+            clip.rect = .{
+                clip_sx * clip.rect[0] + clip_ox,
+                clip_sy * clip.rect[1] + clip_oy,
+                clip.rect[2] * clip_sx,
+                clip.rect[3] * clip_sy,
+            };
+            clip.radius *= @min(clip_sx, clip_sy);
+            clip.key = hash(hash(if (clip.parent == none) 0 else s.clips.items[clip.parent].key, clip.rect), clip.radius);
+            const parent_bounds = if (clip.parent == none) full else s.clips.items[clip.parent].bounds;
+            clip.bounds = parent_bounds.intersect(bounds(clip.rect, 0));
+        }
+        for (s.items.items[first_item..]) |*it| {
+            if (it.i.params[0] == 2 or it.i.params[0] == 3) {
+                if (rdx != 0 or rdy != 0) translateItem(it, rdx, rdy);
+                continue;
+            }
+            if (it.effect == 1 or it.effect == 2) {
+                it.i.rect = .{
+                    sx * it.i.rect[0] + ox,
+                    sy * it.i.rect[1] + oy,
+                    it.i.rect[2] * sx,
+                    it.i.rect[3] * sy,
+                };
+                for (&it.i.radii) |*r| r.* *= rad_scale;
+                it.area = bounds(it.i.rect, 2);
+                continue;
+            }
+            const a = it.i.transform0[0];
+            const b = it.i.transform0[1];
+            const c = it.i.transform0[2];
+            const d = it.i.transform1[0];
+            const e = it.i.transform1[1];
+            const f = it.i.transform1[2];
+            const nx0 = sx * a;
+            const nx1 = sx * b;
+            const nx2 = sx * c + ox;
+            const ny0 = sy * d;
+            const ny1 = sy * e;
+            const ny2 = sy * f + oy;
+            it.i.transform0[0] = nx0;
+            it.i.transform0[1] = nx1;
+            it.i.transform0[2] = nx2;
+            it.i.transform0[3] = 1;
+            it.i.transform1[0] = ny0;
+            it.i.transform1[1] = ny1;
+            it.i.transform1[2] = ny2;
+            const q = it.i.rect;
+            const x = nx0 * q[0] + nx1 * q[1] + nx2;
+            const y = ny0 * q[0] + ny1 * q[1] + ny2;
+            const xx = nx0 * q[2];
+            const xy = nx1 * q[3];
+            const yx = ny0 * q[2];
+            const yy = ny1 * q[3];
+            const pad: f32 = if (it.i.params[0] == 1) 3 * it.i.params[2] + 2 else 2;
+            it.area = bounds(.{
+                x + @min(0, xx) + @min(0, xy),
+                y + @min(0, yx) + @min(0, yy),
+                @abs(xx) + @abs(xy),
+                @abs(yx) + @abs(yy),
+            }, pad);
+            if (nx1 != 0 or ny0 != 0) {
+                it.classes = 1;
+            } else if (it.classes & 1 == 0) {
+                it.classes = gpu.translatedClass(it.classes);
+            }
+        }
+    }
+
     /// Translate all clips and items by an exact integer pixel offset without enabling
     /// affine transforms on axis-aligned primitives, preserving fast_ui / fast_grad / fast_shadow.
     fn translateInt(s: *Scene, dx: i32, dy: i32) void {
@@ -942,7 +1082,13 @@ pub const Scene = struct {
     pub fn backdropGlass(s: *Scene, q: Rect, radius: f32, p: theme.Palette, scale: f32) !void {
         if (p.glass_level <= 0.005) return s.box(q, radius, theme.withAlpha(theme.settingsSheetBase(p), 1));
         if (scale <= 0) return error.InvalidScale;
-        const glass = theme.settingsGlass(p, @min(q[2], q[3]), scale);
+        var glass = theme.settingsGlass(p, @min(q[2], q[3]), scale);
+        const clear_mode = glass.blur <= 0.001;
+        const max_bezel: f32 = if (clear_mode) 15.0 else 20.0;
+        const rad_scale: f32 = if (clear_mode) 1.15 else 1.35;
+        const bezel = @min(glass.lens[0], @min(max_bezel * scale, @max(@as(f32, 7.0) * scale, radius * rad_scale)));
+        glass.lens[0] = bezel;
+        glass.lens[1] = @min(bezel * (if (clear_mode) @as(f32, 1.70) else 1.65), @min(q[2], q[3]) * 0.38);
         try s.backdropGlassLens(q, radius, glass);
         const edge = theme.withAlpha(glass.sheen, @min(0.82, glass.sheen[3] * 2.2));
         try s.opticalSheen(q, radius, glass.sheen, edge, scale);
@@ -956,7 +1102,7 @@ pub const Scene = struct {
         it.blur = glass.blur;
         it.i.inner = glass.lens;
         it.i.color2 = glass.tone;
-        it.i.border = .{ 0, 1, 0, 0 };
+        it.i.border = .{ glass.light_dir[0], glass.light_dir[1], glass.crystal, @max(0, glass.dispersion) };
     }
 
     /// The menu moves inside this envelope. Keep its sample grid fixed so
@@ -984,7 +1130,11 @@ pub const Scene = struct {
         }
         const side = @min(q[3] - 2 * inset, @max(0.64 * q[3], 24 * scale));
         const top = q[1] + inset;
-        if (side > 10 * scale and q[2] > 24 * scale) try s.gradient(.{ q[0] + 0.5 * scale, top, scale, side }, 0.5 * scale, false, .{ 0, top, 0, top + side }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.14, .color = theme.withAlpha(edge, edge[3] * 0.68) }, .{ .at = 0.62, .color = theme.withAlpha(edge, edge[3] * 0.68 * 0.38) }, .{ .at = 1, .color = empty } });
+        if (side > 10 * scale and q[2] > 24 * scale) {
+            try s.gradient(.{ q[0] + 0.5 * scale, top, scale, side }, 0.5 * scale, false, .{ 0, top, 0, top + side }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.14, .color = theme.withAlpha(edge, edge[3] * 0.68) }, .{ .at = 0.62, .color = theme.withAlpha(edge, edge[3] * 0.68 * 0.42) }, .{ .at = 1, .color = empty } });
+            const r_top = q[1] + q[3] - inset - side;
+            try s.gradient(.{ q[0] + q[2] - 1.5 * scale, r_top, scale, side }, 0.5 * scale, false, .{ 0, r_top, 0, r_top + side }, &.{ .{ .at = 0, .color = empty }, .{ .at = 0.38, .color = theme.withAlpha(edge, edge[3] * 0.44 * 0.55) }, .{ .at = 0.86, .color = theme.withAlpha(edge, edge[3] * 0.44) }, .{ .at = 1, .color = empty } });
+        }
     }
     pub fn backdropBlur(s: *Scene, q: Rect, radius: f32, sigma: f32) !void {
         const it = try s.item(q, radius, .{ 1, 1, 0, 1 }, 1);
@@ -2059,8 +2209,14 @@ pub const Scene = struct {
         const repair_overlay = gpu.tracks_drawables and (anchored_overlay or ca_overlay_active) and
             effects <= c.glass_count + 1;
         const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
-        const capture = regions != null and (!retained_base or c.prefix == null or (new_overlay and !repair_overlay) or !r.hasBackdropImage());
-        const frozen = regions != null and !capture and c.prefix_content == prefix_content and (r.valid_backdrop or samples_match or scrolling);
+        // A disjoint animation can redraw directly into the retained surface
+        // using the glass samples even after trimIdle freed the stale snapshot.
+        // Frozen prefixes, scrolling and overlays still need that snapshot.
+        const same_prefix = c.prefix_content == prefix_content;
+        const needs_backdrop = gpu.tracks_drawables or same_prefix or scrolling or overlay_underlay != null or !samples_match;
+        const capture = regions != null and (!retained_base or c.prefix == null or (new_overlay and !repair_overlay) or
+            (needs_backdrop and !r.hasBackdropImage()));
+        const frozen = regions != null and !capture and same_prefix and (r.valid_backdrop or samples_match or scrolling);
         const repair = frozen and !r.valid_backdrop;
         // Allow stationary prefix blurs (e.g. wallpaper + island glass) and
         // partitioned moving sidebar columns without disabling partial-sample
@@ -4013,6 +4169,8 @@ pub const Scene = struct {
                     b.classes = if (i.border[3] == 0 and i.params[1] == 0 and i.params[2] == 0) 2 else 4;
                 } else if (kind == 2) {
                     b.classes = 16;
+                } else if (kind == 7) {
+                    b.classes = 256;
                 } else {
                     b.classes = 64;
                 }
@@ -4104,7 +4262,7 @@ pub const Scene = struct {
         // continuous corners, or clip masks) to the compact 6-location zero-SSBO fast_ui
         // shader without splitting any merged {2, 4, 16} batches.
         for (batches.items) |*b| {
-            if (b.effect_id != 0 or (b.flags & 1) != 0 or b.clip_mask != 0) continue;
+            if (b.effect_id != 0 or (b.flags & 1) != 0 or (b.flags & gpu.liquid_button_batch) != 0 or b.clip_mask != 0) continue;
             if (b.classes == 0 or (b.classes & ~@as(u32, 2 | 4 | 16)) != 0) continue;
             var ok = true;
             for (instances[b.start..][0..b.count]) |inst| {
@@ -5298,6 +5456,40 @@ test "scroll reuse keeps moving rows under live glass pixel-identical across sto
         }
         try expectWholePixels(&s, r, reference);
     }
+}
+
+test "disjoint animation reuses glass samples after trimming the stale backdrop" {
+    if (comptime gpu.tracks_drawables) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const r = try R.open(null, 320, 200, 1);
+    defer r.close();
+    const reference = try R.open(null, 320, 200, 1);
+    defer reference.close();
+    var c = Cache{ .allocator = a };
+    defer c.deinit();
+    var s = Scene.init(a, 320, 200, .{ 0.13, 0.18, 0.24, 1 });
+    defer s.deinit();
+    try s.box(.{ 8, 8, 16, 16 }, 8, .{ 1, 0, 0, 1 });
+    try s.box(.{ 170, 90, 60, 80 }, 6, .{ 1, 0.5, 0, 1 });
+    try s.backdropBlur(.{ 120, 100, 160, 64 }, 12, 8);
+    try s.box(.{ 140, 120, 60, 24 }, 12, .{ 1, 1, 1, 0.45 });
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &c, false));
+    s.items.items[0].i.color[1] = 1;
+    try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
+    r.trimIdle(30, true);
+    try std.testing.expect(!r.hasBackdropImage());
+
+    s.items.items[0].i.color[1] = 0;
+    try std.testing.expectEqual(Mode.hit, try s.render(r, &c, false));
+    try std.testing.expectEqual(0, r.stats.blur_passes);
+    try std.testing.expect(!r.hasBackdropImage());
+    try expectWholePixels(&s, r, reference);
+
+    // Changes inside the sampled area must still refresh the glass.
+    s.items.items[1].i.color[1] = 0;
+    try std.testing.expectEqual(Mode.miss, try s.render(r, &c, false));
+    try std.testing.expect(r.stats.blur_passes > 0);
+    try expectWholePixels(&s, r, reference);
 }
 
 test "1080p active Workbench prefix with cached Composer glass and disjoint animation" {

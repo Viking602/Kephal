@@ -7,6 +7,7 @@ const std = @import("std");
 const scene = @import("scene.zig");
 const ctx = @import("widget_context.zig");
 const liquid = @import("liquid.zig");
+const glass = @import("glass.zig");
 const C = ctx.UiContext;
 const Color = ctx.Color;
 const R = scene.gpu.Renderer;
@@ -157,10 +158,17 @@ const Plane = struct {
 
     fn inkAlpha(s: Plane, c: *C, list: *scene.Scene, start: usize, end: usize, origin: V) bool {
         var any = false;
+        const max_swatch = 24.0 * c.scale;
         for (list.items.items[start..end]) |*it| {
             const i = &it.i;
-            const colored = i.params[0] == 3;
-            if ((!colored and i.params[0] != 2) or it.effect != 0 or i.params[3] <= 0) continue;
+            const kind = i.params[0];
+            const small_box = kind == 0 and it.effect == 0 and i.params[3] > 0 and
+                i.rect[2] > 0 and i.rect[3] > 0 and i.rect[2] <= max_swatch and i.rect[3] <= max_swatch;
+            const has_fill = small_box and i.color[3] > 0.01;
+            const has_ring = small_box and i.border[3] > 0.01 and i.uv[0] > 0;
+            const is_swatch = has_fill or has_ring;
+            const colored = kind == 3;
+            if (!is_swatch and ((!colored and kind != 2) or it.effect != 0 or i.params[3] <= 0)) continue;
             const t = i.transform0;
             const u = i.transform1;
             if (t[1] != 0 or u[0] != 0 or t[0] <= 0 or u[1] <= 0) continue;
@@ -169,9 +177,6 @@ const Plane = struct {
             const w = i.rect[2] * t[0];
             const h = i.rect[3] * u[1];
             if (l >= num(s.w) or top >= num(s.h) or l + w <= 0 or top + h <= 0 or w <= 0 or h <= 0) continue;
-            const sheet = if (colored) &c.text.color else &c.text.mask;
-            const uv = i.uv;
-            if (uv[0] < 0 or uv[1] < 0 or uv[2] <= uv[0] or uv[3] <= uv[1] or uv[2] > num(sheet.width) or uv[3] > num(sheet.height) or sheet.pixels.len == 0) continue;
             var x0 = @max(0, @ceil(l - 0.5));
             var y0 = @max(0, @ceil(top - 0.5));
             var x1 = @min(num(s.w), @ceil(l + w - 0.5));
@@ -184,6 +189,54 @@ const Plane = struct {
                 y1 = @min(y1, num(b.bottom) - origin[1]);
             }
             if (x0 >= x1 or y0 >= y1) continue;
+            if (is_swatch) {
+                const half = v(w * 0.5, h * 0.5);
+                const center = v(l, top) + half;
+                const smin = @min(t[0], u[1]);
+                const rad = @min(@abs(i.radii[0]) * smin, @min(half[0], half[1]));
+                const shape = Shape{ .half = half, .radius = rad };
+                const fill_a = i.params[3] * i.color[3];
+                const fill_rgb = rgb(i.color);
+                const ring_a = i.params[3] * i.border[3];
+                const ring_rgb = rgb(i.border);
+                const ring_w = i.uv[0] * smin;
+                any = true;
+                for (@as(usize, @intFromFloat(y0))..@as(usize, @intFromFloat(y1))) |y| {
+                    for (@as(usize, @intFromFloat(x0))..@as(usize, @intFromFloat(x1))) |x| {
+                        const d = shape.sdf(v(num(x) + 0.5, num(y) + 0.5) - center);
+                        const outer_cov = sat(-d + 0.5);
+                        if (outer_cov <= 0.001) continue;
+                        const pixel = &s.buf[y * s.w + x];
+                        var out_rgb = unpack(pixel.*);
+                        var out_a = unpackA(pixel.*);
+                        if (has_fill) {
+                            const a = outer_cov * fill_a;
+                            if (a > 0.001) {
+                                out_rgb = times(fill_rgb, a) + times(out_rgb, 1 - a);
+                                out_a = sat(a + out_a * (1 - a));
+                            }
+                        }
+                        if (has_ring) {
+                            const ring_cov = outer_cov * sat(d + ring_w + 0.5);
+                            const a = ring_cov * ring_a;
+                            if (a > 0.001) {
+                                out_rgb = times(ring_rgb, a) + times(out_rgb, 1 - a);
+                                out_a = sat(a + out_a * (1 - a));
+                            }
+                        }
+                        pixel.* = .{
+                            @intFromFloat(sat(out_rgb[0]) * 255 + 0.5),
+                            @intFromFloat(sat(out_rgb[1]) * 255 + 0.5),
+                            @intFromFloat(sat(out_rgb[2]) * 255 + 0.5),
+                            @intFromFloat(out_a * 255 + 0.5),
+                        };
+                    }
+                }
+                continue;
+            }
+            const sheet = if (colored) &c.text.color else &c.text.mask;
+            const uv = i.uv;
+            if (uv[0] < 0 or uv[1] < 0 or uv[2] <= uv[0] or uv[3] <= uv[1] or uv[2] > num(sheet.width) or uv[3] > num(sheet.height) or sheet.pixels.len == 0) continue;
             any = true;
             const stride: usize = if (colored) 4 else 1;
             const op = i.params[3] * i.color[3];
@@ -326,10 +379,10 @@ const Rail = struct {
         return mix(col, r.active, cover(r.fill, p));
     }
     fn sample(r: Rail, p: V, f: Field, size: f32, strength: f32) RGB {
-        // Matches `engine.ts` bevelWidth=62, edgeBand=0.35 => 62*0.35/120 = 0.181 * size.
-        const edge = 1 - smooth(f.depth / (size * 0.19));
+        // Matches `GlassSwitch` curved meniscus bevel refracting the rail & bright ground crescent.
+        const edge = 1 - smooth(f.depth / (size * 0.24));
         if (edge <= 0) return r.at(p);
-        const bend = mul(f.n, size * (-r.refract_ratio) * strength * std.math.pow(f32, edge, 1.6));
+        const bend = mul(f.n, size * (-r.refract_ratio) * strength * std.math.pow(f32, edge, 1.45));
         const disp = 0.12 * 0.35 * strength;
         return .{ r.at(p + mul(bend, 1 + disp))[0], r.at(p + bend)[1], r.at(p + mul(bend, 1 - disp))[2] };
     }
@@ -438,11 +491,11 @@ const Face = struct {
         const unit_k = @max(0.05, size / 120.0);
         const bevel = @max(2.0, size * (62.0 / 120.0) * (0.42 + 0.58 * face.strength));
         const clear = 1 - sat(face.opts.frost);
-        const rim_k: f32 = (if (is_tab) @as(f32, 0.52) else 0.55) * (0.04 + 0.96 * clear);
-        const inner_k: f32 = (if (is_tab) @as(f32, 0.065) else 0.10) * clear;
-        const top_refl_k: f32 = (if (is_tab) @as(f32, 0.22) else 0.30) * clear;
-        const caustic_k: f32 = (if (is_tab) @as(f32, 0.06) else 0.08) * clear;
-        const fresnel_k: f32 = 0.34 * clear;
+        const rim_k: f32 = (if (is_rail) @as(f32, 0.62) else if (is_tab) 0.58 else 0.55) * (0.04 + 0.96 * clear);
+        const inner_k: f32 = (if (is_tab) (if (face.opts.dark) @as(f32, 0.044) else 0.056) else if (is_rail) (if (face.opts.dark) @as(f32, 0.050) else 0.062) else 0.10) * clear;
+        const top_refl_k: f32 = (if (is_tab) @as(f32, 0.12) else if (is_rail) 0.11 else 0.30) * clear;
+        const caustic_k: f32 = (if (is_tab or is_rail) @as(f32, 0.06) else 0.08) * clear;
+        const fresnel_k: f32 = (if (is_rail) @as(f32, 0.36) else if (is_tab) 0.32 else 0.34) * clear;
         const rim_w = @max(1.1 * c.scale, unit_k * 1.15);
         const light_dir = face.opts.cursor_dir;
         const lean_mix = sat(face.opts.cursor_mix) * 0.4;
@@ -523,21 +576,21 @@ const Face = struct {
             const rim_add = (rim_line * rim_dir * rim_k + fresnel * front * fresnel_k);
             col = col + times(rim_col, rim_add);
 
-            // Dinggao crisp top-left key specular + bottom-right cyan/accent caustic rim (`motion-segmented-capsule`).
+            // Pure neutral white top-left key specular + soft bottom-right crystal bounce
+            // (matches Liquid Glass UI clear lens with zero muddy cyan paint bleed).
             const edge_t = sat(1 - f.depth / @max(bevel, 1e-3));
             const rim_band = edge_t * edge_t * edge_t;
             const dir_a = sat(dot2(f.n, v(-0.60, -0.80)));
             const dir_b = sat(dot2(f.n, v(0.60, 0.80)));
             const fres_a = std.math.pow(f32, dir_a, 1.45) * rim_band * clear;
             const fres_b = std.math.pow(f32, dir_b, 1.75) * rim_band * clear;
-            if (fres_a > 0.002) col = mix(col, .{ 0.99, 0.995, 1.0 }, sat(fres_a * (if (face.opts.dark) @as(f32, 0.58) else 0.82)));
+            if (fres_a > 0.002) col = mix(col, .{ 1.0, 1.0, 1.0 }, sat(fres_a * (if (face.opts.dark) @as(f32, 0.56) else 0.86)));
             if (fres_b > 0.002) {
-                const caust_rgb = mix(rgb(c.palette.accent_fill), .{ 0.220, 0.741, 0.973 }, 0.42);
-                col = col + times(caust_rgb, fres_b * (if (face.opts.dark) @as(f32, 0.42) else 0.48));
+                col = mix(col, .{ 0.98, 0.99, 1.0 }, sat(fres_b * (if (face.opts.dark) @as(f32, 0.28) else 0.42)));
             }
 
-            // Top/bottom crisp edge sheen (`faceFinish` accent for tab lens).
-            if (is_tab) {
+            // Top/bottom crisp edge sheen (`faceFinish` accent for tab & switch crystal lenses).
+            if (is_tab or is_rail) {
                 const vert = @abs(f.n[1]);
                 const sheen = vert * vert * vert;
                 const lip = 1 - smooth(f.depth / @max(1.1, c.scale * 0.95));
@@ -545,19 +598,29 @@ const Face = struct {
                 col = mix(col, @splat(1.0), sat(shine_a * clear));
             }
 
-            // Press GLOW (`engine.ts:2084`) & LIGHT (`engine.ts:2090`).
+            // Headroom-safe press GLOW & quadratic-falloff LIGHT (prevents channel clipping / overexposure).
             if (has_glow) {
                 const gd = (q - g_pos) / @as(V, @splat(g_rad));
                 const g = face.opts.light.glow_alpha * @exp(-dot2(gd, gd));
                 if (g > 0.002) {
                     const gl = @max(luma(col), 1e-4);
-                    const lift = std.math.pow(f32, gl, 1.0 / (1.0 + g)) / gl;
-                    col = times(col, @min(lift, 2.2));
+                    const raw_lift = std.math.pow(f32, gl, 1.0 / (1.0 + g)) / gl;
+                    const peak = @max(col[0], @max(col[1], col[2]));
+                    const max_safe: f32 = if (peak > 1e-4) @min(@as(f32, 1.26), 0.94 / peak) else 1.0;
+                    const extra = @max(raw_lift - 1.0, 0.0);
+                    const headroom = @max(max_safe - 1.0, 0.0);
+                    const lift: f32 = 1.0 + if (headroom > 1e-4) (extra * headroom) / (extra + headroom) else 0.0;
+                    col = times(col, lift);
                 }
             }
             if (has_light) {
-                const w_amt = face.opts.light.light_alpha * @max(0, 1 - len2(q - l_pos) / l_rad);
-                if (w_amt > 0.001) col = mix(col, @splat(1.0), sat(w_amt));
+                const lt = @max(0, 1 - len2(q - l_pos) / l_rad);
+                const w_amt = face.opts.light.light_alpha * lt * lt;
+                if (w_amt > 0.001) {
+                    const peak = @max(col[0], @max(col[1], col[2]));
+                    const damp = 1.0 - 0.55 * smoothstep(0.55, 0.92, peak);
+                    col = mix(col, @splat(1.0), @min(w_amt * damp, 0.14));
+                }
             }
 
             // Subtle lower rim caustic (`apple-glass-calendar-lens` warm micro-bounce).
@@ -576,10 +639,12 @@ const Request = struct {
     start: usize,
     end: ?usize = null,
     clip: usize,
-    face: Face,
-    zoom: f32 = 1.13,
-    track_bounds: ?ctx.Rect = null,
-    track_radius: f32 = 0,
+    area_log: ctx.Rect,
+    radius_log: f32,
+    lift: f32,
+    opacity: f32,
+    lean: f32 = 0,
+    glow: liquid.LightSample = .{},
 };
 const Slot = struct {
     handle: u64 = 0,
@@ -607,60 +672,89 @@ pub const Pass = struct {
     pending: [8]Request = undefined,
     count: usize = 0,
     used: usize = 0,
+    last_marked_target: ?*scene.Scene = null,
+    last_marked_end: ?usize = null,
 
     pub fn reset(self: *Pass) void {
         self.count = 0;
         self.used = 0;
+        self.last_marked_target = null;
+        self.last_marked_end = null;
     }
     pub fn trim(self: *Pass, r: *R) void {
         for (self.slots[self.used..]) |*slot| slot.release(r);
+    }
+    /// Keep pending lens ink ranges valid when a container rotates newly
+    /// appended background items (e.g. a deferred section card) ahead of `from`.
+    pub fn shift(self: *Pass, list: *scene.Scene, from: usize, delta: usize) void {
+        if (delta == 0) return;
+        for (self.pending[0..self.count]) |*req| {
+            if (req.target != list) continue;
+            if (req.start >= from) req.start += delta;
+            if (req.end) |*end| {
+                if (end.* >= from) end.* += delta;
+            }
+        }
+        if (self.last_marked_target == list) {
+            if (self.last_marked_end) |*end| {
+                if (end.* >= from) end.* += delta;
+            }
+        }
     }
     fn enabled(c: *C, area: ctx.Rect, lift: f32, opacity: f32) bool {
         return c.renderer != null and lift > 0.028 and opacity > 0.01 and !c.scheduler.reduce_motion and c.palette.glass_level > 0.005 and !ctx.theme.system_high_contrast and !area.intersect(c.layer.clip).isEmpty() and area.w * c.scale <= 1024 and area.h * c.scale <= 256 and area.w * area.h * c.scale * c.scale <= 98304;
     }
     pub fn labelLens(self: *Pass, c: *C, area: ctx.Rect, radius: f32, lift: f32, opacity: f32) void {
-        self.labelLensEx(c, area, radius, lift, opacity, 1.13, null, 0, .{});
+        self.tabLens(c, area, radius, lift, opacity, 0, .{});
     }
-    pub fn labelLensEx(self: *Pass, c: *C, area: ctx.Rect, radius: f32, lift: f32, opacity: f32, zoom: f32, track_bounds: ?ctx.Rect, track_radius: f32, glow: liquid.LightSample) void {
-        if (!enabled(c, area, lift, opacity) or self.count >= self.pending.len) return;
-        const cx = area.x + area.w * 0.5;
-        const cy = area.y + area.h * 0.5;
-        const dx = c.pointer.x - cx;
-        const dy = c.pointer.y - cy;
-        const dl = @sqrt(dx * dx + dy * dy);
-        const has_ptr = c.pointer.x >= 0 and dl > 1;
+    pub fn labelLensEx(self: *Pass, c: *C, area: ctx.Rect, radius: f32, lift: f32, opacity: f32, _: f32, _: ?ctx.Rect, _: f32, glow: liquid.LightSample) void {
+        self.tabLens(c, area, radius, lift, opacity, 0, glow);
+    }
+    /// Queue a deferred crystal-transparent GPU edge-refraction lens for a track-backed
+    /// tab bar or segmented control. Resolved in `resolve()` right after the control's
+    /// labels/icons so the live framebuffer refracts directly through the curved glass rim.
+    pub fn tabLens(self: *Pass, c: *C, area: ctx.Rect, radius: f32, lift: f32, opacity: f32, lean: f32, glow: liquid.LightSample) void {
+        if (lift <= 0.01 or opacity <= 0.01 or c.scheduler.reduce_motion or c.palette.glass_level <= 0.005 or ctx.theme.system_high_contrast) return;
+        if (area.isEmpty() or area.intersect(c.layer.clip).isEmpty() or self.count >= self.pending.len) return;
+        // Any newly queued lens begins a fresh control group for `markInk`.
+        self.last_marked_target = null;
+        self.last_marked_end = null;
         self.pending[self.count] = .{
             .target = c.scene,
             .start = c.scene.items.items.len,
             .clip = c.scene.active_clip,
-            .zoom = zoom,
-            .track_bounds = track_bounds,
-            .track_radius = track_radius,
-            .face = .{
-                .area = c.pixels(area),
-                .radius = radius * c.scale,
-                .strength = sat(lift),
-                .opacity = opacity,
-                .opts = .{
-                    .frost = 0,
-                    .cursor_dir = if (has_ptr) .{ dx / dl, dy / dl } else .{ 0.707, -0.707 },
-                    .cursor_mix = if (has_ptr) 0.8 else 0,
-                    .light = glow,
-                    .dark = c.palette.dark,
-                },
-            },
+            .area_log = area,
+            .radius_log = radius,
+            .lift = sat(lift),
+            .opacity = sat(opacity),
+            .lean = lean,
+            .glow = glow,
         };
         self.count += 1;
-        c.island_image_pending = true;
     }
     // A segmented bar knows exactly where its foreground ends. Stop before
-    // later workbench text, even if a popover overlaps this control.
+    // later workbench text, even if a popover overlaps this control, and keep
+    // simultaneous main + bud-apart lenses bounded to the same label range.
     pub fn markInk(self: *Pass, list: *scene.Scene, first: usize) bool {
+        return self.markInkAt(list, first, list.items.items.len);
+    }
+    pub fn markInkAt(self: *Pass, list: *scene.Scene, first: usize, end: usize) bool {
         if (self.count == 0) return false;
-        const req = &self.pending[self.count - 1];
-        if (req.target != list or first < req.start) return false;
-        req.end = list.items.items.len;
-        return true;
+        const prev_end = if (self.last_marked_target == list) self.last_marked_end else null;
+        const new_end = @min(end, list.items.items.len);
+        var matched = false;
+        for (self.pending[0..self.count]) |*req| {
+            if (req.target != list or first < req.start) continue;
+            if (req.end == null or (prev_end != null and req.end.? == prev_end.?)) {
+                req.end = new_end;
+                matched = true;
+            }
+        }
+        if (matched) {
+            self.last_marked_target = list;
+            self.last_marked_end = new_end;
+        }
+        return matched;
     }
     pub fn rail(self: *Pass, c: *C, area: ctx.Rect, lift: f32, opacity: f32, track: Track) !void {
         if (!enabled(c, area, lift, opacity)) return;
@@ -872,14 +966,35 @@ pub const Pass = struct {
     }
 
     // Children have independent draw lists. Resolve only the current list, with
-    // its own clip, before it is posed, appended or covered by another overlay.
+    // its own clip, splicing each crystal GPU tab lens directly after its control's
+    // foreground labels so later sticky headers or siblings remain cleanly on top.
     pub fn resolve(self: *Pass, c: *C, list: *scene.Scene) !void {
-        for (self.pending[0..self.count]) |request| {
-            if (request.target != list or request.start >= list.items.items.len) continue;
-            const saved = list.active_clip;
+        const saved_scene = c.scene;
+        c.scene = list;
+        defer c.scene = saved_scene;
+        for (self.pending[0..self.count], 0..) |request, idx| {
+            if (request.target != list) continue;
+            const saved_clip = list.active_clip;
             list.active_clip = request.clip;
-            defer list.active_clip = saved;
-            try self.render(c, list, request.face, null, null, null, request.start, @min(request.end orelse list.items.items.len, list.items.items.len), request.zoom, request.track_bounds, request.track_radius);
+            defer list.active_clip = saved_clip;
+            const insert_at = @min(request.end orelse list.items.items.len, list.items.items.len);
+            const before = list.items.items.len;
+            const strength = request.lift * request.opacity;
+            try glass.paintCrystalTabLensOverlay(c, request.area_log, request.radius_log, strength, request.lean);
+            if (request.glow.active()) {
+                try glass.paintPressLight(c, request.area_log, request.radius_log, request.glow);
+            }
+            const added = list.items.items.len - before;
+            if (added > 0 and insert_at < before) {
+                std.mem.rotate(@TypeOf(list.items.items[0]), list.items.items[insert_at..], before - insert_at);
+                for (self.pending[idx + 1 .. self.count]) |*later| {
+                    if (later.target != list) continue;
+                    if (later.start >= insert_at) later.start += added;
+                    if (later.end) |*end_idx| {
+                        if (end_idx.* >= insert_at) end_idx.* += added;
+                    }
+                }
+            }
         }
     }
 
@@ -891,7 +1006,7 @@ pub const Pass = struct {
         const height: u32 = @intFromFloat(@ceil(a[1] + a[3]) - origin[1]);
         if (width < 3 or height < 3) return;
         const pixels = try c.temp().alloc(Pixel, width * height);
-        const ground = if (c.palette.dark) rgb(c.palette.panel_opaque) else mix(rgb(c.palette.panel_opaque), rgb(ctx.theme.hex(0xe5e7ee)), 0.75);
+        const ground = if (c.palette.dark) rgb(c.palette.panel_opaque) else rgb(ctx.theme.settingsSheetBase(c.palette));
         if (track) |t| {
             const rail_data = Rail{
                 .area = c.pixels(t.area),
@@ -920,12 +1035,18 @@ pub const Pass = struct {
             const any_ink = front.inkAlpha(c, list, start, end, plane_origin);
             if (!any_ink and track_bounds == null) return;
 
-            // Paint the real recessed track & hairline rim into `back` so the track edge visibly refracts around the lens rim!
-            const base = if (c.palette.dark) mix(ground, rgb(c.palette.text), 0.065) else mix(ground, @splat(1), 0.48);
+            // Paint the luminous frosted `GlassTabs` track & crisp hairline rim into `back`
+            // so the capsule edges visibly refract and bend around the overhanging glass lens rim.
+            const base = if (c.palette.dark) ground else mix(ground, @splat(0.95), 0.35);
             if (track_bounds) |tb| {
-                const trk = @import("glass.zig").choiceTrackColors(c.palette);
-                const tr_bg = mix(ground, rgb(trk.bg), trk.bg[3]);
-                const tr_rim = mix(tr_bg, rgb(trk.rim), trk.rim[3]);
+                const tr_bg = if (c.palette.dark)
+                    mix(ground, @splat(1.0), 0.11)
+                else
+                    mix(ground, @splat(1.0), 0.78);
+                const tr_rim = if (c.palette.dark)
+                    mix(tr_bg, @splat(1.0), 0.18)
+                else
+                    mix(tr_bg, rgb(c.palette.border_strong), c.palette.border_strong[3] * 0.90);
                 const tb_px = c.pixels(tb);
                 const tb_half = v(tb_px[2] * 0.5, tb_px[3] * 0.5);
                 const tb_c = v(tb_px[0], tb_px[1]) + tb_half;
@@ -934,7 +1055,7 @@ pub const Pass = struct {
                     const p = plane_origin + v(num(bidx % w) + 0.5, num(bidx / w) + 0.5);
                     const d = tb_shape.sdf(p - tb_c);
                     const inside = sat(-d + 0.5);
-                    const rim_w = sat(1 - @abs(d + c.scale * 0.5) / @max(0.9, c.scale * 0.9));
+                    const rim_w = sat(1 - @abs(d + c.scale * 0.5) / @max(0.9, c.scale * 0.95));
                     var col = mix(base, tr_bg, inside);
                     col = mix(col, tr_rim, rim_w);
                     bp.* = pack(col, 1);
@@ -1019,7 +1140,7 @@ test "checkbox cap refracts recessed well and progressive checkmark stroke" {
     try std.testing.expect(mid_off[2] > mid_off[0] + 0.5);
 }
 
-test "native controls publish the ink and grip on separate textures, retire both at rest" {
+test "tab switches use transparent GPU crystal lens and slider publishes rail texture, both retiring at rest" {
     if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
     const t = std.testing;
     const r = try R.open(null, 640, 260, 2);
@@ -1027,7 +1148,7 @@ test "native controls publish the ink and grip on separate textures, retire both
     const c = try C.init(t.allocator, r);
     defer c.deinit();
     const ui = @import("widgets.zig");
-    var handles: [2]u64 = @splat(0);
+    var rail_handle: u64 = 0;
     var value: f32 = 0.32;
     for (0..35) |frame| {
         if (frame == 1) try c.feed(.{ .down = .{ .x = 140, .y = 95 } });
@@ -1037,15 +1158,69 @@ test "native controls publish the ink and grip on separate textures, retire both
         value = (try ui.slider(c, 457, ctx.rect(12, 80, 286, 30), value, .{ .show_value = false })).value;
         _ = try c.finishFrame(false);
         if (frame == 3) {
-            try t.expectEqual(2, c.refraction.used);
-            for (&handles, c.refraction.slots[0..2]) |*handle, slot| {
-                handle.* = slot.handle;
-                try t.expect(r.resources.textures.contains(slot.handle));
+            // Slider publishes its CPU rail refraction texture; tab bar emits a crystal GPU backdropGlassLens (0 CPU uploads).
+            try t.expectEqual(@as(usize, 1), c.refraction.used);
+            rail_handle = c.refraction.slots[0].handle;
+            try t.expect(r.resources.textures.contains(rail_handle));
+            var crystal_lenses: usize = 0;
+            for (c.scene.items.items) |it| {
+                if (it.effect == 1 and it.blur == 0 and it.i.border[2] > 0.5 and it.i.border[3] > 0 and it.i.color[3] == 0) {
+                    crystal_lenses += 1;
+                }
             }
-            try t.expect(handles[0] != handles[1]);
+            try t.expectEqual(@as(usize, 1), crystal_lenses);
         }
     }
-    try t.expectEqual(0, c.refraction.used);
-    for (handles) |handle| try t.expect(!r.resources.textures.contains(handle));
+    try t.expectEqual(@as(usize, 0), c.refraction.used);
+    try t.expect(!r.resources.textures.contains(rail_handle));
+    var settled_lenses: usize = 0;
+    for (c.scene.items.items) |it| {
+        if (it.effect == 1 and it.blur == 0) settled_lenses += 1;
+    }
+    try t.expectEqual(@as(usize, 0), settled_lenses);
     try t.expect(!c.needsFrame());
+}
+
+test "Pass.shift keeps last segment glyphs inside refracted lens after deferred card rotation" {
+    const t = std.testing;
+    const r = try R.open(null, 840, 160, 2);
+    defer r.close();
+    const c = try C.init(t.allocator, r);
+    defer c.deinit();
+    const ui = @import("widgets.zig");
+    const seg_r = ctx.rect(20, 25, 360, 30);
+
+    // Frame 0: settle with last segment ("完全访问") active.
+    try c.beginFrame(840, 160, 2, 0.0);
+    _ = try ui.segmentedControl(c, 9001, seg_r, &.{ "需审批", "允许编辑", "自动审批", "完全访问" }, 3);
+    _ = try c.finishFrame(false);
+
+    // Frame 1: press on last segment ("完全访问") to initiate lift spring.
+    try c.feed(.{ .down = .{ .x = 340, .y = 40 } });
+    try c.beginFrame(840, 160, 2, 0.016);
+    _ = try ui.segmentedControl(c, 9001, seg_r, &.{ "需审批", "允许编辑", "自动审批", "完全访问" }, 3);
+    _ = try c.finishFrame(false);
+
+    // Frame 2: advance spring while held inside a deferred card section.
+    try c.beginFrame(840, 160, 2, 0.048);
+    const section_first = c.scene.items.items.len;
+    _ = try ui.segmentedControl(c, 9001, seg_r, &.{ "需审批", "允许编辑", "自动审批", "完全访问" }, 3);
+    const count = c.scene.items.items.len - section_first;
+    // Simulate `Pane.endSection()` rotating 5 newly appended glassCard items ahead of the section.
+    for (0..5) |_| try c.box(ctx.rect(10, 12, 380, 56), 12, c.palette.panel_opaque);
+    const items = c.scene.items.items[section_first..];
+    std.mem.rotate(@TypeOf(items[0]), items, count);
+    c.refraction.shift(c.scene, section_first, items.len - count);
+
+    try t.expect(c.refraction.count >= 1);
+    const req = c.refraction.pending[0];
+    const req_end = req.end orelse c.scene.items.items.len;
+    try t.expectEqual(c.scene.items.items.len, req_end);
+    // Verify glyphs belonging to the rightmost segment ("完全访问") are still inside req.start..req_end.
+    var rightmost_glyphs: usize = 0;
+    for (c.scene.items.items[req.start..req_end]) |it| {
+        if (it.i.params[0] == 2 and it.i.rect[0] > 580) rightmost_glyphs += 1;
+    }
+    try t.expect(rightmost_glyphs >= 4);
+    _ = try c.finishFrame(false);
 }

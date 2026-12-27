@@ -27,6 +27,7 @@ pub const partial_sample = draw.partial_sample;
 pub const fast_ui_batch = draw.fast_ui_batch;
 pub const fast_grad_batch = draw.fast_grad_batch;
 pub const fast_shadow_batch = draw.fast_shadow_batch;
+pub const liquid_button_batch = draw.liquid_button_batch;
 pub const Instance = draw.Instance;
 pub const theme_wave_shader = @embedFile("shaders/dxbc/theme_wave.dxbc");
 
@@ -226,7 +227,7 @@ pub const Resources = struct {
     backdrop: [2]Image = @splat(.{}),
     blur_tmp: [2]Image = @splat(.{}),
     backdrop_frame: u64 = 0,
-    blur_tmp_frame: u64 = 0,
+    blur_tmp_frame: [2]u64 = .{ 0, 0 },
     blurred: std.ArrayList(u64) = .empty,
     scroll_handles: [2]u64 = .{ 0, 0 },
     scroll_frame: u64 = 0,
@@ -257,9 +258,12 @@ pub const Resources = struct {
         im.* = fresh;
     }
 
-    pub fn fitPair(r: *Resources, pair: *[2]Image, w: u32, h: u32) !void {
+    fn blurScratch(r: *Resources, slot: u1, w: u32, h: u32) !*Image {
         const bind = d3d.D3D11_BIND_SHADER_RESOURCE | d3d.D3D11_BIND_RENDER_TARGET | d3d.D3D11_BIND_UNORDERED_ACCESS;
-        for (pair) |*im| try r.fit(im, w, h, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
+        const im = &r.blur_tmp[slot];
+        try r.fit(im, w, h, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
+        r.blur_tmp_frame[slot] = r.frame;
+        return im;
     }
 
     fn insert(r: *Resources, entry: TexEntry) !u64 {
@@ -286,11 +290,18 @@ pub const Resources = struct {
             var im = try Image.create(r.dev, width, height, formats[fmt], d3d.D3D11_BIND_SHADER_RESOURCE);
             errdefer im.destroy();
             if (box.w != width or box.h != height) {
-                const zero_len = @as(usize, width) * height * bpp[fmt];
-                const zeros = try alloc.alloc(u8, zero_len);
+                // An initial sub-rect must leave transparent pixels elsewhere.
+                // Bound the staging allocation even for a full-size canvas.
+                const pitch = @as(usize, width) * bpp[fmt];
+                const rows: u32 = @intCast(@min(height, @max(1, (256 << 10) / pitch)));
+                const zeros = try alloc.alloc(u8, pitch * rows);
                 defer alloc.free(zeros);
                 @memset(zeros, 0);
-                d3d.updateSubresource(r.ctx, im.tex.?, null, zeros.ptr, @intCast(@as(usize, width) * bpp[fmt]));
+                var y: u32 = 0;
+                while (y < height) : (y += rows) {
+                    const band = d3d.D3D11_BOX{ .left = 0, .top = y, .front = 0, .right = width, .bottom = @min(y + rows, height), .back = 1 };
+                    d3d.updateSubresource(r.ctx, im.tex.?, &band, zeros.ptr, @intCast(pitch));
+                }
             }
             handle = try r.insert(.{ .image = im, .format = formats[fmt], .kind = .texture, .id = r.next, .last_frame = r.frame });
         }
@@ -399,30 +410,20 @@ pub const Resources = struct {
         if (force_scratch or r.frame -| r.backdrop_frame > max_idle) {
             for (&r.backdrop) |*im| im.destroy();
         }
-        if (force_scratch or r.frame -| r.blur_tmp_frame > max_idle) {
-            for (&r.blur_tmp) |*im| im.destroy();
+        for (&r.blur_tmp, r.blur_tmp_frame) |*im, last| {
+            if (force_scratch or r.frame -| last > max_idle) im.destroy();
         }
-        if (r.blurred.items.len > 0) {
-            var all_idle = true;
-            for (r.blurred.items) |h| {
-                if (r.textures.get(h)) |entry| {
-                    if (!force_scratch and r.frame -| entry.last_frame <= max_idle) {
-                        all_idle = false;
-                        break;
-                    }
-                }
+        // Outputs are allocated in order each frame. A continuously active
+        // first blur must not pin the unused tail from a previous overlay.
+        while (r.blurred.getLastOrNull()) |h| {
+            if (r.textures.getPtr(h)) |entry| {
+                if (!force_scratch and r.frame -| entry.last_frame <= max_idle) break;
+                entry.image.destroy();
+                _ = r.textures.remove(h);
             }
-            if (all_idle) {
-                for (r.blurred.items) |h| {
-                    if (r.textures.fetchRemove(h)) |gone| {
-                        var im = gone.value.image;
-                        im.destroy();
-                    }
-                }
-                r.blurred.clearRetainingCapacity();
-                r.used = 0;
-            }
+            _ = r.blurred.pop();
         }
+        r.used = @min(r.used, r.blurred.items.len);
         try r.sweepCanvases(max_idle);
     }
 
@@ -480,6 +481,7 @@ pub const Shaders = struct {
         fast_ui_frag,
         fast_grad,
         fast_shadow,
+        liquid_button,
         blit,
         clear_ps,
         down,
@@ -985,15 +987,15 @@ pub const Renderer = struct {
 
     fn readBackdropRegion(r: *Renderer, from: *Image, to: *Image, down_cache: ?*Image, bk: *const Backdrop, reg: SampleRegion) !void {
         if (reg.output.empty()) return;
+        if (bk.has_blur == 0) {
+            if (down_cache) |dc| dc.destroy();
+            return r.runPass(from, to, reg.down, &bk.down, try r.shaders.pixel(.down));
+        }
         const bind = d3d.D3D11_BIND_SHADER_RESOURCE | d3d.D3D11_BIND_RENDER_TARGET | d3d.D3D11_BIND_UNORDERED_ACCESS;
         const tmp = if (down_cache) |dc| blk: {
             try r.resources.fit(dc, bk.width, bk.height, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
             break :blk dc;
-        } else blk: {
-            r.resources.blur_tmp_frame = r.resources.frame;
-            try r.resources.fitPair(&r.resources.blur_tmp, bk.width, bk.height);
-            break :blk &r.resources.blur_tmp[0];
-        };
+        } else try r.resources.blurScratch(0, bk.width, bk.height);
         if (canUseFusedBlur(bk)) {
             const down_push = FusedBlurPush{
                 .origin = bk.down.origin,
@@ -1019,15 +1021,10 @@ pub const Renderer = struct {
             try r.runCompute(r.shaders.blur_fused_cs, tmp, to, &blur_push, reg.output);
             return;
         }
-        if (bk.has_blur == 0) {
-            try r.runPass(from, to, reg.down, &bk.down, try r.shaders.pixel(.down));
-        } else {
-            r.resources.blur_tmp_frame = r.resources.frame;
-            try r.resources.fitPair(&r.resources.blur_tmp, bk.width, bk.height);
-            try r.runPass(from, tmp, reg.down, &bk.down, try r.shaders.pixel(.down));
-            try r.runPass(tmp, &r.resources.blur_tmp[1], reg.horizontal, &bk.blur_h, try r.shaders.pixel(.blur));
-            try r.runPass(&r.resources.blur_tmp[1], to, reg.output, &bk.blur_v, try r.shaders.pixel(.blur));
-        }
+        const horizontal = try r.resources.blurScratch(1, bk.width, bk.height);
+        try r.runPass(from, tmp, reg.down, &bk.down, try r.shaders.pixel(.down));
+        try r.runPass(tmp, horizontal, reg.horizontal, &bk.blur_h, try r.shaders.pixel(.blur));
+        try r.runPass(horizontal, to, reg.output, &bk.blur_v, try r.shaders.pixel(.blur));
     }
 
     pub fn uploadImage(r: *Renderer, old: u64, width: u32, height: u32, format: u32, rect: UploadRect, bytes: []const u8, stride: usize) !u64 {
@@ -1192,6 +1189,7 @@ pub const Renderer = struct {
                         const can_partial = !resized and slot.key != null and !slot.is_uniform and slot.backdrop_sig == sig;
                         try r.resources.fit(&slot.image, bk.width, bk.height, d3d.DXGI_FORMAT_R8G8B8A8_UNORM, bind);
                         if (b.flags & uniform_sample != 0) {
+                            slot.down_image.destroy();
                             d3d.clearRTV(r.ctx, slot.image.rtv.?, @bitCast(b.shader_textures[2..4].*));
                         } else {
                             const reg = if (can_partial) sampleRegion(bk, b) else SampleRegion.compute(bk, null);
@@ -1251,6 +1249,9 @@ pub const Renderer = struct {
             } else if ((b.flags & fast_shadow_batch) != 0) {
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
                 d3d.psSetShader(r.ctx, try r.shaders.pixel(.fast_shadow));
+            } else if ((b.flags & liquid_button_batch) != 0) {
+                d3d.vsSetShader(r.ctx, r.shaders.vs);
+                d3d.psSetShader(r.ctx, try r.shaders.pixel(.liquid_button));
             } else {
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
                 d3d.psSetShader(r.ctx, try r.shaders.fragment(b));
@@ -1613,6 +1614,82 @@ pub const Renderer = struct {
         }
     }
 };
+
+test "D3D11 releases stale blur outputs and allocates only the scratch passes in use" {
+    const t = std.testing;
+    const r = try Renderer.open(null, 64, 64, 1);
+    defer r.close();
+    const res = &r.resources;
+    try res.begin(64, 64);
+    const first = try res.blurOutput(64, 64);
+    const second = try res.blurOutput(64, 64);
+    const out = try res.resolve(first);
+    var bk = std.mem.zeroes(Backdrop);
+    bk.width = 64;
+    bk.height = 64;
+    bk.down.limit = .{ 63, 63 };
+    bk.down.down = 1;
+    bk.blur_h = bk.down;
+    bk.blur_h.dir = .{ 1, 0 };
+    bk.blur_h.sigma = 1;
+    bk.blur_v = bk.blur_h;
+    bk.blur_v.dir = .{ 0, 1 };
+    const reg = SampleRegion.compute(&bk, null);
+    d3d.clearRTV(r.ctx, res.surface_img.rtv.?, .{ 0, 0, 0, 1 });
+    try r.readBackdropRegion(&res.surface_img, out, null, &bk, reg);
+    try t.expect(res.blur_tmp[0].tex == null and res.blur_tmp[1].tex == null);
+    bk.has_blur = 1;
+    bk.blur_h.radius = 4;
+    bk.blur_v.radius = 4;
+    try r.readBackdropRegion(&res.surface_img, out, null, &bk, reg);
+    try t.expect(res.blur_tmp[0].tex != null and res.blur_tmp[1].tex == null);
+    bk.blur_v.radius = 3;
+    try r.readBackdropRegion(&res.surface_img, out, null, &bk, reg);
+    try t.expect(res.blur_tmp[1].tex != null);
+    try res.begin(64, 64);
+    try t.expectEqual(first, try res.blurOutput(64, 64));
+    bk.blur_v.radius = 4;
+    try r.readBackdropRegion(&res.surface_img, try res.resolve(first), null, &bk, reg);
+    r.trimIdle(0, false);
+    try t.expect(res.blur_tmp[0].tex != null and res.blur_tmp[1].tex == null);
+    try t.expect(res.textures.contains(first) and !res.textures.contains(second));
+    try t.expectEqual(1, res.blurred.items.len);
+    try t.expectEqual(1, res.used);
+    _ = try res.blurOutput(64, 64);
+    r.trimIdle(0, true);
+    try t.expect(!res.hasTransientMemory());
+    try t.expectEqual(0, res.used);
+}
+
+test "first partial D3D11 upload keeps untouched rows transparent across staging bands" {
+    const t = std.testing;
+    const w = 512;
+    const h = 261;
+    const r = try Renderer.open(null, w, h, 1);
+    defer r.close();
+    try r.resources.begin(w, h);
+    const color = [_]u8{ 17, 93, 155, 255 };
+    const handle = try r.resources.uploadImage(0, w, h, 3, .{ .x = 20, .y = 128, .w = 1, .h = 1 }, &color, 4);
+    const image = try r.resources.resolve(handle);
+    d3d.copyResource(r.ctx, r.resources.surface_img.tex.?, image.tex.?);
+    r.valid_surface = true;
+    const pixels = try t.allocator.alloc(u8, w * h * 4);
+    defer t.allocator.free(pixels);
+    try r.readback(pixels, w * 4);
+    const pos = (128 * w + 20) * 4;
+    try t.expectEqualSlices(u8, &color, pixels[pos..][0..4]);
+    try t.expect(std.mem.allEqual(u8, pixels[0..pos], 0));
+    try t.expect(std.mem.allEqual(u8, pixels[pos + 4 ..], 0));
+
+    r.reclaimBackground();
+    try t.expect(r.staging == null and r.resources.surface_img.tex == null and !r.valid_surface);
+    try r.resources.begin(w, h);
+    d3d.copyResource(r.ctx, r.resources.surface_img.tex.?, (try r.resources.resolve(handle)).tex.?);
+    r.valid_surface = true;
+    @memset(pixels, 0);
+    try r.readback(pixels, w * 4);
+    try t.expectEqualSlices(u8, &color, pixels[pos..][0..4]);
+}
 
 test {
     _ = common;

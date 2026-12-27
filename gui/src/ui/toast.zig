@@ -142,10 +142,11 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
         (if (pal.dark) 0.44 + 0.20 * pulse else 0.36 + 0.18 * pulse)
     else if (pal.dark) 0.38 else 0.30;
 
-    // Authentic frosted Liquid Glass toast surface (`GlassToaster`), honoring solid/high-contrast fallback.
+    // Authentic Liquid Glass toast surface (`GlassToaster`), frosted at 60% and crystal-clear at 100%.
     if (pal.glass_level > 0.005 and !theme.system_high_contrast) {
         try glass.paintOverlayGlass(c, r, rad, .popover);
-        const tint_wash = theme.withAlpha(accent, if (pal.dark) 0.11 + 0.04 * pulse else 0.065 + 0.025 * pulse);
+        const wash_scale = 1.0 - theme.glassClearMix(pal.glass_level);
+        const tint_wash = theme.withAlpha(accent, (if (pal.dark) 0.11 + 0.04 * pulse else 0.065 + 0.025 * pulse) * wash_scale);
         try c.border(r, rad, tint_wash, theme.withAlpha(accent, rim_alpha), 1);
         try glass.paintControlLens(c, r, rad, 0.52, 0, 0);
     } else {

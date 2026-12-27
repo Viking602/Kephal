@@ -676,42 +676,43 @@ fn editMenu(c: *C, menu_id: u64, anchor: ctx.Rect, e: *Editor, o: Options, open:
     var actions_buf: [6]Action = undefined;
     var count: usize = 0;
 
+    const is_mac = @import("builtin").os.tag == .macos;
     if (!read_only) {
-        items_buf[count] = .{ .label = if (zh) "撤销" else "Undo", .enabled = e.canUndo() };
+        items_buf[count] = .{ .label = if (zh) "撤销" else "Undo", .icon = .undo_2, .shortcut = if (is_mac) "⌘Z" else "Ctrl+Z", .enabled = e.canUndo() };
         actions_buf[count] = .undo;
         count += 1;
 
-        items_buf[count] = .{ .label = if (zh) "剪切" else "Cut", .enabled = has_sel, .separator_before = true };
+        items_buf[count] = .{ .label = if (zh) "剪切" else "Cut", .icon = .scissors, .shortcut = if (is_mac) "⌘X" else "Ctrl+X", .enabled = has_sel, .separator_before = true };
         actions_buf[count] = .cut;
         count += 1;
 
-        items_buf[count] = .{ .label = if (zh) "复制" else "Copy", .enabled = has_sel };
+        items_buf[count] = .{ .label = if (zh) "复制" else "Copy", .icon = .copy, .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel };
         actions_buf[count] = .copy;
         count += 1;
 
-        items_buf[count] = .{ .label = if (zh) "粘贴" else "Paste", .enabled = true };
+        items_buf[count] = .{ .label = if (zh) "粘贴" else "Paste", .icon = .clipboard, .shortcut = if (is_mac) "⌘V" else "Ctrl+V", .enabled = true };
         actions_buf[count] = .paste;
         count += 1;
 
-        items_buf[count] = .{ .label = if (zh) "删除" else "Delete", .enabled = has_sel };
-        actions_buf[count] = .delete;
-        count += 1;
-
-        items_buf[count] = .{ .label = if (zh) "全选" else "Select all", .enabled = has_text, .separator_before = true };
+        items_buf[count] = .{ .label = if (zh) "全选" else "Select all", .icon = .list_checks, .shortcut = if (is_mac) "⌘A" else "Ctrl+A", .enabled = has_text };
         actions_buf[count] = .select_all;
         count += 1;
+
+        items_buf[count] = .{ .label = if (zh) "删除" else "Delete", .icon = .trash_2, .danger = true, .enabled = has_sel, .separator_before = true };
+        actions_buf[count] = .delete;
+        count += 1;
     } else {
-        items_buf[count] = .{ .label = if (zh) "复制" else "Copy", .enabled = has_sel };
+        items_buf[count] = .{ .label = if (zh) "复制" else "Copy", .icon = .copy, .shortcut = if (is_mac) "⌘C" else "Ctrl+C", .enabled = has_sel };
         actions_buf[count] = .copy;
         count += 1;
 
-        items_buf[count] = .{ .label = if (zh) "全选" else "Select all", .enabled = has_text, .separator_before = true };
+        items_buf[count] = .{ .label = if (zh) "全选" else "Select all", .icon = .list_checks, .shortcut = if (is_mac) "⌘A" else "Ctrl+A", .enabled = has_text, .separator_before = true };
         actions_buf[count] = .select_all;
         count += 1;
     }
 
     const pick = try overlays.richContextMenu(c, menu_id, anchor, items_buf[0..count], open, .{
-        .min_width = if (zh) 144 else 156,
+        .min_width = 188,
         .opened_this_frame = opened_this_frame,
     });
     if (pick.changed and pick.index < count) {
@@ -737,7 +738,7 @@ fn editMenu(c: *C, menu_id: u64, anchor: ctx.Rect, e: *Editor, o: Options, open:
 
 fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Result {
     const pad_y: f32 = if (multi) 8 else if (o.borderless) 0 else 1;
-    const pad_x: f32 = if (o.borderless) 8 else 10;
+    const pad_x: f32 = if (o.borderless) 8 else if (multi) 10 else 12;
     const clip = r.inset(.{ .left = pad_x + o.leading_inset, .right = pad_x + o.trailing_inset, .top = pad_y, .bottom = pad_y });
     const q = c.pixels(clip);
     const old_wheel = c.layer.wheel;
@@ -860,7 +861,7 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
         const light = try c.tweenInteractive(ctx.childId(id, 0xF1ED), if (focused_ring) 1 else 0, 0.16, .easeOutCubic);
         const fill = theme.mix(glassFieldFill(c.palette, hovered), glassFieldFill(c.palette, true), light);
         const edge = theme.mix(glassFieldBorder(c.palette, hovered, false, o.invalid), glassFieldBorder(c.palette, hovered, true, o.invalid), light);
-        const radius: f32 = if (multi) 12 else @min(r.h * 0.5, 11);
+        const radius: f32 = if (multi) 12 else r.h * 0.5;
         if (light > 0.001) {
             const ring_col = theme.withAlpha(if (o.invalid) c.palette.danger else c.palette.accent, 0.14 * light);
             try c.border(r.inset(.all(-1.5)), radius + 1.5, @splat(0), ring_col, 1.5);
@@ -996,7 +997,7 @@ test "invalid textInput runs 200ms INPUT_SHAKE and settles cleanly to 0 FPS" {
     const t = std.testing;
     const c = try C.init(t.allocator, null);
     defer c.deinit();
-    var ed = Editor.init(t.allocator);
+    var ed = try Editor.init(t.allocator, .{});
     defer ed.deinit();
     const box = ctx.rect(20, 20, 180, 32);
 

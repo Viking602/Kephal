@@ -255,6 +255,8 @@ pub const IconId = enum {
     presentation,
     printer,
     sheet,
+    scissors,
+    clipboard,
 };
 
 /// Coordinates, dimensions, radii and stroke widths are unsigned quarter units.
@@ -542,6 +544,8 @@ const shapes = struct {
     const file_zig = [_]Command{ move(3, 6), line(12, 6), line(8, 11), line(18, 6), line(21, 6), line(16, 14), line(21, 14), line(18, 18), line(10, 18), line(14, 13), line(4, 18), line(2, 18), line(7, 10), line(3, 10), line(3, 6) };
     const magpie = [_]Command{ move(3, 18), line(10, 7), quad(12, 2, 16, 5), line(19, 7), line(22, 6), line(20, 11), quad(21, 15, 16, 16), line(14, 21), line(11, 17), line(6, 19), line(9, 15), line(3, 18), circle(15, 7, 1) };
     const opencode = [_]Command{ rect(4, 3, 16, 18), rect(8, 7, 8, 10) };
+    const scissors = [_]Command{ circle(6, 6, 3), circle(6, 18, 3), move(20, 4), line(8, 16), move(14, 14), line(20, 20), move(8, 8), line(12, 12) };
+    const clipboard = [_]Command{ rect(8, 2, 8, 4), move(16, 4), line(18, 4), quad(20, 4, 20, 6), line(20, 20), quad(20, 22, 18, 22), line(6, 22), quad(4, 22, 4, 20), line(4, 6), quad(4, 4, 6, 4), line(8, 4) };
 };
 
 pub fn geometry(id: IconId) []const Command {
@@ -718,6 +722,8 @@ fn iconSvg(comptime id: IconId) []const u8 {
         .restore => caption_svg_start ++ "<path d='M3 3.5H7.25A1.25 1.25 0 0 1 8.5 4.75V9A1.25 1.25 0 0 1 7.25 10.25H3A1.25 1.25 0 0 1 1.75 9V4.75A1.25 1.25 0 0 1 3 3.5Z' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linejoin='round'/><path d='M3.75 3.5V3A1.25 1.25 0 0 1 5 1.75H9A1.25 1.25 0 0 1 10.25 3V7A1.25 1.25 0 0 1 9 8.25H8.5' fill='none' stroke='currentColor' stroke-width='1.15' stroke-linecap='round' stroke-linejoin='round'/></svg>",
         .window_close => caption_svg_start ++ "<path d='M2.25 2.25L9.75 9.75M9.75 2.25L2.25 9.75' fill='none' stroke='currentColor' stroke-width='1.2' stroke-linecap='round'/></svg>",
         .message_circle => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M7.9 20A9 9 0 1 0 4 16.1L2 22Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        .scissors => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><circle cx=\"6\" cy=\"6\" r=\"3\" stroke=\"currentColor\" stroke-width=\"2\"/><circle cx=\"6\" cy=\"18\" r=\"3\" stroke=\"currentColor\" stroke-width=\"2\"/><path d=\"M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        .clipboard => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\" stroke=\"currentColor\" stroke-width=\"2\"/><path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
         .star_filled => filled(.star),
         .sparkles_filled => filled(.sparkles),
         .menu => kubai.svgData(.align_left),
