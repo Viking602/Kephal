@@ -540,6 +540,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
             'T' => 7,
             else => continue,
         };
+        if (c.isEditorTarget(event.target)) continue;
         selectPanel(c, s, entries[index].key);
         return;
     };
@@ -957,6 +958,61 @@ test "browser shortcut opens one tab from the launcher and reuses an existing bl
         try t.expectEqual(1, actions.opens);
     }
     try t.expectEqual(7, actions.navigated);
+}
+
+test "launcher letters stay in the focused editor during typing and IME composition" {
+    const t = std.testing;
+    const Editor = @import("core").editor_core.EditorCore;
+    const View = struct {
+        state: *WorkspaceState,
+        editor: *Editor,
+        fn draw(c: *w.UiContext, area: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try w.textArea(c, 1001, w.rect(10, 10, 300, 90), self.editor, .{});
+            try paint(c, area.inset(.{ .left = 320 }), self.state);
+        }
+    };
+    var ws = try WorkspaceState.init(t.allocator);
+    defer ws.deinit();
+    ws.launcher_open = true;
+    var editor = try Editor.init(t.allocator, .{});
+    defer editor.deinit();
+    var harness = View{ .state = &ws, .editor = &editor };
+    const tester = try ui.tester.Tester.init(t.allocator, 820, 740, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    tester.setView(View.draw, &harness);
+    try tester.frame();
+    try tester.click(40, 40);
+    try tester.frame();
+    try t.expectEqual(1001, tester.ctx.layout.focused.?);
+
+    try tester.keyDown(@fromBackingInt('S'), .{});
+    try tester.imeUpdate("s", 1);
+    try tester.frame();
+    try t.expect(ws.launcher_open);
+    try t.expect(editor.composition() != null);
+    try tester.imeCommit("是");
+    try tester.frame();
+    for ("TSFDPIBH", "tsfdpibh") |key, letter| {
+        try tester.keyDown(@fromBackingInt(key), .{});
+        try tester.textInput(&.{letter});
+        try tester.frame();
+        try t.expect(ws.launcher_open);
+    }
+    try t.expectEqualStrings("是tsfdpibh", editor.text());
+
+    // The click can change focus before the key is painted in the same frame.
+    try tester.keyDown(@fromBackingInt('T'), .{});
+    try tester.textInput("t");
+    try tester.click(40, 180);
+    try tester.frame();
+    try t.expect(ws.launcher_open);
+    try t.expectEqualStrings("是tsfdpibht", editor.text());
+    try tester.keyDown(@fromBackingInt('S'), .{});
+    try tester.frame();
+    try t.expect(!ws.launcher_open);
+    try t.expectEqual(WorkspaceTab.subagents, ws.tab);
 }
 
 test "subagents panel tab has unique dock ID, appears in Add Panel launcher, and invokes host renderer" {

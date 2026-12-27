@@ -1061,7 +1061,7 @@ pub const UiContext = struct {
             },
             .key => |k| {
                 c.focus_visible = true;
-                if (k.code == .c and k.mods.primary() and !k.mods.alt and !c.editorFocused()) {
+                if (k.code == .c and k.mods.primary() and !k.mods.alt and !c.isEditorTarget(e.target)) {
                     if (try c.selectedText(a)) |bytes| {
                         if (c.clipboard) |cb| cb.write(cb.context, bytes) catch {} else if (c.window) |win| win.clipboardWrite(bytes) catch {} else c.copy_request = bytes;
                         return;
@@ -1716,9 +1716,10 @@ pub const UiContext = struct {
     pub fn selectBlockRange(c: *UiContext, first_id: u64, last_id: u64) bool {
         return c.selection.selectBlockRange(first_id, last_id);
     }
-    fn editorFocused(c: *const UiContext) bool {
-        const focused = c.layout.focused orelse return false;
-        for (c.layout.regions.items) |r| if (r.id == focused) return r.focusable and r.cursor == .text;
+    /// Check the key's original recipient. Later events in the same frame can move focus.
+    pub fn isEditorTarget(c: *const UiContext, target: ?u64) bool {
+        const id = target orelse return false;
+        for (c.layout.hitRegions()) |r| if (r.id == id) return r.focusable and r.cursor == .text;
         return false;
     }
     pub fn region(c: *UiContext, id: u64, r: Rect, focusable: bool, cursor: core.layout.CursorKind) !void {
