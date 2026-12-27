@@ -1,4 +1,4 @@
-//! One worker per active Bot. Dequeue and commit under actor_mu, run inference outside it.
+//! One conversation per Bot. Receive and commit under actor_mu, run inference outside it.
 const std = @import("std");
 const wire = @import("shared").protocol;
 const Daemon = @import("../core/actor.zig").Daemon;
@@ -9,6 +9,12 @@ const agent = @import("agent.zig");
 const routines = @import("routines.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
+const max_updates = 32;
+const max_update_bytes = 64 * 1024;
+
+fn checkUpdate(count: usize, bytes: usize, text: Str) !void {
+    if (count >= max_updates or bytes + text.len > max_update_bytes) return error.BotSteerLimit;
+}
 
 pub fn io() std.Io {
     return std.Io.Threaded.global_single_threaded.io();
@@ -52,7 +58,34 @@ pub const Job = struct {
     decision: ?bool = null,
     emitted_segments: usize = 0,
     last_sent_text: Str = "",
+    steps: usize = 0,
+    // actor_mu protects the inbox. Only the worker can allocate in arena,
+    // including while it has dropped actor_mu for file or command I/O.
+    steering: [max_updates]Str = undefined,
+    received: usize = 0,
+    consumed: usize = 0,
+    steering_bytes: usize = 0,
+    // Text loaded before launch belongs to arena. Live updates must use
+    // the daemon allocator while the worker may be allocating outside the lock.
+    restored: usize = 0,
+    interrupt: std.atomic.Value(bool) = .init(false),
     cancel: std.atomic.Value(bool) = .init(false),
+
+    pub fn hasSteering(j: *const Job) bool {
+        return j.consumed < j.received;
+    }
+
+    pub fn takeSteering(j: *Job) []const Str {
+        const pending = j.steering[j.consumed..j.received];
+        j.consumed = j.received;
+        j.interrupt.store(false, .release);
+        return pending;
+    }
+
+    fn stop(j: *Job) void {
+        j.cancel.store(true, .release);
+        j.interrupt.store(true, .release);
+    }
 
     pub fn checkLocked(j: *Job) !void {
         const d = j.daemon;
@@ -73,6 +106,7 @@ pub const Job = struct {
         defer round.deinit();
         const ar = round.allocator();
         try j.checkLocked();
+        if (j.hasSteering()) return error.BotSteered;
         const snap = try Snapshot.capture(ar, d);
         d.actor_mu.unlock(io());
         const response = snap.generate(ar, d, j.bot, .{
@@ -82,10 +116,13 @@ pub const Job = struct {
             .tools = tools,
             .exchanges = exchanges,
             .observer = null,
-            .cancel = &j.cancel,
+            .cancel = &j.interrupt,
         });
         d.actor_mu.lockUncancelable(io());
         try j.checkLocked();
+        // Even an already-completed HTTP response can lose the race to a
+        // steer. Never commit its text, tool calls or approval decision.
+        if (j.hasSteering()) return error.BotSteered;
         return (try response).clone(j.arena.allocator());
     }
 
@@ -99,6 +136,7 @@ pub const Job = struct {
         while (j.decision == null) {
             d.event_cv.waitUncancelable(io(), &d.actor_mu);
             try j.checkLocked();
+            if (j.hasSteering()) return error.BotSteered;
         }
         if (!j.decision.?) return error.Declined;
     }
@@ -117,6 +155,7 @@ pub const Job = struct {
         _ = j.engine.jobs.remove(j.bot.id);
         j.engine.resumeQueued(d) catch |err| std.log.warn("Bot queue: {s}", .{@errorName(err)});
         if (j.engine.timer != null) j.engine.alarm.signal(io());
+        for (j.steering[j.restored..j.received]) |text| d.allocator.free(text);
         j.arena.deinit();
         d.allocator.destroy(j);
         _ = d.active_bot_jobs.fetchSub(1, .acq_rel);
@@ -180,14 +219,54 @@ pub const Engine = struct {
         const j = self.jobs.get(state.bot_id) orelse return null;
         state.busy = true;
         state.active_message = j.message_id;
-        if (j.decision == null) state.approval = j.approval;
+        if (!j.hasSteering() and j.decision == null) state.approval = j.approval;
         return null;
+    }
+
+    /// Resolve the recipient here while holding the same lock as worker
+    /// completion. Clients can keep sending without a busy/idle round trip.
+    pub fn receive(self: *Engine, ar: Allocator, d: *Daemon, bot: wire.Bot, expected: Str, key: Str, text: Str, fp: Str) !void {
+        if (self.closing or d.stopping.load(.acquire) or d.draining.load(.acquire)) return error.DaemonRestarting;
+        if (self.jobs.get(bot.id)) |j| {
+            if ((expected.len != 0 and !std.mem.eql(u8, expected, j.message_id)) or
+                !std.mem.eql(u8, bot.conversation_id, j.bot.conversation_id) or
+                j.cancel.load(.acquire) or j.decision == false) return error.BotTurnChanged;
+            try j.checkLocked();
+            try checkUpdate(j.received, j.steering_bytes, text);
+            const saved = try d.allocator.dupe(u8, text);
+            errdefer d.allocator.free(saved);
+            try store.steer(ar, &d.store, bot, j.message_id, j.steps, key, text, fp);
+            j.steering[j.received] = saved;
+            j.received += 1;
+            j.steering_bytes += text.len;
+            j.interrupt.store(true, .release);
+            return;
+        }
+
+        // A Bot waiting for a worker already has a visible conversation.
+        // Fold additional messages into its very first model request.
+        if (try store.waitingChat(ar, &d.store, bot)) |id| {
+            if (expected.len != 0 and !std.mem.eql(u8, id, expected)) return error.BotTurnChanged;
+            try verify(ar, d, bot);
+            const updates = try store.updates(ar, &d.store, bot, id);
+            var bytes: usize = 0;
+            for (updates) |update| bytes += update.len;
+            try checkUpdate(updates.len, bytes, text);
+            try store.steer(ar, &d.store, bot, id, 0, key, text, fp);
+            return self.start(d, bot.id);
+        }
+        if (expected.len != 0) return error.BotTurnChanged;
+        try verify(ar, d, bot);
+        const id = try store.id(ar);
+        try store.send(&d.store, bot, id, key, text, fp);
+        errdefer store.abortSend(&d.store, id);
+        try self.start(d, bot.id);
     }
 
     pub fn decide(self: *Engine, d: *Daemon, bot_id: Str, approval_id: Str, decision: Str) !void {
         const job = self.jobs.get(bot_id) orelse return error.ApprovalExpired;
         const pending = job.approval orelse return error.ApprovalExpired;
-        if (job.decision != null or !std.mem.eql(u8, pending.id, approval_id)) return error.ApprovalExpired;
+        if (job.hasSteering() or job.decision != null or !std.mem.eql(u8, pending.id, approval_id)) return error.ApprovalExpired;
         job.decision = if (std.mem.eql(u8, decision, "accept")) true else if (std.mem.eql(u8, decision, "decline")) false else return error.InvalidParams;
         notify(d);
     }
@@ -203,13 +282,21 @@ pub const Engine = struct {
         const rows = try store.query(struct { id: Str, content: Str }, ar, &d.store,
             \\SELECT json_object('id',m.id,'content',m.content) FROM bot_messages m JOIN bots b ON m.bot_id=b.id
             \\WHERE m.bot_id=? AND m.role='queued' AND m.conversation_id=json_extract(b.data,'$.conversation_id')
-            \\ORDER BY m.rowid LIMIT 1
+            \\ORDER BY m.routine_id<>'',m.rowid LIMIT 1
         , &.{bot_id});
         if (rows.len == 0) return arena.deinit();
         const bot = try store.load(ar, &d.store, bot_id);
+        const updates = try store.updates(ar, &d.store, bot, rows[0].id);
         const job = try a.create(Job);
         errdefer a.destroy(job);
         job.* = .{ .engine = self, .daemon = d, .arena = arena, .bot = bot, .message_id = rows[0].id, .request = rows[0].content };
+        for (updates) |update| {
+            try checkUpdate(job.received, job.steering_bytes, update);
+            job.steering[job.received] = update;
+            job.received += 1;
+            job.steering_bytes += update.len;
+        }
+        job.restored = job.received;
         try self.jobs.put(a, bot.id, job);
         errdefer _ = self.jobs.remove(bot.id);
         try store.exec(&d.store, "UPDATE bot_messages SET role='user' WHERE id=?", &.{job.message_id});
@@ -232,9 +319,19 @@ pub const Engine = struct {
     }
 
     pub fn stop(self: *Engine, d: *Daemon, id: Str, message: Str) !void {
-        const j = self.jobs.get(id) orelse return;
+        const j = self.jobs.get(id) orelse {
+            var arena = std.heap.ArenaAllocator.init(d.allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            const bot = try store.load(ar, &d.store, id);
+            const waiting = try store.waitingChat(ar, &d.store, bot) orelse return;
+            if (message.len > 0 and !std.mem.eql(u8, message, waiting)) return error.BotChanged;
+            try store.stopWaiting(ar, &d.store, bot, waiting);
+            notify(d);
+            return;
+        };
         if (message.len > 0 and !std.mem.eql(u8, message, j.message_id)) return error.BotChanged;
-        j.cancel.store(true, .release);
+        j.stop();
         d.event_cv.broadcast(io());
     }
 
@@ -243,7 +340,7 @@ pub const Engine = struct {
         self.closing = true;
         self.alarm.broadcast(io());
         var it = self.jobs.valueIterator();
-        while (it.next()) |job| job.*.cancel.store(true, .release);
+        while (it.next()) |job| job.*.stop();
         d.event_cv.broadcast(io());
         while (self.jobs.count() > 0) d.event_cv.waitUncancelable(io(), &d.actor_mu);
         self.jobs.deinit(d.allocator);
@@ -263,14 +360,10 @@ pub const Engine = struct {
             \\INSERT INTO bot_messages(id,bot_id,conversation_id,parent_id,role,content,fingerprint)
             \\SELECT lower(hex(randomblob(16))),m.bot_id,m.conversation_id,m.id,'error','BotInterrupted','final'
             \\FROM bot_messages m WHERE m.role='user' AND m.fingerprint LIKE 'send/%'
-            \\AND NOT EXISTS(SELECT 1 FROM bot_messages reply WHERE reply.bot_id=m.bot_id AND reply.parent_id=m.id AND reply.fingerprint<>'segment')
+            \\AND NOT EXISTS(SELECT 1 FROM bot_messages reply WHERE reply.bot_id=m.bot_id AND reply.parent_id=m.id
+            \\ AND reply.role IN ('assistant','error') AND reply.fingerprint<>'segment')
         , &.{});
-        const queued = try store.query(Str, ar, &d.store,
-            \\SELECT DISTINCT json_quote(b.thread_id) FROM bot_dispatches b JOIN runs r ON b.run_id=r.id
-            \\WHERE r.state='queued' AND r.thread_id=b.thread_id AND r.id=(
-            \\ SELECT id FROM runs WHERE thread_id=b.thread_id AND state='queued' ORDER BY ordinal,rowid LIMIT 1)
-        , &.{});
-        for (queued) |tid| d.drainThreadQueueLocked(tid);
+        // Accepted dispatches share the daemon's startup queue with human turns and checks.
         try store.exec(&d.store, "UPDATE bot_steps SET status='interrupted' WHERE status='running'", &.{});
         if (try routines.earliest(ar, &d.store) != 0) try self.arm(d);
         try self.resumeQueued(d);

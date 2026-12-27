@@ -126,7 +126,12 @@ pub const Call = struct {
     }
 };
 
-pub const Exchange = struct { calls: []const Call, outputs: []const Str, text: Str = "" };
+pub const Exchange = struct {
+    calls: []const Call = &.{},
+    outputs: []const Str = &.{},
+    text: Str = "",
+    user: Str = "",
+};
 
 pub fn raw(ar: Allocator, value: anytype) !Raw {
     return .{ .bytes = try std.json.Stringify.valueAlloc(ar, value, .{ .emit_null_optional_fields = false }) };
@@ -164,16 +169,28 @@ pub fn catalogue(ar: Allocator, wire: Wire) ![]const Raw {
     return list.items;
 }
 
+fn chatMessage(ar: Allocator, wire: Wire, role: enum { user, assistant }, text: Str) !Raw {
+    return if (wire == .google)
+        raw(ar, .{ .role = if (role == .user) @as(Str, "user") else "model", .parts = .{.{ .text = text }} })
+    else
+        raw(ar, .{ .role = @tagName(role), .content = text });
+}
+
 /// Preserve model tool-call IDs and role boundaries. A tool output is never
 /// promoted to a new user instruction, even on the second or later iteration.
 pub fn messages(ar: Allocator, wire: Wire, system: Str, prompt: Str, exchanges: []const Exchange) ![]const Raw {
     var rows: std.ArrayList(Raw) = .empty;
     if (wire == .completions) try rows.append(ar, try raw(ar, .{ .role = "system", .content = system }));
-    try rows.append(ar, if (wire == .google)
-        try raw(ar, .{ .role = "user", .parts = .{.{ .text = prompt }} })
-    else
-        try raw(ar, .{ .role = "user", .content = prompt }));
+    try rows.append(ar, try chatMessage(ar, wire, .user, prompt));
     for (exchanges) |turn| {
+        if (turn.user.len != 0) {
+            try rows.append(ar, try chatMessage(ar, wire, .user, turn.user));
+            continue;
+        }
+        if (turn.calls.len == 0) {
+            try rows.append(ar, try chatMessage(ar, wire, .assistant, turn.text));
+            continue;
+        }
         var calls: std.ArrayList(Raw) = .empty;
         var results: std.ArrayList(Raw) = .empty;
         for (turn.calls, turn.outputs) |call, output| {
@@ -226,9 +243,23 @@ test "agent tools enforce exact types and replay each provider's tool-result rol
     try t.expect(!msg_default.isFinal());
     try t.expectError(error.InvalidBotCall, Call.parse(ar, .send_message, "msg_4", "{\"text\":\"   \",\"final\":\"true\"}"));
     for ([_]Wire{ .responses, .completions, .anthropic, .google }, [_]Str{ "function_call_output", "tool_call_id", "tool_result", "functionResponse" }) |wire, expected| {
-        const output = try messages(ar, wire, "system", "hello", &.{.{ .calls = &.{call}, .outputs = &.{"data"} }});
-        const row = output[output.len - 1].bytes;
+        const output = try messages(ar, wire, "system", "hello", &.{
+            .{ .calls = &.{call}, .outputs = &.{"data"} },
+            .{ .user = "status?" },
+            .{ .text = "still checking" },
+            .{ .user = "only Zig" },
+            .{ .user = "先别写文件" },
+        });
+        const row = output[output.len - 5].bytes;
         try t.expect(std.mem.indexOf(u8, row, expected) != null);
         try t.expect(std.mem.indexOf(u8, row, "tool_42") != null);
+        const reply = (try std.json.parseFromSliceLeaky(std.json.Value, ar, output[output.len - 3].bytes, .{})).object;
+        try t.expectEqualStrings(if (wire == .google) "model" else "assistant", reply.get("role").?.string);
+        try t.expectEqualStrings("still checking", if (wire == .google) reply.get("parts").?.array.items[0].object.get("text").?.string else reply.get("content").?.string);
+        for (output[output.len - 2 ..], [_]Str{ "only Zig", "先别写文件" }) |message, text| {
+            const obj = (try std.json.parseFromSliceLeaky(std.json.Value, ar, message.bytes, .{})).object;
+            try t.expectEqualStrings("user", obj.get("role").?.string);
+            try t.expectEqualStrings(text, if (wire == .google) obj.get("parts").?.array.items[0].object.get("text").?.string else obj.get("content").?.string);
+        }
     }
 }

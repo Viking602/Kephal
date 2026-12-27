@@ -376,6 +376,7 @@ fn tryEvaluateWithJevLocked(j: *Job, ar: Allocator, ap: Pending) !?Verdict {
         .model = prov.model,
         .state = .{
             .user_request = j.request,
+            .user_updates = j.steering[0..j.received],
             .dispatched_agent = ap.agent,
             .dispatched_task = ap.task,
             .worktree = ap.worktree,
@@ -404,9 +405,10 @@ fn tryEvaluateWithJevLocked(j: *Job, ar: Allocator, ap: Pending) !?Verdict {
 
     try j.checkLocked();
     d.actor_mu.unlock(engine.io());
-    const resp_or_err = judge.decide(ta, prov, payload, jev_approval_timeout_ms);
+    const resp_or_err = judge.decideWithCancel(ta, prov, payload, jev_approval_timeout_ms, &j.interrupt);
     d.actor_mu.lockUncancelable(engine.io());
     try j.checkLocked();
+    if (j.hasSteering()) return error.BotSteered;
 
     const resp = resp_or_err catch return null;
     const danger_prob = resp.probability("is_dangerous") orelse return null;
@@ -458,6 +460,7 @@ pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?V
         .model = prov.model,
         .state = .{
             .user_request = j.request,
+            .user_updates = j.steering[0..j.received],
             .project = edit.project,
             .path = edit.path,
             .old_text = edit.old_text,
@@ -482,9 +485,10 @@ pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?V
 
     try j.checkLocked();
     d.actor_mu.unlock(engine.io());
-    const resp_or_err = judge.decide(ta, prov, payload, jev_approval_timeout_ms);
+    const resp_or_err = judge.decideWithCancel(ta, prov, payload, jev_approval_timeout_ms, &j.interrupt);
     d.actor_mu.lockUncancelable(engine.io());
     try j.checkLocked();
+    if (j.hasSteering()) return error.BotSteered;
 
     const resp = resp_or_err catch return null;
     const danger_prob = resp.probability("is_dangerous") orelse return null;
@@ -511,10 +515,14 @@ pub fn evaluateBotEditLocked(j: *Job, ar: Allocator, edit: wire.BotApproval) !?V
 }
 
 fn evaluateLocked(j: *Job, ar: Allocator, ap: Pending) !Verdict {
-    if (fastPolicy(ar, ap)) |fast| return fast;
+    if (fastPolicy(ar, ap)) |fast| {
+        // A correction may narrow the permitted scope even for read-only work.
+        if (j.received == 0 or eq(fast.decision, "decline")) return fast;
+    }
     if (try tryEvaluateWithJevLocked(j, ar, ap)) |jev_verdict| return jev_verdict;
     const prompt = try json(ar, .{
         .user_request = j.request,
+        .user_updates = j.steering[0..j.received],
         .dispatched_agent = ap.agent,
         .dispatched_task = ap.task,
         .worktree = ap.worktree,
@@ -525,7 +533,7 @@ fn evaluateLocked(j: *Job, ar: Allocator, ap: Pending) !Verdict {
         .approval_summary = ap.summary,
     }, .{});
     const reply = j.generate(judge_system, prompt, &.{}, false) catch |err| {
-        if (err == error.Canceled or err == error.BotChanged or err == error.BotProjectRemoved or err == error.BotModelChanged) return err;
+        if (err == error.BotSteered or err == error.Canceled or err == error.BotChanged or err == error.BotProjectRemoved or err == error.BotModelChanged) return err;
         return .{ .decision = "decline", .reason = @errorName(err) };
     };
     return parseVerdict(ar, reply.text, isQuestion(ap));
