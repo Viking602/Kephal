@@ -25,7 +25,7 @@ const WinShm = if (is_windows) struct {
 } else struct {};
 
 const Region = struct {
-    name: []u8,
+    name: [:0]const u8,
     data: []u8,
     handle: ?*anyopaque = null,
 
@@ -34,7 +34,7 @@ const Region = struct {
         const pid = platform.currentPid();
 
         if (is_windows) {
-            const name = try std.fmt.allocPrint(a, "Local\\kephal-cef-{d}-{d}", .{ pid, pool_id });
+            const name = try std.fmt.allocPrintSentinel(a, "Local\\kephal-cef-{d}-{d}", .{ pid, pool_id }, 0);
             errdefer a.free(name);
             const wide = try std.unicode.utf8ToUtf16LeAllocZ(a, name);
             defer a.free(wide);
@@ -55,15 +55,13 @@ const Region = struct {
         std.Io.Dir.cwd().createDirPath(io, shm_dir) catch {};
         platform.ensurePrivateDir(shm_dir);
 
-        const path = try std.fmt.allocPrint(a, "{s}/kephal-cef-{d}-{d}.shm", .{ shm_dir, pid, pool_id });
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/kephal-cef-{d}-{d}.shm", .{ shm_dir, pid, pool_id }, 0);
         errdefer a.free(path);
-        const path_z = try a.dupeSentinel(u8, path, 0);
-        defer a.free(path_z);
 
         const flags: std.c.O = .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true };
-        const fd = std.c.open(path_z.ptr, flags, @as(c_uint, 0o600));
+        const fd = std.c.open(path.ptr, flags, @as(c_uint, 0o600));
         if (fd < 0) return error.ShmOpenFailed;
-        errdefer _ = std.c.unlink(path_z.ptr);
+        errdefer _ = std.c.unlink(path.ptr);
 
         if (std.c.ftruncate(fd, @intCast(total_bytes)) != 0) {
             _ = std.c.close(fd);
@@ -86,11 +84,7 @@ const Region = struct {
                 if (self.handle) |h| _ = WinShm.CloseHandle(h);
             } else {
                 _ = std.c.munmap(@ptrCast(@alignCast(self.data.ptr)), self.data.len);
-                const path_z = a.dupeSentinel(u8, self.name, 0) catch null;
-                if (path_z) |pz| {
-                    _ = std.c.unlink(pz.ptr);
-                    a.free(pz);
-                }
+                _ = std.c.unlink(self.name.ptr);
             }
         }
         if (self.name.len > 0) a.free(self.name);
@@ -170,16 +164,23 @@ pub const TabRing = struct {
     }
 
     pub fn markRead(self: *TabRing, pool_id: u64, frame_id: u64) void {
+        self.finishLease(pool_id, frame_id, true);
+    }
+
+    fn finishLease(self: *TabRing, pool_id: u64, frame_id: u64, acknowledged: bool) void {
+        if (frame_id == 0) return;
         var retired: ?*ActivePool = null;
         self.mu.lockUncancelable(self.io);
         if (self.pool) |p| {
             if (p.pool_id == pool_id) {
                 for (&p.in_flight) |*slot_fid| {
-                    if (slot_fid.* == frame_id) slot_fid.* = 0;
-                }
-                if (self.prev_pool) |prev| {
-                    retired = prev;
-                    self.prev_pool = null;
+                    if (slot_fid.* != frame_id) continue;
+                    slot_fid.* = 0;
+                    if (acknowledged) {
+                        retired = self.prev_pool;
+                        self.prev_pool = null;
+                    }
+                    break;
                 }
             }
         }
@@ -206,7 +207,7 @@ pub const TabRing = struct {
         }
     }
 
-    fn ensurePoolLocked(self: *TabRing, width: u32, height: u32, hub: *hub_mod.Hub) ?*ActivePool {
+    fn ensurePoolLocked(self: *TabRing, width: u32, height: u32, hub: anytype) ?*ActivePool {
         const stride = std.math.mul(u32, width, 4) catch return null;
         const slot_bytes = std.math.mul(usize, stride, height) catch return null;
         if (slot_bytes == 0) return null;
@@ -214,15 +215,6 @@ pub const TabRing = struct {
         if (self.pool) |p| {
             if (p.width == width and p.height == height) return p;
         }
-        if (self.prev_pool) |prev| {
-            prev.destroy(self.a);
-            self.prev_pool = null;
-        }
-        if (self.pool) |cur| {
-            self.prev_pool = cur;
-            self.pool = null;
-        }
-
         const total_bytes = std.math.mul(usize, slot_bytes, ring_slots) catch return null;
         const pool_id = next_pool_id.fetchAdd(1, .monotonic) + 1;
         var reg = Region.create(self.a, self.io, self.shm_dir, pool_id, total_bytes) catch return null;
@@ -238,9 +230,9 @@ pub const TabRing = struct {
             .slot_bytes = slot_bytes,
             .reg = reg,
         };
-        self.pool = p;
-
-        if (wire.encodeShmPoolLine(
+        // A failed resize must leave the current mapping usable. Never send
+        // frames in a pool the consumer could not have learned about.
+        const line = wire.encodeShmPoolLine(
             self.a,
             self.tab_id,
             pool_id,
@@ -251,17 +243,26 @@ pub const TabRing = struct {
             stride,
             slot_bytes,
             "bgra",
-        )) |line| {
-            defer self.a.free(line);
-            hub.sendFrame(line);
-        } else |_| {}
+        ) catch {
+            p.destroy(self.a);
+            return null;
+        };
+        defer self.a.free(line);
+        if (!hub.trySendFrame(line)) {
+            p.destroy(self.a);
+            return null;
+        }
+        if (self.prev_pool) |prev| prev.destroy(self.a);
+        self.prev_pool = self.pool;
+        self.pool = p;
         return p;
     }
 
     /// Paint CEF BGRA buffer straight into the next free SHM slot (pure memcpy on CEF UI thread).
-    pub fn paintBgra(self: *TabRing, frame_id: u64, width: u32, height: u32, scale: f32, bgra: []const u8, hub: *hub_mod.Hub) void {
-        const slot_bytes = std.math.mul(usize, @as(usize, width) * 4, height) catch return;
-        if (slot_bytes == 0 or bgra.len < slot_bytes) return;
+    pub fn paintBgra(self: *TabRing, frame_id: u64, width: u32, height: u32, scale: f32, bgra: []const u8, hub: anytype) void {
+        const stride = std.math.mul(u32, width, 4) catch return;
+        const slot_bytes = std.math.mul(usize, stride, height) catch return;
+        if (slot_bytes == 0 or bgra.len < slot_bytes or frame_id == 0 or !hub.hasClients()) return;
 
         self.mu.lockUncancelable(self.io);
         const p = self.ensurePoolLocked(width, height, hub);
@@ -283,10 +284,9 @@ pub const TabRing = struct {
                 const pool_id = pool.pool_id;
                 self.mu.unlock(self.io);
 
-                if (wire.encodeShmFrameLine(self.a, self.tab_id, pool_id, slot_idx, frame_id, width, height, scale)) |line| {
-                    defer self.a.free(line);
-                    hub.sendFrame(line);
-                } else |_| {}
+                var buf: [320]u8 = undefined;
+                const line = wire.encodeShmFrameLine(&buf, self.tab_id, pool_id, slot_idx, frame_id, width, height, scale);
+                if (!hub.trySendFrame(line)) self.finishLease(pool_id, frame_id, false);
                 return;
             }
             // All 3 slots still leased by consumer — drop instead of tearing.
@@ -318,16 +318,64 @@ pub const TabRing = struct {
     }
 };
 
+const FrameSink = struct {
+    reject_pool: bool = false,
+    reject_frame: bool = false,
+    inline_frames: usize = 0,
+
+    fn hasClients(_: *FrameSink) bool {
+        return true;
+    }
+    fn trySendFrame(s: *FrameSink, line: []const u8) bool {
+        return if (std.mem.indexOf(u8, line, "\"shm_pool\"") != null) !s.reject_pool else !s.reject_frame;
+    }
+    fn sendFrame(s: *FrameSink, _: []const u8) void {
+        s.inline_frames += 1;
+    }
+};
+
+test "undelivered frames return leases and failed resizes preserve the last published pool" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var ring = try TabRing.init(t.allocator, t.io, 9, path);
+    defer ring.deinit();
+    const pixels: [16]u8 = @splat(0x76);
+    var hub: FrameSink = .{};
+    ring.paintBgra(1, 1, 1, 1, &pixels, &hub);
+    const original = ring.pool.?.pool_id;
+    hub.reject_pool = true;
+    ring.paintBgra(2, 2, 2, 1, &pixels, &hub);
+    try t.expectEqual(original, ring.pool.?.pool_id);
+    try t.expectEqual(1, hub.inline_frames);
+    hub.reject_pool = false;
+    hub.reject_frame = true;
+    for (3..10) |id| ring.paintBgra(id, 2, 2, 1, &pixels, &hub);
+    const current = ring.pool.?;
+    try t.expectEqual([_]u64{ 0, 0, 0 }, current.in_flight);
+    ring.markRead(current.pool_id, 3);
+    try t.expectEqual(original, ring.prev_pool.?.pool_id);
+    hub.reject_frame = false;
+    ring.paintBgra(10, 2, 2, 1, &pixels, &hub);
+    try t.expect(std.mem.indexOfScalar(u64, &current.in_flight, 10) != null);
+    ring.markRead(current.pool_id, 10);
+    try t.expect(ring.prev_pool == null);
+}
+
 test "TabRing creates 3-slot SHM mapping, writes BGRA pixels, and tracks frame_read leases" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
-    var hub = hub_mod.Hub.init(a, io);
-    defer hub.deinit();
-
-    var ring = try TabRing.init(a, io, 42, "/tmp/kephal-shm-unit-test");
+    var hub: FrameSink = .{};
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var ring = try TabRing.init(a, io, 42, path);
     defer ring.deinit();
 
     const bgra = [_]u8{
@@ -357,9 +405,11 @@ test "TabRing creates 3-slot SHM mapping, writes BGRA pixels, and tracks frame_r
     ring.paintBgra(6, 1, 2, 2.0, &bgra, &hub);
     try std.testing.expectEqual(old_id, ring.prev_pool.?.pool_id);
     const resized_id = ring.pool.?.pool_id;
-    ring.release(&hub);
+    var clients = hub_mod.Hub.init(a, io);
+    defer clients.deinit();
+    ring.release(&clients);
     try std.testing.expect(ring.pool == null and ring.prev_pool == null);
-    ring.release(&hub);
+    ring.release(&clients);
     ring.paintBgra(7, 1, 2, 2.0, &bgra, &hub);
     try std.testing.expect(ring.pool.?.pool_id != resized_id);
     ring.markRead(resized_id, 7);
