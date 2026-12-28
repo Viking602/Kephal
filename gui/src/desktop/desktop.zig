@@ -1235,12 +1235,6 @@ pub const Desktop = struct {
             q.cancelHistory();
             d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
         }
-        d.files_refresh_ticket = 0;
-        d.files_loaded_live = false;
-        d.pane_reload_pending = false;
-        d.pane_reload_retries = 0;
-        d.pane_reload_after_ms = 0;
-        d.pane.files.files_refreshing = false;
         d.changed();
         if (project_changed) {
             try d.pane.browser.leaveProject(d.c, d.pane.sink);

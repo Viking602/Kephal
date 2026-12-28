@@ -227,14 +227,17 @@ fn active(state: []const u8) bool {
     return false;
 }
 
-/// One recently viewed live turn can be shown immediately on return. Move the
+/// Keep one recently viewed conversation for immediate return. Move the
 /// owned rows, never pointers into the global snapshot (including its Runs).
 /// The new selection always requests a full page before accepting more deltas.
-const LiveTimeline = struct {
+const CachedTimeline = struct {
+    const Revision = union(enum) {
+        live: struct { run_id: []const u8, epoch: i64 },
+        idle: u64,
+    };
     active_project: []const u8 = "",
     active_thread: []const u8 = "",
-    run_id: []const u8 = "", // borrowed from the last owned row
-    epoch: i64 = 0,
+    revision: Revision,
     timeline_rows: std.ArrayList(p.Entry) = .empty,
     timeline_agent_count: usize = 0,
     timeline_index: std.StringHashMapUnmanaged(usize) = .empty,
@@ -244,13 +247,20 @@ const LiveTimeline = struct {
     timeline_stale_bytes: usize = 0,
     has_older: bool = false,
 
-    fn exchange(saved: *LiveTimeline, store: *AppStore) void {
+    fn current(saved: *const CachedTimeline, store: *const AppStore) bool {
+        return switch (saved.revision) {
+            .live => |r| store.liveEpoch(saved.active_thread, r.run_id) == r.epoch,
+            .idle => |stamp| store.idleStamp(saved.active_project, saved.active_thread) == stamp,
+        };
+    }
+
+    fn exchange(saved: *CachedTimeline, store: *AppStore) void {
         inline for (.{ "active_project", "active_thread", "timeline_rows", "timeline_agent_count", "timeline_index", "timeline_arena", "edit_arena", "edit_index", "timeline_stale_bytes", "has_older" }) |name| {
-            std.mem.swap(@FieldType(LiveTimeline, name), &@field(saved, name), &@field(store, name));
+            std.mem.swap(@FieldType(CachedTimeline, name), &@field(saved, name), &@field(store, name));
         }
     }
 
-    fn deinit(saved: *LiveTimeline, a: Allocator) void {
+    fn deinit(saved: *CachedTimeline, a: Allocator) void {
         a.free(saved.active_project);
         a.free(saved.active_thread);
         saved.timeline_rows.deinit(a);
@@ -291,7 +301,7 @@ pub const AppStore = struct {
     edit_arena: EntryArena = undefined,
     edit_index: ?usize = null,
     timeline_stale_bytes: usize = 0,
-    last_live: ?LiveTimeline = null,
+    last_timeline: ?CachedTimeline = null,
     nav_markers: []const p.NavMarker = &.{},
     nav_markers_arena: std.heap.ArenaAllocator = undefined,
     refresh_nav_markers: bool = false,
@@ -391,7 +401,7 @@ pub const AppStore = struct {
         return .{ .arena = arena, .value = .{} };
     }
     pub fn deinit(self: *AppStore) void {
-        self.discardLastLive();
+        self.discardLastTimeline();
         self.details.clear(self.allocator);
         self.resetHistoryCache();
         inline for (.{ "snapshot", "settings", "cli_capabilities", "storage", "usage", "daemon" }) |f|
@@ -595,9 +605,9 @@ pub const AppStore = struct {
         return sameWorkspacePath(current, next);
     }
 
-    fn discardLastLive(self: *AppStore) void {
-        if (self.last_live) |*saved| saved.deinit(self.allocator);
-        self.last_live = null;
+    fn discardLastTimeline(self: *AppStore) void {
+        if (self.last_timeline) |*saved| saved.deinit(self.allocator);
+        self.last_timeline = null;
     }
 
     fn liveEpoch(self: *const AppStore, thread: []const u8, run_id: []const u8) ?i64 {
@@ -608,33 +618,58 @@ pub const AppStore = struct {
         return null;
     }
 
+    // LastActiveAt lives in a replaceable snapshot arena. Keep only a
+    // fingerprint, and fail closed for unknown, archived or busy threads.
+    fn idleStamp(self: *const AppStore, project: []const u8, thread: []const u8) ?u64 {
+        const snap = &(self.snapshot orelse return null).value;
+        // A send acknowledgement can publish a new run before the next snapshot.
+        for (self.active_runs) |run| {
+            if (same(run.ThreadID, thread)) return null;
+        }
+        for (snap.Runs orelse &.{}) |run| {
+            if (same(run.ThreadID, thread) and (same(run.State, "queued") or same(run.State, "needs_reconcile"))) return null;
+        }
+        for (snap.Threads orelse &.{}) |t| {
+            if (!same(t.ID, thread)) continue;
+            if (!same(t.ProjectID, project) or !t.inSessionList() or t.LastActiveAt.len == 0) return null;
+            return std.hash.Wyhash.hash(@bitCast(t.Epoch), t.LastActiveAt);
+        }
+        return null;
+    }
+
+    fn cacheRevision(self: *const AppStore) ?CachedTimeline.Revision {
+        // Bound the single slot even after paging back or reading large tool output.
+        const last = self.timeline_rows.getLastOrNull() orelse return null;
+        if (self.timeline_rows.capacity > 1024 or self.timeline_index.capacity() > 2048 or
+            self.timeline_arena.queryCapacity() + self.edit_arena.queryCapacity() > 4 << 20) return null;
+        if (self.liveEpoch(self.active_thread, last.RunID)) |epoch| {
+            // The ID moves with the owned rows in exchange().
+            return .{ .live = .{ .run_id = last.RunID, .epoch = epoch } };
+        }
+        if (!self.connected or self.bootstrap_hydrated or self.timeline_pending or
+            self.timeline_cutoff == 0 or self.event_cursor > self.timeline_cutoff) return null;
+        return .{ .idle = self.idleStamp(self.active_project, self.active_thread) orelse return null };
+    }
+
     fn switchTimeline(self: *AppStore, project: []const u8, thread: []const u8) bool {
-        const restore = if (self.last_live) |saved|
-            same(saved.active_thread, thread) and same(saved.active_project, project) and
-                self.liveEpoch(thread, saved.run_id) == saved.epoch
+        const restore = if (self.last_timeline) |*saved|
+            same(saved.active_thread, thread) and same(saved.active_project, project) and saved.current(self)
         else
             false;
-        // Keep the hot path bounded even if the user has paged back through
-        // thousands of entries or a tool has returned a very large payload.
-        const last = self.timeline_rows.getLastOrNull();
-        const save_epoch = if (last != null and self.timeline_rows.capacity <= 1024 and self.timeline_index.capacity() <= 2048 and
-            self.timeline_arena.queryCapacity() + self.edit_arena.queryCapacity() <= 4 << 20)
-            self.liveEpoch(self.active_thread, last.?.RunID)
-        else
-            null;
-        if (!restore and save_epoch == null) return false;
+        const revision = self.cacheRevision();
         if (!restore) {
-            self.discardLastLive();
-            self.last_live = .{
+            const save = revision orelse return false;
+            self.discardLastTimeline();
+            self.last_timeline = .{
+                .revision = save,
                 .timeline_arena = .init(self.allocator),
                 .edit_arena = .init(self.allocator),
             };
         }
-        self.last_live.?.exchange(self);
-        if (save_epoch) |epoch| {
-            self.last_live.?.run_id = last.?.RunID;
-            self.last_live.?.epoch = epoch;
-        } else self.discardLastLive();
+        self.last_timeline.?.exchange(self);
+        if (revision) |save| {
+            self.last_timeline.?.revision = save;
+        } else self.discardLastTimeline();
         return restore;
     }
 
@@ -679,8 +714,8 @@ pub const AppStore = struct {
     /// Removes a thread that the daemon deleted from the current snapshot, so its row goes at once.
     /// The snapshot that the `ThreadDeleted` event asks for confirms the removal.
     pub fn dropThread(self: *AppStore, id: []const u8) !void {
-        if (self.last_live) |saved| {
-            if (same(id, saved.active_thread)) self.discardLastLive();
+        if (self.last_timeline) |saved| {
+            if (same(id, saved.active_thread)) self.discardLastTimeline();
         }
         const snap = if (self.snapshot) |*s| s else return;
         const threads = snap.value.Threads orelse return;
@@ -974,8 +1009,8 @@ pub const AppStore = struct {
         if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
         self.updateTimelineFloor(plan.next_has_older);
-        if (self.last_live) |saved| {
-            if (self.liveEpoch(saved.active_thread, saved.run_id) != saved.epoch) self.discardLastLive();
+        if (self.last_timeline) |*saved| {
+            if ((dirty.sidebar or saved.revision == .live) and !saved.current(self)) self.discardLastTimeline();
         }
         const previous = self.dirty_chat;
         self.mark(dirty);
@@ -1120,8 +1155,8 @@ pub const AppStore = struct {
         if (self.connected and self.event_cursor > self.timeline_cutoff) self.refresh_snapshot = true;
         self.timeline = self.timeline_rows.items;
         self.updateTimelineFloor(plan.next_has_older);
-        if (self.last_live) |saved| {
-            if (self.liveEpoch(saved.active_thread, saved.run_id) != saved.epoch) self.discardLastLive();
+        if (self.last_timeline) |*saved| {
+            if ((dirty.sidebar or saved.revision == .live) and !saved.current(self)) self.discardLastTimeline();
         }
         const previous = self.dirty_chat;
         self.mark(dirty);
@@ -1135,6 +1170,9 @@ pub const AppStore = struct {
         // a skipped sequence means an earlier run/timeline transition may have been lost.
         const gap = self.event_cursor > 0 and ev.seq > self.event_cursor + 1;
         self.event_cursor = ev.seq;
+        if (self.last_timeline) |*saved| {
+            if (saved.revision == .idle and (gap or same(ev.thread_id, saved.active_thread))) self.discardLastTimeline();
+        }
         if (gap) {
             self.timeline_cutoff = 0;
             self.resetHistoryCache();
@@ -1159,7 +1197,7 @@ pub const AppStore = struct {
     }
 
     fn setOnline(self: *AppStore, online: bool) void {
-        if (!online) self.discardLastLive();
+        if (!online) self.discardLastTimeline();
         self.explicitly_offline = !online;
         const cleared = !online and self.active_runs.len != 0;
         if (!online) {
@@ -1201,6 +1239,9 @@ pub const AppStore = struct {
         if (self.explicitly_offline) return;
         const run = try std.json.parseFromSliceLeaky(p.Run, self.sent_run_arena.allocator(), json, p.parse_options);
         if (run.ID.len == 0 or run.ThreadID.len == 0) return;
+        if (self.last_timeline) |*saved| {
+            if (saved.revision == .idle and same(run.ThreadID, saved.active_thread)) self.discardLastTimeline();
+        }
         if (!active(run.State)) {
             self.mark(.{ .sidebar = true, .chat = true });
             return;
@@ -1280,6 +1321,7 @@ pub const AppStore = struct {
                     // A restarted/recreated daemon database can emit sequences lower than
                     // our cursor; reset cursors and force a full snapshot resync.
                     if (max_seq > 0 and max_seq < self.event_cursor) {
+                        self.discardLastTimeline();
                         self.resetHistoryCache();
                         self.event_cursor = 0;
                         self.timeline_cutoff = 0;
@@ -1356,6 +1398,7 @@ pub const AppStore = struct {
                         @field(self, spec[1]) = parsed;
                         if (spec[2] == p.ConnectInfo) {
                             if (self.daemon_pid != null and result.peer_pid != null and self.daemon_pid != result.peer_pid) {
+                                self.discardLastTimeline();
                                 self.known_revs = @splat(0);
                                 self.timeline_cutoff = 0;
                                 self.event_cursor = 0;
@@ -1792,6 +1835,94 @@ test "returning to a live turn retains owned streaming rows but never replays an
     ), "b");
     try store.select("p", "a");
     try std.testing.expect(store.timeline_pending and store.timeline.len == 0);
+}
+
+test "returning to an unchanged idle thread restores owned rows immediately and still requests a full page" {
+    const t = std.testing;
+    var store = try AppStore.init(t.allocator, "");
+    defer store.deinit();
+    store.setOnline(true);
+    const threads =
+        \\"Threads":[{"ID":"a","ProjectID":"p","Epoch":1,"LastActiveAt":"first"},{"ID":"b","ProjectID":"p","LastActiveAt":"second"}]
+    ;
+    try store.select("p", "a");
+    try store.applySnapshot(try p.parse(p.Snapshot, t.allocator, "{" ++ threads ++
+        \\,"CutoffSeq":10,"HasOlder":true,"Timeline":[{"ID":"r1","Seq":6,"Kind":"assistant","Text":"A"}]}
+    ), "a");
+    const first = store.timeline.ptr;
+    try store.select("p", "b");
+    try t.expect(store.timeline_pending and store.timeline.len == 0);
+    try store.applySnapshot(try p.parse(p.Snapshot, t.allocator, "{" ++ threads ++
+        \\,"CutoffSeq":11,"Timeline":[{"ID":"r2","Seq":8,"Kind":"assistant","Text":"B"}]}
+    ), "b");
+    try store.select("p", "a");
+    try t.expect(!store.timeline_pending and store.refresh_snapshot and store.timeline_cutoff == 0);
+    try t.expect(first == store.timeline.ptr);
+    try t.expect(store.has_older and store.oldest_seq == 6);
+    try t.expectEqualStrings("A", store.snapshot.?.value.Timeline.?[0].Text);
+    try store.applySnapshot(try p.parse(p.Snapshot, t.allocator, "{" ++ threads ++
+        \\,"CutoffSeq":12,"Timeline":[{"ID":"r1","Seq":6,"Kind":"assistant","Text":"A refreshed"}]}
+    ), "a");
+    try t.expectEqualStrings("A refreshed", store.timeline[0].Text);
+    try store.select("p", "b");
+    try t.expectEqualStrings("B", store.timeline[0].Text);
+    try t.expect(!store.has_older);
+}
+
+test "a send acknowledgement before the snapshot prevents replaying the previous turn as idle" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |sent_after_switch| {
+        var store = try AppStore.init(t.allocator, "");
+        defer store.deinit();
+        store.setOnline(true);
+        try store.select("p", "a");
+        try store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+            \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"old"}],"CutoffSeq":5,"Timeline":[{"ID":"r1","Seq":1,"RunID":"old"}]}
+        ), "a");
+        if (sent_after_switch) try store.select("p", "b");
+        try store.acceptSentRun(
+            \\{"ID":"new","ThreadID":"a","State":"running"}
+        );
+        if (!sent_after_switch) try store.select("p", "b");
+        try t.expect(store.last_timeline == null);
+        try store.select("p", "a");
+        try t.expect(store.timeline_pending and store.timeline.len == 0);
+    }
+}
+
+test "returning to a changed, busy or removed thread waits for fresh rows" {
+    const t = std.testing;
+    for (0..7) |case| {
+        var store = try AppStore.init(t.allocator, "");
+        defer store.deinit();
+        store.setOnline(true);
+        try store.select("p", "a");
+        try store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+            \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"old"}],"CutoffSeq":5,"Timeline":[{"ID":"r1","Seq":1,"Text":"old A"}]}
+        ), "a");
+        try store.select("p", "b");
+        try t.expect(store.last_timeline != null);
+        switch (case) {
+            0 => store.applyEvent(.{ .seq = 6, .kind = "RunStarted", .thread_id = "a" }),
+            1 => try store.dropThread("a"),
+            2 => store.setOnline(false),
+            3 => try store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+                \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"new"}],"CutoffSeq":6}
+            ), "b"),
+            4 => try store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+                \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"old","Epoch":2}],"CutoffSeq":6}
+            ), "b"),
+            5 => try store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+                \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"old"}],"Runs":[{"ID":"q","ThreadID":"a","State":"queued"}],"CutoffSeq":6}
+            ), "b"),
+            else => {
+                store.event_cursor = 5;
+                store.applyEvent(.{ .seq = 8, .kind = "RunFinished", .thread_id = "b" });
+            },
+        }
+        try store.select("p", "a");
+        try t.expect(store.timeline_pending and store.timeline.len == 0);
+    }
 }
 
 test "a late delta from before A to B to A cannot complete the new selection" {
