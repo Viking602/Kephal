@@ -981,7 +981,7 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
     try ringAnimated(c, gauge, fx.display_pct, fx, .composer);
     const x = gauge.right() + 5.5;
     const txt_r = rect(x, r.y, @max(0, r.right() - x - 8), r.h);
-    const base_ink = if (fx.display_pct >= 60) contextColor(c.palette, fx.display_pct) else c.palette.text_muted;
+    const base_ink = if (fx.display_pct >= 60) contextColor(c.palette, fx.display_pct) else b.composer.toolbarInk(c.palette);
     const motion_on = !c.scheduler.reduce_motion and !c.instant_transition;
     const text_ink = switch (fx.kind) {
         .idle => base_ink,

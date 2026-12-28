@@ -242,10 +242,9 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
   - Light 模式按主题校准：FireFly `rgba(42, 46, 54, 0.16)`、Nebula `rgba(34, 26, 82, 0.15)`、Graphite `rgba(22, 26, 34, 0.15)`。
 - **2px 蚀刻玻璃分割线（`sidebarEtchedDivider`）**：
   - 侧栏固定头部与可滚动会话列表之间采用全宽 `2px` 双线蚀刻缝：上方 `1px` 清晰主线（`sidebarSectionDividerColor`）+ 下方 `1px` 镜面高光/暗刻倒角（浅色 `rgba(255,255,255,0.68)`，深色 `rgba(0,0,0,0.28)`），建立明确但不刺眼的视觉分界。
-- **滚动潜入渐变唇（Scroll-Under Lip）**：
-  - 当内容区向上滚动（`scrollY > 2`）时，在固定头部正下方渲染无交互拦截（`IgnoreInput(true)`）的向下线性衰减柔影，使列表项柔和“潜入”玻璃顶栏下方而非生硬截断：
-    - 侧栏会话列表：`atelier-sb-scroll-lip`，高度 **`6px`**；
-    - 对话时间线：`conv-scroll-lip`，高度 **`7px`**（浅色 `rgba(20,26,36,0.045) → 0`，深色 `rgba(0,0,0,0.22) → 0`）。
+- **滚动时的顶部边界**
+  - 侧栏会话列表向上滚动时，固定头部下方保留 `6px` 渐变柔影（`atelier-sb-scroll-lip`），不拦截交互。
+  - 常规对话与 Bot 对话的消息从液态玻璃顶栏下方经过。顶栏材质和分割线不随滚动位置改变，底边外不绘制投影。
 
 ### 5.3 滚动条几何规范（`theme.go`）
 
@@ -377,7 +376,7 @@ Kephal 当前仅保留并精雕 **3 套官方核心主题**（所有历史遗留
 ### 8.3 中央主舞台与对话流（Zone 3A：`chat.go`, `chat_timeline.go`）
 
 - **40px 均质玻璃会话子顶栏（`atelier-island-hdr`）**：
-  - 全宽均质 `translucentGlassMaterial(p, hdrBase, 0.30, 0.30)`，清除自身顶部高光（`SheenTop/SpecEdge = Transparent`）以紧贴主岛上沿；底部 `1px` `BorderSubtle` 分割线 + 滚动后向下投射 `7px` `conv-scroll-lip`。
+  - 消息可滚入顶栏下方时，三端共用 `regularGlass` 液态玻璃透镜，按设备缩放和透明度调节磨砂与折射。底边内侧保留固定的 `1 DIP` 细分割线。减少透明度或高对比度开启时使用实色背景。
   - 左侧：7px 状态圆点（带 `2px` 柔和光晕）+ 单行截断标题（`13px / 620`）+ Worker 角色标签；
   - 右侧：对账提醒药丸（`NeedsReconcile`）+ 会话遥测胶囊 + 变更文件按钮（`H=24, R=8`，显示变更文件数与 +/- 行数）。
 - **消息流与阅读主道**：

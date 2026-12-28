@@ -814,13 +814,13 @@ pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
     return best;
 }
 
-fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
+fn header(f: *Frame, r: R, live_glass: bool) !void {
     try f.c.region(id("chat.header"), r, false, .default);
-    if (f.s.bot_active) return bot.header(f, r, scroll_y, live_glass);
+    if (f.s.bot_active) return bot.header(f, r, live_glass);
     const c = f.c;
     const s = f.s;
     const p_pal = c.palette;
-    try ui.glass.paintIslandHeaderGlass(c, r, scroll_y, live_glass);
+    try ui.glass.paintIslandHeaderGlass(c, r, live_glass);
     // Align controls to the 42 DIP visible interior (below the 1px stage border and above the 1px divider).
     const bar = rect(r.x, r.y + 1, r.w, @max(@as(f32, 0), r.h - 2));
     if (s.mode != .chat) {
@@ -1473,7 +1473,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 // behind the translucent Liquid Glass header bar with zero prefix blur stalls.
                 chat_header_rect = hdr;
             } else {
-                try header(&f, hdr, 0, false);
+                try header(&f, hdr, false);
             }
             pane.y += h;
             pane.h -= h;
@@ -1551,7 +1551,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             c.endLap(.composer, comp_t0);
             if (!chat_header_rect.isEmpty()) {
                 const header_first = c.scene.items.items.len;
-                try header(&f, chat_header_rect, if (f.thread.Archived) 0 else s.timeline.list.scroll_y, !f.thread.Archived);
+                try header(&f, chat_header_rect, !f.thread.Archived);
                 // Reduce Transparency removes the glass effects that
                 // normally delimit these two independently updated areas.
                 if (c.scene.scroll_blit) |*scroll| {
@@ -1565,7 +1565,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 try chat_annotations.paintContextMenu(&f);
             }
         } else {
-            if (!chat_header_rect.isEmpty()) try header(&f, chat_header_rect, 0, false);
+            if (!chat_header_rect.isEmpty()) try header(&f, chat_header_rect, false);
             s.compose.resetTransition();
         }
         if (stage_p < 0.999) {
@@ -1702,6 +1702,78 @@ test "ChangesFx animates enter, live diff deltas, exit, caps idle dt, snaps on t
     try t.expect(!s.changes_fx.isAnimating());
     try t.expectApproxEqAbs(@as(f64, 0.0), s.changes_fx.vis.value, 0.001);
     try t.expectEqual(@as(u32, 0), c.animationRate());
+}
+
+test "running chat completion repaints only the changing parts of the workbench" {
+    const a = std.testing.allocator;
+    var store = try Store.init(a, "render-transition");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    const Host = struct {
+        fn load(st: *Store, state: []const u8) !void {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(a);
+            const running = std.mem.eql(u8, state, "running");
+            try buf.print(a,
+                \\{{"CutoffSeq":{d},"Projects":[{{"ID":"p","Name":"Project"}}],"Threads":[{{"ID":"a","ProjectID":"p","Title":"Chat","Runtime":"codex"}}],
+                \\"Runs":[{{"ID":"r","ThreadID":"a","State":"{s}","Runtime":"codex","StartedAt":"2026-12-26T10:00:00Z"}}],
+                \\"Timeline":[{{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Review the implementation"}}
+            , .{ if (running) @as(usize, 82) else 83, state });
+            for (0..40) |i| {
+                try buf.print(a,
+                    \\,{{"Seq":{d},"ID":"a{d}","RunID":"r","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"Inspect the changes to the files, check that the content fits and compare step {d}."}}
+                    \\,{{"Seq":{d},"ID":"t{d}","RunID":"r","Kind":"tool","Title":"shell","Status":"completed","Text":"Inspect file number {d}"}}
+                , .{ 2 * i + 2, i, i, 2 * i + 3, i, i });
+            }
+            try buf.print(a,
+                \\,{{"Seq":82,"ID":"final","RunID":"r","Kind":"assistant","Phase":"final_answer","Status":"{s}","Text":"The changes are ready for review."}}]}}
+            , .{state});
+            try st.applySnapshot(try p.parse(p.Snapshot, a, buf.items), "a");
+        }
+    };
+    const width = 1600;
+    const height = 900;
+    const renderer = try ui.gpu.Renderer.open(null, width, height, 1);
+    defer renderer.close();
+    const c = try C.init(a, renderer);
+    defer c.deinit();
+    var work = try WorkbenchState.init(a);
+    defer work.deinit();
+    try Host.load(&store, "running");
+    const list = &work.timeline.list;
+    var marker: usize = 0;
+    var baseline: f64 = 0;
+    var now: f64 = 0;
+    for (0..36) |i| {
+        if (i == 6) try Host.load(&store, "completed");
+        now += if (i < 5) 0.25 else 1.0 / 60.0;
+        try c.beginFrame(width, height, 1, now);
+        _ = try paintChecked(c, &work, &store, c.viewport);
+        const mode = try c.finishFrame(false);
+        if (i == 5) {
+            try std.testing.expect(list.following_bottom and list.scroll_y > 2 * list.viewport_h);
+            // Last commentary row above the final tool, reply and end padding.
+            marker = list.itemCount() - 4;
+            baseline = list.rowOffset(marker) - list.scroll_y;
+            try std.testing.expect(baseline > 0 and baseline < list.viewport_h);
+        }
+        if (i >= 6 and i <= 9) {
+            try std.testing.expect(work.timeline.turn_folds.count() > 0);
+            try std.testing.expect(list.rowHeight(marker) > 0);
+            try std.testing.expectApproxEqAbs(baseline, list.rowOffset(marker) - list.scroll_y, 5);
+        }
+        if (!ui.gpu.tracks_drawables and i >= 5 and mode != .unchanged) {
+            try std.testing.expect(mode != .whole and c.cache.last_damage_rects > 0);
+            var pixels: i64 = 0;
+            for (renderer.damage.items) |area| pixels += area.pixels();
+            try std.testing.expect(pixels < width * height / 2);
+            if (i == 5) try std.testing.expect(pixels < width * height / 10);
+        }
+        if (i == 35) try std.testing.expectEqual(ui.scene.Mode.unchanged, mode);
+    }
+    try std.testing.expectEqual(0, work.timeline.turn_folds.count());
+    try std.testing.expect(list.following_bottom and list.scroll_y == list.maxScroll());
 }
 
 test {

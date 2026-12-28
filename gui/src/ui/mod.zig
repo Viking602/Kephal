@@ -18,6 +18,7 @@ test {
     _ = widgets;
     _ = liquid;
     _ = @import("widget_overlays.zig");
+    _ = @import("toast.zig");
     _ = glass;
     _ = platform;
     _ = stream_text;

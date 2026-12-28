@@ -252,6 +252,7 @@ pub fn projectedTokenRects(
 
 pub const Options = struct {
     placeholder: []const u8 = "",
+    placeholder_color: ?theme.Color = null,
     font: fonts.FontSpec = .{ .px = 14 },
     read_only: bool = false,
     borderless: bool = false,
@@ -941,7 +942,7 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
         var placeholder = try textLayout(c, o.placeholder, o, q[2], multi);
         defer placeholder.deinit();
         const py = originY(q, placeholder, multi, 0);
-        try placeholder.emitGlyphs(c.scene, x, py, c.palette.text_subtle);
+        try placeholder.emitGlyphs(c.scene, x, py, o.placeholder_color orelse c.palette.text_subtle);
         caret_y = py;
         caret_h = @max(l.line_height, placeholder.line_height);
     } else {

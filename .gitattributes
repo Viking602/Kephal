@@ -1,0 +1,8 @@
+# Unix interpreters also run the scripts embedded in cross-compiled binaries.
+*.sh text eol=lf
+*.py text eol=lf
+*.awk text eol=lf
+
+# Compiled shader payloads must survive a checkout byte for byte.
+*.dxbc binary
+*.spv binary

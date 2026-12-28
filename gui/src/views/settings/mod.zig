@@ -586,6 +586,8 @@ pub const SettingsData = struct {
     }
 };
 pub const Scroll = struct { offset: f32 = 0, height: f32 = 0, grab: f32 = 0 };
+pub const workspace_tab = 5;
+pub const workspace_folder_tab = 6;
 pub const PaletteRow = struct { key: u64, y: f32 };
 pub const OverlayState = struct { open: bool = false, selected: usize = 0, first: usize = 0 };
 pub const Editor = core.editor_core.EditorCore;
@@ -638,6 +640,8 @@ pub const SettingsState = struct {
     ws_edit_id: ?[]u8 = null,
     ws_folders: std.ArrayList(OwnedWsFolder) = .empty,
     ws_scroll: Scroll = .{},
+    ws_quick_scroll: Scroll = .{},
+    ws_reveal: ?usize = null,
     picker_dir_scroll: Scroll = .{},
     picker_dir_index: isize = -1,
     picker_dir_initialized: bool = false,
@@ -846,39 +850,62 @@ pub const SettingsState = struct {
         }
         s.ws_folders.clearRetainingCapacity();
         s.ws_scroll = .{};
+        s.ws_quick_scroll = .{};
+        s.ws_reveal = null;
+    }
+
+    pub fn workspaceFolderIndex(s: *const SettingsState, path: Str) ?usize {
+        const windows = @import("builtin").os.tag == .windows;
+        const separators = if (windows) "/\\" else "/";
+        const target = std.mem.trimEnd(u8, path, separators);
+        for (s.ws_folders.items, 0..) |existing, i| {
+            const bound = std.mem.trimEnd(u8, existing.path, separators);
+            if (!windows) {
+                if (equal(bound, target)) return i;
+                continue;
+            }
+            if (bound.len != target.len) continue;
+            for (bound, target) |a, b| {
+                if (std.ascii.toLower(a) != std.ascii.toLower(b) and
+                    !(std.fs.path.isSep(a) and std.fs.path.isSep(b))) break;
+            } else return i;
+        }
+        return null;
     }
 
     pub fn addWorkspaceFolder(s: *SettingsState, alias: Str, path: Str) !void {
         const trimmed = std.mem.trim(u8, path, " \t\r\n");
         if (trimmed.len == 0) return;
-        for (s.ws_folders.items) |existing| {
-            if (std.ascii.eqlIgnoreCase(existing.path, trimmed)) return;
+        if (s.workspaceFolderIndex(trimmed)) |idx| {
+            s.ws_reveal = idx;
+            return;
         }
         const a_dup = try s.allocator.dupe(u8, std.mem.trim(u8, alias, " \t\r\n"));
         errdefer s.allocator.free(a_dup);
         const p_dup = try s.allocator.dupe(u8, trimmed);
         errdefer s.allocator.free(p_dup);
         try s.ws_folders.append(s.allocator, .{ .alias = a_dup, .path = p_dup });
+        s.ws_reveal = s.ws_folders.items.len - 1;
     }
 
     pub fn removeWorkspaceFolder(s: *SettingsState, idx: usize) void {
         if (idx >= s.ws_folders.items.len) return;
         const removed = s.ws_folders.orderedRemove(idx);
+        s.ws_reveal = null;
         s.allocator.free(removed.alias);
         s.allocator.free(removed.path);
     }
 
     pub fn showWorkspaceModal(s: *SettingsState, existing: ?protocol.Project) !void {
         try s.showProjectPicker();
-        s.clearWorkspaceDraft();
-        s.picker_tab = 5;
-        s.picker_focus_page = 5;
+        s.picker_tab = workspace_tab;
         if (existing) |proj| {
             s.ws_edit_id = try s.allocator.dupe(u8, proj.ID);
             try (try s.editor(id("picker.ws.name"), "", false)).setText(proj.Name);
             if (proj.Folders) |folders| {
                 for (folders) |fl| try s.addWorkspaceFolder(fl.Alias, fl.Path);
             }
+            s.ws_reveal = null;
         } else {
             try (try s.editor(id("picker.ws.name"), "", false)).setText("");
         }
@@ -974,6 +1001,7 @@ pub const SettingsState = struct {
         try s.resetOverlay(&s.palette, "palette.search");
     }
     pub fn showProjectPicker(s: *SettingsState) !void {
+        s.clearWorkspaceDraft();
         s.picker_tab = 0;
         s.picker_focus_page = null;
         s.picker_dir_scroll = .{};
@@ -983,6 +1011,17 @@ pub const SettingsState = struct {
         s.picker_dir_cache_valid = false;
         s.picker_dir_truncated = false;
         try s.resetOverlay(&s.picker, "picker.search");
+    }
+    pub fn backFromFolderPicker(s: *SettingsState) void {
+        s.picker_tab = if (s.picker_tab == workspace_folder_tab) workspace_tab else 0;
+        s.picker_dir_index = -1;
+        s.picker_dir_scroll = .{};
+    }
+    pub fn dismissProjectPicker(s: *SettingsState) void {
+        if (s.picker_tab == workspace_folder_tab) {
+            s.backFromFolderPicker();
+            s.picker.open = true;
+        } else s.picker.open = false;
     }
     fn resetOverlay(s: *SettingsState, overlay: *OverlayState, name: Str) !void {
         try (try s.editor(id(name), "", false)).setText("");
@@ -1025,6 +1064,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("overlays.zig");
     _ = @import("sandbox_projects.zig");
     _ = @import("project_git.zig");
     _ = @import("settings_modal.zig");

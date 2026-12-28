@@ -572,7 +572,7 @@ fn revoke(m: *Manager, a: A, p: wire.RevokeParams) !Str {
 
 /// Snapshot the route before leaving the lock. Configuration changes can
 /// disconnect this Rpc but never redirect the outstanding request.
-fn exchange(m: *Manager, a: A, ep: *Endpoint, remote: Str, msg: Envelope, idle_ms: u32, limit_ms: u32) !Str {
+fn exchange(m: *Manager, a: A, ep: *Endpoint, remote: Str, msg: Envelope, timeouts: Rpc.Timeouts) !Str {
     if (builtin.is_test and m.lab.offline) return error.NotConnected;
     const r = ep.rpc orelse return error.Offline;
     const data = try stringify(a, msg);
@@ -582,7 +582,7 @@ fn exchange(m: *Manager, a: A, ep: *Endpoint, remote: Str, msg: Envelope, idle_m
     m.mu.unlock(m.io);
     defer m.mu.lockUncancelable(m.io);
     const bulk = wire.bulkRead(copied.method);
-    const bytes = try r.callWithProgress(a, dest, data, idle_ms, limit_ms, if (bulk) .bulk else .command);
+    const bytes = try r.callTimed(a, dest, data, timeouts, if (bulk) .bulk else .command);
     const resp = try parse(Reply, a, try unpack(a, bytes, bulk));
     if (resp.version != 1 or !eq(resp.host, copied.host) or !eq(resp.caller, copied.caller) or !eq(resp.peer_id, copied.peer_id))
         return error.WrongTarget;
@@ -618,7 +618,7 @@ fn pair(m: *Manager, a: A, p: wire.PairParams) !Str {
     try ep.grant(g);
     errdefer ep.rpc.?.revoke(host.id, true);
     const msg = Envelope{ .host = token.host, .caller = d.node_id, .peer_id = token.peer_id, .method = "pair.accept" };
-    const ack = try m.exchange(a, ep, host.id, msg, 15_000, 15_000);
+    const ack = try m.exchange(a, ep, host.id, msg, .{ .idle_ms = 15_000, .limit_ms = 15_000 });
     const permissions = try parse(struct { thread_id: Str, control: bool, approve: bool }, a, ack);
     if (!eq(permissions.thread_id, token.thread_id) or permissions.control != token.control or permissions.approve != token.approve) return error.InvalidInvitation;
     if (m.closed.load(.acquire) or !eq((try ep.online(a)).local_id, network.local_id)) return error.Offline;
@@ -642,6 +642,31 @@ fn unpack(a: A, bytes: Str, bulk: bool) !Str {
     if (!std.mem.startsWith(u8, bytes, compressed)) return bytes;
     if (!bulk or bytes.len <= compressed.len) return error.InvalidResponse;
     return shared.zstd.decompressAlloc(a, bytes[compressed.len..], Rpc.max_frame) catch return error.InvalidResponse;
+}
+
+// An unscoped sidebar catalog has no long poll or transcript. Reconnect
+// quickly when the peer is silent, but keep the normal budget once the
+// response starts, even for a large project list on a slow link.
+fn catalogOnly(p: wire.Call, scope: Str) bool {
+    if (scope.len != 0 or !eq(p.method, "snapshot")) return false;
+    if (p.params == .null) return true;
+    if (p.params != .object) return false;
+    const thread = p.params.object.get("ThreadID") orelse return true;
+    return thread == .string and thread.string.len == 0;
+}
+
+test "tailnet short first reply wait is limited to unscoped device catalogs" {
+    const t = std.testing;
+    var p = wire.Call{ .peer_id = "desk", .method = "snapshot" };
+    try t.expect(catalogOnly(p, ""));
+    try t.expect(!catalogOnly(p, "restricted"));
+    const body = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"ThreadID\":\"chat\"}", .{});
+    defer body.deinit();
+    p.params = body.value;
+    try t.expect(!catalogOnly(p, ""));
+    p.params = .null;
+    p.method = "sync";
+    try t.expect(!catalogOnly(p, ""));
 }
 
 fn call(m: *Manager, a: A, p: wire.Call, command_id: Str) !Str {
@@ -670,7 +695,11 @@ fn call(m: *Manager, a: A, p: wire.Call, command_id: Str) !Str {
         const elapsed = Io.Clock.awake.now(m.io).toMilliseconds() -| start;
         const remaining: u32 = @intCast(std.math.clamp(wire.read_limit_ms - elapsed, 1, wire.read_limit_ms));
         const limit = if (mutation) 25_000 else if (wire.bulkRead(p.method)) remaining else wire.read_idle_ms;
-        const result = m.exchange(a, m.endpoint(g.peer.mode), g.peer.device_id, msg, if (mutation) 25_000 else wire.read_idle_ms, limit) catch |err| {
+        const result = m.exchange(a, m.endpoint(g.peer.mode), g.peer.device_id, msg, .{
+            .first_ms = if (catalogOnly(p, g.peer.thread_id)) 4000 else null,
+            .idle_ms = if (mutation) 25_000 else wire.read_idle_ms,
+            .limit_ms = limit,
+        }) catch |err| {
             if (!mutation and attempt == 0 and err == error.DeliveryUnknown and Io.Clock.awake.now(m.io).toMilliseconds() -| start < 28_000) continue;
             return err;
         };
@@ -850,7 +879,10 @@ fn attemptDelivery(m: *Manager, a: A, job: Outbox.Work) !Outbox.Result {
             try stringify(a, wire.RunParams{ .ThreadID = item.thread_id, .Text = item.text }),
     };
     const remaining: u32 = @intCast(std.math.clamp(item.expires_ms -| m.nowMs(), 1, 120_000));
-    const bytes = try m.exchange(a, m.endpoint(g.peer.mode), g.peer.device_id, msg, if (job.check) 6000 else 10_000, if (job.check) 6000 else remaining);
+    const bytes = try m.exchange(a, m.endpoint(g.peer.mode), g.peer.device_id, msg, .{
+        .idle_ms = if (job.check) 6000 else 10_000,
+        .limit_ms = if (job.check) 6000 else remaining,
+    });
     _ = try Outbox.allowed(a, m.vault.data, job);
     if (builtin.is_test and !job.check and m.lab.lost_ack) {
         m.lab.lost_ack = false;

@@ -409,6 +409,7 @@ const Host = struct {
             const serial = d.c.serial;
             const had_overlay = d.overlay();
             const was_cli = d.work.surface.usesSessions();
+            const selection = d.store.selection_generation;
             h.needs_unfocused_paint = false;
             h.last_insets_left = h.window.titlebarInsets().left;
             const mode = h.frame() catch |err| {
@@ -444,8 +445,11 @@ const Host = struct {
                 // frame immediately settles (e.g. one pointer move).
                 loop.trim = .{ .dirty = true };
             }
-            // Actions run after paint. Start the new surface or overlay before sleeping again.
-            if (d.c.requested and (was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay()))) {
+            // Selection actions run after paint. Drain any ready reply and
+            // present the selected thread before sleeping for another vsync.
+            if (d.c.requested and (selection != d.store.selection_generation or
+                was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay())))
+            {
                 h.immediate_followup = true;
                 loop.allow_followup = true;
             }
@@ -528,7 +532,7 @@ const Host = struct {
             h.bounds_dirty = false;
             d.prefs_dirty = true;
         }
-        d.flush() catch |err| logGuiError(d.io, d.config.dir, "exit.flush", err);
+        d.flushAtExit() catch |err| logGuiError(d.io, d.config.dir, "exit.flush", err);
         d.flushBootstrapCache();
         if (builtin.os.tag == .linux and d.config.persist) if (d.c.renderer) |r| r.savePipelineCache(std.heap.c_allocator, d.io, d.config.dir);
         if (!h.smoke_mode and (d.worker != null or d.early_start != null) and !d.daemon_shutdown_requested) d.shutdownDaemonIfIdle();

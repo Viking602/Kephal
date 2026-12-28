@@ -272,22 +272,27 @@ pub const Hub = struct {
     }
 
     pub fn sendControl(self: *Hub, line: []const u8) void {
-        self.broadcast(line, false);
+        _ = self.broadcast(line, false);
     }
 
     pub fn sendFrame(self: *Hub, line: []const u8) void {
-        self.broadcast(line, true);
+        _ = self.trySendFrame(line);
+    }
+
+    /// A shared-memory slot only needs a lease if a reader can acknowledge it.
+    pub fn trySendFrame(self: *Hub, line: []const u8) bool {
+        return self.broadcast(line, true);
     }
 
     // Frames prefer GUI surfaces and fall back to the daemon if none exist.
     // Keep the common case on the stack, without capping the number of clients.
-    fn broadcast(self: *Hub, line: []const u8, frame: bool) void {
+    fn broadcast(self: *Hub, line: []const u8, frame: bool) bool {
         var local: [16]*ClientConn = undefined;
         self.mu.lockUncancelable(self.io);
         const capacity = self.clients.count();
         const targets: []*ClientConn = if (capacity <= local.len) &local else self.a.alloc(*ClientConn, capacity) catch {
             self.mu.unlock(self.io);
-            return;
+            return false;
         };
         defer if (capacity > local.len) self.a.free(targets);
         var has_surface = false;
@@ -310,11 +315,13 @@ pub const Hub = struct {
         }
         self.mu.unlock(self.io);
 
+        var delivered = false;
         for (targets[0..count]) |cc| {
             defer cc.release();
             const copy = self.a.dupe(u8, line) catch continue;
-            if (!cc.enqueueOwned(copy)) self.removePtr(cc);
+            if (cc.enqueueOwned(copy)) delivered = true else self.removePtr(cc);
         }
+        return delivered;
     }
 };
 
@@ -322,6 +329,7 @@ test "control and frame broadcasts include every matching client after the first
     const t = std.testing;
     var hub = Hub.init(t.allocator, t.io);
     defer hub.clients.deinit(t.allocator);
+    try t.expect(!hub.trySendFrame("no readers\n"));
     var clients: [18]ClientConn = undefined;
     for (&clients, 0..) |*client, i| {
         client.* = .{ .a = t.allocator, .io = t.io, .hub = &hub, .id = i, .role = .control, .ch = undefined };
@@ -332,9 +340,9 @@ test "control and frame broadcasts include every matching client after the first
     };
     for (&clients) |*client| try hub.clients.put(t.allocator, client.id, client);
     hub.sendControl("ready\n");
-    hub.sendFrame("fallback\n");
+    try t.expect(hub.trySendFrame("fallback\n"));
     clients[0].role = .surface;
-    hub.sendFrame("surface\n");
+    try t.expect(hub.trySendFrame("surface\n"));
     for (&clients, 0..) |*client, i| {
         try t.expectEqual(@as(usize, if (i == 0) 3 else 2), client.queue.items.len);
         try t.expectEqualStrings("ready\n", client.queue.items[0]);

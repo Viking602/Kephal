@@ -35,7 +35,7 @@ pub const Trailer = struct {
         const len = std.mem.readInt(u64, buf[16..24], .little);
         const raw = std.mem.readInt(u64, buf[24..32], .little);
         if (off == 0 or len == 0) return error.InvalidTrailerBounds;
-        if (off +| len +| trailer_size != file_size or raw > 1024 << 20) return error.TrailerBoundsMismatch;
+        if (off +| len +| trailer_size != file_size or raw > package_limit or file_size > package_limit) return error.TrailerBoundsMismatch;
         var sha: [32]u8 = undefined;
         @memcpy(&sha, buf[32..64]);
         return .{ .payload_offset = off, .payload_len = len, .uncompressed_bytes = raw, .payload_sha256 = sha };
@@ -52,8 +52,14 @@ pub fn isSafeRelPath(rel: []const u8) bool {
     return true;
 }
 
+const package_limit = 1024 << 20;
+
 fn readWholeFileAlloc(a: Allocator, io: std.Io, path: []const u8) ![]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 << 20));
+    return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(package_limit));
+}
+
+fn checkSize(total: usize, added: usize) !void {
+    if (total > package_limit or added > package_limit - total) return error.PackageTooLarge;
 }
 
 fn writeWholeFile(io: std.Io, path: []const u8, data: []const u8) !void {
@@ -81,12 +87,14 @@ fn appendDirFiles(a: Allocator, io: std.Io, root: []const u8, rel_prefix: []cons
         if (ent.kind == .directory) {
             try appendDirFiles(a, io, root, rel, out, file_count);
         } else if (ent.kind == .file) {
+            if (!isSafeRelPath(rel)) return error.UnsafeArchivePath;
             const full = try std.fs.path.join(a, &.{ root, rel });
             defer a.free(full);
-            const data = try readWholeFileAlloc(a, io, full);
-            defer a.free(data);
-
             var len_buf: [12]u8 = undefined;
+            try checkSize(out.items.len, len_buf.len + rel.len);
+            const remaining = package_limit - out.items.len - len_buf.len - rel.len;
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, full, a, .limited(remaining));
+            defer a.free(data);
             std.mem.writeInt(u32, len_buf[0..4], @intCast(rel.len), .little);
             std.mem.writeInt(u64, len_buf[4..12], data.len, .little);
             try out.appendSlice(a, &len_buf);
@@ -100,6 +108,7 @@ fn appendDirFiles(a: Allocator, io: std.Io, root: []const u8, rel_prefix: []cons
 pub fn pack(a: Allocator, io: std.Io, stub_path: []const u8, src_dir: []const u8, out_path: []const u8) !struct { files: usize, raw: usize, compressed: usize } {
     const stub = try readWholeFileAlloc(a, io, stub_path);
     defer a.free(stub);
+    if (stub.len == 0) return error.EmptyStub;
 
     var raw_buf: std.ArrayList(u8) = .empty;
     defer raw_buf.deinit(a);
@@ -123,13 +132,16 @@ pub fn pack(a: Allocator, io: std.Io, stub_path: []const u8, src_dir: []const u8
         .payload_sha256 = digest,
     }).encode();
 
-    var final_buf: std.ArrayList(u8) = .empty;
-    defer final_buf.deinit(a);
-    try final_buf.ensureTotalCapacity(a, stub.len + comp.len + trailer_size);
-    try final_buf.appendSlice(a, stub);
-    try final_buf.appendSlice(a, comp);
-    try final_buf.appendSlice(a, &tr);
-    try writeWholeFile(io, out_path, final_buf.items);
+    // Use the same limit as verify/extract. Stream each part directly to
+    // staging so a failed build leaves the previous setup executable usable.
+    try checkSize(stub.len, comp.len + tr.len);
+    var result = try std.Io.Dir.cwd().createFileAtomic(io, out_path, .{ .replace = true, .make_path = true });
+    defer result.deinit(io);
+    try result.file.writeStreamingAll(io, stub);
+    try result.file.writeStreamingAll(io, comp);
+    try result.file.writeStreamingAll(io, &tr);
+    try result.file.sync(io);
+    try result.replace(io);
     return .{ .files = file_count, .raw = raw_buf.items.len, .compressed = comp.len };
 }
 
@@ -302,6 +314,12 @@ pub fn main(init: std.process.Init) !void {
     writeOut(io, line);
 }
 
+test "writer and reader share the package size limit" {
+    try checkSize(package_limit - trailer_size, trailer_size);
+    try std.testing.expectError(error.PackageTooLarge, checkSize(package_limit - trailer_size, trailer_size + 1));
+    try std.testing.expectError(error.PackageTooLarge, checkSize(std.math.maxInt(usize), 1));
+}
+
 test "installer pack -> verify -> extract roundtrip with Zstd and SHA-256" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(a, .{});
@@ -329,6 +347,9 @@ test "installer pack -> verify -> extract roundtrip with Zstd and SHA-256" {
 
     const tr = try verifyPayload(a, io, setup);
     try std.testing.expectEqual(@as(u64, 14), tr.payload_offset);
+    try writeWholeFile(io, stub, "");
+    try std.testing.expectError(error.EmptyStub, pack(a, io, stub, source, setup));
+    try std.testing.expectEqualDeep(tr, try readTrailer(io, setup));
 
     const extracted = try verifyAndExtract(a, io, setup, dest);
     try std.testing.expectEqual(@as(usize, 2), extracted);
