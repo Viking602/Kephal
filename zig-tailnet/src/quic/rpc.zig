@@ -491,13 +491,25 @@ const Transfer = struct {
     }
 };
 
+pub const Timeouts = struct {
+    first_ms: ?u32 = null,
+    idle_ms: u32,
+    limit_ms: u32,
+
+    fn idle(t: Timeouts, tr: Transfer) u32 {
+        if (tr.last == 0) return t.first_ms orelse t.idle_ms;
+        return t.idle_ms;
+    }
+};
+
 /// Extend a request at the idle deadline only for *its own* new response
 /// bytes or acknowledged upload range. Traffic for other calls on this
 /// connection cannot keep a stalled operation alive.
-fn awaitReply(r: *Rpc, w: *Waiter, id: u64, tr: *Transfer, idle_ms: u32, limit_ms: u32) void {
-    const stop = r.time() + @as(u64, limit_ms) * std.time.ns_per_ms;
+fn awaitReply(r: *Rpc, w: *Waiter, id: u64, tr: *Transfer, timeouts: Timeouts) void {
+    const stop = r.time() + @as(u64, timeouts.limit_ms) * std.time.ns_per_ms;
     while (true) {
         const now = r.time();
+        const idle_ms = timeouts.idle(tr.*);
         if (now >= stop or idle_ms == 0) return;
         const deadline = @min(stop, now + @as(u64, idle_ms) * std.time.ns_per_ms);
         w.event.waitTimeout(r.io, .{ .deadline = .{ .clock = .awake, .raw = .fromNanoseconds(deadline) } }) catch |err| switch (err) {
@@ -522,6 +534,10 @@ fn awaitReply(r: *Rpc, w: *Waiter, id: u64, tr: *Transfer, idle_ms: u32, limit_m
 }
 
 pub fn callWithProgress(r: *Rpc, a: Allocator, remote: Str, data: Str, idle_ms: u32, limit_ms: u32, lane: Quic.Lane) ![]u8 {
+    return r.callTimed(a, remote, data, .{ .idle_ms = idle_ms, .limit_ms = limit_ms }, lane);
+}
+
+pub fn callTimed(r: *Rpc, a: Allocator, remote: Str, data: Str, timeouts: Timeouts, lane: Quic.Lane) ![]u8 {
     var waiter: Waiter = undefined;
     var tr = Transfer{ .lane = lane };
     const id = queue: {
@@ -545,7 +561,7 @@ pub fn callWithProgress(r: *Rpc, a: Allocator, remote: Str, data: Str, idle_ms: 
         break :queue id;
     };
     r.signal();
-    r.awaitReply(&waiter, id, &tr, idle_ms, limit_ms);
+    r.awaitReply(&waiter, id, &tr, timeouts);
     const result = blk: {
         r.mu.lockUncancelable(r.io);
         defer r.mu.unlock(r.io);
@@ -692,6 +708,17 @@ test "a second live waiter protects its connection when a sibling times out" {
     try t.expect(!protectsConnection(&live, @splat(9)));
     live.event.set(t.io);
     try t.expect(!protectsConnection(&live, @splat(8)));
+}
+
+test "a bulk read switches to its full idle budget after its own first reply bytes" {
+    const t = std.testing;
+    var tr = Transfer{ .lane = .bulk };
+    const timeouts = Timeouts{ .first_ms = 4000, .idle_ms = 12000, .limit_ms = 120000 };
+    try t.expect(!tr.advanced(1024, 0));
+    try t.expectEqual(4000, timeouts.idle(tr));
+    try t.expect(tr.advanced(1024, 1));
+    try t.expectEqual(12000, timeouts.idle(tr));
+    try t.expect(!tr.advanced(2048, 1));
 }
 
 test "only progress of the original upload or download extends a weak-link call" {

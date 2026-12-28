@@ -17,6 +17,7 @@ pub const Action = union(enum) {
     match: t.MatchParams,
     new_current,
     expand: Str,
+    retry_catalog: Str,
     create: struct { peer_id: Str, project_id: Str },
     select: struct { peer_id: Str, thread_id: Str },
 };
@@ -67,12 +68,16 @@ pub const State = struct {
 /// Each independently expanded device owns its catalog. The selected
 /// transcript can change without invalidating any other device's rows.
 pub const Group = struct {
+    pub const Notice = enum { loading, waiting, no_reply, offline, denied, unavailable };
+
     peer_id: Str,
     node_id: Str,
     scope: Str,
     ticket: u64 = 0,
+    started_at: f64 = 0,
     next_refresh: f64 = 0,
     failed: bool = false,
+    notice: Notice = .loading,
     snapshot: ?std.json.Parsed(t.Snapshot) = null,
     catalog: b.remote.Catalog = .{},
 
@@ -83,6 +88,17 @@ pub const Group = struct {
         a.free(g.scope);
     }
 };
+
+/// Discovery is a hint. A manual pairing may use a custom service port.
+pub fn advertised(status: t.Status, peer: t.Peer) bool {
+    for (status.networks) |n| {
+        if (n.mode != peer.mode or !n.enabled) continue;
+        for (n.peers) |dev| {
+            if (dev.usable and b.same(dev.node_id, peer.node_id) and b.same(dev.id, peer.device_id)) return true;
+        }
+    }
+    return false;
+}
 
 pub const Choice = struct {
     group: ?*const Group = null,
@@ -107,16 +123,13 @@ pub fn choices(a: std.mem.Allocator, v: View) ![]const Choice {
     for (v.status.peers) |p| {
         if (!p.outgoing or p.pending) continue;
         const n = v.network(p.mode);
-        const found = for (n.peers) |dev| {
-            if (dev.usable and b.same(dev.node_id, p.node_id) and b.same(dev.id, p.device_id)) break true;
-        } else false;
         try list.append(a, .{
             .mode = p.mode,
             .node_id = p.node_id,
             .device_id = p.device_id,
             .peer_id = p.peer_id,
             .name = b.fallback(p.name, p.device_id),
-            .online = n.enabled and found,
+            .online = advertised(v.status, p),
             .control = p.control,
             .can_create = p.control and p.thread_id.len == 0 and n.enabled,
         });
@@ -181,7 +194,8 @@ pub fn heading(f: *b.Frame, device: ?Choice, r: b.R) !void {
     try c.icon(if (open) .chevron_down else .chevron_right, rect(r.x, cy - 6, 12, 12), ink);
     try c.icon(.monitor, rect(r.x + 12, cy - 7.5, 15, 15), ink);
     if (item.online) try c.box(rect(r.x + 23, cy + 2, 5, 5), 2.5, c.palette.ok_text);
-    const detail = if (local) "" else if (!connected) s.tr("Enable", "启用") else if (!paired) s.tr("Connect", "连接") else if (!item.control) s.tr("Read only", "只读") else "";
+    const cached = if (item.group) |g| g.snapshot != null and g.failed and (!active or v.fetching or v.offline) else false;
+    const detail = if (local) "" else if (!connected) s.tr("Enable", "启用") else if (!paired) s.tr("Connect", "连接") else if (cached) s.tr("Cached", "已缓存") else if (!item.control) s.tr("Read only", "只读") else "";
     const width: f32 = if (detail.len == 0) 0 else 10 + try b.textWidth(c, detail, 11.5, .regular);
     try c.labelStyled(r.inset(.{ .left = 33, .right = width + 6 }), item.name, .{ .px = 13, .weight = .medium, .color = if (active) c.palette.accent else c.palette.text_muted, .ellipsis = true });
     if (detail.len > 0) try c.label(rect(r.right() - width, r.y, width, r.h), detail, 11.5, if (!paired or !connected) c.palette.accent else c.palette.text_muted, false);
@@ -201,8 +215,25 @@ pub fn heading(f: *b.Frame, device: ?Choice, r: b.R) !void {
 
 pub fn note(f: *b.Frame, group: *const Group, r: b.R) !void {
     const s = f.s;
-    const text = if (group.failed) s.tr("Couldn’t load sessions", "暂时无法加载会话") else if (group.snapshot == null) s.tr("Loading sessions…", "正在加载会话…") else if (s.side.running_only) s.tr("No running sessions", "没有运行中的会话") else if (s.side.search.textLen() != 0) s.tr("No matches", "没有匹配的会话") else s.tr("No projects yet", "暂无项目");
-    try f.c.label(r.inset(.{ .left = 24 }), text, 12, f.c.palette.text_subtle, false);
+    const c = f.c;
+    const retry = group.failed and group.ticket == 0;
+    const text = if (group.failed or group.snapshot == null) switch (group.notice) {
+        .loading => s.tr("Loading sessions…", "正在加载会话…"),
+        .waiting => s.tr("Waiting for Kephal…", "等待远端 Kephal 响应…"),
+        .no_reply => s.tr("No reply from Kephal", "远端 Kephal 未响应"),
+        .offline => s.tr("Device unavailable", "设备连接不可用"),
+        .denied => s.tr("Check pairing", "请检查配对授权"),
+        .unavailable => s.tr("Couldn’t load sessions", "暂时无法加载会话"),
+    } else if (s.side.running_only) s.tr("No running sessions", "没有运行中的会话") else if (s.side.search.textLen() != 0) s.tr("No matches", "没有匹配的会话") else s.tr("No projects yet", "暂无项目");
+    const area = r.inset(.{ .left = 24, .right = if (retry) 58 else 4 });
+    try c.labelStyled(area, text, .{ .px = 12, .color = c.palette.text_muted, .ellipsis = true });
+    if (retry) {
+        const key = b.keyId(b.id("machine.retry.catalog"), group.peer_id);
+        const button = rect(r.right() - 54, r.y + 2, 52, r.h - 4);
+        const clicked = try highlight(c, key, button, false, true);
+        try c.labelWeight(button, s.tr("Retry", "重试"), 12, .medium, c.palette.accent, true);
+        if (clicked) try emit(f, .{ .retry_catalog = group.peer_id });
+    }
 }
 
 pub fn request(f: *b.Frame, r: b.R, p: t.Match) !void {

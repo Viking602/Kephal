@@ -168,10 +168,17 @@ const Queue = struct {
     }
 
     fn removeQueuedMethod(q: *Queue, method: []const u8) ?*Completion {
+        return q.removeQueued(.{ .method = method });
+    }
+
+    fn removeQueued(q: *Queue, target: union(enum) { method: []const u8, ticket: u64 }) ?*Completion {
         var prev: ?*Completion = null;
         var it = q.head;
         while (it) |node| : (it = node.next) {
-            if (std.mem.eql(u8, node.method, method)) {
+            if (switch (target) {
+                .method => |method| std.mem.eql(u8, node.method, method),
+                .ticket => |ticket| node.ticket == ticket,
+            }) {
                 if (prev) |pnode| pnode.next = node.next else q.head = node.next;
                 if (q.tail == node) q.tail = prev;
                 node.next = null;
@@ -555,6 +562,7 @@ const RemoteRead = struct {
     pending: Queue = .{},
     thread: ?std.Thread = null,
     busy: bool = false,
+    active_ticket: u64 = 0,
     cancel: ?rpc.Stop = null,
 
     fn begin(r: *RemoteRead) ?*const rpc.Stop {
@@ -578,6 +586,58 @@ const RemoteRead = struct {
         if (r.cancel) |*flag| flag.deinit();
     }
 };
+
+// Share a FIFO across a bounded set of lazy readers. A silent host must
+// not block a second device, and folding one row only cancels its read.
+const CatalogReads = struct {
+    pending: Queue = .{},
+    readers: [3]RemoteRead = @splat(.{}),
+
+    fn spare(pool: *CatalogReads) ?*RemoteRead {
+        var waiting = pool.pending.len;
+        for (&pool.readers) |*r| {
+            if (r.thread == null) return r;
+            if (!r.busy) {
+                if (waiting == 0) return null;
+                waiting -= 1;
+            }
+        }
+        return null;
+    }
+
+    fn cancel(pool: *CatalogReads, io: std.Io, ticket: u64) void {
+        if (ticket == 0) return;
+        if (pool.pending.removeQueued(.{ .ticket = ticket })) |old| return old.deinit();
+        for (&pool.readers) |*r| {
+            if (r.active_ticket == ticket) return r.interrupt(io);
+        }
+    }
+};
+
+test "catalog workers cancel only the folded device, queued or in flight" {
+    const t = std.testing;
+    var pool: CatalogReads = .{};
+    defer for (&pool.readers) |*r| r.join();
+    const first = pool.readers[0].begin() orelse return error.NoHandle;
+    const second = pool.readers[1].begin() orelse return error.NoHandle;
+    for (pool.readers[0..2], 1..) |*r, id| {
+        r.busy = true;
+        r.active_ticket = id;
+    }
+    for (3..6) |id| {
+        const job = try t.allocator.create(Completion);
+        job.* = .{ .allocator = t.allocator, .ticket = id };
+        pool.pending.push(job);
+    }
+    defer while (pool.pending.pop()) |job| job.deinit();
+    pool.cancel(t.io, 4);
+    pool.cancel(t.io, 1);
+    try t.expect(first.isSet() and !second.isSet());
+    try t.expectEqual(2, pool.pending.len);
+    try t.expectEqual(3, pool.pending.head.?.ticket);
+    try t.expect(pool.pending.head.?.next == pool.pending.tail);
+    try t.expectEqual(5, pool.pending.tail.?.ticket);
+}
 
 test "switching a remote conversation interrupts the active read and starts the next one with a fresh handle" {
     const t = std.testing;
@@ -617,7 +677,7 @@ pub const AsyncWorker = struct {
     tailnet_pending: Queue = .{},
     tailnet_watch: RemoteRead = .{},
     tailnet_page: RemoteRead = .{},
-    tailnet_catalog: RemoteRead = .{},
+    tailnet_catalog: CatalogReads = .{},
     tailnet_local_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
@@ -722,7 +782,7 @@ pub const AsyncWorker = struct {
         self.stopping.set(io);
         self.tailnet_watch.interrupt(io);
         self.tailnet_page.interrupt(io);
-        self.tailnet_catalog.interrupt(io);
+        for (&self.tailnet_catalog.readers) |*r| r.interrupt(io);
         self.cancelHistory();
         self.cv.broadcast(io);
     }
@@ -740,7 +800,8 @@ pub const AsyncWorker = struct {
         if (self.tailnet_thread) |thread| thread.join();
         self.tailnet_watch.join();
         self.tailnet_page.join();
-        self.tailnet_catalog.join();
+        for (&self.tailnet_catalog.readers) |*r| r.join();
+        while (self.tailnet_catalog.pending.pop()) |node| node.deinit();
         if (self.tailnet_local_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
@@ -810,6 +871,13 @@ pub const AsyncWorker = struct {
         defer self.mutex.unlock(io);
         self.tailnet_watch.interrupt(io);
         self.tailnet_page.interrupt(io);
+    }
+
+    pub fn cancelTailnetCatalog(self: *AsyncWorker, ticket: u64) void {
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.tailnet_catalog.cancel(io, ticket);
     }
 
     pub fn cancelHistory(self: *AsyncWorker) void {
@@ -895,19 +963,20 @@ pub const AsyncWorker = struct {
                     self.pending.push(node);
                 }
             },
-            .tailnet_watch, .tailnet_page, .tailnet_catalog => {
+            .tailnet_catalog => {
+                const pool = &self.tailnet_catalog;
+                if (pool.spare()) |read| {
+                    read.thread = try std.Thread.spawn(shared.worker_thread, runLane, .{ self, route, read });
+                }
+                pool.pending.push(node);
+            },
+            .tailnet_watch, .tailnet_page => {
                 if (self.bg_thread == null) {
                     self.pending.push(node);
                 } else {
-                    const read = switch (route) {
-                        .tailnet_watch => &self.tailnet_watch,
-                        .tailnet_catalog => &self.tailnet_catalog,
-                        else => &self.tailnet_page,
-                    };
+                    const read = if (route == .tailnet_watch) &self.tailnet_watch else &self.tailnet_page;
                     if (read.thread == null) read.thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, route });
-                    // Device catalogs coexist. Switching a chat cannot cancel
-                    // an unrelated device or delay sends behind an offline host.
-                    if (route != .tailnet_catalog) read.interrupt(io);
+                    read.interrupt(io);
                     read.pending.push(node);
                 }
             },
@@ -1113,6 +1182,14 @@ pub const AsyncWorker = struct {
     }
 
     fn rpcLoop(self: *AsyncWorker, lane: Lane) void {
+        self.runLane(lane, switch (lane) {
+            .tailnet_watch => &self.tailnet_watch,
+            .tailnet_page => &self.tailnet_page,
+            else => null,
+        });
+    }
+
+    fn runLane(self: *AsyncWorker, lane: Lane, read: ?*RemoteRead) void {
         const io = self.client.io;
         var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
         defer conn.deinit();
@@ -1127,8 +1204,7 @@ pub const AsyncWorker = struct {
             .title => unreachable, // Per-conversation workers use titleLoop.
             .github => &self.github_pending,
             .tailnet => &self.tailnet_pending,
-            .tailnet_watch => &self.tailnet_watch.pending,
-            .tailnet_page => &self.tailnet_page.pending,
+            .tailnet_watch, .tailnet_page => &read.?.pending,
             .tailnet_catalog => &self.tailnet_catalog.pending,
             .tailnet_local => &self.tailnet_local_pending,
             .input => &self.input_pending,
@@ -1144,9 +1220,7 @@ pub const AsyncWorker = struct {
             .title => unreachable,
             .github => &self.github_busy,
             .tailnet => &self.tailnet_busy,
-            .tailnet_watch => &self.tailnet_watch.busy,
-            .tailnet_page => &self.tailnet_page.busy,
-            .tailnet_catalog => &self.tailnet_catalog.busy,
+            .tailnet_watch, .tailnet_page, .tailnet_catalog => &read.?.busy,
             .tailnet_local => &self.tailnet_local_busy,
             .input => &self.input_busy,
         };
@@ -1156,17 +1230,16 @@ pub const AsyncWorker = struct {
                 self.cv.waitUncancelable(io, &self.mutex);
             const node = if (self.stopping.isSet()) null else queue.pop();
             busy.* = node != null;
-            if (node != null) switch (lane) {
-                .tailnet_watch => conn.stop = self.tailnet_watch.begin() orelse self.client.stop,
-                .tailnet_page => conn.stop = self.tailnet_page.begin() orelse self.client.stop,
-                .tailnet_catalog => conn.stop = self.tailnet_catalog.begin() orelse self.client.stop,
-                else => {},
+            if (node) |job| if (read) |r| {
+                r.active_ticket = job.ticket;
+                conn.stop = r.begin() orelse self.client.stop;
             };
             self.mutex.unlock(io);
             const job = node orelse return;
             defer {
                 self.mutex.lockUncancelable(io);
                 busy.* = false;
+                if (read) |r| r.active_ticket = 0;
                 self.cv.broadcast(io);
                 self.mutex.unlock(io);
             }
