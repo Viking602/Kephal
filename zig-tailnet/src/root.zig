@@ -22,5 +22,7 @@ pub const Derp = @import("transport/derp.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("transport/deadline.zig");
+    _ = @import("transport/route.zig");
     _ = @import("interop.zig");
 }

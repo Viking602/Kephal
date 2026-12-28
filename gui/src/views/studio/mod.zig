@@ -8,6 +8,10 @@ pub const dag_attention = @import("dag_attention.zig");
 pub const kanban_board = @import("kanban_board.zig");
 pub const hud_dashboard = @import("hud_dashboard.zig");
 
+test {
+    _ = dag_canvas;
+}
+
 pub fn tr(lang: Language, en: []const u8, zh: []const u8) []const u8 {
     return if (lang == .zh_CN) zh else en;
 }
