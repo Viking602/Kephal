@@ -601,6 +601,24 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
     return slot.value_ptr;
 }
 
+// A closed turn only displays counts. Keep the edit classification across
+// switches, without retaining command text, history arenas or UI state.
+// Plans and subagents still need the full path even when folded.
+fn foldedToolEdit(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry) !?bool {
+    if (e.Text.len > 8192 or e.OutputHead.len + e.OutputTail.len > 8192) return null;
+    var key = b.id("chat.folded.tool");
+    for ([_][]const u8{ e.Kind, e.Title, e.Text, e.OutputHead, e.OutputTail }) |field| key = b.keyId(key, field);
+    const edits = &f.s.timeline.folded_edits;
+    if (edits.get(key)) |edit| return edit;
+    if (e.isSubagentEntry()) return null;
+    const info = try tools.classifyIn(scratch, e);
+    if (info.is_plan_update) return null;
+    const edit = info.category == .edit;
+    if (edits.count() >= 4096) edits.clearRetainingCapacity();
+    try edits.put(f.s.allocator, key, edit);
+    return edit;
+}
+
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     // Keep a closing detail mounted until its last visible frame.
@@ -642,6 +660,7 @@ pub const State = struct {
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
     doc_bytes: usize = 0,
     tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
+    folded_edits: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     history_version: u64 = 0,
     live_floor: i64 = 0,
     agent_reports: agents.Reports = .{},
@@ -910,6 +929,7 @@ pub const State = struct {
         while (iter.next()) |d| d.deinit();
         s.docs.deinit(a);
         s.clearToolCache(a);
+        s.folded_edits.deinit(a);
         s.agent_reports.sources.deinit(a);
         s.segments.deinit(a);
         s.inspected.deinit(a);
@@ -2272,7 +2292,7 @@ fn segments(f: *b.Frame) !usize {
     var last_work: usize = entries.len;
     var reply: ?usize = null;
     var replies: std.StringHashMapUnmanaged(usize) = .empty;
-    var indexed_until = start.entry;
+    var indexed_replies = false;
     for (entries[start.entry..], start.entry..) |e, i| {
         if (!hiddenEntry(e)) last_work = i;
         if (f.run) |run| {
@@ -2284,14 +2304,18 @@ fn segments(f: *b.Frame) !usize {
         }
         if (b.same(e.Kind, "assistant") and !hiddenEntry(e)) reply = i;
         if (b.same(e.Kind, "usage")) {
-            // Most receipts belong to the preceding reply. Index only the
-            // prefix needed by a delayed receipt from a different run.
+            // A partial page can start mid-turn. The daemon puts missing
+            // usage at the head of that page, before the matching reply.
+            // Keep the usual adjacent case cheap, but resolve out-of-order
+            // receipts against the whole rebuilt range once, by run ID.
             var owner = reply;
-            if (e.RunID.len != 0 and (reply == null or !b.same(entries[reply.?].RunID, e.RunID))) {
-                for (entries[indexed_until..i], indexed_until..) |prev, j| {
-                    if (b.same(prev.Kind, "assistant") and !hiddenEntry(prev)) try replies.put(f.c.temp(), prev.RunID, j);
+            if (e.RunID.len != 0 and (indexed_replies or reply == null or !b.same(entries[reply.?].RunID, e.RunID))) {
+                if (!indexed_replies) {
+                    for (entries[start.entry..], start.entry..) |item, j| {
+                        if (item.RunID.len != 0 and b.same(item.Kind, "assistant") and !hiddenEntry(item)) try replies.put(f.c.temp(), item.RunID, j);
+                    }
+                    indexed_replies = true;
                 }
-                indexed_until = i;
                 owner = replies.get(e.RunID);
             }
             if (owner) |j| try s.usage.put(f.s.allocator, j, i);
@@ -2319,6 +2343,7 @@ fn segments(f: *b.Frame) !usize {
     var raw_keys: std.ArrayList(u64) = .empty;
     var group_run: []const u8 = "";
     var group_live = false;
+    var group_folded = false;
     var emitted_live = false;
     var run_meta_key: ?u64 = null;
     var run_slot_key: u64 = 0;
@@ -2341,6 +2366,9 @@ fn segments(f: *b.Frame) !usize {
             raw.clearRetainingCapacity();
             group_run = run_id;
             group_live = active;
+            const turn = turnKey(f.store.active_thread, run_id);
+            group_folded = !active and run_id.len > 0 and !f.s.bot_active and
+                s.live_turn_key != turn and !s.expanded.contains(turn) and !s.turn_folds.contains(turn);
             run_meta_key = null;
             run_slot_key = 0;
             run_slot_was_known = false;
@@ -2348,12 +2376,14 @@ fn segments(f: *b.Frame) !usize {
         }
         if (active) s.latest = i;
         _ = scratch.reset(.retain_capacity);
-        const tool_meta = if (isFoldableWorkRow(e)) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
+        const tool = isFoldableWorkRow(e);
+        const folded_edit = if (tool and group_folded) try foldedToolEdit(f, scratch.allocator(), e) else null;
+        const tool_meta = if (tool and folded_edit == null) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
         const parsed_plan = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update))
             try plans.parsePlan(scratch.allocator(), planEntry(e))
         else
             null;
-        const kind: Kind = if (b.same(e.Kind, "plan") or parsed_plan != null) .plan else if (tool_meta != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
+        const kind: Kind = if (b.same(e.Kind, "plan") or parsed_plan != null) .plan else if (tool) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
         if (kind == .plan and parsed_plan != null) s.latest_plan = i;
         const merge = (kind == .tools or kind == .reasoning) and raw.items.len != 0 and raw.items[raw.items.len - 1].kind == kind;
         if (!merge) {
@@ -2381,6 +2411,12 @@ fn segments(f: *b.Frame) !usize {
             // the latest invocation, while `g.calls` still reports total invocations.
             const step = toolStepKey(f, e);
             const known = try s.known_entries.getOrPut(f.s.allocator, step);
+            g.calls += 1;
+            if (folded_edit) |edit| {
+                g.edits += @intFromBool(edit);
+                run_meta_key = null;
+                continue;
+            }
             const tm = tool_meta.?;
             const prev_meta = if (run_meta_key) |rk| s.tool_cache.getPtr(rk) else null;
             const merged_into_run = prev_meta != null and sameToolRun(prev_meta.?, tm);
@@ -2418,7 +2454,6 @@ fn segments(f: *b.Frame) !usize {
                     new_calls += 1;
                 }
             }
-            g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
             if (tm.is_subagent and !tm.agent_closed) {
                 g.subagents.add(tm.agent_runtime, tm.agent_status);
@@ -4814,7 +4849,7 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
             try std.testing.expectEqual(5000, before);
             return b.p.parse(b.p.History, std.testing.allocator,
                 \\{"Entries":[{"Seq":1,"ID":"question","RunID":"run","Kind":"input","Text":"one prompt"},
-                \\{"Seq":2,"ID":"old","Kind":"tool","RunID":"run","Title":"shell","Text":"ls","Status":"completed"}]}
+                \\{"Seq":2,"ID":"old","Kind":"tool","RunID":"run","Title":"File change","Text":"file.txt","Status":"completed"}]}
             );
         }
     };
@@ -4830,10 +4865,18 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     for (s.segments.items) |g| if (g.kind == .turn) {
         turns += 1;
         try std.testing.expectEqual(2, g.calls);
+        try std.testing.expectEqual(1, g.edits);
     };
     try std.testing.expectEqual(1, turns);
+    try std.testing.expectEqual(0, s.tool_cache.count());
+    try std.testing.expectEqual(2, s.folded_edits.count());
+    // Opening the turn must build the real labels for both pages.
+    try s.expanded.put(a, turnKey("a", "run"), {});
+    s.revision = null;
     s.list.setStickToBottom(true);
     try t.advance(33);
+    try std.testing.expectEqual(2, s.tool_cache.count());
+    try std.testing.expectEqual(tools.ToolCategory.edit, s.tool_cache.get(entryKey("a", f.store.timeline[1])).?.category);
     try std.testing.expectEqual(4, (try store.historyView(&view)).timeline.len);
     try std.testing.expectEqual(2, store.timeline.len);
 }
@@ -5067,6 +5110,58 @@ test "delayed usage is attached to the latest reply in the matching run" {
     try std.testing.expectEqual(2, usage.get(0).?);
     try std.testing.expectEqual(4, usage.get(1).?);
     try std.testing.expectEqual(5, usage.get(3).?);
+}
+
+test "a partial turn keeps its receipt and bottom position when history arrives during the reveal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "partial-turn");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Seq":50,"ID":"call","RunID":"r","Kind":"tool","Title":"shell","Status":"completed","Text":"pwd"},
+        \\{"Seq":50,"ID":"other-usage-ctx","RunID":"other","Kind":"usage"},
+        \\{"Seq":50,"ID":"r-usage-ctx","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":72}"},
+        \\{"Seq":51,"ID":"note","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Checking"},
+        \\{"Seq":52,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Done"}]}
+    ), "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 820, 560, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    try tester.frame();
+    const s = &work.timeline;
+    try t.expectEqual(1, s.usage.count());
+    try t.expectEqual(2, s.usage.get(4).?);
+    try t.expect(s.paint_offset > 0);
+    const start = s.reveal_start;
+    const height = s.list.rowHeight(s.list.itemCount() - 2);
+    const y = s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y + s.paint_offset;
+    const Source = struct {
+        pub fn read(_: @This(), _: i64) !std.json.Parsed(b.p.History) {
+            return b.p.parse(b.p.History, t.allocator,
+                \\{"Entries":[
+                \\{"Seq":1,"ID":"older","Kind":"assistant","Text":"1\n\n2\n\n3\n\n4\n\n5\n\n6\n\n7\n\n8\n\n9\n\n10\n\n11\n\n12\n\n13\n\n14\n\n15\n\n16\n\n17\n\n18\n\n19\n\n20"},
+                \\{"Seq":2,"ID":"question","RunID":"r","Kind":"input","Text":"Check"},
+                \\{"Seq":3,"ID":"usage","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":72}"}]}
+            );
+        }
+    };
+    const Cache = @typeInfo(@TypeOf(store.history_cache.?)).pointer.child;
+    store.history_cache = try Cache.collect(a, 50, Source{}, .{});
+    store.dirty_chat += 1;
+    var view: b.Store = undefined;
+    f.store = try store.historyView(&view);
+    try tester.advance(80);
+    try t.expectEqual(1, s.usage.count());
+    try t.expectEqual(start, s.reveal_start);
+    try t.expect(s.list.scroll_y > 0 and s.paint_offset == 0);
+    try t.expectEqual(height, s.list.rowHeight(s.list.itemCount() - 2));
+    try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
 }
 
 test "an interrupted Markdown cache fill can retry the same bytes" {
@@ -7696,9 +7791,15 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     return 14;
 }
 
-const reveal_row_duration: f64 = 0.23;
-const reveal_stagger: f64 = 0.020;
-const reveal_max_rank: usize = 6;
+// Start on the first populated frame. Leave the rows legible even during
+// their stagger delay and let the visible motion span several display frames.
+const reveal_row_duration: f64 = 0.220;
+const reveal_stagger: f64 = 0.014;
+const reveal_max_rank: usize = 4;
+
+fn revealElapsed(now: f64, start: f64) f64 {
+    return @max(0, now - start);
+}
 
 fn revealTotalDuration(first: usize, last: usize) f64 {
     const span: usize = if (last > first) @min(reveal_max_rank, last - first - 1) else 0;
@@ -8049,7 +8150,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     if (!folding_turn and row_first_item < c.scene.items.items.len) if (s.reveal_start) |start| {
         if (motionAllowed(f)) {
             const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
-            const dt_rev = @max(@as(f64, 0), c.now - start) + 0.016;
+            const dt_rev = revealElapsed(c.now, start);
             if (dt_rev < total_dur) {
                 const vis_first = s.paint_window_ctx.reveal_first;
                 const vis_last = s.paint_window_ctx.reveal_last;
@@ -8062,12 +8163,15 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 };
                 const delay = @as(f64, @floatFromInt(rank)) * reveal_stagger;
                 const local_t = std.math.clamp((dt_rev - delay) / reveal_row_duration, 0.0, 1.0);
-                const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, local_t));
-                const op = std.math.clamp(u / 0.52, 0.0, 1.0);
-                const sc: f32 = 0.968 + 0.032 * u;
-                const dy = (1.0 - u) * 5.0 * c.scale;
+                const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutQuad, local_t));
+                const op = 0.76 + 0.24 * u;
+                const sc: f32 = 0.978 + 0.022 * u;
+                const dy = (1.0 - u) * 9.0 * c.scale;
                 const px = (r.x + r.w * rowFocalPivotRatio(s, entries, i, total)) * c.scale;
-                const py = (r.y + @min(@max(h, 24), 220) * 0.52) * c.scale;
+                // A long reply may start thousands of pixels above the clip.
+                // Scale around the visible portion so its tail stays in view.
+                const clip = c.layer.clip;
+                const py = (@max(r.y, clip.y) + @min(r.y + h, clip.bottom())) * 0.5 * c.scale;
                 c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, dy, sc, sc, px, py, op);
             }
         }
@@ -10068,6 +10172,11 @@ fn beforePaintList(c: *b.C, r: b.R, list: *b.core.virtual_list.VirtualList, padd
         try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, down, &budget, true, scrolling_up and down == vis_after.first);
         covered += list.rowHeight(down);
     }
+    // A page starting inside a folded turn can be shorter than the window.
+    // Keep the latest message against the composer while the prefix loads.
+    // This is a paint offset only, so it never becomes part of a cached row.
+    if ((f.store.has_older or f.store.history_cache != null) and !s.history_slot and list.following_bottom and !f.s.bot_active)
+        s.paint_offset = @floatCast(@max(0, r.h - list.totalHeight()));
 }
 
 // Pre-measure active streaming tail rows (reasoning + assistant), live unfold
@@ -10525,6 +10634,9 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 break;
             }
         }
+        // Hand control straight back to scrolling. Re-ranking the reveal
+        // against a moving viewport would make rows jump backwards.
+        if (incoming_scroll or s.navigator.scroll != null) s.reveal_start = null;
         // Suppress row hover highlights & hover-reveal action buttons while actively scrolling
         // (matching native macOS scroll views) so buttons do not strobe at 120 Hz or invalidate scroll-blit.
         const suppress_row_hover = c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming_scroll or s.navigator.scroll != null);
@@ -10700,7 +10812,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         // at full display refresh rate (ProMotion/60Hz+) and settles strictly to 0 FPS.
         if (s.reveal_start) |start| {
             const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
-            const dt_rev = @max(@as(f64, 0), c.now - start) + 0.016;
+            const dt_rev = revealElapsed(c.now, start);
             if (dt_rev < total_dur and motionAllowed(f)) {
                 // Keep stationary chrome frozen while rows settle into focus.
                 c.scene.scroll_base = list_first_item;
@@ -12178,33 +12290,47 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
     try tester.advance(420);
     try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
 
-    // 2. Switch to thread t2 (4 rows): staggered spatial depth reveal must animate at full cadence
-    //    with distinct spatial scales (< 1.0) across rows on early frames.
+    // 2. Time spent waiting for the new snapshot cannot consume the reveal.
     try store.select("p1", "t2");
+    try tester.advance(16);
+    try t.expect(state.timeline.reveal_on_load and state.timeline.reveal_start == null);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
     tester.ctx.instant_transition = false;
     tester.ctx.requestFrame();
-    try tester.advance(16);
+    try tester.advance(350);
     try t.expect(state.timeline.reveal_start != null);
     var min_sx: f32 = 1.0;
-    var max_sx: f32 = 0.0;
     var scaled_items: usize = 0;
+    var visible_glyphs: usize = 0;
     for (tester.ctx.scene.items.items) |it| {
         const sx = it.i.transform0[0];
         if (sx < 0.999) {
+            if (it.i.params[0] == 2) {
+                try t.expect(it.i.params[3] >= 0.75);
+                visible_glyphs += 1;
+            }
             scaled_items += 1;
             min_sx = @min(min_sx, sx);
-            max_sx = @max(max_sx, sx);
         }
     }
-    try t.expect(scaled_items > 0);
-    try t.expect(min_sx >= 0.967 and min_sx < 0.998);
-    // Stagger produces distinct progress across rows (newest row further along than oldest row).
-    try t.expect(max_sx - min_sx > 0.002);
+    try t.expect(scaled_items > 0 and visible_glyphs > 0);
+    try t.expect(min_sx >= 0.97 and min_sx < 0.985);
+    // At 80 ms even the newest row should still be visibly settling.
+    try tester.advance(80);
+    var slowest: f32 = 1;
+    var fastest: f32 = 0;
+    for (tester.ctx.scene.items.items) |it| {
+        const sx = it.i.transform0[0];
+        if (sx >= 1) continue;
+        slowest = @min(slowest, sx);
+        fastest = @max(fastest, sx);
+    }
+    try t.expect(slowest > min_sx and fastest < 0.995);
+    try t.expect(fastest - slowest > 0.003);
 
     // 3. After full cascade settles, reveal_start clears, every item rests at 1:1 scale,
     //    and subsequent idle frames produce .unchanged (strictly 0 FPS at rest).
-    try tester.advance(420);
+    try tester.advance(210);
     try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
     for (tester.ctx.scene.items.items) |it| {
         try t.expectApproxEqAbs(@as(f32, 1.0), it.i.transform0[0], 0.0001);
@@ -12213,11 +12339,20 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
     try tester.advance(16);
     try t.expect(tester.mode == .unchanged);
 
+    // A wheel event during a switch hands the list back to scrolling immediately.
+    try store.select("p1", "t1");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+    try tester.advance(16);
+    try t.expect(state.timeline.reveal_start != null);
+    try tester.wheel(480, 240, -48);
+    try tester.advance(16);
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+
     // 4. Under ReduceMotion, switching threads snaps cleanly with zero spatial scale and
     //    no pending reveal timer.
     tester.ctx.scheduler.reduce_motion = true;
-    try store.select("p1", "t1");
-    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+    try store.select("p1", "t2");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
     tester.ctx.instant_transition = false;
     tester.ctx.requestFrame();
     try tester.advance(16);
