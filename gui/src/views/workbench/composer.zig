@@ -745,7 +745,7 @@ fn attachmentTargetHeight(f: *const b.Frame, files: []const b.p.Attachment, widt
     if (files.len == 0) return 0;
     const side: f32 = if (width < 680) 11 else 15;
     var flow = b.image_lightbox.AttachmentLayout{ .area = rect(0, 0, @max(1, width - side * 2), 0) };
-    for (files) |file| _ = flow.next(f.s.images != null and b.image_lightbox.isImage(file));
+    for (files) |file| _ = flow.next(f, file);
     return @max(62, flow.heightUsed() + 14);
 }
 
@@ -2161,6 +2161,45 @@ const Toolbar = struct {
     }
 };
 
+test "playing a draft video preserves the attachment and its remove button never plays it" {
+    const t = std.testing;
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(t.allocator, 740, 235, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            const frame = b.Frame.get(c);
+            frame.actions = .empty;
+            try frame.s.compose.bind(frame);
+            try paint(frame, area);
+        }
+    };
+    tester.setView(View.draw, &f);
+    try tester.frame();
+    try work.compose.addAttachment(.{ .name = "clip.mp4", .path = if (std.fs.path.sep == '/') "/tmp/clip.mp4" else "C:\\clip.mp4" });
+    tester.ctx.requestFrame();
+    try tester.advance(16);
+    try tester.advance(400);
+    const key = w.childId(b.id("attachment"), 0);
+    for ([_]u64{ key, b.keyId(key, "remove") }, 0..) |id, index| {
+        const r = for (tester.ctx.layout.hitRegions()) |hit| {
+            if (hit.id == id) break hit.rect.intersect(hit.clip);
+        } else return error.MissingControl;
+        const x = r.x + r.w / 2;
+        const y = r.y + r.h / 2;
+        try t.expectEqual(id, tester.hitIdAt(x, y).?);
+        try tester.click(x, y);
+        try tester.advance(16);
+        try t.expectEqual(1 - index, work.compose.draft().files.items.len);
+        try t.expectEqual(1 - index, f.actions.items.len);
+        if (index == 0) try t.expect(f.actions.items[0] == .play_video);
+    }
+}
+
 test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
     const t = std.testing;
     for ([_]f32{ 0, 71, 104 }) |tier| {
@@ -2523,10 +2562,9 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         if (clip_h < target_att_h - 0.5) try c.scene.pushClip(c.pixels(rect(r.x + side_pad - 2, att_top - 4, r.w - side_pad * 2 + 4, clip_h + 4)), 0);
         var flow = b.image_lightbox.AttachmentLayout{ .area = rect(r.x + side_pad, att_top, r.w - side_pad * 2, 0) };
         for (d.files.items, 0..) |file, i| {
-            const image = f.s.images != null and b.image_lightbox.isImage(file);
-            const chip = flow.next(image);
+            const chip = flow.next(f, file);
             const key = w.childId(b.id("attachment"), i);
-            if (image) {
+            if (b.image_lightbox.hasPreview(f, file)) {
                 try b.image_lightbox.attachmentThumbnail(f, key, chip, file);
                 const close = rect(chip.right() - 15, chip.y - 2, 17, 17);
                 const hit = try c.control(b.keyId(key, "remove"), close, true);
@@ -2556,10 +2594,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             try c.scene.pushClip(c.pixels(clip_r), 0);
             var flow = b.image_lightbox.AttachmentLayout{ .area = rect(r.x + side_pad, att_top, r.w - side_pad * 2, 0) };
             for (d.exiting_files.items) |file| {
-                const image = f.s.images != null and b.image_lightbox.isImage(file);
-                const chip = flow.next(image);
-                try c.border(chip, if (image) 10 else 12, p.surface_raised, p.border_subtle, 1);
-                if (!image) {
+                const preview = b.image_lightbox.hasPreview(f, file);
+                const chip = flow.next(f, file);
+                try c.border(chip, if (preview) 10 else 12, p.surface_raised, p.border_subtle, 1);
+                if (!preview) {
                     try c.fileIcon(b.fallback(file.path, file.name), rect(chip.x + 8, chip.y + (chip.h - 14) / 2, 14, 14));
                     try c.labelWeight(rect(chip.x + 26, chip.y, @max(0, chip.w - 34), chip.h), b.fallback(file.name, file.path), 12, .medium, p.text, false);
                 }

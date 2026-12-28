@@ -22,7 +22,7 @@ const Callbacks = extern struct {
     on_close_requested: *const fn (*anyopaque) callconv(.c) void,
     on_wake: *const fn (*anyopaque) callconv(.c) void,
     is_caption_point: *const fn (*anyopaque, f32, f32) callconv(.c) bool,
-    consume_titlebar_repeat: *const fn (*anyopaque, f32, f32, bool) callconv(.c) bool,
+    titlebar_control_click: *const fn (*anyopaque, f32, f32, bool) callconv(.c) bool,
 };
 
 extern "c" fn kephal_macos_window_open(*const Callbacks, bool, *u32, *u32) ?*Handle;
@@ -67,6 +67,8 @@ extern "c" fn kephal_macos_select_files(?*Handle, *usize) ?[*]u8;
 extern "c" fn kephal_macos_open_url([*]const u8, usize) bool;
 extern "c" fn kephal_macos_reveal_path([*]const u8, usize) bool;
 extern "c" fn kephal_macos_open_path([*]const u8, usize) bool;
+extern "c" fn kephal_macos_video_poster([*]const u8, usize, *u32, *u32, *f64) ?[*]u8;
+extern "c" fn kephal_macos_play_video(?*Handle, [*]const u8, usize, [*]const u8, usize, [*]const u8, usize) bool;
 extern "c" fn kephal_macos_clipboard_read_image_png(*usize) ?[*]u8;
 extern "c" fn kephal_macos_clipboard_has_files() bool;
 extern "c" fn kephal_macos_clipboard_read_files(*usize) ?[*]u8;
@@ -203,6 +205,20 @@ pub fn openPath(_: std.mem.Allocator, path: []const u8) !void {
     if (!kephal_macos_open_path(path.ptr, path.len)) return error.OpenLinkFailed;
 }
 
+pub fn videoPoster(a: std.mem.Allocator, path: []const u8) !ui.VideoPoster {
+    var w: u32 = 0;
+    var h: u32 = 0;
+    var duration: f64 = 0;
+    const raw = kephal_macos_video_poster(path.ptr, path.len, &w, &h, &duration) orelse return error.NoVideoPoster;
+    defer kephal_macos_free(raw);
+    return .{ .pixels = try a.dupe(u8, raw[0 .. w * h * 4]), .width = w, .height = h, .duration = duration };
+}
+
+pub fn playVideo(window: *Window, path: []const u8, title: []const u8, failure: []const u8) !void {
+    if (!kephal_macos_play_video(window.handle, path.ptr, path.len, title.ptr, title.len, failure.ptr, failure.len))
+        return error.VideoUnavailable;
+}
+
 pub fn clipboardReadImagePng(a: std.mem.Allocator, _: ?*Window) !?[]u8 {
     var len: usize = 0;
     const raw = kephal_macos_clipboard_read_image_png(&len) orelse return null;
@@ -301,7 +317,7 @@ pub const Window = struct {
     title_height: i32 = 50,
     caption_buttons_width: i32 = 0,
     caption_exclusions: []const @import("core").geometry.Rect = &.{},
-    titlebar_control_down: bool = false,
+    last_click_on_titlebar_control: bool = false,
     modal: bool = false,
     caret: ?[3]i32 = null,
     cursor: ui.Cursor = .arrow,
@@ -331,7 +347,7 @@ pub const Window = struct {
             .on_close_requested = onCloseRequested,
             .on_wake = onWake,
             .is_caption_point = isCaptionPoint,
-            .consume_titlebar_repeat = consumeTitlebarRepeat,
+            .titlebar_control_click = titlebarControlClick,
         };
         var dpi: u32 = 96;
         var hz: u32 = 60;
@@ -601,7 +617,9 @@ pub const Window = struct {
         self.send(.{ .dpi_change = dpi });
     }
     fn onFocusChange(ptr: *anyopaque, is_focused: bool) callconv(.c) void {
-        fromCtx(ptr).send(.{ .focus_change = is_focused });
+        const self = fromCtx(ptr);
+        if (!is_focused) self.last_click_on_titlebar_control = false;
+        self.send(.{ .focus_change = is_focused });
     }
     fn onFileDrop(ptr: *anyopaque, paths: [*]const [*:0]const u8, count: usize) callconv(.c) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -623,12 +641,12 @@ pub const Window = struct {
         return false;
     }
 
-    fn consumeTitlebarRepeat(ptr: *anyopaque, x: f32, y: f32, repeated: bool) callconv(.c) bool {
+    fn titlebarControlClick(ptr: *anyopaque, x: f32, y: f32, repeated: bool) callconv(.c) bool {
         const self = fromCtx(ptr);
         // Opening a panel can change the hit map before the next mouse-down.
         // Keep the whole click sequence with the control that started it.
-        self.titlebar_control_down = (repeated and self.titlebar_control_down) or self.titlebarControl(x, y);
-        return repeated and self.titlebar_control_down;
+        self.last_click_on_titlebar_control = (repeated and self.last_click_on_titlebar_control) or self.titlebarControl(x, y);
+        return self.last_click_on_titlebar_control;
     }
 
     fn isCaptionPoint(ptr: *anyopaque, dip_x: f32, dip_y: f32) callconv(.c) bool {
@@ -640,17 +658,30 @@ pub const Window = struct {
     }
 };
 
+test "the whole mode switch track takes the first mouse down before native toolbar dragging" {
+    const t = std.testing;
+    var win: Window = .{ .caption_exclusions = &.{.{ .x = 520, .y = 16, .w = 104, .h = 28 }} };
+    for ([_]f32{ 520, 546, 572, 598, 623.5 }) |x| {
+        try t.expect(Window.titlebarControlClick(&win, x, 30, false));
+        try t.expect(!Window.isCaptionPoint(&win, x, 30));
+    }
+    try t.expect(!Window.titlebarControlClick(&win, 519, 30, false));
+    try t.expect(Window.isCaptionPoint(&win, 519, 30));
+    try t.expect(!Window.titlebarControlClick(&win, 30, 30, false));
+    try t.expect(!Window.isCaptionPoint(&win, 30, 30));
+}
+
 test "titlebar double click stays with its control across a popover relayout" {
     const t = std.testing;
     var win: Window = .{ .caption_exclusions = &.{.{ .x = 520, .y = 17, .w = 26, .h = 26 }} };
     try t.expect(!Window.isCaptionPoint(&win, 533, 30));
-    try t.expect(!Window.consumeTitlebarRepeat(&win, 533, 30, false));
-    try t.expect(Window.consumeTitlebarRepeat(&win, 533, 30, true));
+    try t.expect(Window.titlebarControlClick(&win, 533, 30, false));
+    try t.expect(Window.titlebarControlClick(&win, 533, 30, true));
     win.caption_exclusions = &.{};
-    try t.expect(Window.consumeTitlebarRepeat(&win, 534, 30, true));
-    try t.expect(!Window.consumeTitlebarRepeat(&win, 300, 30, false));
-    try t.expect(!Window.consumeTitlebarRepeat(&win, 300, 30, true));
+    try t.expect(Window.titlebarControlClick(&win, 534, 30, true));
+    try t.expect(!Window.titlebarControlClick(&win, 300, 30, false));
+    try t.expect(!Window.titlebarControlClick(&win, 300, 30, true));
     try t.expect(Window.isCaptionPoint(&win, 300, 30));
-    try t.expect(!Window.consumeTitlebarRepeat(&win, 533, 130, false));
-    try t.expect(!Window.consumeTitlebarRepeat(&win, 533, 130, true));
+    try t.expect(!Window.titlebarControlClick(&win, 533, 130, false));
+    try t.expect(!Window.titlebarControlClick(&win, 533, 130, true));
 }

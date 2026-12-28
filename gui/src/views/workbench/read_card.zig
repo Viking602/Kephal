@@ -413,7 +413,20 @@ pub fn paintReadImage(
             else
                 c.palette.surface_raised;
             try c.box(box, radius, bg);
-            try c.scene.image(c.pixels(box), radius * c.scale, t.handle, .{ 0, 0, 1, 1 }, t.handle);
+            const rev = try b.image_lightbox.stepImageReveal(c, img_key, t);
+            if (rev.scale > 1.0005) {
+                try c.scene.pushClip(c.pixels(box), radius * c.scale);
+                defer c.scene.popClip() catch unreachable;
+                const img_first = c.scene.items.items.len;
+                const img_clip = c.scene.clips.items.len;
+                try c.scene.image(c.pixels(box), 0, t.handle, .{ 0, 0, 1, 1 }, t.handle);
+                b.image_lightbox.applyImageReveal(c, img_first, img_clip, box, rev, true);
+            } else {
+                const img_first = c.scene.items.items.len;
+                const img_clip = c.scene.clips.items.len;
+                try c.scene.image(c.pixels(box), radius * c.scale, t.handle, .{ 0, 0, 1, 1 }, t.handle);
+                b.image_lightbox.applyImageReveal(c, img_first, img_clip, box, rev, false);
+            }
             const rim = if (hit.hovered or (hit.focused and c.focus_visible)) c.palette.accent else c.palette.border_subtle;
             try c.border(box, radius, @splat(0), rim, 1);
             if (hit.hovered and box.w >= 34 and box.h >= 34) {
@@ -455,12 +468,14 @@ pub fn paintReadImage(
 
     // Loading or unavailable fallback chip (never renders a 1-line binary text code block).
     const loading = live or (f.s.images != null and f.s.images.?.isInFlight(resolved_path, .full));
+    if (loading) try b.image_lightbox.markImageLoading(c, img_key);
     const chip_h: f32 = 34;
     const chip_w = @min(r.w, 360);
     const chip = rect(r.x, r.y, chip_w, chip_h);
     const light_spring = !c.palette.dark and c.palette.preset == .spring_missive;
     const chip_bg = if (light_spring) b.ui.theme.withAlpha(c.palette.panel_opaque, 0.92) else c.palette.surface;
     try c.border(chip, 9, chip_bg, c.palette.border_subtle, 1);
+    if (loading) try b.image_lightbox.paintLoadingSheen(c, chip, 9, true);
     const icon_r = rect(chip.x + 10, chip.y + (chip_h - 14) / 2, 14, 14);
     if (display_name.len > 0) try c.fileIcon(display_name, icon_r) else try c.icon(.image, icon_r, c.palette.icon_muted);
 

@@ -13,11 +13,16 @@ pub const ImageSize = enum {
     full,
     inline_view,
     inline_group,
+    video_poster,
 
     // A grouped image and a standalone image share one slot. Upgrade in
     // place if a standalone view later asks for a larger raster.
     fn slot(size: ImageSize) usize {
-        return @backingInt(if (size == .inline_group) ImageSize.inline_view else size);
+        return @backingInt(switch (size) {
+            .inline_group => ImageSize.inline_view,
+            .video_poster => ImageSize.thumbnail,
+            else => size,
+        });
     }
 };
 pub const Texture = struct {
@@ -27,8 +32,14 @@ pub const Texture = struct {
     original_width: u32,
     original_height: u32,
     size_bytes: i64 = 0,
+    video_seconds: u32 = 0,
     is_svg: bool = false,
     svg_scale: f32 = 0,
+    /// True when this texture arrived asynchronously from `AsyncDecoder`
+    /// into a previously empty slot (excluding synchronous headless decodes
+    /// and DPI resolution upgrades over an already-visible texture).
+    async_loaded: bool = false,
+    loaded_at: f64 = 0,
 };
 const Entry = struct {
     project_root_len: usize = 0,
@@ -62,6 +73,7 @@ const DecodedResult = struct {
     size: ImageSize,
     ok: bool = false,
     size_bytes: i64 = 0,
+    video_seconds: u32 = 0,
     is_svg: bool = false,
     svg_scale: f32 = 0,
     pixels: []u8 = &.{},
@@ -166,6 +178,7 @@ fn rasterLimit(size: ImageSize, dpi_scale: f32) [2]u32 {
     const scale = @max(1.5, quantizedDpiScale(dpi_scale));
     return switch (size) {
         .thumbnail => .{ 256, 256 },
+        .video_poster => .{ 640, 400 },
         .inline_group => .{ @intFromFloat(260 * scale), @intFromFloat(200 * scale) },
         .inline_view => .{ @intFromFloat(480 * scale), @intFromFloat(320 * scale) },
         .full => .{ 2048, 2048 },
@@ -222,6 +235,22 @@ fn decodeFileBytes(a: std.mem.Allocator, path: []const u8, bytes: []const u8, si
         .original_height = original[1],
         .is_svg = false,
     };
+}
+
+fn decodeVideoPoster(a: std.mem.Allocator, io: std.Io, job: DecodeJob, res: *DecodedResult) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const local = b.markdown_view.ExternalFile{ .path = job.path, .project_root_len = job.project_root_len };
+    const path = try local.checkedPath(arena.allocator(), io);
+    if (!std.fs.path.isAbsolute(path) or (try std.Io.Dir.cwd().statFile(io, path, .{})).kind != .file) return error.InvalidFilePath;
+    const poster = try b.ui.platform.videoPoster(a, path);
+    res.pixels = poster.pixels;
+    res.width = poster.width;
+    res.height = poster.height;
+    res.original_width = poster.width;
+    res.original_height = poster.height;
+    if (poster.duration > 0) res.video_seconds = @intFromFloat(std.math.clamp(@round(poster.duration), 1, std.math.maxInt(u32)));
+    res.ok = true;
 }
 
 // Keep large local attachments on disk while resizing. PNG uses
@@ -352,6 +381,11 @@ const AsyncDecoder = struct {
 
             var res = DecodedResult{ .path = job.path, .size = job.size };
             blk: {
+                // Never pass a movie to an image decoder or read it into a byte slice.
+                if (job.size == .video_poster) {
+                    decodeVideoPoster(a, self.io, job, &res) catch {};
+                    break :blk;
+                }
                 const is_favicon = std.mem.startsWith(u8, job.path, "favicon://");
                 const is_https = std.ascii.startsWithIgnoreCase(job.path, "https://");
                 if (self.stream_previews and !is_favicon and !is_https and (streamLocalPreview(a, self.io, job, &res) catch break :blk)) break :blk;
@@ -558,7 +592,7 @@ pub const ImageCache = struct {
                     // failure never keeps the renderer awake on its own.
                     entry.retry_after = c.now + entry.remote_retry_delay;
                     entry.remote_retry_delay = @min(300, entry.remote_retry_delay * 2);
-                } else entry.retry_after = c.now + 2;
+                } else entry.retry_after = c.now + if (item.size == .video_poster) @as(f64, 60) else 2;
                 continue;
             }
             if (item.width == 0 or item.height == 0) {
@@ -577,6 +611,7 @@ pub const ImageCache = struct {
             };
             entry.remote_retry_delay = 8;
             entry.retry_after = 0;
+            const was_empty = entry.textures[idx] == null;
             self.storeTexture(c, r, entry, idx, .{
                 .handle = handle,
                 .width = item.width,
@@ -586,6 +621,9 @@ pub const ImageCache = struct {
                 .is_svg = item.is_svg,
                 .svg_scale = item.svg_scale,
                 .size_bytes = item.size_bytes,
+                .video_seconds = item.video_seconds,
+                .async_loaded = was_empty,
+                .loaded_at = c.now,
             });
         }
     }
@@ -632,6 +670,7 @@ pub const ImageCache = struct {
     pub fn getScoped(self: *ImageCache, c: *b.C, path: []const u8, size: ImageSize, root_len: usize) !?Texture {
         const r = c.renderer orelse return null;
         if (path.len == 0) return null;
+        if (size == .video_poster and (!b.ui.platform.supports_video_posters or c.window == null or !std.fs.path.isAbsolute(path))) return null;
         if (std.mem.startsWith(u8, path, "mem://")) {
             const entry = self.entries.getPtr(path) orelse return null;
             for ([_]ImageSize{ .full, .inline_view, .thumbnail }) |slot_size| {
@@ -836,10 +875,21 @@ pub const ImageCache = struct {
 };
 
 pub fn isImage(file: b.p.Attachment) bool {
+    if (isVideo(file)) return false;
     if (std.ascii.startsWithIgnoreCase(file.mimeType, "image/")) return true;
     const ext = std.fs.path.extension(b.fallback(file.path, file.name));
     for ([_][]const u8{ ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".ico" }) |s| if (std.ascii.eqlIgnoreCase(ext, s)) return true;
     return false;
+}
+
+pub fn isVideo(file: b.p.Attachment) bool {
+    return std.ascii.startsWithIgnoreCase(file.mimeType, "video/") or
+        b.app.attachment.videoMimeType(file.path).len != 0 or
+        b.app.attachment.videoMimeType(file.name).len != 0;
+}
+
+pub fn hasPreview(f: *const b.Frame, file: b.p.Attachment) bool {
+    return isVideo(file) or (f.s.images != null and isImage(file));
 }
 
 pub const AttachmentLayout = struct {
@@ -848,10 +898,18 @@ pub const AttachmentLayout = struct {
     y: f32 = 0,
     row_height: f32 = 0,
 
-    pub fn next(self: *AttachmentLayout, image: bool) b.R {
+    pub fn next(self: *AttachmentLayout, f: *const b.Frame, file: b.p.Attachment) b.R {
+        if (isVideo(file)) return self.place(96, 54);
+        const image = f.s.images != null and isImage(file);
         const width = @min(self.area.w, if (image) @as(f32, 48) else 135);
         const height: f32 = if (image) 48 else 24;
         return self.place(width, height);
+    }
+
+    pub fn video(self: *AttachmentLayout, single: bool) b.R {
+        // Reserve the poster and caption before the decoder wakes the frame.
+        const width = @min(self.area.w, if (single) @as(f32, 288) else 160);
+        return self.place(width, width * 9 / 16 + 24);
     }
 
     pub fn place(self: *AttachmentLayout, tile_width: f32, tile_height: f32) b.R {
@@ -920,11 +978,75 @@ pub fn openAttachmentGallery(f: *b.Frame, items: []const GalleryItem, index: usi
 
 pub fn attachmentThumbnail(f: *b.Frame, key: u64, r: b.R, file: b.p.Attachment) !void {
     const path = try attachmentPath(f, file);
+    if (isVideo(file)) return videoThumbnail(f, key, r, path, file, false);
     if (try sourceThumbnail(f, key, r, path, file.name, false)) {
         f.s.lightbox.openImageFrom(path, file.name, r, 10, key, file.sizeBytes);
         f.s.lightbox.setOpenInput(f.c.focus_visible);
         f.c.requestFrame();
     }
+}
+
+fn videoTime(a: std.mem.Allocator, seconds: u32) ![]const u8 {
+    if (seconds >= 3600) return std.fmt.allocPrint(a, "{d}:{d:0>2}:{d:0>2}", .{ seconds / 3600, seconds / 60 % 60, seconds % 60 });
+    return std.fmt.allocPrint(a, "{d}:{d:0>2}", .{ seconds / 60, seconds % 60 });
+}
+
+fn videoFrame(box: b.R, w: u32, h: u32) b.R {
+    const factor = @min(box.w / b.num(w), box.h / b.num(h));
+    const width = b.num(w) * factor;
+    const height = b.num(h) * factor;
+    return rect(box.x + (box.w - width) / 2, box.y + (box.h - height) / 2, width, height);
+}
+
+pub fn videoThumbnail(f: *b.Frame, key: u64, r: b.R, path: []const u8, file: b.p.Attachment, caption: bool) !void {
+    const c = f.c;
+    if (r.intersect(c.layer.clip).isEmpty()) return;
+    const p = c.palette;
+    const title = b.fallback(file.name, std.fs.path.basename(path));
+    const local = !f.remote_chat and std.fs.path.isAbsolute(path) and
+        std.mem.indexOf(u8, file.path, "://") == null and std.mem.indexOfScalar(u8, path, 0) == null;
+    const root_len = if (std.fs.path.isAbsolute(file.path)) 0 else b.fallback(f.thread.Worktree, f.project.Path).len;
+    const hit = try c.control(key, r, local);
+    const poster = if (local and f.s.images != null)
+        try f.s.images.?.getScoped(c, path, .video_poster, root_len)
+    else
+        null;
+    const box = rect(r.x, r.y, r.w, r.h - @as(f32, if (caption) 24 else 0));
+    const focus = hit.hovered or (hit.focused and c.focus_visible);
+    try c.box(box, 10, p.surface_raised);
+    var play_height = box.h;
+    if (poster) |tex| {
+        // Phone recordings and wide displays need the whole frame, including the edges.
+        const dest = videoFrame(box, tex.width, tex.height);
+        try c.scene.pushClip(c.pixels(box), 10 * c.scale);
+        defer c.scene.popClip() catch unreachable;
+        try c.scene.image(c.pixels(dest), 0, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+        if (tex.video_seconds != 0 and box.w >= 80) {
+            const time = try videoTime(c.temp(), tex.video_seconds);
+            const w = b.num(time.len) * 6 + 10;
+            const badge = rect(box.right() - w - 5, box.bottom() - 21, w, 16);
+            if (w + 5 > box.w / 2 - 8) play_height -= 21;
+            try c.box(badge, 5, p.panel_opaque);
+            try c.labelWeight(badge, time, 10, .medium, p.text, true);
+        }
+    }
+    const side = @min(if (caption) @as(f32, 40) else 24, box.h * 0.50);
+    const play = rect(box.x + (box.w - side) / 2, box.y + (play_height - side) / 2, side, side);
+    try c.box(play, side / 2, if (focus) p.primary else p.panel_opaque);
+    try c.icon(if (local) .play else .file_video, play.inset(.all(side * 0.19)), if (focus) p.primary_fg else p.text);
+    try c.border(box, 10, .{ 0, 0, 0, 0 }, if (focus) p.accent else p.border_subtle, 1);
+    if (caption) {
+        try c.fileIcon(b.fallback(file.name, path), rect(r.x + 1, box.bottom() + 5, 14, 14));
+        try c.label(rect(r.x + 20, box.bottom(), @max(0, r.w - 20), 24), title, 12, p.text, false);
+    }
+    if (focus) {
+        const elapsed = c.now - c.hover_since;
+        if (elapsed >= 0.5) {
+            const tip = try std.fmt.allocPrint(c.temp(), "{s}  {s}", .{ f.s.tr("Play video", "播放视频"), title });
+            try b.w.tooltip(c, r, tip);
+        } else c.scheduleWake(0.5 - elapsed);
+    }
+    if (hit.clicked and local) try f.emit(.{ .play_video = .{ .file = .{ .path = path, .project_root_len = root_len }, .title = title } });
 }
 
 pub fn sourceThumbnail(f: *b.Frame, key: u64, r: b.R, path: []const u8, title: []const u8, message: bool) !bool {
@@ -950,22 +1072,149 @@ pub fn paintThumbnail(c: *b.C, cache: *ImageCache, key: u64, r: b.R, path: []con
     return drawThumbnail(c, cache, key, r, path, label, false);
 }
 
+pub const ImageReveal = struct {
+    opacity: f32 = 1.0,
+    scale: f32 = 1.0,
+    animating: bool = false,
+};
+
+/// Records that a visible image slot is currently decoding so its reveal
+/// transitions smoothly out of the placeholder once pixels arrive.
+pub fn markImageLoading(c: *b.C, key: u64) !void {
+    const m = try c.memory(b.keyId(key, "img.reveal"));
+    m.flag = true;
+    m.index = 0;
+    m.tween = null;
+}
+
+/// Paints a soft diagonal Atelier optical sheen over an in-flight image
+/// placeholder at the subtle 24 Hz cadence (<= 30 FPS). Strictly 0 FPS when
+/// inactive, paused, or under Reduce Motion.
+pub fn paintLoadingSheen(c: *b.C, r: b.R, radius: f32, active: bool) !void {
+    if (!active or r.w <= 1 or r.h <= 1 or r.intersect(c.layer.clip).isEmpty()) return;
+    if (c.scheduler.reduce_motion or c.instant_transition or c.paused()) return;
+    c.animateSubtle();
+    const phase: f32 = @floatCast(@mod(@max(0.0, c.now), 1.35) / 1.35);
+    const pos = -0.35 + phase * 1.70;
+    const half_band: f32 = 0.30;
+    const q = c.pixels(r);
+    const base_tint = if (c.palette.dark)
+        b.ui.theme.mix(.{ 1, 1, 1, 1 }, c.palette.accent, 0.14)
+    else
+        b.ui.theme.mix(c.palette.text, c.palette.accent, 0.22);
+    const peak_a: f32 = if (c.palette.dark) 0.09 else 0.065;
+    const clear = b.ui.theme.withAlpha(base_tint, 0);
+    const peak = b.ui.theme.withAlpha(base_tint, peak_a);
+    try c.scene.gradient(
+        q,
+        radius * c.scale,
+        false,
+        .{
+            q[0] + (pos - half_band) * q[2],
+            q[1],
+            q[0] + (pos + half_band) * q[2],
+            q[1] + q[3] * 0.35,
+        },
+        &.{
+            .{ .at = 0, .color = clear },
+            .{ .at = 0.5, .color = peak },
+            .{ .at = 1, .color = clear },
+        },
+    );
+}
+
+/// Drives a smooth fade-in (and subtle clipped optical de-zoom) when an
+/// asynchronously decoded image arrives, settling cleanly to 0 FPS at rest.
+/// Already-loaded cached images and DPI upgrades render immediately at 1.0.
+pub fn stepImageReveal(c: *b.C, key: u64, tex: Texture) !ImageReveal {
+    const m = try c.memory(b.keyId(key, "img.reveal"));
+    const handle_id: usize = @truncate(tex.handle);
+    if (c.instant_transition) {
+        m.flag = false;
+        m.index = handle_id;
+        m.tween = null;
+        return .{};
+    }
+    const fresh_async = tex.async_loaded and c.now >= tex.loaded_at and (c.now - tex.loaded_at) < 0.5;
+    const should_start = m.index != handle_id and (m.flag or fresh_async);
+    if (should_start) {
+        m.flag = false;
+        m.index = handle_id;
+        const dur: f64 = if (c.scheduler.reduce_motion) 0.14 else 0.24;
+        m.tween = b.core.motion.Tween.init(0, 1, dur, .disclosureOpen);
+    } else if (m.index == 0) {
+        m.index = handle_id;
+    }
+
+    if (m.tween) |*tw| {
+        const can_step = if (c.scheduler.reduce_motion)
+            !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)
+        else
+            !c.paused();
+        if (can_step) {
+            const dt = if (should_start) @min(c.dt, 1.0 / 60.0) else c.dt;
+            _ = tw.step(dt);
+        }
+        const p: f32 = @floatCast(std.math.clamp(tw.value, 0, 1));
+        if (tw.active) {
+            if (can_step) {
+                if (c.scheduler.reduce_motion) c.animateAmbient() else c.animate();
+            }
+            return .{
+                .opacity = p,
+                .scale = if (c.scheduler.reduce_motion) 1.0 else 1.0 + 0.022 * (1.0 - p),
+                .animating = true,
+            };
+        }
+        m.tween = null;
+    }
+    return .{};
+}
+
+/// Applies the reveal opacity and optional optical de-zoom around `box` center.
+/// Call with `first_clip` captured AFTER any outer rounded frame clip so the
+/// frame bounds stay fixed while the image settles smoothly inside it.
+pub fn applyImageReveal(c: *b.C, first_item: usize, first_clip: usize, box: b.R, rev: ImageReveal, allow_scale: bool) void {
+    if (!rev.animating and rev.opacity >= 0.9999) return;
+    const sc: f32 = if (allow_scale) rev.scale else 1.0;
+    const px = (box.x + box.w * 0.5) * c.scale;
+    const py = (box.y + box.h * 0.5) * c.scale;
+    c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, sc, sc, px, py, rev.opacity);
+}
+
 fn drawThumbnail(c: *b.C, cache: *ImageCache, key: u64, r: b.R, path: []const u8, label: []const u8, contain_extreme: bool) !bool {
     if (r.intersect(c.layer.clip).isEmpty()) return false;
     const img = try cache.get(c, path, .thumbnail);
     const v = try c.control(key, r, img != null);
     try c.box(r, 10, c.palette.surface_raised);
     if (img) |i| {
+        const rev = try stepImageReveal(c, key, i);
         const ratio = r.w / r.h;
         const native = b.num(i.original_width) / b.num(i.original_height);
         const u = @min(1, ratio / native);
         const vv = @min(1, native / ratio);
+        const scale_active = rev.scale > 1.0005;
         if (contain_extreme and (native > 2.5 or native < 0.45)) {
             const dest = rect(r.x + (1 - vv) * r.w / 2, r.y + (1 - u) * r.h / 2, vv * r.w, u * r.h);
             try c.scene.pushClip(c.pixels(r), 10 * c.scale);
             defer c.scene.popClip() catch unreachable;
+            const img_first = c.scene.items.items.len;
+            const img_clip = c.scene.clips.items.len;
             try c.scene.image(c.pixels(dest), 0, i.handle, .{ 0, 0, 1, 1 }, i.handle);
-        } else try c.scene.image(c.pixels(r), 10 * c.scale, i.handle, .{ (1 - u) / 2, (1 - vv) / 2, (1 + u) / 2, (1 + vv) / 2 }, i.handle);
+            applyImageReveal(c, img_first, img_clip, r, rev, true);
+        } else if (scale_active) {
+            try c.scene.pushClip(c.pixels(r), 10 * c.scale);
+            defer c.scene.popClip() catch unreachable;
+            const img_first = c.scene.items.items.len;
+            const img_clip = c.scene.clips.items.len;
+            try c.scene.image(c.pixels(r), 0, i.handle, .{ (1 - u) / 2, (1 - vv) / 2, (1 + u) / 2, (1 + vv) / 2 }, i.handle);
+            applyImageReveal(c, img_first, img_clip, r, rev, true);
+        } else {
+            const img_first = c.scene.items.items.len;
+            const img_clip = c.scene.clips.items.len;
+            try c.scene.image(c.pixels(r), 10 * c.scale, i.handle, .{ (1 - u) / 2, (1 - vv) / 2, (1 + u) / 2, (1 + vv) / 2 }, i.handle);
+            applyImageReveal(c, img_first, img_clip, r, rev, false);
+        }
         if (v.hovered or (v.focused and c.focus_visible)) {
             const side = @min(28, @min(r.w, r.h));
             const lens = rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
@@ -973,10 +1222,13 @@ fn drawThumbnail(c: *b.C, cache: *ImageCache, key: u64, r: b.R, path: []const u8
             try c.icon(.zoom_in, lens.inset(.all(side * 0.20)), .{ 1, 1, 1, 1 });
         }
     } else {
+        const loading = cache.isInFlight(path, .thumbnail);
+        if (loading) try markImageLoading(c, key);
         const side = @min(24, @min(r.w, r.h));
         const caption = label.len != 0 and r.h > side + 26;
         try c.fileIcon(path, rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2 - if (caption) @as(f32, 8) else 0, side, side));
         if (caption) try c.label(rect(r.x + 4, r.bottom() - 22, r.w - 8, 19), label, 11, c.palette.text_muted, true);
+        if (loading) try paintLoadingSheen(c, r, 10, true);
     }
     try c.border(r, 10, .{ 0, 0, 0, 0 }, if (v.hovered) c.palette.accent else c.palette.border_subtle, 1);
     return img != null and v.clicked;
@@ -1296,15 +1548,12 @@ fn glassPill(c: *b.C, key: u64, r: b.R) !void {
     var sh = q;
     sh[1] += 6 * c.scale;
     try c.scene.shadow(sh, rad * c.scale, b.ui.theme.rgba(0, 0, 0, 0.36), 14 * c.scale, q, false);
-    var dark_pal = c.palette;
+    var dark_pal = b.ui.glass.overlayPalette(c.palette);
     dark_pal.dark = true;
-    const fill = b.ui.theme.withAlpha(b.ui.theme.hex(0x14102c), b.ui.theme.glassTint(0.56, c.palette.glass_level));
+    const fill = b.ui.theme.withAlpha(b.ui.theme.hex(0x14102c), b.ui.theme.glassTint(0.56, dark_pal.glass_level));
     var lens = b.ui.theme.regularGlass(dark_pal, @min(q[2], q[3]), c.scale, fill, 0.52, @splat(0));
-    const raw_blur = b.ui.theme.glassBlur(8.0, c.palette.glass_level) * c.scale;
-    lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (c.palette.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
-    b.ui.glass.shapeLens(&lens, rad, c.scale, 1.75);
+    b.ui.glass.shapeOverlayLens(&lens, dark_pal, rad, 1.75);
     try c.scene.backdropGlassLens(q, rad * c.scale, lens);
-    try b.ui.glass.paintDarkFrostedLiquidRim(c, r, rad, true);
 }
 
 fn chromeButton(c: *b.C, lb: *const LightboxState, key: u64, r: b.R, icon: ?b.w.IconId, label: []const u8) !bool {
@@ -1631,6 +1880,66 @@ pub fn paintLightbox(c: *b.C, cache: *ImageCache, lb: *LightboxState, viewport: 
     }
 }
 
+test "video attachments recognize persisted paths and MIME hints and reserve space before decoding" {
+    const t = std.testing;
+    try t.expect(isVideo(.{ .path = "capture.MP4" }));
+    try t.expect(isVideo(.{ .path = "stored", .name = "camera.mov" }));
+    try t.expect(isVideo(.{ .path = "stored", .mimeType = "VIDEO/webm" }));
+    try t.expect(!isVideo(.{ .path = "capture.mp4.png" }));
+    try t.expect(!isVideo(.{ .mimeType = "audio/mp4" }));
+    try t.expect(!isImage(.{ .mimeType = "image/png", .path = "screen.mp4" }));
+    const portrait = videoFrame(rect(0, 0, 288, 162), 1080, 1920);
+    try t.expectApproxEqAbs(@as(f32, 162), portrait.h, 0.001);
+    try t.expectApproxEqAbs(@as(f32, 144), portrait.x + portrait.w / 2, 0.001);
+    try t.expectApproxEqAbs(@as(f32, 9.0 / 16.0), portrait.w / portrait.h, 0.001);
+    var flow = AttachmentLayout{ .area = rect(0, 0, 198, 0) };
+    const first = flow.video(false);
+    const second = flow.video(false);
+    try t.expectEqual(first.bottom() + 6, second.y);
+    try t.expectEqual(second.bottom(), flow.heightUsed());
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    try t.expectEqualStrings("0:04", try videoTime(arena.allocator(), 4));
+    try t.expectEqualStrings("1:01:02", try videoTime(arena.allocator(), 3662));
+}
+
+test "a video can start before decoding finishes without opening the image gallery or reading a remote path" {
+    const t = std.testing;
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(t.allocator, 400, 300, false);
+    defer tester.deinit();
+    const root = if (std.fs.path.sep == '/') "/work" else "C:\\work";
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{}, .project = .{ .Path = root } };
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            const frame = b.Frame.get(c);
+            frame.actions = .empty;
+            const file = b.p.Attachment{ .path = "clip.MP4", .name = "Screen recording.mp4" };
+            var flow = AttachmentLayout{ .area = area };
+            try attachmentThumbnail(frame, 77, flow.next(frame, file), file);
+        }
+    };
+    tester.setView(View.draw, &f);
+    try tester.frame();
+    try tester.click(44, 26);
+    try tester.frame();
+    try t.expectEqual(1, f.actions.items.len);
+    const play = f.actions.items[0].play_video;
+    try t.expectEqualStrings("Screen recording.mp4", play.title);
+    try t.expectEqualStrings(root ++ std.fs.path.sep_str ++ "clip.MP4", play.file.path);
+    try t.expectEqual(root.len, play.file.project_root_len);
+    try t.expect(!work.lightbox.open);
+    f.remote_chat = true;
+    tester.ctx.requestFrame();
+    try tester.frame();
+    try tester.click(44, 26);
+    try tester.frame();
+    try t.expectEqual(0, f.actions.items.len);
+}
+
 test "cached surfaces pin replayed images and repaint missing or pending textures" {
     const t = std.testing;
     const a = t.allocator;
@@ -1845,5 +2154,112 @@ test "compact previews evict only unpinned local pixels and retain dimensions" {
     try t.expectEqual(cache.local_bytes, cache.pinned_bytes);
     try t.expectEqual(37, visible.textures[idx].?.handle);
     try t.expectEqual(4, cache.entries.getPtr(paths[3]).?.textures[idx].?.handle);
+    _ = try c.finishFrame(false);
+}
+
+test "async image loading sheen and reveal settle cleanly to 0 FPS" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    c.scheduler.reduce_motion = false;
+
+    const key = b.id("session.img.reveal.test");
+    const box = rect(20, 20, 240, 160);
+
+    // 1. In-flight placeholder requests subtle (<= 30 FPS) cadence; inactive placeholder stays at 0 FPS.
+    try c.beginFrame(640, 480, 2, 1.0);
+    try paintLoadingSheen(c, box, 10, false);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+    try markImageLoading(c, key);
+    try paintLoadingSheen(c, box, 10, true);
+    const subtle_hz = c.animationRate();
+    try t.expect(subtle_hz > 0 and subtle_hz <= 30);
+    _ = try c.finishFrame(false);
+
+    // 2. Async decode arrives after an idle gap (dt = 4.0s): reveal starts gently (does not pop to 1.0).
+    const tex = Texture{
+        .handle = 42,
+        .width = 240,
+        .height = 160,
+        .original_width = 480,
+        .original_height = 320,
+        .async_loaded = true,
+        .loaded_at = 5.0,
+    };
+    try c.beginFrame(640, 480, 2, 5.0);
+    const rev0 = try stepImageReveal(c, key, tex);
+    try t.expect(rev0.animating);
+    try t.expect(rev0.opacity > 0.0 and rev0.opacity < 0.45);
+    try t.expect(rev0.scale > 1.005 and rev0.scale <= 1.022);
+    try t.expect(c.animationRate() >= 60);
+    _ = try c.finishFrame(false);
+
+    // 3. Stepping past 0.24s completes the reveal and returns strictly to 0 FPS at rest.
+    var now: f64 = 5.0;
+    var settled = false;
+    for (0..30) |_| {
+        now += 1.0 / 60.0;
+        try c.beginFrame(640, 480, 2, now);
+        const rev = try stepImageReveal(c, key, tex);
+        if (!rev.animating and rev.opacity == 1.0 and rev.scale == 1.0 and c.animationRate() == 0) {
+            settled = true;
+            _ = try c.finishFrame(false);
+            break;
+        }
+        _ = try c.finishFrame(false);
+    }
+    try t.expect(settled);
+
+    // 4. Already-loaded texture stays instant (0 FPS) even if memory is pruned after > 0.5s scroll-away.
+    _ = c.state.remove(b.keyId(key, "img.reveal"));
+    try c.beginFrame(640, 480, 2, 7.0);
+    const rev_scroll = try stepImageReveal(c, key, tex);
+    try t.expect(!rev_scroll.animating);
+    try t.expectEqual(@as(f32, 1.0), rev_scroll.opacity);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+    _ = try c.finishFrame(false);
+
+    // 5. Reduce Motion keeps loading sheen at 0 FPS and fades opacity without scale motion.
+    c.scheduler.reduce_motion = true;
+    const rm_key = b.id("session.img.reveal.rm");
+    try c.beginFrame(640, 480, 2, 8.0);
+    try markImageLoading(c, rm_key);
+    try paintLoadingSheen(c, box, 10, true);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
+    _ = try c.finishFrame(false);
+
+    const rm_tex = Texture{
+        .handle = 43,
+        .width = 240,
+        .height = 160,
+        .original_width = 480,
+        .original_height = 320,
+        .async_loaded = true,
+        .loaded_at = 8.1,
+    };
+    try c.beginFrame(640, 480, 2, 8.1);
+    const rev_rm = try stepImageReveal(c, rm_key, rm_tex);
+    try t.expect(rev_rm.animating);
+    try t.expectEqual(@as(f32, 1.0), rev_rm.scale);
+    try t.expect(rev_rm.opacity < 0.6);
+    _ = try c.finishFrame(false);
+
+    // 6. DPI upgrade over an already-visible texture (`async_loaded = false`) never re-fades.
+    c.scheduler.reduce_motion = false;
+    const hi_tex = Texture{
+        .handle = 44,
+        .width = 480,
+        .height = 320,
+        .original_width = 480,
+        .original_height = 320,
+        .async_loaded = false,
+        .loaded_at = 8.2,
+    };
+    try c.beginFrame(640, 480, 2, 8.2);
+    const rev_dpi = try stepImageReveal(c, key, hi_tex);
+    try t.expect(!rev_dpi.animating);
+    try t.expectEqual(@as(f32, 1.0), rev_dpi.opacity);
+    try t.expectEqual(@as(u32, 0), c.animationRate());
     _ = try c.finishFrame(false);
 }

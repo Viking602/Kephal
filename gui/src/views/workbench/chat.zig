@@ -6434,7 +6434,13 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
             if (count == 1) {
                 var aspect: f32 = 4.0 / 3.0;
                 if (f.s.images) |*cache| {
-                    if (try cache.get(c, path.*, .thumbnail)) |img| aspect = b.num(img.original_width) / @max(1, b.num(img.original_height));
+                    // Preserve the measured bubble when switching back after
+                    // the thumbnail pixels have been evicted.
+                    if (cache.originalSize(path.*)) |size| {
+                        aspect = b.num(size[0]) / @max(1, b.num(size[1]));
+                    } else if (try cache.get(c, path.*, .thumbnail)) |img| {
+                        aspect = b.num(img.original_width) / @max(1, b.num(img.original_height));
+                    }
                 }
                 const max_w: f32 = 312;
                 const max_h: f32 = 212;
@@ -6450,7 +6456,7 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
                 height = width;
             }
         }
-        tile.* = flow.place(width, height);
+        tile.* = if (media.isVideo(file)) flow.video(files.len == 1) else flow.place(width, height);
         if (used_width) |used| used.* = @max(used.*, tile.right() - r.x);
         if (right_align and i > 0 and tile.y != tiles[i - 1].y) {
             const offset = r.right() - tiles[i - 1].right();
@@ -6467,7 +6473,9 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
     var clicked: ?usize = null;
     for (files, paths, tiles, 0..) |file, path, tile, i| {
         const id = w.childId(key, i);
-        if (f.s.images != null and media.isImage(file)) {
+        if (media.isVideo(file)) {
+            try media.videoThumbnail(f, id, tile, path, file, true);
+        } else if (f.s.images != null and media.isImage(file)) {
             if (try media.sourceThumbnail(f, id, tile, path, file.name, true)) clicked = images.items.len;
             try images.append(c.temp(), .{ .path = path, .title = file.name, .tile = tile, .key = id, .size = file.sizeBytes, .contain_extreme = true });
         } else {
@@ -6730,7 +6738,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     if (q.files.items.len > 0) {
         var flow = b.image_lightbox.AttachmentLayout{ .area = rect(0, 0, inner_w, 0) };
         for (q.files.items) |file| {
-            _ = flow.next(f.s.images != null and b.image_lightbox.isImage(file));
+            _ = flow.next(f, file);
         }
         att_h = flow.heightUsed();
     }
@@ -6803,10 +6811,9 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
         var removal: ?usize = null;
         var flow = b.image_lightbox.AttachmentLayout{ .area = rect(x, y, inner_w, 0) };
         for (q.files.items, 0..) |file, idx| {
-            const is_img = f.s.images != null and b.image_lightbox.isImage(file);
-            const chip = flow.next(is_img);
+            const chip = flow.next(f, file);
             const akey = w.childId(b.keyId(rk, "edit.att"), idx);
-            if (is_img) {
+            if (b.image_lightbox.hasPreview(f, file)) {
                 try b.image_lightbox.attachmentThumbnail(f, akey, chip, file);
                 const close = rect(chip.right() - 15, chip.y - 2, 17, 17);
                 const hit = try c.control(b.keyId(akey, "remove"), close, true);
@@ -9455,7 +9462,7 @@ fn estimateAttachmentGridHeight(files: []const b.p.Attachment, max_w: f32) f32 {
                 th = tw;
             }
         }
-        _ = flow.place(tw, th);
+        _ = if (media.isVideo(file)) flow.video(files.len == 1) else flow.place(tw, th);
     }
     return flow.heightUsed();
 }

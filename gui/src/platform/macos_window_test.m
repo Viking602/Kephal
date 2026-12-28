@@ -26,9 +26,12 @@ static CFDictionaryRef testSession(void) {
 
 static int64_t nowNs(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static void ignore(void *ctx) {}
-static void pointer(void *ctx, int32_t x, int32_t y) {}
+static int downs, moves, ups;
+static void pointer(void *ctx, int32_t x, int32_t y) { moves++; }
 static void focus(void *ctx, bool focused) {}
-static void button(void *ctx, int32_t x, int32_t y, uint8_t btn, bool down) {}
+static void button(void *ctx, int32_t x, int32_t y, uint8_t btn, bool down) {
+    if (down) downs++; else ups++;
+}
 static int scrollCalls;
 static bool scrollPrecise, scrollEnded;
 static float scrollDy;
@@ -48,6 +51,55 @@ static void scroll(void *ctx, int32_t x, int32_t y, float dx, float dy, bool pre
 @end
 @implementation ScrollInput
 @end
+
+@interface TitlebarInput : NSObject
+@property (nonatomic, weak) NSWindow *window;
+@property NSEventType type;
+@property NSInteger clickCount;
+@property NSPoint locationInWindow;
+@end
+@implementation TitlebarInput
+@end
+
+static bool onControl(void *ctx, float x, float y, bool repeated) {
+    return x >= 220 && x < 324 && y >= 16 && y < 44;
+}
+
+static void titlebarDrag(KephalMacWindow *w) {
+    TitlebarInput *event = [TitlebarInput new];
+    event.window = w->window;
+    NSRect original = w->window.frame;
+    downs = moves = ups = 0;
+    // Drag off the track in both directions. The second down in a double
+    // click is consumed, including the drag and release that follow it.
+    const struct { CGFloat start, end; NSInteger clicks; int delivered; } gestures[] = {
+        {246, 360, 1, 1},
+        {246, 360, 2, 1},
+        {298, 180, 1, 2},
+    };
+    for (size_t i = 0; i < sizeof(gestures) / sizeof(gestures[0]); i++) {
+        event.clickCount = gestures[i].clicks;
+        event.type = NSEventTypeLeftMouseDown;
+        event.locationInWindow = [w->view convertPoint:NSMakePoint(gestures[i].start, 30) toView:nil];
+        CHECK(dispatchTitlebarMouse(w, (id)event));
+        event.type = NSEventTypeLeftMouseDragged;
+        event.locationInWindow = [w->view convertPoint:NSMakePoint(gestures[i].end, 30) toView:nil];
+        CHECK(dispatchTitlebarMouse(w, (id)event));
+        event.type = NSEventTypeLeftMouseUp;
+        CHECK(dispatchTitlebarMouse(w, (id)event));
+        CHECK(downs == gestures[i].delivered && moves == downs && ups == downs);
+        CHECK(w->titlebar_capture == TitlebarUncaptured);
+        CHECK(NSEqualRects(w->window.frame, original));
+    }
+    // A fresh gesture in empty caption space goes through AppKit as usual.
+    event.clickCount = 1;
+    event.type = NSEventTypeLeftMouseDown;
+    CHECK(!dispatchTitlebarMouse(w, (id)event));
+    event.type = NSEventTypeLeftMouseDragged;
+    CHECK(!dispatchTitlebarMouse(w, (id)event));
+    event.type = NSEventTypeLeftMouseUp;
+    CHECK(!dispatchTitlebarMouse(w, (id)event));
+}
 
 static void scrollPreparation(KephalMacWindow *w) {
     ScrollInput *event = [ScrollInput new];
@@ -286,6 +338,7 @@ int main(void) {
             .on_focus_change = focus, .on_pointer_move = pointer, .on_pointer_leave = ignore,
             .on_pointer_button = button, .on_scroll = scroll, .on_key = key, .on_text = text,
             .on_ime_end = ignore, .on_ime_commit = text, .on_ime_composition = compose,
+            .titlebar_control_click = onControl,
         };
         w = kephal_macos_window_open(&cb, true, NULL, NULL);
         CHECK(w);
@@ -294,6 +347,7 @@ int main(void) {
         setWindowMinimum(w->window);
         CHECK(NSEqualSizes(w->window.minSize, NSMakeSize(740.0, 560.0)));
         CHECK(!isWindowSuspended(w));
+        titlebarDrag(w);
         scrollPreparation(w);
         displayChecksDuringScrolling(w);
         queuedVsync(w);

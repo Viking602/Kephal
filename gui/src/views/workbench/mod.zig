@@ -159,6 +159,7 @@ pub const WorkbenchAction = union(enum) {
     close,
     copy_text: []const u8,
     open_link: []const u8,
+    play_video: struct { file: markdown_view.ExternalFile, title: []const u8 },
     open_external_link: []const u8,
     reveal_link: []const u8,
     pick_attachments,
