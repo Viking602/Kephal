@@ -2431,6 +2431,17 @@ test "macOS first pictograph uses one color face across text weights" {
     try std.testing.expectEqual(Family.emoji, e.faces.items[first.face_idx].family);
 }
 
+test "macOS a table check mark uses the color face on first lookup" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var e = try Engine.init(std.testing.allocator);
+    defer e.deinit();
+    const check = try e.glyph('✅', .{ .px = 26 });
+    try std.testing.expect(check.is_color and check.glyph_id != 0);
+    try std.testing.expectEqual(Family.emoji, e.faces.items[check.face_idx].family);
+    try std.testing.expectEqual(check.face_idx, (try e.glyph('🌿', .{ .px = 28, .weight = .bold })).face_idx);
+    try std.testing.expectEqual(check.face_idx, (try e.glyph('❌', .{ .px = 26 })).face_idx);
+}
+
 test "explicit Segoe and YaHei preferences resolve real Windows weight siblings" {
     if (builtin.os.tag != .windows) return error.SkipZigTest;
     var e = try Engine.init(std.testing.allocator);
