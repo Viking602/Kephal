@@ -584,6 +584,39 @@ pub const BackendFacade = struct {
     target: *TargetFacade,
 };
 
+// Disjoint clipping can split eight scene rectangles into more than sixteen
+// pieces. Keep the exact set for each flip buffer, reusing its allocation.
+const PresentDamage = struct {
+    current: std.ArrayList(d3d.RECT) = .empty,
+    history: [2]std.ArrayList(d3d.RECT) = @splat(.empty),
+
+    fn deinit(d: *PresentDamage) void {
+        d.current.deinit(alloc);
+        for (&d.history) |*list| list.deinit(alloc);
+    }
+
+    fn reset(d: *PresentDamage) void {
+        for (&d.history) |*list| list.clearRetainingCapacity();
+    }
+
+    // null requests a full present. An empty slice has no visible changes.
+    fn prepare(d: *PresentDamage, areas: []const Scissor, screen: Scissor) !?[]const d3d.RECT {
+        d.current.clearRetainingCapacity();
+        for (areas) |area| {
+            const clipped = area.intersect(screen);
+            if (clipped.empty()) continue;
+            if (std.meta.eql(clipped, screen)) return null;
+            try d.current.append(alloc, d3dRect(clipped));
+        }
+        return d.current.items;
+    }
+
+    fn advance(d: *PresentDamage) void {
+        std.mem.swap(std.ArrayList(d3d.RECT), &d.history[0], &d.history[1]);
+        std.mem.swap(std.ArrayList(d3d.RECT), &d.current, &d.history[0]);
+    }
+};
+
 pub const Renderer = struct {
     lib: d3d.Library,
     dev: *ComObj,
@@ -620,10 +653,7 @@ pub const Renderer = struct {
     present_whole: bool = true,
     direct_window: bool = false,
     first_present: bool = true,
-    prev_dirty: [2][16]d3d.RECT = undefined,
-    prev_dirty_counts: [2]usize = .{ 0, 0 },
-    prev_dirty_count: usize = 0,
-    prev_dirty_slot: u1 = 0,
+    present_damage: PresentDamage = .{},
     submission_id: u64 = 0,
     queue_submissions: u64 = 0,
 
@@ -734,6 +764,7 @@ pub const Renderer = struct {
         d3d.release(r.dev);
         r.lib.close();
         r.damage.deinit(alloc);
+        r.present_damage.deinit();
         r.fragments.deinit(alloc);
         r.copy_regions.deinit(alloc);
         alloc.destroy(r);
@@ -753,8 +784,7 @@ pub const Renderer = struct {
             r.target_storage.width = w;
             r.target_storage.height = h;
             r.first_present = true;
-            r.prev_dirty_counts = .{ 0, 0 };
-            r.prev_dirty_count = 0;
+            r.present_damage.reset();
         }
     }
 
@@ -853,8 +883,7 @@ pub const Renderer = struct {
         r.valid_backdrop = false;
         r.present_whole = true;
         r.first_present = true;
-        r.prev_dirty_counts = .{ 0, 0 };
-        r.prev_dirty_count = 0;
+        r.present_damage.reset();
     }
 
     pub fn gpuTime(r: *Renderer, wait: bool) u64 {
@@ -1454,48 +1483,33 @@ pub const Renderer = struct {
     }
 
     fn presentDxgi(r: *Renderer, sc: *ComObj, areas: []const Scissor) !void {
+        const dirty_rects = if (r.first_present or r.present_whole)
+            null
+        else
+            try r.present_damage.prepare(areas, Scissor.full(r.target_storage.width, r.target_storage.height));
+        if (dirty_rects != null and dirty_rects.?.len == 0) return;
         const backbuf = try d3d.swapchainGetBuffer(sc, 0, &d3d.IID_ID3D11Texture2D);
         defer d3d.release(backbuf);
         const surf = r.resources.surfaceImage();
-        const w = r.target_storage.width;
-        const h = r.target_storage.height;
 
         d3d.omSetRenderTargets(r.ctx, &.{});
         r.unbindPixelSRVs();
 
-        var clamped: [16]d3d.RECT = undefined;
-        var count: usize = 0;
-        var full = r.first_present or r.present_whole or areas.len == 0 or areas.len > clamped.len;
-        if (!full) {
-            for (areas) |a| {
-                const c = a.intersect(Scissor.full(w, h));
-                if (c.empty()) continue;
-                if (c.left == 0 and c.top == 0 and c.right == @as(i32, @intCast(w)) and c.bottom == @as(i32, @intCast(h))) {
-                    full = true;
-                    break;
-                }
-                clamped[count] = d3dRect(c);
-                count += 1;
-            }
-            if (count == 0) full = true;
-        }
-
-        if (full) {
+        const clamped = dirty_rects orelse {
             d3d.copyResource(r.ctx, backbuf, surf.tex.?);
             try d3d.swapchainPresent1(sc, 0, 0, &.{});
             r.first_present = false;
             r.present_whole = false;
-            r.prev_dirty_counts = .{ 0, 0 };
-            r.prev_dirty_count = 0;
+            r.present_damage.reset();
             return;
-        }
+        };
 
         // Catch up triple-buffered FLIP_SEQUENTIAL backbuffer (frame N-3) with frames
         // N-2 and N-1, skipping any rect already covered by current frame N's dirty rects.
-        for (0..2) |slot_i| {
-            for (r.prev_dirty[slot_i][0..r.prev_dirty_counts[slot_i]]) |pr| {
+        for (r.present_damage.history) |list| {
+            for (list.items) |pr| {
                 var covered = false;
-                for (clamped[0..count]) |cr| {
+                for (clamped) |cr| {
                     if (cr.left <= pr.left and cr.top <= pr.top and cr.right >= pr.right and cr.bottom >= pr.bottom) {
                         covered = true;
                         break;
@@ -1507,21 +1521,18 @@ pub const Renderer = struct {
                 }
             }
         }
-        for (clamped[0..count]) |cr| {
+        for (clamped) |cr| {
             const box = d3d.D3D11_BOX{ .left = @intCast(cr.left), .top = @intCast(cr.top), .front = 0, .right = @intCast(cr.right), .bottom = @intCast(cr.bottom), .back = 1 };
             d3d.copySubresourceRegion(r.ctx, backbuf, box.left, box.top, surf.tex.?, &box);
         }
 
         try d3d.swapchainPresent1(sc, 0, 0, &.{
-            .DirtyRectsCount = @intCast(count),
-            .pDirtyRects = &clamped,
+            .DirtyRectsCount = @intCast(clamped.len),
+            .pDirtyRects = clamped.ptr,
             .pScrollRect = null,
             .pScrollOffset = null,
         });
-        @memcpy(r.prev_dirty[r.prev_dirty_slot][0..count], clamped[0..count]);
-        r.prev_dirty_counts[r.prev_dirty_slot] = count;
-        r.prev_dirty_slot ^= 1;
-        r.prev_dirty_count = count;
+        r.present_damage.advance();
         r.present_whole = false;
     }
 
@@ -1620,6 +1631,36 @@ pub const Renderer = struct {
         }
     }
 };
+
+test "D3D11 keeps fragmented updates partial across three flip buffers" {
+    const t = std.testing;
+    const screen = Scissor.full(240, 240);
+    var boxes: [8]Scissor = undefined;
+    for (0..4) |i| {
+        const pos: i32 = @intCast(36 + 48 * i);
+        boxes[i] = .{ .left = 0, .top = pos, .right = 240, .bottom = pos + 4 };
+        boxes[i + 4] = .{ .left = pos, .top = 0, .right = pos + 4, .bottom = 240 };
+    }
+    var fragments: std.ArrayList(Scissor) = .empty;
+    defer fragments.deinit(t.allocator);
+    var parts: std.ArrayList(Scissor) = .empty;
+    defer parts.deinit(t.allocator);
+    const areas = try common.disjoint(t.allocator, &fragments, &parts, &boxes, screen, &.{});
+    try t.expect(areas.len > 16);
+    var damage = PresentDamage{};
+    defer damage.deinit();
+    for ([_]usize{ areas.len, 1, 2, areas.len }, 0..) |count, frame| {
+        const rects = (try damage.prepare(areas[0..count], screen)).?;
+        try t.expectEqual(count, rects.len);
+        for (rects, areas[0..count]) |actual, area| try t.expectEqual(d3dRect(area), actual);
+        if (frame == 2) try t.expectEqual(areas.len, damage.history[1].items.len);
+        damage.advance();
+    }
+    try t.expectEqual(0, (try damage.prepare(&.{}, screen)).?.len);
+    try t.expect(try damage.prepare(&.{screen}, screen) == null);
+    damage.reset();
+    for (damage.history) |list| try t.expectEqual(0, list.items.len);
+}
 
 test "D3D11 releases stale blur outputs and allocates only the scratch passes in use" {
     const t = std.testing;

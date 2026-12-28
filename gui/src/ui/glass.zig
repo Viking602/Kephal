@@ -1339,69 +1339,33 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
     try paintLiquidGlassBevel(c, r, radius, toolbar);
 }
 
-/// Translucent Liquid Glass header bar for the main stage (regular Chat & Bot headers).
-/// When `live_glass` is true and transparency is enabled, emits a quarter-resolution
-/// (`down=4`, `blur >= 8px`) retained `backdropGlassLens` so scrolled messages frost
-/// smoothly behind the header while keeping GPU cost flat (0 blur passes at rest or
-/// when only the composer/bottom updates, and ~1/16th pixel area during scroll),
-/// paired with a crisp 1px bottom divider hairline,
-/// and a soft 7px downward scroll-lip shadow (`conv-scroll-lip`).
-pub fn paintIslandHeaderGlass(c: *C, r: Rect, scroll_y: f64, live_glass: bool) !void {
+/// Chat and Bot share one retained lens. Only its sampled content changes
+/// during scroll. Keep all header paint, including the divider, inside r.
+pub fn paintIslandHeaderGlass(c: *C, r: Rect, live_glass: bool) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
-    const base = islandTint(p, .stage).rgb;
-    const tint_rgb = p.toolbar;
-
-    if (p.glass_level <= 0.005) {
-        try c.box(r, 0, alpha(base, 1));
+    if (theme.system_high_contrast or p.glass_level <= 0.005) {
+        try c.box(r, 0, alpha(islandTint(p, .stage).rgb, 1));
     } else if (live_glass) {
         const q = c.pixels(r);
-        // Theme-matched translucent tint (using `p.toolbar`, matching the Workspace right-island
-        // header and top command bar) without white-bleaching tone lift so the theme's own
-        // atmospheric wash (e.g. FireFly mint/warm parchment) shines faithfully through the glass.
-        const tint_a: f32 = if (p.preset == .graphite)
-            (if (p.dark) @as(f32, 0.36) else 0.34)
-        else if (p.dark)
-            0.28
-        else
-            0.24;
-        const fill = alpha(tint_rgb, theme.glassTint(tint_a, p.glass_level));
+        const fill = alpha(p.toolbar, theme.glassTint(if (p.dark) 0.44 else 0.54, p.glass_level));
         var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.56, clear);
-        // Guarantee physical blur >= 8px in frosted mode so Scene.backdrop runs at quarter-res
-        // (down=4) during scroll, and dissolve cleanly to 0px crystal Liquid Glass at 100%.
-        const raw_blur = theme.glassBlur(5.5, p.glass_level) * c.scale;
-        lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (p.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
-        lens.lens[0] = @min(lens.lens[0], 11 * c.scale);
-        lens.lens[1] = lens.lens[0] * 1.45;
-        lens.dispersion = 0.18;
-        lens.tone = theme.neutralGlassTone(p);
+        // Keep the toolbar's black and white points close to the canvas
+        // while the frost diffuses passing lines of text.
+        if (p.dark) lens.tone[0] *= 0.45 else lens.tone[1] = 1;
+        // The default frost runs at quarter resolution or lower on HiDPI.
+        lens.blur = theme.glassBlur(12, p.glass_level) * c.scale;
         try c.scene.backdropGlassLens(q, 0, lens);
     } else {
-        try c.box(r, 0, alpha(tint_rgb, theme.glassTint(if (p.dark) 0.38 else 0.44, p.glass_level)));
-    }
-
-    if (!live_glass and p.glass_level > 0.005 and r.h > 2) {
+        try c.box(r, 0, alpha(p.toolbar, theme.glassTint(if (p.dark) 0.38 else 0.44, p.glass_level)));
         const lip_glint = scaleGlassSheen(alpha(white, if (p.dark) 0.06 else 0.26), p.glass_level);
-        if (lip_glint[3] > 0.001) {
+        if (r.h > 2 and lip_glint[3] > 0.001) {
             try c.box(ui.rect(r.x, r.bottom() - 2, r.w, 1), 0, lip_glint);
         }
     }
-    const scroll_k: f32 = if (scroll_y > 1.0) @floatCast(std.math.clamp((scroll_y - 1.0) / 14.0, 0.0, 1.0)) else 0;
-    const divider = if (scroll_k > 0.01)
-        theme.mix(p.border_subtle, p.border, 0.35 * scroll_k)
-    else
-        p.border_subtle;
-    try c.box(ui.rect(r.x, r.bottom() - 1, r.w, 1), 0, divider);
-
-    if (scroll_k > 0.01) {
-        const lip_col = if (p.dark) ink(0, 0.24 * scroll_k) else ink(0x141a24, 0.055 * scroll_k);
-        if (lip_col[3] > 0.001) {
-            try linear(c, ui.rect(r.x, r.bottom(), r.w, 7), 0, 180, &.{
-                stop(0, lip_col),
-                stop(1, clear),
-            });
-        }
-    }
+    const divider = if (theme.system_high_contrast) p.border_strong else p.border_subtle;
+    const h = @min(r.h, 1);
+    try c.box(ui.rect(r.x, r.bottom() - h, r.w, h), 0, divider);
 }
 
 pub fn floatingDockGlassTint(p: Palette, elevated: bool) Color {
@@ -1488,22 +1452,32 @@ pub fn paintFloatingLiquidPill(
     if (focus_on) try c.border(r, rad, clear, p.focus, 1.5);
     try paintControlLight(c, r, rad, @max(hm, pc), lean, light);
 }
-pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, material: enum { frosted, liquid }) !void {
+pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, material: enum { frosted, liquid, composer }) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
     const tint = floatingDockGlassTint(p, elevated);
-    try shadow(c, r, radius, 8, 28, floatingDockGlassShadow(p));
+    const shade = floatingDockGlassShadow(p);
+    try shadow(c, r, radius, 8, 28, shade);
     if (theme.system_high_contrast) return c.border(r, radius, alpha(tint, 1), p.border_strong, 1);
-    const fill = alpha(tint, theme.glassTint(tint[3], p.glass_level));
+    const fill = if (material == .composer)
+        glassTintColor(p, if (elevated) 0.66 else 0.54, if (elevated) 0.54 else 0.44)
+    else
+        alpha(tint, theme.glassTint(tint[3], p.glass_level));
     if (fill[3] < 1) {
         const q = c.pixels(r);
-        var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, if (material == .liquid) 0.68 else 0.56, clear);
+        const liquid = material != .frosted;
+        var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, if (liquid) 0.68 else 0.56, clear);
+        // Preserve white highlights on pale canvases instead of tinting them gray.
+        if (material == .composer and !p.dark) lens.tone[1] = 1;
         // Keep text behind the dock soft without losing the shapes of passing messages.
         // At the default frost a 2x display reaches the quarter-resolution blur tier.
         // The dock itself still becomes clear at 100% transparency.
-        lens.blur = theme.glassBlur(if (material == .liquid) (if (elevated) 5.5 else 4.75) else @max(@as(f32, 5.25), std.math.clamp(@min(r.w, r.h) * 0.10, 5.25, 14)), p.glass_level) * c.scale;
-        shapeLens(&lens, radius, c.scale, if (material == .liquid) 1.65 else 1.72);
-        return c.scene.backdropGlassLens(q, radius * c.scale, lens);
+        lens.blur = theme.glassBlur(if (liquid) (if (elevated) 5.5 else 4.75) else @max(@as(f32, 5.25), std.math.clamp(@min(r.w, r.h) * 0.10, 5.25, 14)), p.glass_level) * c.scale;
+        shapeLens(&lens, radius, c.scale, if (liquid) 1.65 else 1.72);
+        try c.scene.backdropGlassLens(q, radius * c.scale, lens);
+        // Define the edge on an empty canvas without refracting the contact shadow.
+        if (material == .composer) try shadow(c, r, radius, 0.75, 4, alpha(shade, if (p.dark) 0.24 else 0.18));
+        return;
     }
     try c.border(r, radius, fill, floatingDockGlassBorder(p), 1);
     try paintLiquidGlassBevel(c, r, radius, elevated);
@@ -1908,6 +1882,7 @@ test "all theme variants keep control optics local and suppress them on solid su
                 try paintGlassThumb(c, ui.rect(130, 14, 19, 19), c.palette.accent, 1, -0.5, 1);
                 for (c.scene.items.items) |item| try t.expectEqual(0, item.effect);
                 try paintFloatingSurface(c, ui.rect(22, 80, 230, 115), 14, true, .liquid);
+                try paintFloatingSurface(c, ui.rect(22, 220, 230, 115), 14, false, .composer);
                 try paintOverlayGlass(c, ui.rect(30, 54, 120, 84), 14, .dropdown);
                 var lenses: usize = 0;
                 for (c.scene.items.items) |item| {
@@ -1915,7 +1890,7 @@ test "all theme variants keep control optics local and suppress them on solid su
                     lenses += 1;
                     try t.expect(item.i.inner[0] <= 14 * 1.35 * c.scale);
                 }
-                try t.expectEqual(@as(usize, if (mode == 0) 2 else 0), lenses);
+                try t.expectEqual(@as(usize, if (mode == 0) 3 else 0), lenses);
                 _ = try c.finishFrame(false);
             }
         }
@@ -2186,6 +2161,7 @@ test "live glass uses the refracted backdrop for its edge without a painted outl
             c.palette.glass_level = level;
             try c.beginFrame(900, 640, 2, frame);
             try paintFloatingSurface(c, ui.rect(32, 470, 792, 118), 14, true, .liquid);
+            try paintFloatingSurface(c, ui.rect(32, 220, 792, 118), 14, false, .composer);
             try paintOverlayGlass(c, ui.rect(40, 20, 260, 160), 14, .popover);
             try paintOverlayGlass(c, ui.rect(320, 20, 260, 160), 14, .dropdown);
             try paintFloatingLiquidPill(c, ui.rect(400, 400, 124, 32), 16, false, false, false, 0, 0, 0, .{});
@@ -2201,8 +2177,55 @@ test "live glass uses the refracted backdrop for its edge without a painted outl
                     try t.expectEqual(@as(f32, 1), it.i.params[0]);
                 }
             }
-            try t.expectEqual(@as(usize, 5), lenses);
+            try t.expectEqual(@as(usize, 6), lenses);
             _ = try c.finishFrame(false);
+        }
+    }
+}
+
+test "conversation headers keep the lens and divider inside the bar across themes and accessibility modes" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prior_hc = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior_hc;
+    const bar = ui.rect(10, 60, 720, 43);
+    var frame: f64 = 0;
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            for ([_]struct { level: f32, hc: bool = false }{
+                .{ .level = 0.60 },
+                .{ .level = 1 },
+                .{ .level = 0 },
+                .{ .level = 0.60, .hc = true },
+            }) |mode| {
+                theme.system_high_contrast = mode.hc;
+                c.palette = theme.palette(preset, dark);
+                c.palette.glass_level = mode.level;
+                frame += 1;
+                try c.beginFrame(1000, 400, 1.25, frame);
+                try paintIslandHeaderGlass(c, bar, true);
+                const items = c.scene.items.items;
+                try t.expectEqual(@as(usize, 2), items.len);
+                try t.expectEqual(c.pixels(bar), items[0].i.rect);
+                try t.expectEqual(c.pixels(ui.rect(bar.x, bar.bottom() - 1, bar.w, 1)), items[1].i.rect);
+                try t.expectEqual(@as(u64, 0), items[1].effect);
+                if (mode.hc or mode.level == 0) {
+                    try t.expectEqual(@as(u64, 0), items[0].effect);
+                    try t.expectEqual(@as(f32, 1), items[0].i.color[3]);
+                } else {
+                    try t.expectEqual(@as(u64, 1), items[0].effect);
+                    try t.expect(items[0].i.border[2] > 0.5 and items[0].i.inner[1] > 0);
+                    if (mode.level == 1) {
+                        try t.expectEqual(@as(f32, 0), items[0].blur);
+                        try t.expectEqual(@as(f32, 0), items[0].i.color[3]);
+                    } else {
+                        try t.expect(items[0].blur >= 8 * c.scale);
+                        try t.expect(items[0].i.color[3] > 0 and items[0].i.color[3] < 1);
+                    }
+                }
+                _ = try c.finishFrame(false);
+            }
         }
     }
 }
@@ -2232,7 +2255,7 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
         try paintFloatingSurface(c, ui.rect(280, 220, 240, 115), 14, true, .liquid);
         try paintFloatingSurface(c, ui.rect(540, 220, 200, 60), 14, false, .frosted);
         try paintFloatingLiquidPill(c, ui.rect(20, 360, 136, 32), 16, false, false, false, 0, 0, 0, .{});
-        try paintIslandHeaderGlass(c, ui.rect(20, 410, 400, 44), 12, true);
+        try paintIslandHeaderGlass(c, ui.rect(20, 410, 400, 44), true);
         try paintIslandGlass(c, ui.rect(20, 470, 300, 100), 14, .stage);
 
         var lens_count: usize = 0;
@@ -2303,7 +2326,7 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
         try paintFloatingSurface(c, ui.rect(280, 220, 240, 115), 14, true, .liquid);
         try paintFloatingSurface(c, ui.rect(540, 220, 200, 60), 14, false, .frosted);
         try paintFloatingLiquidPill(c, ui.rect(20, 360, 136, 32), 16, false, false, false, 0, 0, 0, .{});
-        try paintIslandHeaderGlass(c, ui.rect(20, 410, 400, 44), 12, true);
+        try paintIslandHeaderGlass(c, ui.rect(20, 410, 400, 44), true);
         try paintIslandGlass(c, ui.rect(20, 470, 300, 100), 14, .stage);
 
         var clear_lenses: usize = 0;

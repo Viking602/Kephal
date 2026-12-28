@@ -271,6 +271,14 @@ const TurnFold = struct {
     open: bool,
     interactive: bool = false,
     reasoning_limit: ?f32 = null,
+
+    fn progress(self: *const TurnFold) f32 {
+        return std.math.clamp(@as(f32, @floatCast(self.tween.value)), 0, 1);
+    }
+
+    fn keepTail(self: *const TurnFold) bool {
+        return !self.open and !self.interactive;
+    }
 };
 const Segment = struct {
     kind: Kind = .entry,
@@ -764,7 +772,7 @@ pub const State = struct {
     }
 
     fn turnFoldProgress(s: *const State, key: u64, want_open: bool) f32 {
-        if (s.turn_folds.get(key)) |tf| return std.math.clamp(@as(f32, @floatCast(tf.tween.value)), 0, 1);
+        if (s.turn_folds.getPtr(key)) |tf| return tf.progress();
         return if (want_open) 1 else 0;
     }
 
@@ -7930,16 +7938,25 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         if (opening.source != null and (s.showingReplyFooter(s.segments.items[i]) or s.segments.items[i].live)) return;
     }
     const partial = intro != null and !s.showingReplyFooter(s.segments.items[i]);
-    const turn_fold_p: f32 = if (i < total and s.segments.items[i].parent_turn != 0)
-        s.turnFoldProgress(s.segments.items[i].parent_turn, true)
+    const turn_fold = if (i < total and s.segments.items[i].parent_turn != 0)
+        s.turn_folds.getPtr(s.segments.items[i].parent_turn)
     else
-        1.0;
-    const folding_turn = turn_fold_p < 1;
+        null;
+    const turn_fold_p: f32 = if (turn_fold) |fold| fold.progress() else 1;
+    const keep_tail = if (turn_fold) |fold| fold.keepTail() else false;
+    const folding_turn = turn_fold_p < 1 or keep_tail;
     const old_hit_clip = c.layer.hit_clip;
     if (folding_turn or partial) {
         const visible = rect(row_rect.x, r.y, row_rect.w, r.h);
         try c.scene.pushClip(c.pixels(visible), 0);
         c.layer.hit_clip = c.layer.hitClip().intersect(visible);
+        if (keep_tail) {
+            // The leading edge cuts through the first surviving row. Keep
+            // its last line aligned with the rows below it, including hits.
+            const natural = s.row_heights.get(s.segments.items[i].key) orelse r.h;
+            r.y -= @max(0, natural - r.h);
+            r.h = @max(natural, r.h);
+        }
     }
     defer if (folding_turn or partial) {
         c.layer.hit_clip = old_hit_clip;
@@ -9856,25 +9873,30 @@ fn layoutTurnFolds(f: *b.Frame, width: f32, scale: f32, viewport: f32) void {
     var i: usize = 0;
     while (i < total) {
         const parent = segments_list[i].parent_turn;
-        if (parent == 0 or !s.turn_folds.contains(parent)) {
+        const fold = (if (parent == 0) null else s.turn_folds.getPtr(parent)) orelse {
             i += 1;
             continue;
-        }
+        };
         const first = i;
         var full: f32 = 0;
         while (i < total and segments_list[i].parent_turn == parent) : (i += 1) {
             full += s.row_heights.get(segments_list[i].key) orelse snapHeight(scale, estimateSegmentContentHeight(f, width, i, total));
         }
-        const p = s.turnFoldProgress(parent, true);
-        // Bound the initial travel by one screen even for a very long run.
-        // Accelerate through the off-screen remainder without an end snap.
+        const p = fold.progress();
+        // At completion the reader is following the answer at the bottom.
+        // Discard the offscreen head before easing the visible tail away.
+        // Walking back through every row here can move several screens in a frame.
+        const keep_tail = fold.keepTail();
         const screens = @max(1, full / @max(1, viewport));
-        var remaining = snapHeight(scale, full * p / (1 + (screens - 1) * (1 - p)));
-        for (segments_list[first..i], first.., first + slot..) |child, seg_idx, idx| {
+        const extent = if (keep_tail) @min(full, viewport + s.paint_window_ctx.paint_above + chat_overscan) else full / (1 + (screens - 1) * (1 - p));
+        var remaining = snapHeight(scale, extent * p);
+        for (0..i - first) |offset| {
+            const seg_idx = if (keep_tail) i - 1 - offset else first + offset;
+            const child = segments_list[seg_idx];
             const natural = s.row_heights.get(child.key) orelse snapHeight(scale, estimateSegmentContentHeight(f, width, seg_idx, total));
-            const shown = if (p >= 1) natural else @min(natural, remaining);
-            s.list.updateItemHeight(idx, shown);
-            remaining -= shown;
+            const shown = if (!keep_tail and p >= 1) natural else @min(natural, remaining);
+            s.list.updateItemHeight(seg_idx + slot, shown);
+            remaining = @max(0, remaining - shown);
         }
     }
 }

@@ -209,11 +209,11 @@ pub fn panelButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, tip: Str) !bool {
     return hit.clicked;
 }
 
-pub fn header(f: *b.Frame, r: b.R, scroll_y: f64, live_glass: bool) !void {
+pub fn header(f: *b.Frame, r: b.R, live_glass: bool) !void {
     const c = f.c;
     const p = c.palette;
     const s = f.s;
-    try b.ui.glass.paintIslandHeaderGlass(c, r, scroll_y, live_glass);
+    try b.ui.glass.paintIslandHeaderGlass(c, r, live_glass);
     const item = s.bots.current().?;
     const inner_y = r.y + 1;
     const inner_h = @max(@as(f32, 0), r.h - 2);

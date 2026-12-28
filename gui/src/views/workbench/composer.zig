@@ -1495,6 +1495,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
         .font = .{ .px = f.s.chat_font_size },
         .borderless = true,
         .placeholder = composerPlaceholder(f),
+        .placeholder_color = c.palette.text_muted,
         .read_only = if (f.s.machines.host) |host| !host.control or f.thread.Archived else false,
         .auto_grow_lines = s.editor_max_lines,
         .before_paste = if (plain) null else pasteComposerAttachment,
@@ -2208,6 +2209,10 @@ const ActionStrip = struct {
     }
 };
 
+pub fn toolbarInk(p: b.ui.theme.Palette) w.Color {
+    return b.ui.theme.mix(p.text_muted, p.text, 0.40);
+}
+
 // Use the same capsule for hit testing, shadows, hover, focus and clipping.
 // Only the width of a labelled action varies.
 const Toolbar = struct {
@@ -2319,6 +2324,41 @@ test "playing a draft video preserves the attachment and its remove button never
         try t.expectEqual(1 - index, work.compose.draft().files.items.len);
         try t.expectEqual(1 - index, f.actions.items.len);
         if (index == 0) try t.expect(f.actions.items[0] == .play_video);
+    }
+}
+
+test "composer edge and secondary text remain visible on plain canvases in every theme" {
+    const t = std.testing;
+    const theme = b.ui.theme;
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            try c.box(area, 0, c.palette.canvas);
+            try b.ui.glass.paintFloatingSurface(c, rect(16, 16, 288, 118), 14, false, .composer);
+        }
+        fn center(pixels: []const u8, y: usize) w.Color {
+            const i = (y * 320 + 160) * 4;
+            return theme.rgb(pixels[i + 2], pixels[i + 1], pixels[i]);
+        }
+    };
+    const tester = try b.ui.tester.Tester.init(t.allocator, 320, 150, true);
+    defer tester.deinit();
+    tester.setView(View.draw, null);
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            const p = theme.palette(preset, dark);
+            tester.ctx.palette = p;
+            try tester.advance(16);
+            const pixels = try tester.readbackBGRA(t.allocator);
+            defer t.allocator.free(pixels);
+            const face = View.center(pixels, 75);
+            try t.expect(theme.contrastRatio(p.text_muted, face) >= 4.5);
+            try t.expect(theme.contrastRatio(toolbarInk(p), face) >= 7);
+            // The upper edge gets the least separation from the downward shadow.
+            if (!dark) try t.expect(theme.contrastRatio(View.center(pixels, 15), View.center(pixels, 17)) >= 1.08);
+        }
     }
 }
 
@@ -2470,7 +2510,7 @@ fn paintUnifiedCapsule(
         const chev_x = r_left.right() - 16;
         try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else p.text, false);
         const model_chev = try c.tweenInteractive(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else p.icon_muted);
+        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else toolbarInk(p));
     }
 
     // 3. Center 1x14 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
@@ -2515,7 +2555,7 @@ fn paintUnifiedCapsule(
                 });
             }
             zx += 19;
-            const eff_ink = if (gauge.ultra) p.accent2 else p.text_muted;
+            const eff_ink = if (gauge.ultra) p.accent2 else toolbarInk(p);
             try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, eff_ink, false);
         } else if (has_orch) {
             try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), orch_label, 11, .medium, p.accent, false);
@@ -2577,7 +2617,7 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     const r = rect(dock.x, dock.bottom() - h, dock.w, h);
     const focused = c.layout.focused == b.id("composer.editor");
     try c.region(b.id("composer.dock"), r, false, .default);
-    try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .liquid);
+    try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .composer);
     state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
     try textArea(f, state.editor_rect);
     const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
@@ -2632,7 +2672,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.scene.shadow(.{ q[0], q[1] + 10 * c.scale, q[2], q[3] }, 14 * c.scale, glow_col, 15 * c.scale, q, false);
     }
 
-    try b.ui.glass.paintFloatingSurface(c, r, 14, focused, .liquid);
+    try b.ui.glass.paintFloatingSurface(c, r, 14, focused, .composer);
     try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
 
     var top = r.y + 13;
@@ -2989,7 +3029,8 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const att_hit = try c.control(b.id("composer.attach"), attach_r, !on_host);
     const attach_press = try w.ButtonPress.begin(c, b.id("composer.attach"), att_hit);
     try Toolbar.surface(c, attach_r, att_hit, attach_press);
-    try c.icon(.paperclip, Toolbar.centered(attach_r, Toolbar.icon_size), if (att_hit.hovered) p.text else p.icon_muted);
+    const ink = toolbarInk(p);
+    try c.icon(.paperclip, Toolbar.centered(attach_r, Toolbar.icon_size), if (att_hit.hovered) p.text else ink);
     attach_press.apply(c, attach_r);
     if (att_hit.hovered) try tooltipDelayed(c, attach_r, f.s.tr("Attach files", "添加附件（支持多选）"), 0.5);
     if (att_hit.clicked) try f.emit(.pick_attachments);
@@ -3005,7 +3046,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const base_ink = switch (kind) {
             .ultra => b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9),
             .fast => p.accent,
-            .standard => if (t_hit.hovered and has_tiers) p.text else p.text_muted,
+            .standard => if (t_hit.hovered and has_tiers) p.text else ink,
         };
         const t_ink = if (has_tiers) base_ink else b.ui.theme.withAlpha(p.text_muted, 0.48);
         const t_icon: w.IconId = switch (kind) {
@@ -3032,7 +3073,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const p_hit = try c.control(b.id("composer.perm"), pr, !on_host);
     const perm_press = try w.ButtonPress.begin(c, b.id("composer.perm"), .{ .hovered = p_hit.hovered or s.perm_open, .pressed = p_hit.pressed, .clicked = p_hit.clicked });
     try Toolbar.surface(c, pr, p_hit, perm_press);
-    const p_ink = if (p_hit.hovered) p.text else if (b.same(pm.id, "full-access")) p.text_muted else p.accent;
+    const p_ink = if (p_hit.hovered) p.text else if (b.same(pm.id, "full-access")) ink else p.accent;
     try Toolbar.menu(c, pr, pm.icon, perm_lbl, p_ink, b.id("composer.perm.chev"), s.perm_open);
     perm_press.apply(c, pr);
     if (p_hit.hovered and !s.perm_open and sizes.perm == Toolbar.height) try tooltipDelayed(c, pr, perm_lbl, 0.35);
