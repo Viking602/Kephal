@@ -579,12 +579,14 @@ pub const Scene = struct {
             }
         }
     }
-    pub fn pushClip(s: *Scene, q: Rect, radius: f32) !void {
-        const parent = s.active_clip;
+    fn addClip(s: *Scene, a: A, parent: usize, q: Rect, radius: f32) !usize {
         const clip_key = hash(hash(if (parent == none) 0 else s.clips.items[parent].key, q), radius);
         const parent_bounds = if (parent == none) Box.full(s.width, s.height) else s.clips.items[parent].bounds;
-        try s.clips.append(s.a, .{ .rect = q, .radius = radius, .parent = parent, .key = clip_key, .bounds = parent_bounds.intersect(bounds(q, 0)) });
-        s.active_clip = s.clips.items.len - 1;
+        try s.clips.append(a, .{ .rect = q, .radius = radius, .parent = parent, .key = clip_key, .bounds = parent_bounds.intersect(bounds(q, 0)) });
+        return s.clips.items.len - 1;
+    }
+    pub fn pushClip(s: *Scene, q: Rect, radius: f32) !void {
+        s.active_clip = try s.addClip(s.a, s.active_clip, q, radius);
     }
     pub fn popClip(s: *Scene) !void {
         if (s.active_clip == none) return error.ClipUnderflow;
@@ -2809,7 +2811,9 @@ pub const Scene = struct {
                     if (update_prefix or full_prefix_repair) c.stale_prefix.clearRetainingCapacity();
                 }
                 if (!native_tree and prepared_scroll == null) prepared_scroll = try s.prepareScrollBlit(a, r, c, split, item_shift, bands);
-                const post_items = if (prepared_scroll) |*ps| try ps.flatten(a) else s.items.items[split..];
+                const original_clips = s.clips;
+                defer s.clips = original_clips;
+                const post_items = if (prepared_scroll) |*ps| try ps.flatten(s, a) else s.items.items[split..];
                 const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                 const post = try s.compile(r, a, post_items, true, if (full_prefix_repair or (direct and rebuild_drawable)) null else damage.items);
                 const st0: i64 = if (c.tick_fn) |tf| blk: {
@@ -2914,6 +2918,7 @@ pub const Scene = struct {
 
     const PreparedScroll = struct {
         before: []const Item,
+        rows: []const Item,
         after: []const Item,
         quads: []const Item,
         view: Box,
@@ -2922,10 +2927,62 @@ pub const Scene = struct {
         uniform: bool,
         dirty_pixels: bool,
 
-        // Native layers consume the foreground directly. Only a flat draw
-        // list needs the ring quads inserted between the two borrowed spans.
-        fn flatten(ps: *const PreparedScroll, a: A) ![]const Item {
+        fn appendBand(s: *Scene, a: A, out: *std.ArrayList(Item), items: []const Item, band: Box) !void {
+            if (band.empty()) return;
+            var clip: usize = none;
+            for (items) |*it| {
+                const visible = it.area.intersect(s.clipBounds(it.clip));
+                const part = visible.intersect(band);
+                if (part.empty()) continue;
+                var copy = it.*;
+                if (!std.meta.eql(part, visible)) {
+                    if (clip == none or s.clips.items[clip].parent != it.clip) {
+                        clip = try s.addClip(a, it.clip, .{ number(band.left), number(band.top), number(band.right - band.left), number(band.bottom - band.top) }, 0);
+                    }
+                    copy.clip = clip;
+                }
+                try out.append(a, copy);
+            }
+        }
+
+        // Flattening translucent rows into BGRA8 introduces a rounding step
+        // before glass filters and blends its edge. Keep the original draws
+        // in the sampled bands, including the blur halo. The rest of the
+        // viewport still uses the ring, with no copy or reseed at a seam.
+        fn flatten(ps: *const PreparedScroll, s: *Scene, a: A) ![]const Item {
             if (ps.before.len == 0 and ps.after.len == 0) return ps.quads;
+            var samples: std.ArrayList(Box) = .empty;
+            if (!ps.uniform) for (ps.after) |*it| {
+                if (it.effect != 1 or it.sample_color != null) continue;
+                const bk = backdrop(sampleRect(it), s.clipBounds(it.clip), it.blur);
+                var sample = gpu.SampleRegion.compute(&bk, null).input.intersect(ps.view);
+                if (sample.empty()) continue;
+                sample.left = ps.view.left;
+                sample.right = ps.view.right;
+                try addArea(a, &samples, sample);
+            };
+            if (samples.items.len != 0) {
+                // The frame borrows the recorded scene's clip storage.
+                s.clips = try s.clips.clone(a);
+                std.mem.sort(Box, samples.items, {}, struct {
+                    fn above(_: void, x: Box, y: Box) bool {
+                        return x.top < y.top;
+                    }
+                }.above);
+                var list: std.ArrayList(Item) = .empty;
+                try list.appendSlice(a, ps.before);
+                var remaining = ps.view;
+                for (samples.items) |sample| {
+                    var cached = remaining;
+                    cached.bottom = sample.top;
+                    try appendBand(s, a, &list, ps.quads, cached);
+                    try appendBand(s, a, &list, ps.rows, sample.intersect(remaining));
+                    remaining.top = @max(remaining.top, sample.bottom);
+                }
+                try appendBand(s, a, &list, ps.quads, remaining);
+                try list.appendSlice(a, ps.after);
+                return list.items;
+            }
             const out = try a.alloc(Item, ps.before.len + ps.quads.len + ps.after.len);
             @memcpy(out[0..ps.before.len], ps.before);
             @memcpy(out[ps.before.len..][0..ps.quads.len], ps.quads);
@@ -3817,6 +3874,7 @@ pub const Scene = struct {
         }
         return .{
             .before = s.items.items[split..blit_first],
+            .rows = rows,
             .after = s.items.items[blit_end..],
             .quads = quads,
             .view = view,
@@ -6444,6 +6502,48 @@ test "stationary glass overlay over a small live indicator uses partial blur and
         try expectWholePixels(&s, r, reference);
     }
     try std.testing.expect(partial_hits >= 3);
+}
+
+test "overlapping glass samples partition the ring without double drawing or losing the cached middle" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = Scene.init(a, 400, 640, @splat(0));
+    const full = Box.full(400, 640);
+    try s.pushClip(.{ 0, 0, 400, 640 }, 0);
+    try s.box(.{ 0, 0, 400, 640 }, 0, .{ 1, 1, 1, 0.7 });
+    try s.popClip();
+    var quad = s.items.items[0];
+    quad.image = 99;
+    const glass = theme.settingsGlass(theme.palette(.spring_missive, false), 42, 1);
+    for ([_]f32{ 550, 10, 578 }) |y| try s.backdropGlassLens(.{ 0, y, 400, 42 }, 12, glass);
+    const ps = Scene.PreparedScroll{
+        .before = &.{},
+        .rows = s.items.items[0..1],
+        .after = s.items.items[1..],
+        .quads = &.{quad},
+        .view = full,
+        .ring_y = 0,
+        .ring_h = 640,
+        .uniform = false,
+        .dirty_pixels = true,
+    };
+    var frame = s;
+    const flat = try ps.flatten(&frame, a);
+    try t.expectEqual(1, s.clips.items.len);
+    for (0..640) |y| {
+        var hits: usize = 0;
+        for (flat) |it| {
+            if (it.effect != 0) continue;
+            const area = it.area.intersect(frame.clipBounds(it.clip));
+            if (y < area.top or y >= area.bottom) continue;
+            hits += 1;
+            if (y == 320) try t.expectEqual(99, it.image);
+            if (y == 20 or y == 580) try t.expectEqual(0, it.image);
+        }
+        try t.expectEqual(1, hits);
+    }
 }
 
 test "transparent premultiplied scroll-blit works over radial gradient glass backdrops within 1 LSB" {
