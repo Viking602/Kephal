@@ -5792,6 +5792,62 @@ test "opening a blocking question drains the visible reply and paces later delta
     try t.expectEqual(0, tester.ctx.animationRate());
 }
 
+test "a tool handing off to incomplete Markdown shows one normal reply emblem and no placeholder row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "reply-wait");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.stream_config.wait_figure = true;
+    const host = try b.ui.tester.Tester.init(a, 1720, 960, false);
+    defer host.deinit();
+    host.scale = 2;
+    var frame = b.Frame{ .c = host.ctx, .s = &work, .store = &store, .snap = .{} };
+    host.setView(ChatTestView.draw, &frame);
+    const start =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ID":"r","ThreadID":"a","State":"running"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","Kind":"input","RunID":"r","Text":"检查"},
+        \\{"Seq":2,"ID":"t","Kind":"tool","RunID":"r","Title":"shell","Text":"test","Status":"completed"}
+    ;
+    const reply = start ++
+        \\,{"Seq":3,"ID":"answer","Kind":"assistant","RunID":"r","Phase":"final_answer","Status":"running","Text":"**能
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "]}"), "a");
+    try host.frame();
+    try host.advance(400);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, reply ++ "\"}]}"), "a");
+    const s = &work.timeline;
+    for (0..24) |_| {
+        try host.advance(16);
+        try t.expect(ChatTestView.visible(host, b.id("trace.stop")));
+    }
+    const g = s.segments.items[s.segments.items.len - 1];
+    try t.expect(g.live and g.activity_footer and g.omit_avatar);
+    try t.expectEqual(0, s.streams.get(g.key).?.shown);
+    try t.expectEqual(@as(f32, activity_slot), s.row_heights.get(g.key).?);
+    const ring = try host.ctx.icons.motionMask(.kephal_loop_left, 17 * host.scale);
+    var rings: usize = 0;
+    for (host.ctx.scene.items.items) |item| {
+        if (std.meta.eql(item.i.uv, ring)) rings += 1;
+    }
+    try t.expectEqual(1, rings);
+
+    // Completing the bold span grows the body from the status line.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, reply ++ "**\"}]}"), "a");
+    var previous: f32 = activity_slot;
+    for (0..24) |_| {
+        try host.advance(16);
+        const height = s.row_heights.get(g.key).?;
+        try t.expect(height >= previous);
+        try t.expect(ChatTestView.visible(host, b.id("trace.stop")));
+        previous = height;
+    }
+    try t.expect(previous > activity_slot);
+}
+
 test "reply completion keeps the footer until the last glyph and eases the list to its final height" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
@@ -7976,17 +8032,14 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             }
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer.pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
-            const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
             const has_usage = !revealing and s.markdown.streaming_key != key and s.usage.contains(segment.start);
             const finish = ReplyFinish.sample(f, segment, revealing, has_usage);
             const has_live_footer = segment.activity_footer or finish.outgoing > 0;
             const intro_clip: ?f32 = if (intro != null and s.showingReplyFooter(segment)) intro.?.visible_prose else null;
             const wrap_clip: ?f32 = if (intro_clip == null) ReplyWrap.clipHeight(s, key, c.scale) else null;
-            if (awaiting_prose) {
-                const side = stream.waitFigureSide(f.s.chat_font_size);
-                try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), motionAllowed(f));
-                h += side + 4;
-            } else if (intro_clip) |visible| {
+            // The footer (or the standalone status for a collapsed turn)
+            // already shows the waiting emblem. Empty Markdown takes no room.
+            if (intro_clip) |visible| {
                 const clip = c.layer.clip;
                 c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
                 defer c.layer.clip = clip;
@@ -10341,8 +10394,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 } else blk: {
                     const doc = try cachedDocument(f, g.key, entry.Text[0..pacer.shown], !g.live and !revealing and pacer.shown == entry.Text.len);
                     const area = rect(0, 0, width, 0);
-                    const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
-                    const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try measureReply(f, g.key, doc, area);
+                    const prose = try measureReply(f, g.key, doc, area);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
                     const footer: f32 = if (g.activity_footer) activity_height else if (!g.live and !revealing) try receiptHeight(f, g, area, false) else 0;
                     if (entry.Attachments) |files| {
