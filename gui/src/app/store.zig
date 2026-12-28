@@ -311,6 +311,9 @@ pub const AppStore = struct {
     // Most recent first. Never retain background history pages or details.
     recent_timelines: [3]?CachedTimeline = @splat(null),
     restored_idle: ?u64 = null,
+    // The active run list can lag the event stream. Do not put a retired
+    // foreground page back into the cache while its replacement is in flight.
+    preview_after: i64 = 0,
     selection_generation: u64 = 0,
     nav_markers: []const p.NavMarker = &.{},
     nav_markers_arena: std.heap.ArenaAllocator = undefined,
@@ -623,6 +626,7 @@ pub const AppStore = struct {
     fn clearRecentTimelines(self: *AppStore) void {
         for (&self.recent_timelines) |*slot| self.discardTimeline(slot);
         self.restored_idle = null;
+        self.preview_after = 1;
     }
 
     fn pruneRecentTimelines(self: *AppStore, sidebar_changed: bool) void {
@@ -633,11 +637,14 @@ pub const AppStore = struct {
         }
     }
 
-    fn invalidateIdle(self: *AppStore, thread: []const u8) void {
-        if (same(thread, self.active_thread)) self.restored_idle = null;
+    fn invalidatePreview(self: *AppStore, thread: []const u8, run_boundary: ?i64) void {
+        if (same(thread, self.active_thread)) {
+            self.restored_idle = null;
+            if (run_boundary) |seq| self.preview_after = @max(self.preview_after, seq);
+        }
         for (&self.recent_timelines) |*slot| {
             const saved = &(slot.* orelse continue);
-            if (saved.revision == .idle and same(thread, saved.active_thread)) self.discardTimeline(slot);
+            if ((run_boundary != null or saved.revision == .idle) and same(thread, saved.active_thread)) self.discardTimeline(slot);
         }
     }
 
@@ -687,6 +694,7 @@ pub const AppStore = struct {
     }
 
     fn cacheRevision(self: *const AppStore) ?CachedTimeline.Revision {
+        if (self.timeline_cutoff < self.preview_after or self.timeline_pending or self.bootstrap_hydrated) return null;
         // Skip oversized pages even when the cache is otherwise empty.
         const last = self.timeline_rows.getLastOrNull() orelse return null;
         if (self.timeline_rows.capacity > 1024 or self.timeline_index.capacity() > 2048 or
@@ -695,7 +703,7 @@ pub const AppStore = struct {
             // The ID moves with the owned rows in exchange().
             return .{ .live = .{ .run_id = last.RunID, .epoch = epoch } };
         }
-        if (!self.connected or self.bootstrap_hydrated or self.timeline_pending) return null;
+        if (!self.connected) return null;
         const stamp = self.idleStamp(self.active_project, self.active_thread) orelse return null;
         // Rapid back/forward can leave again before the full page arrives.
         // A restored preview stays eligible only until a relevant event.
@@ -708,6 +716,7 @@ pub const AppStore = struct {
     fn switchTimeline(self: *AppStore, project: []const u8, thread: []const u8) bool {
         const revision = self.cacheRevision();
         self.restored_idle = null;
+        self.preview_after = 0;
         for (&self.recent_timelines) |*slot| {
             var saved = slot.* orelse continue;
             if (!same(saved.active_thread, thread) or !same(saved.active_project, project)) continue;
@@ -776,10 +785,7 @@ pub const AppStore = struct {
     /// Removes a thread that the daemon deleted from the current snapshot, so its row goes at once.
     /// The snapshot that the `ThreadDeleted` event asks for confirms the removal.
     pub fn dropThread(self: *AppStore, id: []const u8) !void {
-        if (same(self.active_thread, id)) self.restored_idle = null;
-        for (&self.recent_timelines) |*slot| {
-            if (slot.*) |*saved| if (same(id, saved.active_thread)) self.discardTimeline(slot);
-        }
+        self.invalidatePreview(id, std.math.maxInt(i64));
         const snap = if (self.snapshot) |*s| s else return;
         const threads = snap.value.Threads orelse return;
         const alloc = if (self.domain_threads) |dt| dt.arena.allocator() else snap.arena.allocator();
@@ -1229,9 +1235,12 @@ pub const AppStore = struct {
         // a skipped sequence means an earlier run/timeline transition may have been lost.
         const gap = self.event_cursor > 0 and ev.seq > self.event_cursor + 1;
         self.event_cursor = ev.seq;
-        self.invalidateIdle(ev.thread_id);
+        const run_boundary = same(ev.kind, "RunFinished") or same(ev.kind, "RunStarted") or
+            same(ev.kind, "RunPromoted") or same(ev.kind, "ThreadDeleted");
+        self.invalidatePreview(ev.thread_id, if (run_boundary) ev.seq else null);
         if (gap) {
             self.clearRecentTimelines();
+            self.preview_after = ev.seq;
             self.timeline_cutoff = 0;
             self.resetHistoryCache();
             self.known_revs = @splat(0);
@@ -1297,7 +1306,7 @@ pub const AppStore = struct {
         if (self.explicitly_offline) return;
         const run = try std.json.parseFromSliceLeaky(p.Run, self.sent_run_arena.allocator(), json, p.parse_options);
         if (run.ID.len == 0 or run.ThreadID.len == 0) return;
-        self.invalidateIdle(run.ThreadID);
+        self.invalidatePreview(run.ThreadID, null);
         if (!active(run.State)) {
             self.mark(.{ .sidebar = true, .chat = true });
             return;
@@ -1891,6 +1900,34 @@ test "returning to a live turn retains owned streaming rows but never replays an
     ), "b");
     try store.select("p", "a");
     try std.testing.expect(store.timeline_pending and store.timeline.len == 0);
+}
+
+test "a live preview cannot survive a run boundary, deletion or missed events before the next snapshot" {
+    const t = std.testing;
+    for ([_][]const u8{ "RunFinished", "RunStarted", "RunPromoted", "ThreadDeleted", "gap", "drop" }) |kind| {
+        for ([_]bool{ true, false }) |foreground| {
+            var store = try AppStore.init(t.allocator, "");
+            defer store.deinit();
+            store.setOnline(true);
+            try store.select("p", "a");
+            try store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+                \\{"CutoffSeq":5,"Runs":[{"ThreadID":"a","ID":"r","State":"running"}],
+                \\"Timeline":[{"ID":"entry","Seq":1,"RunID":"r","Text":"old"}]}
+            ), "a");
+            store.event_cursor = 5;
+            if (!foreground) try store.select("p", "b");
+            if (same(kind, "drop")) {
+                try store.dropThread("a");
+            } else if (same(kind, "gap")) {
+                store.applyEvent(.{ .seq = 8, .kind = "BotChanged", .thread_id = "other" });
+            } else {
+                store.applyEvent(.{ .seq = 6, .kind = kind, .thread_id = "a" });
+            }
+            if (foreground) try store.select("p", "b");
+            try store.select("p", "a");
+            try t.expect(store.timeline_pending and store.timeline.len == 0 and store.refresh_snapshot);
+        }
+    }
 }
 
 test "returning to an unchanged idle thread restores owned rows immediately and still requests a full page" {

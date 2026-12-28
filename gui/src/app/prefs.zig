@@ -364,8 +364,10 @@ fn preferred(io: std.Io, dir: Dir) !Filename {
     return .go_layout;
 }
 
+const layout_limit = 16 << 20;
+
 pub fn loadFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename) !std.json.Parsed(Prefs) {
-    const bytes = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
+    const bytes = dir.readFileAlloc(io, filename.basename(), a, .limited(layout_limit)) catch |err| switch (err) {
         error.FileNotFound => return p.parse(Prefs, a, "{}"),
         else => return err,
     };
@@ -384,14 +386,19 @@ fn encode(a: Allocator, prefs: Prefs) ![]const u8 {
 }
 
 fn mergeLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, encoded: []const u8) ![]const u8 {
-    const original = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return encoded,
+    const original = dir.readFileAlloc(io, filename.basename(), a, .limited(layout_limit)) catch |err| switch (err) {
+        error.FileNotFound => return encoded,
+        else => return err,
     };
-    const old = std.json.parseFromSliceLeaky(RawObject, a, original, p.parse_options) catch |err| switch (err) {
+    // Startup can fall back to defaults. Validate the typed fields too, so
+    // those defaults cannot silently replace a newer or truncated layout.
+    var opts = p.parse_options;
+    opts.allocate = .alloc_if_needed;
+    _ = std.json.parseFromSliceLeaky(Prefs, a, original, opts) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return encoded,
+        else => return error.InvalidLayout,
     };
+    const old = try std.json.parseFromSliceLeaky(RawObject, a, original, p.parse_options);
     var next = try std.json.parseFromSliceLeaky(RawObject, a, encoded, p.parse_options);
     var fields = old.map.iterator();
     while (fields.next()) |field| {
@@ -428,6 +435,7 @@ fn writeFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename, encoded: []
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const bytes = try mergeLayout(arena.allocator(), io, dir, filename, encoded);
+    if (bytes.len > layout_limit) return error.StreamTooLong;
     var temp = try dir.createFileAtomic(io, filename.basename(), .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer temp.deinit(io);
     try temp.file.writeStreamingAll(io, bytes);
@@ -537,6 +545,23 @@ test "layout writer snapshots borrowed strings, preserves unknown fields and dra
     const data = try tmp.dir.readFileAlloc(t.io, "prefs.json", t.allocator, .limited(1 << 20));
     defer t.allocator.free(data);
     try t.expect(std.mem.indexOf(u8, data, "\"FutureField\":{\"count\":7}") != null);
+}
+
+test "automatic layout saves leave unreadable and incompatible settings intact" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    for ([_][]const u8{ "{\"FutureField\":", "[]", "{\"Theme\":42,\"Project\":\"keep\"}" }) |original| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "layout.json", .data = original });
+        var writer: Writer = .{};
+        try writer.submit(t.allocator, t.io, dir, .{ .Thread = "new" });
+        try t.expectError(error.InvalidLayout, writer.finish(t.io));
+        const saved = try tmp.dir.readFileAlloc(t.io, "layout.json", t.allocator, .limited(8192));
+        defer t.allocator.free(saved);
+        try t.expectEqualStrings(original, saved);
+    }
 }
 
 test "shared MyGo nebula spelling round trips through Zig appearance preferences" {
