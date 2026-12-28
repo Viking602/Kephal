@@ -487,6 +487,7 @@ pub const Shaders = struct {
         down,
         blur,
         glass_fast,
+        glass_transformed,
         glass,
         blur_effect_fast,
         blur_effect,
@@ -1236,7 +1237,12 @@ pub const Renderer = struct {
                 const use_fast = b.count == 1 and b.flags & 1 == 0 and inst.transform0[3] == 0 and inst.params[1] == 0;
                 d3d.vsSetShader(r.ctx, r.shaders.vs);
                 d3d.psSetShader(r.ctx, switch (b.effect_id) {
-                    1 => if (use_fast) try r.shaders.pixel(.glass_fast) else try r.shaders.pixel(.glass),
+                    1 => if (use_fast)
+                        try r.shaders.pixel(.glass_fast)
+                    else if (inst.params[1] == 0)
+                        try r.shaders.pixel(.glass_transformed)
+                    else
+                        try r.shaders.pixel(.glass),
                     2 => if (use_fast) try r.shaders.pixel(.blur_effect_fast) else try r.shaders.pixel(.blur_effect),
                     else => try r.shaders.pixel(.theme_wave),
                 });
@@ -1693,4 +1699,10 @@ test "first partial D3D11 upload keeps untouched rows transparent across staging
 
 test {
     _ = common;
+}
+
+test "D3D11 glass refracts a stroke and preserves frost through the moving rim" {
+    const r = try Renderer.open(null, 160, 80, 1);
+    defer r.close();
+    try @import("glass_test.zig").check(r);
 }

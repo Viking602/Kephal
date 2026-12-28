@@ -1090,8 +1090,7 @@ pub const Scene = struct {
         glass.lens[0] = bezel;
         glass.lens[1] = @min(bezel * (if (clear_mode) @as(f32, 1.70) else 1.65), @min(q[2], q[3]) * 0.38);
         try s.backdropGlassLens(q, radius, glass);
-        const edge = theme.withAlpha(glass.sheen, @min(0.82, glass.sheen[3] * 2.2));
-        try s.opticalSheen(q, radius, glass.sheen, edge, scale);
+        try s.opticalSheen(q, radius, glass.sheen, @splat(0), scale);
     }
 
     /// Record the cached backdrop effect. Surface optics are separate draws in the suffix.
@@ -1101,6 +1100,7 @@ pub const Scene = struct {
         it.effect = 1;
         it.blur = glass.blur;
         it.i.inner = glass.lens;
+        it.i.grad[0] = glass.scale;
         it.i.color2 = glass.tone;
         it.i.border = .{ glass.light_dir[0], glass.light_dir[1], glass.crystal, @max(0, glass.dispersion) };
     }
@@ -3866,6 +3866,16 @@ pub const Scene = struct {
     fn opaqueClips(s: *const Scene, first: usize, area: Box) bool {
         return s.opaqueClipsUntil(first, none, area);
     }
+    // The scissor already cuts off a scrolling child at integer pane edges.
+    // If its whole visible box misses the corner arcs, only the child's own
+    // radius needs evaluation. A fractional parent edge rounds out of bounds
+    // and still needs the combined mask.
+    fn scissorInsideClips(s: *const Scene, first: usize, visible: Box) bool {
+        return !visible.empty() and s.rectInsideClips(first, .{
+            number(visible.left),                 number(visible.top),
+            number(visible.right - visible.left), number(visible.bottom - visible.top),
+        });
+    }
     fn insideRoundedShell(clip: Clip, region: Box) bool {
         if (region.empty()) return true;
         const q = clip.rect;
@@ -3929,9 +3939,11 @@ pub const Scene = struct {
         // masks have no item bounds. Keep full renders as the reference.
         const visible = s.clipBounds(idx);
         const coverage = if (cached and !b.bounds.empty()) visible.intersect(b.bounds) else visible;
-        if (ancestor != none and
-            i.transform0[0] == 1 and i.transform0[1] == 0 and i.transform1[0] == 0 and i.transform1[1] == 1 and
-            s.opaqueClips(ancestor, coverage))
+        // Only translations may rely on item bounds. The full scissor is
+        // in screen space even when a thumbnail scales inside a fixed clip.
+        const translation = i.transform0[0] == 1 and i.transform0[1] == 0 and i.transform1[0] == 0 and i.transform1[1] == 1;
+        if (ancestor != none and ((translation and s.opaqueClips(ancestor, coverage)) or
+            (cached and !b.bounds.empty() and s.scissorInsideClips(ancestor, visible))))
         {
             b.scissor = b.scissor.intersect(visible);
             ancestor = none;
@@ -4208,6 +4220,7 @@ pub const Scene = struct {
                     b.shader_textures = .{ it.textures[0], it.textures[1], 0, 0 };
                 } else {
                     const bk = if (screen_backdrop) |sbk| sbk.bk else backdrop(sampleRect(&it), b.scissor, it.blur);
+                    if (it.effect == 1) i.resolveGlass(&bk);
                     if (cached) if (it.region_slot) |slot| {
                         b.flags |= gpu.retained_sample;
                         b.shader_textures[0] = slot;
@@ -5104,6 +5117,37 @@ test "small items along a nested panel edge skip full-panel masks outside parent
         try s.box(.{ x, 9, 44, 21 }, 0, .{ 0.7, 0.1, 0.2, 0.8 });
         _ = try s.render(r, &cache, false);
         try std.testing.expectEqual(x == 11, s.clips.items[1].mask != 0);
+        try expectWholePixels(&s, r, reference);
+    }
+}
+
+test "rounded rows scroll through straight pane edges without rebuilding masks" {
+    const t = std.testing;
+    const a = t.allocator;
+    const r = try R.open(null, 320, 240, 1);
+    defer r.close();
+    const reference = try R.open(null, 320, 240, 1);
+    defer reference.close();
+    var cache = Cache{ .allocator = a };
+    defer cache.deinit();
+    for ([_]f32{ -20.25, -3.5, 4, 175.25, 205.5, 215, -6 }, 0..) |y, i| {
+        // Compare coverage directly. A colored background would round the
+        // intermediate R8 mask before blending, unlike the analytic clip.
+        var s = Scene.init(a, 320, 240, @splat(0));
+        defer s.deinit();
+        const top: f32 = if (i == 6) 4.25 else 4;
+        const x: f32 = if (i == 5) 6 else 60;
+        try s.pushClip(.{ 4, top, 312, 232 }, 26);
+        try s.pushClip(.{ 2, 2, 316, 236 }, 0);
+        try s.pushClip(.{ x, y, 200, 82 }, 16);
+        try s.box(.{ x - 2, y - 2, 204, 86 }, 0, @splat(1));
+        if (i == 1 or i == 3 or i == 5) {
+            s.applyPoseAndOpacity(0, s.clips.items.len, 0, 0, 1.02, 1.02, x + 100, y + 41, 1);
+        }
+        _ = try s.render(r, &cache, false);
+        // The last two frames touch a curved corner and a subpixel edge.
+        try t.expectEqual(i >= 5, s.clips.items[2].mask != 0);
+        if (i < 5) try t.expectEqual(0, r.resources.canvases.count());
         try expectWholePixels(&s, r, reference);
     }
 }

@@ -9,7 +9,7 @@ struct Instance {
     vec4 color;      // tint rgba
     vec4 color2;     // tone: low, high, curve, sat
     vec4 border;     // xy=light_dir, z=crystal_dome (>0.5), w=chromatic_dispersion
-    vec4 grad;
+    vec4 grad;       // pixels per point, filtered edge mix, unused zw
     vec4 uv;         // backdrop origin.xy, size.zw
     vec4 clip;
     vec4 clip_radii;
@@ -36,6 +36,27 @@ float sdRoundRect(vec2 p, vec4 rect, vec4 radii) {
     vec2 half_size = rect.zw * 0.5;
     vec2 q = p - rect.xy - half_size;
     float r = (q.x < 0.0) ? ((q.y < 0.0) ? radii.x : radii.w) : ((q.y < 0.0) ? radii.y : radii.z);
+#ifdef KEPHAL_GLASS_TRANSFORMED
+    // Negative radii select continuous corners. Match contDist in ca_raster
+    // for both the lens and its analytic clip, including tight capsules.
+    if (r < 0.0) {
+        r = -r;
+        vec2 uv = half_size - abs(q);
+        float d = -min(uv.x, uv.y);
+        float e = 1.528665 * r;
+        if (max(uv.x, uv.y) >= e) return d;
+        vec2 k = clamp((vec2(1.528665) - half_size / r) / 0.528665, 0.0, 1.0);
+        float eff = mix(e, r, max(k.x, k.y));
+        vec2 a = max(vec2(0.0), 1.0 - uv / e);
+        float l = length(a);
+        float rho = min(a.x, a.y) / max(max(a.x, a.y), 1e-6);
+        float poly = (((-0.926054 * rho + 3.15601) * rho - 3.64122) * rho + 1.26803) * rho + 0.268531;
+        float f1 = (l + 1.0) - 1.0 / (1.0 - rho * rho * min(l, 1.0) * poly);
+        float f2 = length(max(vec2(0.0), a * 1.528665 - 0.528665)) * 0.654166 + 0.345834;
+        float w = clamp(a.y > a.x ? rho - 0.5 : 1.5 - rho, 0.0, 1.0);
+        return max(d, min(eff + d, 0.0) + e * (mix(f1, f2, mix(k.x, k.y, w)) - 1.0));
+    }
+#endif
     vec2 a = abs(q) - half_size + vec2(r);
     return length(max(a, vec2(0.0))) + min(max(a.x, a.y), 0.0) - r;
 }
@@ -44,7 +65,7 @@ vec2 glassNormal(vec2 p, vec4 rect, vec4 radii) {
     vec2 half_size = rect.zw * 0.5;
     vec2 q = p - rect.xy - half_size;
     float r = (q.x < 0.0) ? ((q.y < 0.0) ? radii.x : radii.w) : ((q.y < 0.0) ? radii.y : radii.z);
-    float r_exp = min(r * 1.5, min(half_size.x, half_size.y));
+    float r_exp = min(abs(r), min(half_size.x, half_size.y));
     vec2 a = abs(q) - (half_size - vec2(r_exp));
     if (a.x > 0.0 && a.y > 0.0) {
         vec2 m = max(a, vec2(0.0));
@@ -80,6 +101,14 @@ float domeLens(float t, float bezel) {
 }
 
 vec3 sampleBackdrop(vec2 pos, vec2 uv_origin, vec2 uv_size, float down, vec2 inv_tex) {
+#ifdef KEPHAL_GLASS_TRANSFORMED
+    // Refraction is measured on the lens. Project each displaced position
+    // back into the screen-space backdrop, including perspective division.
+    Instance i = instances[v_inst];
+    vec3 q = vec3(pos, 1.0);
+    float w = dot(vec3(i.transform2.xy, 1.0 - 2.0 * i.transform2.z), q);
+    pos = vec2(dot(i.transform0.xyz, q), dot(i.transform1.xyz, q)) / max(w, 1e-6);
+#endif
     vec2 bcoord = (pos - uv_origin) / down;
     vec2 clamped = clamp(bcoord, vec2(0.5), uv_size - vec2(0.5));
     return textureLod(backdrop_tex, clamped * inv_tex, 0.0).rgb;
@@ -97,10 +126,16 @@ vec3 glassTone(vec3 c, vec4 tone) {
 void main() {
     Instance inst = instances[v_inst];
     vec2 p = gl_FragCoord.xy;
-    vec4 radii = abs(inst.radii);
+    vec4 radii = inst.radii;
 
+#ifdef KEPHAL_GLASS_TRANSFORMED
+    float d = sdRoundRect(v_local, inst.rect, radii);
+    float pixel = max(length(vec2(dFdx(d), dFdy(d))), 1e-4);
+    float cov = clamp(0.5 - d / pixel, 0.0, 1.0);
+#else
     float d = sdRoundRect(p, inst.rect, radii);
     float cov = clamp(0.5 - d, 0.0, 1.0);
+#endif
     if (cov <= 0.0) {
         out_color = vec4(0.0);
         return;
@@ -109,7 +144,7 @@ void main() {
     float clip_cov = 1.0;
     float clip_mode = inst.transform1.w;
     if (clip_mode < 0.5) {
-        clip_cov = clamp(0.5 - sdRoundRect(p, inst.clip, abs(inst.clip_radii)), 0.0, 1.0);
+        clip_cov = clamp(0.5 - sdRoundRect(p, inst.clip, inst.clip_radii), 0.0, 1.0);
     } else if (clip_mode < 1.5) {
         vec2 cuv = (p - inst.clip.xy) / inst.clip.zw;
         clip_cov = textureLod(clip_mask_tex, cuv, 0.0).a;
@@ -124,6 +159,10 @@ void main() {
         return;
     }
 
+#ifdef KEPHAL_GLASS_TRANSFORMED
+    // Clipping above stays in screen coordinates.
+    p = v_local;
+#endif
     float t = max(-d, 0.0);
     float bezel = inst.inner.x;
     float refract_k = inst.inner.y;
@@ -145,12 +184,10 @@ void main() {
     if (in_refract) {
         edge_prof = (crystal > 0.5) ? domeLens(t, bezel) : snellLens(t, bezel);
         float base_disp = refract_k * edge_prof;
-        if (disp_k > 0.0001 && base_disp > 0.05) {
-            // 5-tap normalized prism along the curved glass rim normal:
-            // R bends deepest inward and B bends least, matching iOS 26 crystal rim
-            // dispersion (cyan/blue inner -> magenta mid -> warm gold/orange outer lip)
-            // while keeping flat/solid areas 100% neutral (column weights sum to 1.0).
-            float delta = base_disp * disp_k;
+        // The calibrated spread is confined to the outer half of the dome.
+        // Full frost sets it to zero and needs only one filtered sample.
+        float delta = disp_k > 0.0 ? refract_k * disp_k * domeLens(t, 0.5 * bezel) : 0.0;
+        if (delta > 0.0001) {
             vec3 c0 = sampleBackdrop(p - n * (base_disp + delta),       inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
             vec3 c1 = sampleBackdrop(p - n * (base_disp + 0.5 * delta), inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
             vec3 c2 = sampleBackdrop(p - n * base_disp,                 inst.uv.xy, inst.uv.zw, inst.params.z, inv_tex);
@@ -172,18 +209,8 @@ void main() {
     vec3 toned = glassTone(raw_rgb, inst.color2);
     vec3 rgb = toned + (inst.color.rgb - toned) * inst.color.a;
 
-    // Frosted Liquid Glass edge glassification (`crystal > 0.5` on tinted frosted surfaces):
-    // Keeps the planar reading interior (`edge_prof == 0`) at full frosted veil opacity while
-    // opening the curved circular-dome bevel (`edge_prof: 0 -> 1`) into polished optical glass
-    // so refracted shapes & spectral dispersion read crisply around the perimeter, with only
-    // a whisper meniscus thickness cue (never turning light-mode vertical edges muddy gray).
-    if (crystal > 0.5 && edge_prof > 0.001 && inst.color.a > 0.005) {
-        float clear_k = 0.62 * edge_prof;
-        rgb = mix(rgb, raw_rgb, clear_k);
-        float luma = rgb.r * 0.2126 + rgb.g * 0.7152 + rgb.b * 0.0722;
-        float glass_depth = smoothstep(0.60, 0.96, luma) * edge_prof * (1.0 - edge_prof) * 0.045;
-        rgb = rgb * (1.0 - glass_depth);
-    }
+    // The face and the bevel sample the same prefiltered backdrop.
+    if (edge_prof > 0.001) rgb = mix(rgb, raw_rgb, inst.grad.y * edge_prof);
 
     if (in_rim) {
         float u = t / rim_width;

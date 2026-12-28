@@ -162,20 +162,26 @@ const TextureKind = enum { upload, canvas, scroll, blur, theme };
 /// synchronously before the next UI update. Only the UI thread owns references.
 /// A resize keeps the old storage alive until the replacement is published.
 const AtlasStorage = struct {
-    pixels: []u8,
+    pixels: []align(std.heap.page_size_min) u8,
     refs: usize = 1,
+    // Only append-only growth inherits the first published handle.
+    identity: ?u64,
 
-    pub fn create(len: usize) !*AtlasStorage {
+    pub fn create(len: usize, identity: ?u64) !*AtlasStorage {
+        if (len == 0) return error.InvalidExtent;
         const storage = try alloc.create(AtlasStorage);
         errdefer alloc.destroy(storage);
-        storage.* = .{ .pixels = try largeAlloc(u8, len) };
+        // Anonymous pages are zero-filled on demand. Do not dirty unused
+        // rows just to initialize padding when the shared atlas grows.
+        const pixels = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+        storage.* = .{ .pixels = pixels, .identity = identity };
         return storage;
     }
 
     pub fn release(self: *AtlasStorage) void {
         self.refs -= 1;
         if (self.refs == 0) {
-            largeFree(u8, self.pixels);
+            std.posix.munmap(self.pixels);
             alloc.destroy(self);
         }
     }
@@ -755,6 +761,7 @@ pub const Renderer = struct {
                     return .{
                         .view = e.view(),
                         .revision = e.revision,
+                        .glyph_identity = if (e.glyph_atlas) |atlas| atlas.identity orelse handle else null,
                         .theme_layer = if (e.theme_tree) |tree| tree.container else null,
                     };
                 }
@@ -922,8 +929,10 @@ pub const Renderer = struct {
             r.base_grid.trimEmptyLayersInTransaction();
             surface.Transaction.commit();
         }
-        r.text_cache.trim(r.resources.frame, @max(@as(u64, 4), idle), force, false, &r.surface_pool);
-        r.image_cache.trim(r.resources.frame, @max(@as(u64, 16), idle), force, false, &r.surface_pool);
+        const text_age: u64 = if (force) @max(@as(u64, 4), idle) else @max(@as(u64, 180), idle);
+        const img_age: u64 = if (force) @max(@as(u64, 16), idle) else @max(@as(u64, 180), idle);
+        r.text_cache.trim(r.resources.frame, text_age, force, false, &r.surface_pool);
+        r.image_cache.trim(r.resources.frame, img_age, force, false, &r.surface_pool);
         r.surface_pool.trim(force);
     }
 
@@ -1767,6 +1776,10 @@ pub const Renderer = struct {
                     r.valid_backdrop = true;
                     r.has_backdrop = true;
                     r.base_has_suffix = false;
+                } else {
+                    // Frozen backdrop remains mounted behind the foreground overlay; keep its
+                    // cached surfaces alive so closing the overlay never re-rasterizes them.
+                    r.native_base.touchUsedCaches(&r.text_cache, &r.image_cache, r.resources.frame);
                 }
                 if (suffix) |post| {
                     const st_post = try r.native_fg.syncInTransaction(r.layer, post, scale, lookup, &r.text_cache, &r.image_cache, r.resources.frame, &r.surface_pool);
@@ -1789,9 +1802,10 @@ pub const Renderer = struct {
             else => return error.InvalidMode,
         }
 
-        // Reclaim stale off-screen text runs back to volatile SurfacePool (0 MiB footprint).
-        r.text_cache.trim(r.resources.frame, 12, false, false, &r.surface_pool);
-        r.image_cache.trim(r.resources.frame, 60, false, false, &r.surface_pool);
+        // Over budget, only older runs are evicted. The current frame and
+        // the last two frames stay available for interactive transitions.
+        r.text_cache.trim(r.resources.frame, 240, false, false, &r.surface_pool);
+        r.image_cache.trim(r.resources.frame, 240, false, false, &r.surface_pool);
 
         const elapsed = surface.nowNs() -| t0;
         if (std.c.getenv("KEPHAL_CA_PROFILE") != null) {
@@ -2878,6 +2892,32 @@ test "native glyph runs survive atlas appends and invalidate on writes or replac
     try check(r, &list, true);
     _ = try r.uploadImage(list.color_atlas, 8, 8, 2, overwrite, &.{ 0, 0, 0, 255 }, 4);
     try check(r, &list, false);
+
+    // The shared atlas keeps the same texel coordinates across growth.
+    // Both the texture handles and the normalized coordinates change.
+    const shared = struct {
+        fn bind(renderer: *Renderer, w: u32, h: u32, bpp: u32, identity: ?u64) !u64 {
+            const storage = try AtlasStorage.create(w * h * bpp, identity);
+            defer storage.release();
+            @memset(storage.pixels, 255);
+            return renderer.bindGlyphAtlas(storage, w, h, bpp);
+        }
+    }.bind;
+    list.mask_atlas = try shared(r, 8, 8, 1, null);
+    list.color_atlas = try shared(r, 8, 8, 4, null);
+    try check(r, &list, false);
+    const mixed = r.native_base.active.items[0].contents_surf;
+    list.mask_atlas = try shared(r, 8, 16, 1, list.mask_atlas);
+    list.color_atlas = try shared(r, 16, 8, 4, list.color_atlas);
+    glyphs[0].uv[3] = 0.25;
+    glyphs[1].uv[2] = 0.25;
+    try check(r, &list, true);
+    try t.expectEqual(mixed, r.native_base.active.items[0].contents_surf);
+    // A different slot or a new atlas with identical dimensions is a miss.
+    glyphs[0].uv = .{ 0, 0.5, 0.5, 0.75 };
+    try check(r, &list, false);
+    list.color_atlas = try shared(r, 16, 8, 4, null);
+    try check(r, &list, false);
 }
 
 test "native theme transition animates detached backgrounds without allocating window-sized surfaces" {
@@ -2946,4 +2986,10 @@ test "ca_surface, ca_raster, ca_tiles, and ca_native_scene suites are included i
     std.testing.refAllDecls(raster);
     std.testing.refAllDecls(tiles);
     std.testing.refAllDecls(native);
+}
+
+test "Core Animation raster glass refracts a stroke and preserves frost through the moving rim" {
+    const r = try Renderer.open(null, 160, 80, 1);
+    defer r.close();
+    try @import("glass_test.zig").check(r);
 }

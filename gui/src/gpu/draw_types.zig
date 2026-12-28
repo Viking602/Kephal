@@ -17,6 +17,29 @@ pub const Instance = extern struct {
     transform0: [4]f32,
     transform1: [4]f32,
     transform2: [4]f32,
+
+    /// Resolve a crystal lens once on the compiled copy, after choosing the
+    /// blur tier. All backends consume the same device-pixel geometry.
+    /// For glass, grad.xy carries pixels per point and the edge mix.
+    pub fn resolveGlass(i: *Instance, bk: *const Backdrop) void {
+        if (i.border[2] <= 0.5 or i.inner[0] <= 0 or i.inner[1] <= 0) return;
+        const scale = if (i.grad[0] > 0) i.grad[0] else 1;
+        const frost = std.math.clamp(bk.blurPoints(scale) / 4, 0, 1);
+        const short = @min(i.rect[2], i.rect[3]);
+        // The normal changes discontinuously past a corner's centre.
+        // Square headers still bend along the straight sides.
+        var height = @min(i.inner[0], short * 0.45);
+        for (i.radii) |r| {
+            if (@abs(r) > 0.05) height = @min(height, @abs(r));
+        }
+        const depth = @min(i.inner[1] / i.inner[0] * std.math.lerp(@as(f32, 1), 0.85, frost), 1.72);
+        const amount = @min(height * depth, short * 0.48);
+        const spread = std.math.clamp(amount * i.border[3] * 0.16, 0, @min(scale, height * 0.07)) * (1 - frost);
+        i.inner[0] = height;
+        i.inner[1] = amount;
+        i.border[3] = if (amount > 0) spread / amount else 0;
+        i.grad[1] = if (i.color[3] > 0.005 and frost > 0.01) 0.62 * @min(1, frost * 2.5) else 0;
+    }
 };
 pub const Scissor = extern struct {
     left: i32,
@@ -69,7 +92,20 @@ pub const Scissor = extern struct {
     }
 };
 pub const FilterPass = extern struct { origin: [2]i32, limit: [2]i32, shift: [2]i32, dir: [2]i32, down: i32, radius: i32, sigma: f32, mode: i32 };
-pub const Backdrop = extern struct { down: FilterPass, blur_h: FilterPass, blur_v: FilterPass, width: u32, height: u32, has_blur: u32 };
+pub const Backdrop = extern struct {
+    down: FilterPass,
+    blur_h: FilterPass,
+    blur_v: FilterPass,
+    width: u32,
+    height: u32,
+    has_blur: u32,
+
+    pub fn blurPoints(bk: *const Backdrop, scale: f32) f32 {
+        if (bk.has_blur == 0) return 0;
+        const down: f32 = @floatFromInt(@max(1, bk.down.down));
+        return std.math.clamp(bk.blur_h.sigma * down / scale, 0.5, 42);
+    }
+};
 pub fn backdropSig(bk: *const Backdrop) u64 {
     const key = struct {
         width: u32,
@@ -237,4 +273,39 @@ pub fn isScrollBatch(scroll_handle: u64, list: *const DrawList, b: *const DrawBa
         if (i.transform1[3] != 3 or i.transform0[3] != 0) return false;
     }
     return true;
+}
+
+test "glass optics stay in points across scales and follow the effective blur tier" {
+    const t = std.testing;
+    for ([_]f32{ 1, 1.5, 2 }) |scale| {
+        var raw = std.mem.zeroes(Instance);
+        raw.rect = .{ 0, 0, 180 * scale, 80 * scale };
+        raw.radii = @splat(-14 * scale);
+        raw.inner = .{ 20 * scale, 36 * scale, 0, 0 };
+        raw.border = .{ 0, 1, 1, 0.28 };
+        raw.grad[0] = scale;
+        var bk = std.mem.zeroes(Backdrop);
+        bk.down.down = 2;
+        bk.blur_h.sigma = 2 * scale;
+        var clear = raw;
+        clear.resolveGlass(&bk);
+        try t.expectApproxEqAbs(14 * scale, clear.inner[0], 0.001);
+        try t.expectApproxEqAbs(14 * 1.72 * scale, clear.inner[1], 0.001);
+        try t.expectApproxEqAbs(0.98 * scale, clear.inner[1] * clear.border[3], 0.001);
+        try t.expectEqual(@as(f32, 0), clear.grad[1]);
+
+        bk.has_blur = 1;
+        raw.color[3] = 0.5;
+        var frosted = raw;
+        frosted.resolveGlass(&bk);
+        try t.expectApproxEqAbs(14 * 1.8 * 0.85 * scale, frosted.inner[1], 0.001);
+        try t.expectEqual(@as(f32, 0), frosted.border[3]);
+        try t.expectEqual(@as(f32, 0.62), frosted.grad[1]);
+
+        bk.blur_h.sigma = 0.375 * scale;
+        var partial = raw;
+        partial.resolveGlass(&bk);
+        try t.expect(partial.grad[1] > 0 and partial.grad[1] < frosted.grad[1]);
+        try t.expect(partial.border[3] > 0 and partial.border[3] < clear.border[3]);
+    }
 }

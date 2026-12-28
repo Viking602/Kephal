@@ -153,9 +153,9 @@ pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResul
     c.layer.interactive = want_open;
     c.layer.motion_layer = .overlay;
     if (want_open) try c.region(trap, viewport, false, .default);
-    const scrim_a = (o.scrim_alpha orelse (if (c.palette.dark) @as(f32, 0.38) else 0.16)) * sp;
-    const scrim_col = if (o.scrim_color) |sc| theme.withAlpha(sc, sc[3] * sp) else w.Color{ 0, 0, 0, scrim_a };
-    if (o.dialog_material and c.palette.glass_level > 0.005 and sp > 0.001) {
+    const scrim = o.scrim_color orelse if (o.scrim_alpha) |a| w.Color{ 0, 0, 0, a } else glass.modalScrim(c.palette);
+    const scrim_col = theme.withAlpha(scrim, scrim[3] * sp);
+    if (o.dialog_material and !theme.system_high_contrast and c.palette.glass_level > 0.005 and sp > 0.001) {
         // Blur once at target sigma and fade opacity smoothly instead of re-blurring
         // the entire viewport at a changing sigma on every animation frame.
         const scrim_blur = theme.glassBlur(7, c.palette.glass_level) * c.scale;
@@ -164,7 +164,7 @@ pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResul
             c.scene.items.items[c.scene.items.items.len - 1].i.params[3] = sp;
         }
     }
-    if (scrim_a > 0.001 or scrim_col[3] > 0.001) try c.box(viewport, 0, scrim_col);
+    if (scrim_col[3] > 0.001) try c.box(viewport, 0, scrim_col);
 
     // Panel content layer (independent pose + opacity so scrim stays unscaled)
     const first_item = c.scene.items.items.len;
@@ -173,27 +173,25 @@ pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResul
     if (o.motion == .sheet and o.shadow_y == null and o.shadow_blur == null) {
         try glass.paintOverlayGlass(c, r, o.radius, .modal);
     } else {
-        const pal = c.palette;
+        const pal = glass.overlayPalette(c.palette);
         const bounds = c.pixels(r);
-        var shadow = bounds;
-        shadow[1] += (o.shadow_y orelse (if (o.motion == .sheet) @as(f32, 28) else 16)) * c.scale;
-        try c.scene.shadow(shadow, o.radius * c.scale, glass.liquidGlassShadow(pal), (o.shadow_blur orelse (if (o.motion == .sheet) @as(f32, 84) else 40)) * 0.5 * c.scale, bounds, false);
+        const shadow_y = o.shadow_y orelse (if (o.motion == .sheet) @as(f32, 28) else 16);
+        const shadow_blur = o.shadow_blur orelse (if (o.motion == .sheet) @as(f32, 84) else 40);
+        try glass.overlayShadow(c, r, o.radius, shadow_y, shadow_blur);
         const base = if (o.motion == .sheet) theme.settingsSheetBase(pal) else pal.panel_opaque;
         if (pal.glass_level <= 0.005) {
-            try c.border(r, o.radius, theme.withAlpha(base, 1), glass.liquidGlassBorder(pal), 1 / c.scale);
+            try c.border(r, o.radius, theme.withAlpha(base, 1), if (theme.system_high_contrast) pal.border_strong else glass.liquidGlassBorder(pal), 1 / c.scale);
         } else {
             const short = @min(bounds[2], bounds[3]);
             var material = if (o.motion == .sheet) theme.settingsGlass(pal, short, c.scale) else if (!o.dialog_material) blk: {
-                // Model sheets have a denser reading surface at default frost and still clear
-                // completely into crystal Liquid Glass at 100% transparency.
+                // Model sheets use a denser reading surface.
                 var surface = theme.settingsGlass(pal, short, c.scale);
                 const opacity: f32 = if (pal.dark) 0.72 else 0.68;
                 surface.tint = theme.withAlpha(if (pal.dark) pal.panel_opaque else theme.mix(pal.panel_opaque, theme.hex(0xffffff), 0.32), theme.glassTint(opacity, pal.glass_level));
                 break :blk surface;
             } else theme.regularGlass(pal, short, c.scale, theme.withAlpha(base, theme.glassTint(if (pal.preset == .graphite) (if (pal.dark) @as(f32, 0.44) else 0.40) else if (pal.dark) 0.38 else 0.34, pal.glass_level)), 0.38, @splat(0));
-            glass.shapeLens(&material, o.radius, c.scale, 1.65);
+            glass.shapeModalLens(&material, pal, o.radius, 1.65);
             try c.scene.backdropGlassLens(bounds, o.radius * c.scale, material);
-            try glass.paintFrostedLiquidRim(c, r, o.radius, true);
         }
     }
     // Dialog press light sits on the dialog glass surface behind foreground controls/text.
@@ -2066,6 +2064,37 @@ test "dropdown stretch emits gooey bridge during open and dialog overshoots smoo
     try t.expect(saw_overshoot);
     for (0..40) |_| try tester.advance(16);
     try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+}
+
+test "glassModal dims the full viewport behind sheets and dialogs and honors accessibility" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    var frame: f64 = 0;
+    for ([_]ModalMotion{ .sheet, .dialog }) |motion| {
+        for (0..3) |mode| {
+            frame += 1;
+            theme.system_high_contrast = mode == 2;
+            c.palette = theme.palette(.spring_missive, false);
+            c.palette.glass_level = if (mode == 1) 0 else 1;
+            try c.beginFrame(640, 480, 1, frame);
+            _ = try glassModal(c, c.viewport, rect(48, 36, 544, 408), .{ .motion = motion, .dialog_material = motion == .dialog });
+            const items = c.root.children.items[0].scene.items.items;
+            try t.expectEqual(glass.modalScrim(c.palette), items[0].i.color);
+            try t.expectEqual(c.pixels(c.viewport), items[0].i.rect);
+            const face = items[items.len - 1];
+            if (mode == 0) {
+                try t.expectEqual(@as(u64, 1), face.effect);
+                try t.expect(face.blur >= 15 and face.i.color[3] >= 0.49);
+            } else {
+                for (items) |it| try t.expectEqual(@as(u64, 0), it.effect);
+                try t.expectEqual(@as(f32, 1), face.i.color[3]);
+            }
+            _ = try c.finishFrame(false);
+        }
+    }
 }
 
 test "glassModal sheet caps first-frame dt after long idle on both open and close and settles to 0 FPS" {

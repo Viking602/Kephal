@@ -1034,6 +1034,7 @@ pub fn glassBlur(base: f32, level: f32) f32 {
     return base * (1.0 - (l - 0.6) / 0.4);
 }
 pub const GlassMaterial = struct {
+    scale: f32 = 1,
     tint: Color,
     lens: [4]f32,
     tone: [4]f32,
@@ -1041,7 +1042,7 @@ pub const GlassMaterial = struct {
     sheen: Color,
     /// Normalized rim-specular direction (defaults to vertical for frosted panels).
     light_dir: [2]f32 = .{ 0, 1 },
-    /// > 0.5 selects circular-dome meniscus edge glassification + luminous crystal rim.
+    /// > 0.5 selects circular-dome refraction.
     crystal: f32 = 0,
     /// Relative spectral chromatic dispersion along the curved rim (`0` = 1-tap fast path).
     dispersion: f32 = 0,
@@ -1050,6 +1051,24 @@ fn paneTone(levels: [3]f32, clarity: f32, weight: f32) f32 {
     const value = if (clarity <= 0.5) std.math.lerp(levels[0], levels[1], clarity * 2) else std.math.lerp(levels[1], levels[2], 2 * clarity - 1);
     return std.math.lerp(levels[0], value, weight);
 }
+/// A linear luminance ramp and a convex mix of gray and source color
+/// keep saturated markers inside the same bounds as a white table header.
+/// Fade both corrections out with the frost so clear glass stays 1:1.
+fn glassTone(level: f32, black: f32, white: f32) [4]f32 {
+    const u = glassClearMix(level);
+    return .{
+        std.math.lerp(black, 0, u),
+        std.math.lerp(white, 1, u),
+        1,
+        std.math.lerp(@as(f32, 0.94), 1, u),
+    };
+}
+
+/// Headers and terminals pass the background through without lifting shadows.
+pub fn neutralGlassTone(p: Palette) [4]f32 {
+    return glassTone(p.glass_level, if (p.dark) 0.02 else 0, 0.95);
+}
+
 /// Regular Liquid Glass settings sheet. The shader takes device pixels.
 pub fn settingsGlass(p: Palette, short_px: f32, scale: f32) GlassMaterial {
     const l = std.math.clamp(p.glass_level, 0, 1);
@@ -1077,24 +1096,17 @@ pub fn regularGlass(p: Palette, short_px: f32, scale: f32, tint: Color, clarity:
     const crystal_bezel = @min(@as(f32, 15.0), m * 0.23) * scale;
     const bezel = std.math.lerp(frosted_bezel, crystal_bezel, clear_u);
     const refract_k = std.math.lerp(@min(2.05 * bezel, short_px * 0.40), @min(1.72 * bezel, short_px * 0.40), clear_u);
-    const frosted_rim: f32 = if (!live) 0 else if (p.dark) paneTone(.{ 0.36, 0.44, 0.48 }, k, weight) else paneTone(.{ 0.42, 0.50, 0.54 }, k, weight);
-    const crystal_rim: f32 = if (!live) 0 else if (p.dark) 0.34 else 0.42;
-    const rim_strength = std.math.lerp(frosted_rim, crystal_rim, clear_u);
-    const frosted_tone: [4]f32 = if (p.dark)
-        .{ paneTone(.{ 0.12, 0.11, 0.08 }, k, weight), paneTone(.{ 0.56, 0.66, 0.88 }, k, weight), 1.85, 2.25 }
+    const tone = if (p.dark)
+        glassTone(p.glass_level, paneTone(.{ 0.12, 0.11, 0.08 }, k, weight), paneTone(.{ 0.56, 0.66, 0.88 }, k, weight))
     else
-        .{ paneTone(.{ 0.32, 0.18, 0.10 }, k, weight), 1.0, 1.15, 1.52 };
-    const tone: [4]f32 = .{
-        std.math.lerp(frosted_tone[0], 0.0, clear_u),
-        std.math.lerp(frosted_tone[1], 1.0, clear_u),
-        std.math.lerp(frosted_tone[2], 1.0, clear_u),
-        std.math.lerp(frosted_tone[3], 1.0, clear_u),
-    };
+        glassTone(p.glass_level, paneTone(.{ 0.32, 0.18, 0.10 }, k, weight), 0.95);
     const frosted_disp: f32 = if (live) std.math.clamp(0.24 + 0.10 * k, 0.22, 0.32) else 0.0;
     const dispersion: f32 = if (live) std.math.lerp(frosted_disp, 0.22, clear_u) else 0.0;
     return .{
+        .scale = scale,
         .tint = tint,
-        .lens = .{ bezel, refract_k, rim_strength, @max(1.25, 1.70 * scale) },
+        // The edge comes from displaced backdrop pixels, with no painted rim.
+        .lens = .{ bezel, refract_k, 0, 0 },
         .tone = tone,
         .blur = glassBlur(std.math.clamp(m * 0.055, 4.75, 8.5), p.glass_level) * scale,
         .sheen = withAlpha(sheen, sheen[3] * (1.0 - clear_u)),
@@ -1221,5 +1233,32 @@ test "glass transparency spans 0 percent solid, 60 percent frosted default, and 
         try t.expectEqual(@as(f32, 0.0), m.sheen[3]);
         try t.expect(m.crystal > 0.5);
         try t.expect(m.dispersion > 0.18);
+    }
+}
+
+test "frosted glass leaves highlight headroom and keeps saturated colors in gamut" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |dark| {
+        var p = palette(.spring_missive, dark);
+        for ([_]f32{ 0.2, 0.6, 0.8, 0.95, 1.0 }) |level| {
+            p.glass_level = level;
+            const dock = regularGlass(p, 236, 2, withAlpha(p.panel_opaque, glassTint(0.16, level)), 0.68, @splat(0));
+            const sheet = settingsGlass(p, 1200, 2);
+            for ([_][4]f32{ dock.tone, sheet.tone, neutralGlassTone(p) }) |tone| {
+                if (level == 1) {
+                    try t.expectEqual([4]f32{ 0, 1, 1, 1 }, tone);
+                    continue;
+                }
+                // With gamma 1, each channel is a weighted average of the
+                // channel and the luminance mapped into [black, white].
+                try t.expect(tone[0] >= 0 and tone[0] < tone[1] and tone[1] < 1);
+                try t.expectEqual(@as(f32, 1), tone[2]);
+                try t.expect(tone[3] >= 0 and tone[3] <= 1);
+            }
+            if (!dark and level == 0.8) {
+                const white = std.math.lerp(dock.tone[1], 1, dock.tint[3]);
+                try t.expect(white >= 0.96 and white <= 0.98);
+            }
+        }
     }
 }

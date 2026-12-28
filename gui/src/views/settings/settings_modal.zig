@@ -56,18 +56,7 @@ fn tabNavOrder(tab: m.SettingsTab) usize {
     };
 }
 
-pub fn settingsScrimColor(pal: ui.theme.Palette) w.Color {
-    const level = std.math.clamp(pal.glass_level, 0, 1);
-    if (level <= 0.005) {
-        return if (pal.dark) ui.theme.rgba(6, 4, 18, 0.62) else ui.theme.rgba(28, 24, 56, 0.28);
-    }
-    var a: f32 = if (pal.dark) 0.30 else 0.055;
-    if (level > 0.60) {
-        const t = (level - 0.60) / 0.40;
-        a *= 1.0 - 0.25 * t;
-    }
-    return if (pal.dark) ui.theme.rgba(4, 6, 14, a) else ui.theme.rgba(24, 30, 44, a);
-}
+pub const settingsScrimColor = ui.glass.modalScrim;
 
 fn railBase(pal: ui.theme.Palette) w.Color {
     if (pal.sidebar[3] >= 0.78) return pal.sidebar;
@@ -314,7 +303,8 @@ fn body(c: *w.UiContext, r: w.Rect) !void {
     defer c.scene.popClip() catch unreachable;
     const rail_w = std.math.clamp(r.w * 0.18, 212, 256);
     const header = rect(r.x, r.y, if (compact) r.w else rail_w, if (compact) 44 else 50);
-    const tint = ui.theme.withAlpha(railBase(c.palette), ui.theme.glassTint(if (c.palette.dark) 0.46 else 0.48, c.palette.glass_level));
+    const panel = ui.glass.overlayPalette(c.palette);
+    const tint = ui.theme.withAlpha(railBase(panel), ui.theme.glassTint(if (panel.dark) 0.46 else 0.48, panel.glass_level));
     try c.box(if (compact) r.inset(.{ .bottom = r.h - 78 }) else rect(r.x, r.y, rail_w, r.h), 0, tint);
     const brand = rect(header.x + 14, header.y + (header.h - 15) / 2, 30, 15);
     try c.kephalMark(brand);

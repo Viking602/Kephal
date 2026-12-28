@@ -1099,8 +1099,7 @@ pub fn paintSubagentPanel(c: *C, s: *WorkbenchState, store: *const Store, bounds
 }
 
 pub fn paintDrawer(c: *C, key: u64, bounds: R, panel: R) !bool {
-    const tint = if (c.palette.dark) ui.theme.rgba(0, 0, 0, 0.36) else ui.theme.rgba(12, 16, 28, 0.16);
-    try c.box(bounds, 14, tint);
+    try c.box(bounds, 14, ui.glass.modalScrim(c.palette));
     try c.region(key, bounds, false, .default);
     try c.region(w.childId(key, 1), panel, false, .default);
     try ui.glass.paintOverlayGlass(c, panel, 14, .popover);

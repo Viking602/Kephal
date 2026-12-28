@@ -337,15 +337,12 @@ pub const State = struct {
         if (solid_hud) {
             try c.border(bar, radius, theme.withAlpha(tint, 1), theme.rgba(255, 255, 255, if (theme.system_high_contrast) 0.95 else 0.16), 1);
         } else {
-            var dark_pal = c.palette;
+            var dark_pal = ui.glass.overlayPalette(c.palette);
             dark_pal.dark = true;
-            const fill = theme.withAlpha(tint, theme.glassTint(if (human) 0.58 else 0.66, c.palette.glass_level));
+            const fill = theme.withAlpha(tint, theme.glassTint(if (human) 0.58 else 0.66, dark_pal.glass_level));
             var lens = theme.regularGlass(dark_pal, @min(q[2], q[3]), c.scale, fill, 0.50, @splat(0));
-            const raw_blur = theme.glassBlur(9.0, c.palette.glass_level) * c.scale;
-            lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (c.palette.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
-            ui.glass.shapeLens(&lens, radius, c.scale, 1.72);
+            ui.glass.shapeOverlayLens(&lens, dark_pal, radius, 1.72);
             try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-            try ui.glass.paintDarkFrostedLiquidRim(c, bar, radius, true);
         }
         const old_wheel = c.layer.wheel;
         c.layer.wheel = null;
@@ -429,15 +426,12 @@ pub const State = struct {
             var sh = bq;
             sh[1] += 6 * c.scale;
             try c.scene.shadow(sh, 13 * c.scale, theme.rgba(0, 0, 0, 0.28), 14 * c.scale, bq, false);
-            var dark_pal = c.palette;
+            var dark_pal = ui.glass.overlayPalette(c.palette);
             dark_pal.dark = true;
-            const fill = theme.withAlpha(theme.rgb(27, 28, 31), theme.glassTint(0.68, c.palette.glass_level));
+            const fill = theme.withAlpha(theme.rgb(27, 28, 31), theme.glassTint(0.68, dark_pal.glass_level));
             var lens = theme.regularGlass(dark_pal, @min(bq[2], bq[3]), c.scale, fill, 0.46, @splat(0));
-            const raw_blur = theme.glassBlur(8.0, c.palette.glass_level) * c.scale;
-            lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (c.palette.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
-            ui.glass.shapeLens(&lens, 13, c.scale, 1.70);
+            ui.glass.shapeOverlayLens(&lens, dark_pal, 13, 1.70);
             try c.scene.backdropGlassLens(bq, 13 * c.scale, lens);
-            try ui.glass.paintDarkFrostedLiquidRim(c, box, 13, false);
         }
         try c.scene.pushClip(c.pixels(box.inset(.symmetric(6, 4))), 6 * c.scale);
         defer c.scene.popClip() catch unreachable;

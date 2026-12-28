@@ -1266,14 +1266,7 @@ fn paintBackdrop(c: *w.UiContext, r: w.Rect, appearance: Appearance, on_glass: b
         lens.lens[0] = @min(lens.lens[0], 12 * c.scale);
         lens.lens[1] = lens.lens[0] * 1.45;
         lens.lens[2] = 0;
-        const clear_u = ui.theme.glassClearMix(c.palette.glass_level);
-        const base_tone: [4]f32 = if (c.palette.dark) .{ 0.02, 0.98, 1.0, 1.12 } else .{ 0.0, 1.0, 1.0, 1.10 };
-        lens.tone = .{
-            std.math.lerp(base_tone[0], 0.0, clear_u),
-            std.math.lerp(base_tone[1], 1.0, clear_u),
-            1.0,
-            std.math.lerp(base_tone[3], 1.0, clear_u),
-        };
+        lens.tone = ui.theme.neutralGlassTone(c.palette);
         try c.scene.backdropGlassLens(q, 0, lens);
         return;
     }

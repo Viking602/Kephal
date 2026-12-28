@@ -2416,7 +2416,6 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     const focused = c.layout.focused == b.id("composer.editor");
     try c.region(b.id("composer.dock"), r, false, .default);
     try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .liquid);
-    try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 25, 1);
     state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
     try textArea(f, state.editor_rect);
     const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
@@ -2473,9 +2472,6 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     try b.ui.glass.paintFloatingSurface(c, r, 14, focused, .liquid);
     try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
-    if (s.marquee.focus_alpha < 0.99 and !f.s.dragging_files) {
-        try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 14, 1 - s.marquee.focus_alpha);
-    }
 
     var top = r.y + 13;
 

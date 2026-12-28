@@ -749,19 +749,7 @@ pub fn paintProjectPicker(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
     return paint(.picker, c, viewport, s);
 }
 
-pub fn dialogScrimColor(pal: ui.theme.Palette) w.Color {
-    const level = std.math.clamp(pal.glass_level, 0, 1);
-    var a: f32 = if (pal.dark) 0.54 else 0.16;
-    if (pal.preset == .nebula) a = if (pal.dark) 0.62 else 0.28;
-    if (level > 0.60) {
-        const t = (level - 0.60) / 0.40;
-        a *= 1.0 - 0.25 * t;
-    }
-    return if (pal.preset == .nebula)
-        (if (pal.dark) ui.theme.rgba(6, 4, 18, a) else ui.theme.rgba(28, 24, 56, a))
-    else
-        ui.theme.rgba(0, 0, 0, a);
-}
+pub const dialogScrimColor = ui.glass.modalScrim;
 
 fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState) ![]const m.SettingsAction {
     const state = if (kind == .palette) &s.palette else &s.picker;

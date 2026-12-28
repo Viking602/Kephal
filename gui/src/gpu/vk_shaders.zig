@@ -75,7 +75,7 @@ pub const Shaders = struct {
     const Effect = struct {
         kind: u32,
         module: vk.VkShaderModule = null,
-        fast: vk.VkPipeline = null,
+        fast: [2]vk.VkPipeline = @splat(null),
     };
 
     pub fn init(device: *ext.Device, extra: ext.Extra, initial_cache: ?[]const u8) !Shaders {
@@ -247,7 +247,7 @@ pub const Shaders = struct {
         try s.effect_modules.ensureUnusedCapacity(alloc, 1);
         var effect = Effect{ .kind = kind };
         // Consume caller-owned code now. Built-in code is embedded and can wait
-        // until a draw needs the full variant (masked or transformed lenses).
+        // until a draw needs the full variant (mask mode or continuous corners).
         if (kind == 0) {
             const copy = try alloc.alignedAlloc(u8, .@"4", bytes.len);
             defer alloc.free(copy);
@@ -257,14 +257,15 @@ pub const Shaders = struct {
         s.effect_modules.putAssumeCapacity(id, effect);
     }
 
-    pub fn getFastEffect(s: *Shaders, id: u64) !vk.VkPipeline {
+    pub fn getFastEffect(s: *Shaders, id: u64, transformed: bool) !vk.VkPipeline {
         const effect = s.effect_modules.getPtr(id) orelse return error.UnknownEffect;
-        if (effect.kind == 0) return null;
-        if (effect.fast) |p| return p;
-        const fs = try s.module(if (effect.kind == 1) embedded("glass_fast") else embedded("blur_effect_fast"));
+        if (effect.kind == 0 or (transformed and effect.kind != 1)) return null;
+        const slot = &effect.fast[@intFromBool(transformed)];
+        if (slot.*) |p| return p;
+        const fs = try s.module(if (transformed) embedded("glass_transformed") else if (effect.kind == 1) embedded("glass_fast") else embedded("blur_effect_fast"));
         defer s.device.d.vkDestroyShaderModule(s.device.handle, fs, null);
-        effect.fast = try s.pipeline(s.vs, fs, s.main_layout, .over, null);
-        return effect.fast;
+        slot.* = try s.pipeline(s.vs, fs, s.main_layout, .over, null);
+        return slot.*;
     }
 
     pub fn getScroll(s: *Shaders, mode: enum { over, copy, compose }) !vk.VkPipeline {
@@ -438,7 +439,7 @@ pub const Shaders = struct {
         }
         var mods = s.effect_modules.valueIterator();
         while (mods.next()) |effect| {
-            if (effect.fast != null) d.d.vkDestroyPipeline(d.handle, effect.fast, null);
+            for (effect.fast) |p| if (p != null) d.d.vkDestroyPipeline(d.handle, p, null);
             if (effect.module != null) d.d.vkDestroyShaderModule(d.handle, effect.module, null);
         }
         s.effect_modules.deinit(alloc);

@@ -201,8 +201,8 @@ pub const Renderer = struct {
     /// avoids stalling on driver PSO creation.
     pub fn prewarmOverlayPipelines(r: *Renderer) void {
         r.shaders.register(1, 1, &.{}) catch {};
-        _ = r.shaders.getFastEffect(1) catch {};
-        _ = r.shaders.getEffect(1, false, true) catch {};
+        _ = r.shaders.getFastEffect(1, false) catch {};
+        _ = r.shaders.getFastEffect(1, true) catch {};
         for ([_]u32{ 1, 1 | 4, 1 | 8, 1 | 16, 1 | 32 }) |classes| {
             _ = r.shaders.get(.{ .classes = classes, .continuous = false, .mode = .over }) catch {};
         }
@@ -1079,8 +1079,8 @@ pub const Renderer = struct {
                 const continuous = b.flags & 1 != 0;
                 const transformed = b.count > 0 and insts[b.start].transform0[3] != 0;
                 const mask_mode = b.count > 0 and insts[b.start].params[1] != 0;
-                if (!continuous and !transformed and !mask_mode) {
-                    if (try r.shaders.getFastEffect(b.effect_id)) |fast_p| break :blk fast_p;
+                if (!mask_mode and (!continuous or b.effect_id == 1)) {
+                    if (try r.shaders.getFastEffect(b.effect_id, transformed or continuous)) |fast_p| break :blk fast_p;
                 }
                 break :blk try r.shaders.getEffect(b.effect_id, continuous, transformed);
             } else if (draw.isScrollBatch(r.resources.scroll_handles[0], list, b))
@@ -1596,4 +1596,16 @@ test "damage bounds clip empty rectangles and compact over-budget presentation h
     state.add(.{ .left = 288, .right = 296, .top = 0, .bottom = 8 });
     try std.testing.expectEqual(1, state.count);
     try std.testing.expectEqual(Scissor.full(296, 8), state.rects[0]);
+}
+
+test "Vulkan glass refracts a stroke and preserves frost through the moving rim" {
+    const w = 160;
+    const h = 80;
+    const r = Renderer.open(null, w, h, 1) catch |err| switch (err) {
+        error.NoVulkan13GraphicsDevice, error.MissingVulkanLoader, error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer r.close();
+    try r.shaders.register(1, 1, &.{});
+    try @import("glass_test.zig").check(r);
 }

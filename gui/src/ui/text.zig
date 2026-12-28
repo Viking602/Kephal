@@ -128,7 +128,7 @@ const Atlas = struct {
                 at.pixels = try a.realloc(at.pixels, len);
                 @memset(at.pixels[old_len..], 0);
             } else {
-                const storage = if (shared) try R.GlyphStorage.create(len) else {};
+                const storage = if (shared) try R.GlyphStorage.create(len, at.identity) else {};
                 const bytes = if (shared) storage.pixels else try a.alloc(u8, len);
                 const stride = nw * at.bpp;
                 const row = at.width * at.bpp;
@@ -136,9 +136,10 @@ const Atlas = struct {
                 for (0..rows) |j| {
                     const dst = bytes[j * stride ..][0..stride];
                     @memcpy(dst[0..row], at.pixels[j * row ..][0..row]);
-                    @memset(dst[row..], 0);
+                    if (!shared) @memset(dst[row..], 0);
                 }
-                @memset(bytes[@as(usize, rows) * stride ..], 0);
+                // Shared storage already supplies zero-filled padding.
+                if (!shared) @memset(bytes[@as(usize, rows) * stride ..], 0);
                 at.releasePixels(a);
                 if (shared) at.storage = storage;
                 at.pixels = bytes;
@@ -2948,6 +2949,7 @@ test "shared glyph storage survives resize and either owner releasing first" {
         try t.expectEqual(127, at.pixels[off]);
         try at.flush(r);
         try t.expect(at.handle != old and !r.resources.textures.contains(old));
+        try t.expectEqual(old, at.storage.?.identity.?);
         if (bpp == 1) {
             try r.resources.drop(at.handle);
             try t.expectEqual(91, at.pixels[pos]);

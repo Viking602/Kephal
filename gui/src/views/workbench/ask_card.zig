@@ -1645,19 +1645,16 @@ fn secretInput(c: *b.C, key: u64, r: b.R, editor: *Editor, placeholder: []const 
 
 fn approvalGlass(c: *b.C, r: b.R, radius: f32, border: b.w.Color) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
+    const p = b.ui.glass.overlayPalette(c.palette);
     const theme = b.ui.theme;
     const white = theme.hex(0xffffff);
     const q = c.pixels(r);
-    var shadow = q;
-    shadow[1] += 8 * c.scale;
-    try c.scene.shadow(shadow, radius * c.scale, b.ui.glass.floatingDockGlassShadow(p), 14 * c.scale, q, false);
+    try b.ui.glass.overlayShadow(c, r, radius, 8, 28);
     if (p.glass_level <= 0.005) {
         const base = if (p.dark) theme.mix(p.panel_opaque, white, 0.04) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
         return c.border(r, radius, theme.withAlpha(base, 1), border, 1);
     }
-    // Bottom-docked Liquid Glass optical lens matching the floating composer dock:
-    // true edge refraction + translucent frosted veil + sculpted bevel + top catchlight.
+    // Keep the approval state visible over the same lens as the composer.
     const tint = b.ui.glass.floatingDockGlassTint(p, true);
     const base_a: f32 = if (p.preset == .graphite)
         (if (p.dark) @as(f32, 0.50) else 0.56)
@@ -1667,11 +1664,10 @@ fn approvalGlass(c: *b.C, r: b.R, radius: f32, border: b.w.Color) !void {
         0.28;
     const fill = theme.withAlpha(tint, theme.glassTint(base_a, p.glass_level));
     var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.60, @splat(0));
-    lens.blur = theme.glassBlur(6.5, p.glass_level) * c.scale;
-    b.ui.glass.shapeLens(&lens, radius, c.scale, 1.72);
+    b.ui.glass.shapeOverlayLens(&lens, p, radius, 1.72);
     try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-    try b.ui.glass.paintFrostedLiquidRimWithBorder(c, r, radius, true, border);
-    try b.ui.glass.paintFloatingDockTopCatchlight(c, r, radius, 1.0);
+    if (theme.system_high_contrast or !std.meta.eql(border, b.ui.glass.floatingDockGlassBorder(p)))
+        try c.border(r, radius, @splat(0), border, 1);
 }
 
 // Measure and paint with the same padding, icon advance and text style.

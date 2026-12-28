@@ -3,6 +3,7 @@
 const std = @import("std");
 const draw = @import("draw_types.zig");
 const surface = @import("ca_surface.zig");
+const glass = @import("ca_glass.zig");
 const raster = @import("ca_raster.zig");
 
 const alloc = std.heap.c_allocator;
@@ -19,7 +20,17 @@ const Pixel = surface.Pixel;
 pub const TextureInfo = struct {
     view: raster.TextureView = .{},
     revision: u64 = 0,
+    glyph_identity: ?u64 = null,
     theme_layer: Obj = null,
+
+    // The UI copies existing glyphs to the same texels on atlas growth.
+    // Normalized UVs change with the dimensions, even for unchanged text.
+    fn glyphRegion(info: *const TextureInfo, uv: Rect) Rect {
+        if (info.glyph_identity == null) return uv;
+        const w = num(info.view.w);
+        const h = num(info.view.h);
+        return .{ uv[0] * w, uv[1] * h, uv[2] * w, uv[3] * h };
+    }
 };
 
 pub const ResourceLookup = struct {
@@ -585,8 +596,12 @@ const NodeClass = enum(u8) {
     gradient,
     shape,
     glass,
+    lens,
     wave,
     clip,
+    // A resizing lens can miss its geometry key. Keep its fallback clip
+    // available to the lens even when an incoming row needs a clip first.
+    glass_clip,
 };
 
 const GradKind = enum(u8) { axial, radial, conic };
@@ -779,9 +794,9 @@ const DesiredNode = struct {
     glass_bri: f64 = 0.0,
     glass_scale: f64 = 0.5,
     glass_tint: [4]f32 = .{ 0, 0, 0, 0 },
-    glass_rim_alpha: f32 = 0,
+    glass_lens: ?glass.Lens = null,
     glass_filter_sig: u64 = 0,
-    // Clip mask IOSurface payload (when class == .clip and mask_surf != null)
+    // Clip mask IOSurface payload for both ordinary and glass clips.
     clip_mask_surf: Obj = null,
     clip_mask_bounds: surface.CGRect = .{},
     clip_mask_pos: surface.CGPoint = .{},
@@ -820,8 +835,8 @@ const RetainedNode = struct {
     // Sublayers / auxiliary masks owned by this node
     aux_a: Obj = null, // glass: CABackdropLayer; wave: t1 layer; shadow/grad: mask CAShapeLayer; clip: mask CALayer
     aux_b: Obj = null, // glass: tint CALayer; wave: t0 layer
-    aux_c: Obj = null, // wave: circle mask CAShapeLayer; inner shadow: cast CALayer
-    aux_d: Obj = null, // wave: ring CAShapeLayer
+    aux_c: Obj = null, // lens: CASDFLayer; wave: circle mask CAShapeLayer; inner shadow: cast CALayer
+    aux_d: Obj = null, // lens: CASDFElementLayer; wave: ring CAShapeLayer
     parent_layer: Obj = null,
     // Shadow-cached ObjC state to skip redundant msgSends
     hidden: bool = true,
@@ -905,7 +920,7 @@ fn createNode(cls: NodeClass) !RetainedNode {
     var node = RetainedNode{ .class = cls };
     errdefer node.deinit();
     switch (cls) {
-        .plain, .clip => {
+        .plain, .clip, .glass_clip => {
             node.layer = try surface.makeTypedLayer("CALayer");
             send(void, node.layer, "setContentsGravity:", .{surface.string("resize")});
         },
@@ -915,12 +930,17 @@ fn createNode(cls: NodeClass) !RetainedNode {
         .shape => {
             node.layer = try surface.makeTypedLayer("CAShapeLayer");
         },
-        .glass => {
+        .glass, .lens => {
             node.layer = try surface.makeTypedLayer("CALayer");
             send(void, node.layer, "setMasksToBounds:", .{true});
             node.masks_to_bounds = true;
             node.aux_a = try surface.makeTypedLayer("CABackdropLayer");
             node.aux_b = try surface.makeTypedLayer("CALayer");
+            if (cls == .lens) {
+                node.aux_c = try surface.makeTypedLayer("CASDFLayer");
+                node.aux_d = try surface.makeTypedLayer("CASDFElementLayer");
+                glass.attach(node.aux_a, node.aux_c, node.aux_d);
+            }
             send(void, node.layer, "addSublayer:", .{node.aux_a});
             send(void, node.layer, "addSublayer:", .{node.aux_b});
         },
@@ -981,6 +1001,11 @@ pub const CaLayerTree = struct {
     grad_stops: std.ArrayList(GradStopData) = .empty,
     occ_counts: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     prev_map: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    used_text_keys: std.ArrayList(u64) = .empty,
+    used_image_keys: std.ArrayList(u64) = .empty,
+    last_list_sig: u64 = 0,
+    last_draw_calls: u32 = 0,
+    last_instances: u32 = 0,
 
     pub fn deinit(self: *CaLayerTree) void {
         // Reconciliation transfers ownership to active or idle before it returns.
@@ -994,6 +1019,9 @@ pub const CaLayerTree = struct {
         self.grad_stops.deinit(alloc);
         self.occ_counts.deinit(alloc);
         self.prev_map.deinit(alloc);
+        self.used_text_keys.deinit(alloc);
+        self.used_image_keys.deinit(alloc);
+        self.last_list_sig = 0;
         surface.removeLayer(&self.container);
         self.root_host = null;
         self.visible = false;
@@ -1010,6 +1038,19 @@ pub const CaLayerTree = struct {
             self.idle.append(alloc, n.*) catch n.deinit();
         }
         self.active.clearRetainingCapacity();
+        self.used_text_keys.clearRetainingCapacity();
+        self.used_image_keys.clearRetainingCapacity();
+        self.last_list_sig = 0;
+    }
+
+    pub fn touchUsedCaches(self: *const CaLayerTree, text_cache: *TextSurfaceCache, image_cache: *ImageSurfaceCache, frame: u64) void {
+        if (!self.visible) return;
+        for (self.used_text_keys.items) |k| {
+            if (text_cache.entries.getPtr(k)) |e| e.last_frame = frame;
+        }
+        for (self.used_image_keys.items) |k| {
+            if (image_cache.entries.getPtr(k)) |e| e.last_frame = frame;
+        }
     }
 
     pub fn trimIdleInTransaction(self: *CaLayerTree, force: bool) void {
@@ -1023,6 +1064,11 @@ pub const CaLayerTree = struct {
             self.grad_stops.clearAndFree(alloc);
             self.occ_counts.clearAndFree(alloc);
             self.prev_map.clearAndFree(alloc);
+            if (!self.visible or self.active.items.len == 0) {
+                self.used_text_keys.clearAndFree(alloc);
+                self.used_image_keys.clearAndFree(alloc);
+                self.last_list_sig = 0;
+            }
         }
     }
 
@@ -1207,6 +1253,7 @@ pub const CaLayerTree = struct {
         if (want.mask_handle != 0) {
             const info = lookup.texture(want.mask_handle);
             if (try image_cache.surfaceFor(want.mask_handle, info, frame, pool)) |entry| {
+                try self.used_image_keys.append(alloc, want.mask_handle);
                 const x_px: f64 = @as(f64, @floatFromInt(want.mask_rect[0])) / 16.0;
                 const y_px: f64 = @as(f64, @floatFromInt(want.mask_rect[1])) / 16.0;
                 const w_px: f64 = @as(f64, @floatFromInt(want.mask_rect[2])) / 16.0;
@@ -1439,6 +1486,7 @@ pub const CaLayerTree = struct {
         kh.update(std.mem.asBytes(&local_inst.transform2[3]));
         const skey = kh.final();
         const cs = try text_cache.getOrRasterizeSprite(skey, 0, 0, w, h, local_inst, batch.*, list, lookup, frame, pool);
+        try self.used_text_keys.append(alloc, skey);
 
         const pos = if (transformed) surface.CGPoint{ .x = 0, .y = 0 } else surface.CGPoint{
             .x = (@as(f64, @floatFromInt(min_x)) - clip_ctx.ox_px) / scale,
@@ -1527,6 +1575,7 @@ pub const CaLayerTree = struct {
                 kh.update(std.mem.asBytes(&inst.radii));
                 const skey = kh.final();
                 const cs = try text_cache.getOrRasterizeSprite(skey, min_x, min_y, w, h, inst.*, batch.*, list, lookup, frame, pool);
+                try self.used_text_keys.append(alloc, skey);
                 try self.desired.append(alloc, .{
                     .class = .plain,
                     .parent_idx = clip_ctx.node_idx,
@@ -1990,8 +2039,7 @@ pub const CaLayerTree = struct {
         var blur_pt: f64 = 12.0;
         if (batch.backdrop_index > 0 and batch.backdrop_index <= backdrops.len) {
             const bk = &backdrops[batch.backdrop_index - 1];
-            const sigma_px: f64 = @as(f64, bk.blur_h.sigma) * @as(f64, @floatFromInt(@max(1, bk.down.down)));
-            blur_pt = if (bk.has_blur != 0) std.math.clamp(sigma_px / scale, 0.5, 42.0) else 0.0;
+            blur_pt = bk.blurPoints(@floatCast(scale));
         }
 
         var sat: f64 = 1.0;
@@ -2007,7 +2055,7 @@ pub const CaLayerTree = struct {
             const c = inst.color;
             const lo = std.math.clamp(inst.color2[0], 0.0, 1.0);
             const hi = std.math.clamp(inst.color2[1], lo, 1.0);
-            sat = std.math.clamp(@as(f64, inst.color2[3]), 0.5, 2.0);
+            sat = std.math.clamp(@as(f64, inst.color2[3]), 0.0, 1.0);
             const one_minus_ca = 1.0 - std.math.clamp(c[3], 0.0, 1.0);
             const eff_a = std.math.clamp(1.0 - (hi - lo) * one_minus_ca, 0.0, 1.0);
             if (eff_a > 0.0005) {
@@ -2041,8 +2089,11 @@ pub const CaLayerTree = struct {
         };
         const xform = if (transformed) computeTransform3D(inst, clip_ctx.ox_px, clip_ctx.oy_px, scale) else surface.CATransform3D{};
 
-        // If opaque or zero blur, skip CABackdropLayer completely!
-        if (tint[3] >= 0.999 or blur_pt <= 0.05) {
+        // A traveling tab is a clear lens: it still needs the live backdrop
+        // when both blur and tint are zero. Plain blur and opaque fills do not.
+        const optics = if (batch.effect_id == 1 and tint[3] < 0.999) glass.Lens.from(inst, scale) else null;
+        const lens = if (optics != null and glass.support().refraction) optics else null;
+        if (tint[3] >= 0.999 or (blur_pt <= 0.05 and lens == null)) {
             var kh = std.hash.Wyhash.init(0x61a5_09a0);
             kh.update(std.mem.asBytes(&bounds_rect.size));
             kh.update(std.mem.asBytes(&tint));
@@ -2057,6 +2108,8 @@ pub const CaLayerTree = struct {
                 .transform = xform,
                 .opacity = inst.params[3],
                 .bg_rgba = tint,
+                .border_rgba = if (optics != null) .{ 1, 1, 1, rim_a } else @splat(0),
+                .border_w = if (optics != null and rim_a > 0) 1.0 / scale else 0,
                 .corner_r = @as(f64, ci.radius) / scale,
                 .corner_cont = ci.continuous,
                 .masked_corners = ci.mask,
@@ -2065,10 +2118,39 @@ pub const CaLayerTree = struct {
             return;
         }
 
+        var fh = std.hash.Wyhash.init(0x61a5_f117);
+        if (lens) |l| {
+            // Keep clear and light-blur glass at native scale so text under the face stays crisp.
+            if (blur_pt <= 2.0) bk_scale = 1;
+            // When glassBackground handles face tone/tint and bevel specular directly,
+            // keep the separate tint layer and uniform border off so refraction, dispersion
+            // and rim highlights remain unobstructed (matching Windows/Linux glass_fast).
+            if (l.use_face_tint != 0) {
+                sat = 1.0;
+                tint = .{ 0, 0, 0, 0 };
+            }
+            if (glass.support().bevel) rim_a = 0.0;
+            // Quantize optical parameters to avoid rebuilding CAFilter pipelines on sub-LSB spring jitter.
+            const ql = [12]i32{
+                @intFromFloat(@round(l.height * 32.0)),
+                @intFromFloat(@round(l.amount * 32.0)),
+                @intFromFloat(@round(l.dispersion * 64.0)),
+                @intFromFloat(@round(l.bleed * 256.0)),
+                @intFromFloat(@round(l.light_angle * 256.0)),
+                @intFromFloat(@round(l.rim_strength * 256.0)),
+                @intFromFloat(@round(l.rim_width * 32.0)),
+                @intFromFloat(@round(l.face_black * 512.0)),
+                @intFromFloat(@round(l.face_white * 512.0)),
+                @intFromFloat(@round(l.face_sat * 256.0)),
+                @intFromFloat(@round((l.face_fill[0] + l.face_fill[1] * 257.0 + l.face_fill[2] * 65537.0) * 256.0)),
+                @intFromFloat(@round(l.face_fill[3] * 512.0)),
+            };
+            fh.update(std.mem.asBytes(&ql));
+            fh.update(std.mem.asBytes(&l.use_face_tint));
+        }
         const q_blur: i32 = @intFromFloat(@round(blur_pt * 4.0));
         const q_sat: i32 = @intFromFloat(@round(sat * 100.0));
         const q_bri: i32 = @intFromFloat(@round(bri * 100.0));
-        var fh = std.hash.Wyhash.init(0x61a5_f117);
         fh.update(std.mem.asBytes(&q_blur));
         fh.update(std.mem.asBytes(&q_sat));
         fh.update(std.mem.asBytes(&q_bri));
@@ -2077,12 +2159,14 @@ pub const CaLayerTree = struct {
 
         var kh = std.hash.Wyhash.init(0x61a5_b0d4);
         kh.update(std.mem.asBytes(&batch.effect_id));
-        const qw = quant16(q[2]);
-        const qh = quant16(q[3]);
-        kh.update(std.mem.asBytes(&qw));
-        kh.update(std.mem.asBytes(&qh));
+        // An incoming floating pill must not take the composer's backdrop
+        // and shift every subsequent filter to a different surface. Keep
+        // position and animated optical properties out of the identity.
+        const extent = [2]i32{ quant16(q[2]), quant16(q[3]) };
+        kh.update(std.mem.asBytes(&extent));
+        kh.update(&.{@intFromBool(lens != null)});
         try self.desired.append(alloc, .{
-            .class = .glass,
+            .class = if (lens != null) .lens else .glass,
             .parent_idx = clip_ctx.node_idx,
             .stable_key = try self.uniqueKey(kh.final()),
             .z_pos = @floatFromInt(order_counter.*),
@@ -2102,7 +2186,7 @@ pub const CaLayerTree = struct {
             .glass_bri = bri,
             .glass_scale = bk_scale,
             .glass_tint = tint,
-            .glass_rim_alpha = rim_a,
+            .glass_lens = lens,
             .glass_filter_sig = fsig,
         });
         order_counter.* += 1;
@@ -2129,6 +2213,8 @@ pub const CaLayerTree = struct {
         const layers = tex0.theme_layer != null and tex1.theme_layer != null;
         const s0 = if (layers) null else try image_cache.surfaceFor(batch.shader_textures[0], tex0, frame, pool);
         const s1 = if (layers) null else try image_cache.surfaceFor(batch.shader_textures[1], tex1, frame, pool);
+        if (s0 != null) try self.used_image_keys.append(alloc, batch.shader_textures[0]);
+        if (s1 != null) try self.used_image_keys.append(alloc, batch.shader_textures[1]);
         if (!layers and s0 == null and s1 == null) return;
         const q = inst.rect;
         const k = try self.uniqueKey(0x74ea_8a0e);
@@ -2181,6 +2267,7 @@ pub const CaLayerTree = struct {
 
         if (can_direct) {
             const entry = (try image_cache.surfaceFor(batch.image, info, frame, pool)) orelse return;
+            try self.used_image_keys.append(alloc, batch.image);
             var kh = std.hash.Wyhash.init(0x1a9e_d17c);
             kh.update(std.mem.asBytes(&batch.image));
             kh.update(std.mem.asBytes(&uv));
@@ -2217,13 +2304,21 @@ pub const CaLayerTree = struct {
             return;
         }
 
-        // Tinted icon / grayscale / NV12 / flipped UV -> cache rendered sprite keyed by (handle, rev, tint, uv, w, h)
+        // Tinted icon / grayscale / NV12 / flipped UV -> cache rendered sprite keyed by
+        // opacity- and translation-invariant local layout so fading/sliding sprites hit 100% cache!
+        const op = std.math.clamp(inst.color[3] * inst.params[3], 0.0, 1.0);
+        if (op <= 0.0005) return;
         const min_x: i32 = @intFromFloat(@floor(q[0]));
         const min_y: i32 = @intFromFloat(@floor(q[1]));
         const max_x: i32 = @intFromFloat(@ceil(q[0] + q[2]));
         const max_y: i32 = @intFromFloat(@ceil(q[1] + q[3]));
         const w: u32 = @intCast(@max(1, max_x - min_x));
         const h: u32 = @intCast(@max(1, max_y - min_y));
+        var local_inst = inst.*;
+        local_inst.rect[0] = q[0] - num(min_x);
+        local_inst.rect[1] = q[1] - num(min_y);
+        local_inst.color[3] = 1.0;
+        local_inst.params[3] = 1.0;
         const chroma_rev = if (batch.chroma != 0) lookup.texture(batch.chroma).revision else 0;
         var kh = std.hash.Wyhash.init(0x1a9e_5971);
         kh.update(std.mem.asBytes(&batch.image));
@@ -2232,12 +2327,14 @@ pub const CaLayerTree = struct {
         kh.update(std.mem.asBytes(&chroma_rev));
         kh.update(std.mem.asBytes(&w));
         kh.update(std.mem.asBytes(&h));
+        kh.update(std.mem.asBytes(&local_inst.rect));
         kh.update(std.mem.asBytes(&uv));
-        kh.update(std.mem.asBytes(&inst.color));
-        kh.update(std.mem.asBytes(&inst.radii));
-        kh.update(std.mem.asBytes(&inst.params));
+        kh.update(std.mem.asBytes(local_inst.color[0..3]));
+        kh.update(std.mem.asBytes(&local_inst.radii));
+        kh.update(std.mem.asBytes(local_inst.params[0..3]));
         const skey = kh.final();
-        const cs = try text_cache.getOrRasterizeSprite(skey, min_x, min_y, w, h, inst.*, batch.*, list, lookup, frame, pool);
+        const cs = try text_cache.getOrRasterizeSprite(skey, 0, 0, w, h, local_inst, batch.*, list, lookup, frame, pool);
+        try self.used_text_keys.append(alloc, skey);
         var xform = surface.CATransform3D{};
         if (transformed) {
             var tmp = inst.*;
@@ -2256,7 +2353,7 @@ pub const CaLayerTree = struct {
             .bounds = .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = @as(f64, @floatFromInt(w)) / scale, .height = @as(f64, @floatFromInt(h)) / scale } },
             .has_transform = transformed,
             .transform = xform,
-            .opacity = 1.0,
+            .opacity = op,
             .contents_surf = cs.surf,
             .contents_rect = .{
                 .origin = .{ .x = 0, .y = 0 },
@@ -2286,7 +2383,7 @@ pub const CaLayerTree = struct {
         pool: *surface.SurfacePool,
     ) !void {
         if (glyphs.len == 0) return;
-        const single_xformed = glyphs.len == 1 and glyphs[0].transform0[3] >= 0.5;
+        const xformed = glyphs[0].transform0[3] >= 0.5;
         var min_x_f: f32 = std.math.inf(f32);
         var min_y_f: f32 = std.math.inf(f32);
         var max_x_f: f32 = -std.math.inf(f32);
@@ -2308,7 +2405,14 @@ pub const CaLayerTree = struct {
         if (factor_opacity and first_op <= 0.0005) return;
         const win_box = Box.full(list.width, list.height);
         const vis = batch.scissor.intersect(win_box);
-        if (!single_xformed and (max_x_f <= num(vis.left) or min_x_f >= num(vis.right) or max_y_f <= num(vis.top) or min_y_f >= num(vis.bottom))) return;
+        if (!xformed) {
+            if (max_x_f <= num(vis.left) or min_x_f >= num(vis.right) or max_y_f <= num(vis.top) or min_y_f >= num(vis.bottom)) return;
+        } else {
+            var tmp_vis = glyphs[0];
+            tmp_vis.rect = .{ min_x_f, min_y_f, max_x_f - min_x_f, max_y_f - min_y_f };
+            const wr = instanceWorldRect(&tmp_vis);
+            if (wr[0] + wr[2] <= num(vis.left) or wr[0] >= num(vis.right) or wr[1] + wr[3] <= num(vis.top) or wr[1] >= num(vis.bottom)) return;
+        }
 
         var all_rel_int = true;
         for (glyphs) |g| {
@@ -2319,13 +2423,19 @@ pub const CaLayerTree = struct {
                 break;
             }
         }
-        // Static maskQuad icons (e.g. 13.5 DIP icons at .25/.5 DIP) and mixed-phase runs
-        // must snap their IOSurface origin to an integer device pixel so `ca_raster`
-        // performs analytical subpixel placement once and CoreAnimation blits 1:1 with
-        // kCAFilterNearest (never double-filtering). Uniformly translated text runs keep
-        // float origin so smooth slide animations hit 100% cache with sharp fastGlyph.
+        // Static maskQuad icons resting on exact half-pixels (e.g. 13.5 DIP icons at .25/.5 DIP)
+        // snap their IOSurface origin to an integer device pixel so CoreAnimation blits 1:1 with
+        // kCAFilterNearest at rest. Sliding/scrolling/transformed icons at arbitrary subpixel
+        // positions use a float origin so they hit 100% cache across every animation frame.
         const is_mask_quad = glyphs.len == 1 and glyphs[0].params[0] < 2.5 and glyphs[0].inner[0] == 0.0;
-        const use_float_origin = single_xformed or (!is_mask_quad and all_rel_int);
+        const isHalfOrInt = struct {
+            inline fn f(v: f32) bool {
+                const fr = v - @floor(v);
+                return fr < 0.01 or fr > 0.99 or @abs(fr - 0.5) < 0.01;
+            }
+        }.f;
+        const is_static_half_icon = is_mask_quad and !xformed and isHalfOrInt(min_x_f) and isHalfOrInt(min_y_f);
+        const use_float_origin = !is_static_half_icon and all_rel_int;
         const base_x: f32 = if (use_float_origin) min_x_f else @floor(min_x_f);
         const base_y: f32 = if (use_float_origin) min_y_f else @floor(min_y_f);
 
@@ -2342,11 +2452,13 @@ pub const CaLayerTree = struct {
         kh.update(std.mem.asBytes(&h));
         // A first emoji or a color atlas resize leaves mask-only runs intact.
         if (uses_mask) {
-            kh.update(std.mem.asBytes(&list.mask_atlas));
+            const id = mask_info.glyph_identity orelse list.mask_atlas;
+            kh.update(std.mem.asBytes(&id));
             kh.update(std.mem.asBytes(&mask_info.revision));
         }
         if (uses_color) {
-            kh.update(std.mem.asBytes(&list.color_atlas));
+            const id = color_info.glyph_identity orelse list.color_atlas;
+            kh.update(std.mem.asBytes(&id));
             kh.update(std.mem.asBytes(&color_info.revision));
         }
         const bflags = batch.flags & 6;
@@ -2360,7 +2472,8 @@ pub const CaLayerTree = struct {
                 quant16(g.rect[3]),
             };
             kh.update(std.mem.asBytes(&rel));
-            kh.update(std.mem.asBytes(&g.uv));
+            const region = if (g.params[0] < 2.5) mask_info.glyphRegion(g.uv) else color_info.glyphRegion(g.uv);
+            kh.update(std.mem.asBytes(&region));
             if (factor_opacity) {
                 kh.update(std.mem.asBytes(g.color[0..3]));
                 kh.update(std.mem.asBytes(g.params[0..3]));
@@ -2393,27 +2506,28 @@ pub const CaLayerTree = struct {
             glyphs,
             list,
             bflags,
-            single_xformed,
+            xformed,
             factor_opacity,
             mask_info.view,
             color_info.view,
             frame,
             pool,
         );
+        try self.used_text_keys.append(alloc, surf_key);
 
         var xform = surface.CATransform3D{};
-        if (single_xformed) {
+        if (xformed) {
             var tmp = glyphs[0];
             tmp.rect = .{ base_x, base_y, num(w), num(h) };
             xform = computeTransform3D(&tmp, clip_ctx.ox_px, clip_ctx.oy_px, scale);
         }
-        const is_int_pos = !single_xformed and @abs(base_x - @round(base_x)) < 0.01 and @abs(base_y - @round(base_y)) < 0.01;
+        const is_int_pos = !xformed and @abs(base_x - @round(base_x)) < 0.01 and @abs(base_y - @round(base_y)) < 0.01;
         try self.desired.append(alloc, .{
             .class = .plain,
             .parent_idx = clip_ctx.node_idx,
             .stable_key = try self.uniqueKey(surf_key),
             .z_pos = @floatFromInt(order_counter.*),
-            .pos = if (single_xformed) surface.CGPoint{ .x = 0, .y = 0 } else surface.CGPoint{
+            .pos = if (xformed) surface.CGPoint{ .x = 0, .y = 0 } else surface.CGPoint{
                 .x = (@as(f64, base_x) - clip_ctx.ox_px) / scale,
                 .y = (@as(f64, base_y) - clip_ctx.oy_px) / scale,
             },
@@ -2421,7 +2535,7 @@ pub const CaLayerTree = struct {
                 .origin = .{ .x = 0, .y = 0 },
                 .size = .{ .width = @as(f64, @floatFromInt(w)) / scale, .height = @as(f64, @floatFromInt(h)) / scale },
             },
-            .has_transform = single_xformed,
+            .has_transform = xformed,
             .transform = xform,
             .opacity = if (factor_opacity) std.math.clamp(first_op, 0.0, 1.0) else 1.0,
             .contents_surf = cs.surf,
@@ -2448,6 +2562,63 @@ pub const CaLayerTree = struct {
         reconcile_ns: u64 = 0,
     };
 
+    fn computeListSig(list: *const List, scale: f64, lookup: ResourceLookup) !u64 {
+        const batches = try draw.slice(Batch, list.batches, list.batch_count);
+        const instances: []align(1) const Instance = if (list.instance_count == 0)
+            &.{}
+        else
+            @as([*]align(1) const Instance, @ptrCast(list.instances orelse return error.NullData))[0..list.instance_count];
+        const backdrops = try draw.slice(Backdrop, list.backdrops, list.backdrop_count);
+        const uniforms = try draw.slice(u8, list.uniform_data, list.uniform_data_len);
+        const stops: []align(1) const f32 = if (list.stop_float_count == 0)
+            &.{}
+        else
+            @as([*]align(1) const f32, @ptrCast(list.stops orelse return error.NullData))[0..list.stop_float_count];
+        const mask_info = lookup.texture(list.mask_atlas);
+        const color_info = lookup.texture(list.color_atlas);
+
+        var h = std.hash.Wyhash.init(0xca1a_73e1);
+        h.update(std.mem.asBytes(&list.width));
+        h.update(std.mem.asBytes(&list.height));
+        h.update(std.mem.asBytes(&scale));
+        h.update(std.mem.asBytes(&list.clear_rgba));
+        h.update(std.mem.asBytes(&list.mask_atlas));
+        h.update(std.mem.asBytes(&mask_info.revision));
+        h.update(std.mem.asBytes(&list.color_atlas));
+        h.update(std.mem.asBytes(&color_info.revision));
+        h.update(std.mem.sliceAsBytes(batches));
+        h.update(std.mem.sliceAsBytes(instances));
+        h.update(std.mem.sliceAsBytes(backdrops));
+        h.update(std.mem.sliceAsBytes(stops));
+        h.update(uniforms);
+        for (batches) |*b| {
+            if (b.image != 0) {
+                const ti = lookup.texture(b.image);
+                h.update(std.mem.asBytes(&ti.revision));
+            }
+            if (b.chroma != 0) {
+                const ti = lookup.texture(b.chroma);
+                h.update(std.mem.asBytes(&ti.revision));
+            }
+            if (b.clip_mask != 0) {
+                const ti = lookup.texture(b.clip_mask);
+                h.update(std.mem.asBytes(&ti.revision));
+            }
+            if (b.effect_id == 3) {
+                const t0 = lookup.texture(b.shader_textures[0]);
+                const t1 = lookup.texture(b.shader_textures[1]);
+                const p0: usize = @intFromPtr(t0.theme_layer);
+                const p1: usize = @intFromPtr(t1.theme_layer);
+                h.update(std.mem.asBytes(&t0.revision));
+                h.update(std.mem.asBytes(&t1.revision));
+                h.update(std.mem.asBytes(&p0));
+                h.update(std.mem.asBytes(&p1));
+            }
+        }
+        const out = h.final();
+        return if (out == 0) 1 else out;
+    }
+
     /// Lower `list` into `desired`, reconcile against `active` layers with O(N) diffing,
     /// and apply ONLY mutated CoreAnimation properties inside the active `CATransaction`.
     pub fn syncInTransaction(
@@ -2464,11 +2635,55 @@ pub const CaLayerTree = struct {
         const t_start = surface.nowNs();
         const w_pt = @as(f64, @floatFromInt(list.width)) / scale;
         const h_pt = @as(f64, @floatFromInt(list.height)) / scale;
+        const sig = try computeListSig(list, scale, lookup);
+        if (self.visible and self.container != null and self.root_host == root and
+            self.container_w == w_pt and self.container_h == h_pt and
+            self.last_list_sig == sig and sig != 0)
+        {
+            var all_warm = true;
+            for (self.used_text_keys.items) |k| {
+                if (!text_cache.entries.contains(k)) {
+                    all_warm = false;
+                    break;
+                }
+            }
+            if (all_warm) {
+                for (self.used_image_keys.items) |k| {
+                    if (!image_cache.entries.contains(k)) {
+                        all_warm = false;
+                        break;
+                    }
+                }
+            }
+            if (all_warm) {
+                for (self.used_text_keys.items) |k| {
+                    if (text_cache.entries.getPtr(k)) |e| {
+                        e.last_frame = frame;
+                        text_cache.frame_hits += 1;
+                    }
+                }
+                for (self.used_image_keys.items) |k| {
+                    if (image_cache.entries.getPtr(k)) |e| e.last_frame = frame;
+                }
+                const count: u32 = @intCast(self.active.items.len);
+                return .{
+                    .draw_calls = self.last_draw_calls,
+                    .instances = self.last_instances,
+                    .active_layers = count,
+                    .reused_layers = count,
+                    .created_layers = 0,
+                    .lower_ns = surface.nowNs() -| t_start,
+                    .reconcile_ns = 0,
+                };
+            }
+        }
         try self.ensureContainerInTransaction(root, w_pt, h_pt, scale, list.clear_rgba);
 
         self.desired.clearRetainingCapacity();
         self.grad_stops.clearRetainingCapacity();
         self.occ_counts.clearRetainingCapacity();
+        self.used_text_keys.clearRetainingCapacity();
+        self.used_image_keys.clearRetainingCapacity();
 
         const batches = try draw.slice(Batch, list.batches, list.batch_count);
         const instances: []align(1) const Instance = if (list.instance_count == 0)
@@ -2509,26 +2724,34 @@ pub const CaLayerTree = struct {
                 if (b.effect_id == 1 or b.effect_id == 2) {
                     const wr = instanceWorldRect(&inst);
                     const ck = computeClipKey(wr, &inst, b, win_box);
+                    // A live backdrop needs its own clip chain. Reusing the
+                    // previous row's clip makes it change parents as rows
+                    // enter and leave the viewport, even with a fixed lens.
+                    clip_ctx = .{};
+                    const first_clip = self.desired.items.len;
                     try self.ensureClipContext(&clip_ctx, wr, ck, scale, &order_counter, lookup, image_cache, frame, pool);
+                    const effect_idx = self.desired.items.len;
                     try self.emitGlassOrBlurNode(&inst, b, backdrops, clip_ctx, scale, &order_counter, lookup);
+                    if (effect_idx < self.desired.items.len) {
+                        const effect = &self.desired.items[effect_idx];
+                        if (effect.class == .glass or effect.class == .lens) {
+                            for (self.desired.items[first_clip..effect_idx], 0..) |*clip, depth| {
+                                clip.class = .glass_clip;
+                                clip.stable_key = std.hash.Wyhash.hash(0xc119_61a5 ^ effect.stable_key, std.mem.asBytes(&depth));
+                            }
+                        }
+                    }
                     idx += 1;
                     continue;
                 }
 
                 const kind = inst.params[0];
                 if (kind >= 1.5 and kind < 3.5) {
-                    // Group consecutive untransformed glyphs sharing identical clip & tight spatial bounds
-                    // into one compact translation-invariant TextSurfaceCache IOSurface!
-                    if (inst.transform0[3] >= 0.5) {
-                        const wr = instanceWorldRect(&inst);
-                        const ck = computeClipKey(wr, &inst, b, win_box);
-                        try self.ensureClipContext(&clip_ctx, wr, ck, scale, &order_counter, lookup, image_cache, frame, pool);
-                        try self.emitGlyphRun(slice_insts[idx .. idx + 1], b, list, clip_ctx, scale, &order_counter, mask_info, color_info, text_cache, frame, pool);
-                        idx += 1;
-                        continue;
-                    }
-
-                    // Determine clip key from the batch scissor + instance clip (untransformed)
+                    // Group consecutive glyphs sharing identical transform, clip & tight spatial
+                    // bounds into one compact translation-invariant TextSurfaceCache IOSurface!
+                    // Preserves identical surf_key and CALayer across rest and pose animations
+                    // (tab switches, session reveals, sheet open/dismiss) with zero layer churn.
+                    const is_xformed = inst.transform0[3] >= 0.5;
                     var run_min_x = inst.rect[0];
                     var run_min_y = inst.rect[1];
                     var run_max_x = inst.rect[0] + inst.rect[2];
@@ -2543,7 +2766,16 @@ pub const CaLayerTree = struct {
                     while (!first_is_mask and end < slice_insts.len) : (end += 1) {
                         const nxt = slice_insts[end];
                         const nk = nxt.params[0];
-                        if (nk < 1.5 or nk >= 3.5 or nxt.transform0[3] >= 0.5) break;
+                        if (nk < 1.5 or nk >= 3.5 or (nxt.transform0[3] >= 0.5) != is_xformed) break;
+                        if (is_xformed) {
+                            if (!eqlVec4(nxt.transform0, inst.transform0) or
+                                nxt.transform1[0] != inst.transform1[0] or
+                                nxt.transform1[1] != inst.transform1[1] or
+                                nxt.transform1[2] != inst.transform1[2] or
+                                nxt.transform2[0] != inst.transform2[0] or
+                                nxt.transform2[1] != inst.transform2[1] or
+                                nxt.transform2[2] != inst.transform2[2]) break;
+                        }
                         // Keep maskQuad icons (inner[0] == 0) isolated from text glyphs so
                         // fractional icon placement never shifts or blurs adjacent text runs,
                         // and identical icons share a single cached IOSurface.
@@ -2586,8 +2818,13 @@ pub const CaLayerTree = struct {
                     }
 
                     const run_rect = Rect{ run_min_x, run_min_y, run_max_x - run_min_x, run_max_y - run_min_y };
-                    const ck = computeClipKey(run_rect, &inst, b, win_box);
-                    try self.ensureClipContext(&clip_ctx, run_rect, ck, scale, &order_counter, lookup, image_cache, frame, pool);
+                    const run_wr = if (is_xformed) blk: {
+                        var tmp = inst;
+                        tmp.rect = run_rect;
+                        break :blk instanceWorldRect(&tmp);
+                    } else run_rect;
+                    const ck = computeClipKey(run_wr, &inst, b, win_box);
+                    try self.ensureClipContext(&clip_ctx, run_wr, ck, scale, &order_counter, lookup, image_cache, frame, pool);
                     try self.emitGlyphRun(slice_insts[idx..end], b, list, clip_ctx, scale, &order_counter, mask_info, color_info, text_cache, frame, pool);
                     idx = end;
                     continue;
@@ -2612,6 +2849,9 @@ pub const CaLayerTree = struct {
         const t_reconcile = surface.nowNs();
         const reused = try self.reconcile(acquireOrCreate);
         const t_done = surface.nowNs();
+        self.last_list_sig = sig;
+        self.last_draw_calls = draw_calls;
+        self.last_instances = total_insts;
         const count: u32 = @intCast(self.active.items.len);
         return .{
             .draw_calls = draw_calls,
@@ -2723,9 +2963,18 @@ pub const CaLayerTree = struct {
             send(void, n.layer, "setHidden:", .{false});
             n.hidden = false;
         }
-        if (n.z_pos != d.z_pos) {
-            send(void, n.layer, "setZPosition:", .{d.z_pos});
-            n.z_pos = d.z_pos;
+        // Core Animation sorts siblings. Use local order within a clip,
+        // and count back from the front of the transparent overlay so a
+        // variable number of rows below fixed glass cannot shift its depth.
+        const z = if (d.parent_idx != root_parent)
+            d.z_pos - self.desired.items[d.parent_idx].z_pos
+        else if (self.is_overlay)
+            d.z_pos - @as(f64, @floatFromInt(self.desired.items.len))
+        else
+            d.z_pos;
+        if (n.z_pos != z) {
+            send(void, n.layer, "setZPosition:", .{z});
+            n.z_pos = z;
         }
         if (!eqlPt(n.pos, d.pos)) {
             send(void, n.layer, "setPosition:", .{d.pos});
@@ -2755,14 +3004,18 @@ pub const CaLayerTree = struct {
         // Common corner / clip / border properties
         if (n.corner_r != d.corner_r) {
             send(void, n.layer, "setCornerRadius:", .{d.corner_r});
+            if (n.class == .lens) send(void, n.aux_d, "setCornerRadius:", .{d.corner_r});
             n.corner_r = d.corner_r;
         }
         if (d.corner_r > 0.01 and n.corner_cont != d.corner_cont) {
-            send(void, n.layer, "setCornerCurve:", .{if (d.corner_cont) surface.kCACornerCurveContinuous else surface.kCACornerCurveCircular});
+            const curve = if (d.corner_cont) surface.kCACornerCurveContinuous else surface.kCACornerCurveCircular;
+            send(void, n.layer, "setCornerCurve:", .{curve});
+            if (n.class == .lens) send(void, n.aux_d, "setCornerCurve:", .{curve});
             n.corner_cont = d.corner_cont;
         }
         if (d.corner_r > 0.01 and n.masked_corners != d.masked_corners) {
             send(void, n.layer, "setMaskedCorners:", .{d.masked_corners});
+            if (n.class == .lens) send(void, n.aux_d, "setMaskedCorners:", .{d.masked_corners});
             n.masked_corners = d.masked_corners;
         }
         if (n.masks_to_bounds != d.masks_to_bounds) {
@@ -2782,10 +3035,10 @@ pub const CaLayerTree = struct {
 
         switch (d.class) {
             .plain => self.applyPlain(n, d, bounds_changed),
-            .clip => self.applyClip(n, d),
+            .clip, .glass_clip => self.applyClip(n, d),
             .gradient => self.applyGradient(n, d),
             .shape => self.applyShape(n, d),
-            .glass => self.applyGlass(n, d, bounds_changed),
+            .glass, .lens => self.applyGlass(n, d, bounds_changed),
             .wave => self.applyWave(n, d, bounds_changed),
         }
     }
@@ -3044,11 +3297,16 @@ pub const CaLayerTree = struct {
                 send(void, n.aux_b, "setBounds:", .{d.bounds});
                 send(void, n.aux_b, "setPosition:", .{surface.CGPoint{ .x = 0, .y = 0 }});
             }
+            if (n.class == .lens) {
+                send(void, n.aux_c, "setBounds:", .{d.bounds});
+                send(void, n.aux_d, "setBounds:", .{d.bounds});
+            }
         }
         if (n.filter_sig != d.glass_filter_sig) {
             if (n.aux_a) |bk| {
                 send(void, bk, "setValue:forKey:", .{ surface.nsNumberDouble(d.glass_scale), surface.string("scale") });
-                const filters = surface.makeBackdropFilters(d.glass_blur_pt, d.glass_sat, d.glass_bri);
+                const lens = if (d.glass_lens) |l| l.filter(d.glass_blur_pt) else null;
+                const filters = surface.makeBackdropFilters(d.glass_blur_pt, d.glass_sat, d.glass_bri, lens);
                 defer if (filters != null) surface.CFRelease(filters);
                 send(void, bk, "setFilters:", .{filters});
             }
@@ -3162,6 +3420,329 @@ pub const CaLayerTree = struct {
         }
     }
 };
+
+test "native CA retains the moving clear lens and updates its shape and frost independently" {
+    const t = std.testing;
+    const ar = surface.Pool.init();
+    defer ar.deinit();
+    surface.Transaction.begin();
+    defer surface.Transaction.commit();
+    var tree = CaLayerTree{};
+    defer tree.deinit();
+    try tree.ensureContainerInTransaction(null, 400, 300, 2, @splat(0));
+
+    const Frame = struct {
+        i: Instance = std.mem.zeroes(Instance),
+        b: Batch = std.mem.zeroes(Batch),
+        bk: Backdrop = std.mem.zeroes(Backdrop),
+
+        fn apply(f: *@This(), s: *CaLayerTree) !RetainedNode {
+            s.desired.clearRetainingCapacity();
+            s.occ_counts.clearRetainingCapacity();
+            var order: usize = 0;
+            var compiled = f.i;
+            compiled.grad[0] = 2;
+            if (f.b.effect_id == 1) compiled.resolveGlass(&f.bk);
+            try s.emitGlassOrBlurNode(&compiled, &f.b, &.{f.bk}, .{}, 2, &order, .{
+                .ctx = s,
+                .get = unusedTexture,
+                .mark_sample = unusedSample,
+            });
+            _ = try s.reconcile(CaLayerTree.acquireOrCreate);
+            return s.active.items[0];
+        }
+        fn unusedTexture(_: *const anyopaque, _: u64) TextureInfo {
+            unreachable;
+        }
+        fn unusedSample(_: *const anyopaque, _: usize, _: u64) void {
+            unreachable;
+        }
+        fn input(n: RetainedNode, index: usize, key: [:0]const u8) !f64 {
+            const filters = surface.get(n.aux_a, "filters");
+            try t.expect(index < send(usize, filters, "count", .{}));
+            const filter = send(Obj, filters, "objectAtIndex:", .{index});
+            try t.expect(send(bool, surface.get(filter, "inputKeys"), "containsObject:", .{surface.string(key)}));
+            const value = send(Obj, filter, "valueForKey:", .{surface.string(key)});
+            return send(f64, value, "doubleValue", .{});
+        }
+        fn expectBlur(n: RetainedNode, radius: f64) !void {
+            const opacity: f64 = if (radius > 0) 1 else 0;
+            try t.expectEqual(radius, try input(n, 0, "inputBlurRadius"));
+            inline for (.{ "0", "1", "2", "3" }) |i| {
+                try t.expectEqual(opacity, try input(n, 0, "inputBlurOpacity" ++ i));
+            }
+            if (glass.support().fifth_blur_stop)
+                try t.expectEqual(opacity, try input(n, 0, "inputBlurOpacity4"));
+            if (glass.support().bleed and radius > 0)
+                try t.expectEqual(radius, try input(n, 0, "inputBleedBlurRadius"));
+            try t.expectEqual(@as(f64, 0), try input(n, 0, "inputRefractionOpacity"));
+        }
+    };
+    var frame = Frame{};
+    frame.i.rect = .{ 20, 40, 200, 80 };
+    frame.i.radii = @splat(40);
+    frame.i.inner = .{ 20, 32, 0.42, 3.3 };
+    frame.i.params = .{ 6, 0, 1, 1 };
+    frame.i.color2 = .{ 0, 1, 1, 1 };
+    frame.i.border = .{ 0.48, -0.88, 1, 0.22 };
+    frame.b.effect_id = 1;
+    frame.b.backdrop_index = 1;
+    const clear = try frame.apply(&tree);
+    const caps = glass.support();
+    var clear_amount: f64 = 0;
+    if (!caps.refraction) {
+        try t.expectEqual(NodeClass.plain, clear.class);
+        try t.expect(clear.border_w > 0);
+    } else {
+        try t.expectEqual(NodeClass.lens, clear.class);
+        try t.expectEqual(@as(f64, 1), tree.desired.items[0].glass_scale);
+        const height = try Frame.input(clear, 0, "inputInnerRefractionHeight");
+        const amount = try Frame.input(clear, 0, "inputInnerRefractionAmount");
+        try t.expectEqual(@as(f64, 10), height);
+        try t.expectApproxEqAbs(@as(f64, -16), amount, 0.001);
+        if (caps.dispersion) {
+            const separation = try Frame.input(clear, 0, "inputAberrationAmount");
+            try t.expect(separation > 0 and separation < 1);
+            try t.expect(try Frame.input(clear, 0, "inputAberrationHeight") <= height * 0.55);
+        }
+        if (caps.bevel) {
+            try t.expect(try Frame.input(clear, 0, "inputKeyFillHighlightAmount") > 0);
+            try t.expect(try Frame.input(clear, 0, "inputKeyFillHighlightColorBias") > 0.5);
+            try t.expectEqual(@as(f64, 0), clear.border_w);
+        }
+        try Frame.expectBlur(clear, 0);
+        frame.i.rect[0] += 48;
+        const moved = try frame.apply(&tree);
+        try t.expectEqual(clear.layer, moved.layer);
+        try t.expectEqual(clear.aux_d, moved.aux_d);
+        try t.expectEqual(clear.filter_sig, moved.filter_sig);
+        frame.i.radii = @splat(24);
+        const reshaped = try frame.apply(&tree);
+        try t.expectEqual(@as(f64, 12), send(f64, reshaped.aux_d, "cornerRadius", .{}));
+        try t.expectEqual(@as(f64, 10), try Frame.input(reshaped, 0, "inputInnerRefractionHeight"));
+        frame.i.inner[1] = 20;
+        const settling = try frame.apply(&tree);
+        clear_amount = try Frame.input(settling, 0, "inputInnerRefractionAmount");
+        try t.expect(clear_amount < 0 and clear_amount > amount);
+    }
+    frame.bk.has_blur = 1;
+    frame.bk.down.down = 4;
+    frame.bk.blur_h.sigma = 3;
+    frame.i.color = .{ 0.97, 0.97, 0.98, 0.60 };
+    frame.i.color2 = .{ 0.18, 0.95, 1, 0.94 };
+    const frosted = try frame.apply(&tree);
+    if (caps.refraction) {
+        try t.expectEqual(clear.layer, frosted.layer);
+        const filters = surface.get(frosted.aux_a, "filters");
+        // A second filter is only needed for saturation on older systems.
+        try t.expectEqual(@as(usize, if (caps.face_fill) 1 else 2), send(usize, filters, "count", .{}));
+        // A sharp sample at even the last stop exposes glyphs during scroll.
+        try Frame.expectBlur(frosted, 3);
+        if (caps.dispersion) try t.expectEqual(@as(f64, 0), try Frame.input(frosted, 0, "inputAberrationAmount"));
+        const amount = try Frame.input(frosted, 0, "inputInnerRefractionAmount");
+        const height = try Frame.input(frosted, 0, "inputInnerRefractionHeight");
+        try t.expect(amount < 0 and @abs(amount) < @abs(clear_amount));
+        try t.expectEqual(@as(f64, 10), height);
+        if (caps.bevel) {
+            try t.expect(try Frame.input(frosted, 0, "inputKeyFillHighlightAmount") > 0);
+        }
+        if (caps.bleed) {
+            try t.expectEqual(amount, try Frame.input(frosted, 0, "inputBleedAmount"));
+            try t.expect(try Frame.input(frosted, 0, "inputBleedOpacity") > 0.5);
+            try t.expectEqual(@as(f64, 0), try Frame.input(frosted, 0, "inputBleedDarkenBlend"));
+            try t.expect(try Frame.input(frosted, 0, "inputBleedDistance0") < 0);
+        }
+        if (caps.face_fill) {
+            try t.expectEqual([4]f32{ 0, 0, 0, 0 }, frosted.tint_rgba);
+            try t.expectApproxEqAbs(@as(f64, 0.18), try Frame.input(frosted, 0, "inputFaceColorMatrixBlack"), 0.002);
+            try t.expectApproxEqAbs(@as(f64, 0.95), try Frame.input(frosted, 0, "inputFaceColorMatrixWhite"), 0.002);
+            try t.expectApproxEqAbs(@as(f64, (0.95 - 0.18) * 0.94), try Frame.input(frosted, 0, "inputFaceColorMatrixSaturation"), 0.002);
+        } else {
+            try t.expectApproxEqAbs(@as(f64, 0.94), try Frame.input(frosted, 1, "inputAmount"), 0.01);
+        }
+        frame.i.rect[0] += 24;
+        const moved = try frame.apply(&tree);
+        try t.expectEqual(frosted.filter_sig, moved.filter_sig);
+        try Frame.expectBlur(moved, 3);
+        if (caps.face_fill) {
+            // A darker face narrows the chroma interval as well.
+            frame.i.color = .{ 0.11, 0.12, 0.16, 0.50 };
+            frame.i.color2 = .{ 0.11, 0.66, 1, 0.94 };
+            const dark = try frame.apply(&tree);
+            try t.expectEqual(moved.layer, dark.layer);
+            try t.expectApproxEqAbs(@as(f64, 0.66), try Frame.input(dark, 0, "inputFaceColorMatrixWhite"), 0.002);
+            try t.expectApproxEqAbs(@as(f64, (0.66 - 0.11) * 0.94), try Frame.input(dark, 0, "inputFaceColorMatrixSaturation"), 0.002);
+            if (caps.face_max_luma) {
+                try t.expectEqual(@as(f64, 1), try Frame.input(dark, 0, "inputFaceColorMatrixMaxLuma"));
+                try t.expectEqual(@as(f64, 1), try Frame.input(dark, 0, "inputFaceColorMatrixMaxLumaSDR"));
+            }
+            if (caps.bleed) {
+                try t.expectEqual(@as(f64, 0), try Frame.input(dark, 0, "inputBleedDarkenBlend"));
+            }
+            try t.expectEqual(amount, try Frame.input(dark, 0, "inputInnerRefractionAmount"));
+            try Frame.expectBlur(dark, 3);
+        }
+        frame.i.radii = @splat(12);
+        const tight = try frame.apply(&tree);
+        try Frame.expectBlur(tight, 3);
+        try t.expectEqual(@as(f64, 6), try Frame.input(tight, 0, "inputInnerRefractionHeight"));
+        try t.expect(@abs(try Frame.input(tight, 0, "inputInnerRefractionAmount")) < @abs(amount));
+        // A square header still has a bevel along its straight edges.
+        frame.i.radii = @splat(0);
+        frame.i.inner[2] = 0;
+        const header = try frame.apply(&tree);
+        try t.expectEqual(NodeClass.lens, header.class);
+        try Frame.expectBlur(header, 3);
+        try t.expectEqual(height, try Frame.input(header, 0, "inputInnerRefractionHeight"));
+        if (caps.bleed) {
+            try t.expect(try Frame.input(header, 0, "inputBleedOpacity") > 0.5);
+        }
+        frame.i.radii = @splat(24);
+        frame.i.inner[2] = 0.42;
+        // Light blur runs at native resolution and must still cover the rim.
+        frame.bk.blur_h.sigma = 0.75;
+        const light = try frame.apply(&tree);
+        try t.expectEqual(frosted.layer, light.layer);
+        try t.expectEqual(@as(f64, 1), tree.desired.items[0].glass_scale);
+        try Frame.expectBlur(light, 0.75);
+        const partial = if (caps.dispersion) try Frame.input(light, 0, "inputAberrationAmount") else 0;
+        frame.i.color = @splat(0);
+        frame.i.color2 = .{ 0, 1, 1, 1 };
+        frame.bk.has_blur = 0;
+        const clear_again = try frame.apply(&tree);
+        try t.expectEqual(clear_amount, try Frame.input(clear_again, 0, "inputInnerRefractionAmount"));
+        try t.expectEqual(frosted.layer, clear_again.layer);
+        try Frame.expectBlur(clear_again, 0);
+        if (caps.dispersion) {
+            try t.expect(partial > 0 and partial < try Frame.input(clear_again, 0, "inputAberrationAmount"));
+        }
+        frame.bk.blur_h.sigma = 3;
+        frame.bk.has_blur = 1;
+    } else {
+        try t.expectEqual(@as(f64, 6), try Frame.input(frosted, 0, "inputRadius"));
+        try t.expectEqual(@as(f64, 1), try Frame.input(frosted, 0, "inputNormalizeEdges"));
+    }
+    frame.i.color[3] = 1;
+    try t.expectEqual(NodeClass.plain, (try frame.apply(&tree)).class);
+    frame.b.effect_id = 2;
+    frame.i.color2 = @splat(0); // Plain blur stores its tint opacity here.
+    const plain_blur = try frame.apply(&tree);
+    try t.expectEqual(NodeClass.glass, plain_blur.class);
+    try t.expectEqual(@as(f64, 6), try Frame.input(plain_blur, 0, "inputRadius"));
+    try t.expectEqual(@as(f64, 1), try Frame.input(plain_blur, 0, "inputNormalizeEdges"));
+}
+
+test "scrolling a floating pill into view preserves the composer and header backdrops" {
+    const t = std.testing;
+    const ar = surface.Pool.init();
+    defer ar.deinit();
+    surface.Transaction.begin();
+    defer surface.Transaction.commit();
+    var pool = surface.SurfacePool{};
+    defer pool.deinit();
+    var text = TextSurfaceCache{};
+    defer text.deinit(&pool);
+    var images = ImageSurfaceCache{};
+    defer images.deinit(&pool);
+    var tree = CaLayerTree{ .is_overlay = true };
+    defer tree.deinit();
+
+    const NoTextures = struct {
+        fn get(_: *const anyopaque, _: u64) TextureInfo {
+            unreachable;
+        }
+        fn mark(_: *const anyopaque, _: usize, _: u64) void {
+            unreachable;
+        }
+    };
+    const lookup = ResourceLookup{ .ctx = &tree, .get = NoTextures.get, .mark_sample = NoTextures.mark };
+    var bk = std.mem.zeroes(Backdrop);
+    bk.has_blur = 1;
+    bk.down.down = 4;
+    bk.blur_h.sigma = 3;
+    const rects = [_]Rect{
+        .{ 80, 220, 1440, 48 }, // Variable row count in the same viewport
+        .{ 700, 760, 200, 64 }, // Scroll to bottom
+        .{ 80, 880, 1440, 236 }, // Composer
+        .{ 36, 120, 1528, 86 }, // Header
+    };
+    var insts = std.mem.zeroes([rects.len]Instance);
+    var batches = std.mem.zeroes([rects.len]Batch);
+    for (rects, &insts, &batches, 0..) |q, *inst, *batch, i| {
+        batch.start = @intCast(i);
+        batch.count = 1;
+        batch.scissor = .{ .left = 36, .top = 120, .right = 1564, .bottom = 1160 };
+        inst.rect = q;
+        inst.transform1[3] = 3;
+        inst.color = .{ 1, 1, 1, if (i == 3) 0.24 else 0.5 };
+        inst.params[3] = 1;
+        if (i == 0) continue;
+        batch.effect_id = 1;
+        batch.backdrop_index = 1;
+        inst.params[0] = 6;
+        inst.radii = @splat(if (i == 3) 0 else 28);
+        inst.inner = .{ 20, 32, 0.42, 3.3 };
+        inst.color2 = .{ 0, 1, 1, 1 };
+        inst.border = .{ 0.48, -0.88, 1, 0.22 };
+        inst.grad[0] = 2;
+        inst.resolveGlass(&bk);
+    }
+    var list = std.mem.zeroes(List);
+    list.width = 1600;
+    list.height = 1200;
+    list.instances = @ptrCast(&insts);
+    list.instance_count = insts.len;
+    list.batches = &batches;
+    list.batch_count = batches.len;
+    list.backdrops = @ptrCast(&bk);
+    list.backdrop_count = 1;
+    var previous: [3]?RetainedNode = @splat(null);
+    var clip_z: [3]f64 = undefined;
+    for (0..8) |frame| {
+        batches[0].count = @intCast(frame % 2);
+        batches[1].count = @intCast((frame / 2) % 2);
+        // While the pill scales in, another row can enter ahead of it.
+        insts[1].rect = if (frame % 4 == 2) .{ 710, 766, 180, 57.6 } else rects[1];
+        if (batches[1].count == 0) previous[0] = null;
+        _ = try tree.syncInTransaction(null, &list, 2, lookup, &text, &images, frame + 1, &pool);
+        var index: usize = if (batches[1].count == 0) 1 else 0;
+        var prev_z = -std.math.inf(f64);
+        for (tree.active.items) |node| {
+            if (node.parent_layer == tree.container) {
+                try t.expect(node.z_pos > prev_z);
+                prev_z = node.z_pos;
+            }
+            if (node.class != .glass and node.class != .lens) continue;
+            if (node.class == .lens) {
+                const filters = surface.get(node.aux_a, "filters");
+                try t.expectEqual(@as(usize, 1), send(usize, filters, "count", .{}));
+                const filter = send(Obj, filters, "objectAtIndex:", .{@as(usize, 0)});
+                const source = send(Obj, filter, "valueForKey:", .{surface.string("inputSourceSublayerName")});
+                try t.expect(send(bool, source, "isEqual:", .{surface.get(node.aux_c, "name")}));
+                try t.expect(eqlRect(node.bounds, send(surface.CGRect, node.aux_c, "bounds", .{})));
+                try t.expect(eqlRect(node.bounds, send(surface.CGRect, node.aux_d, "bounds", .{})));
+                if (surface.respondsTo(node.aux_a, "setSourceSublayerDefinesBounds:"))
+                    try t.expect(send(bool, node.aux_a, "sourceSublayerDefinesBounds", .{}));
+                if (surface.respondsTo(node.aux_a, "setDisableFilterCache:"))
+                    try t.expect(send(bool, node.aux_a, "disableFilterCache", .{}));
+            }
+            const parent_z = send(f64, node.parent_layer, "zPosition", .{});
+            if (previous[index]) |before| {
+                try t.expectEqual(before.layer, node.layer);
+                try t.expectEqual(before.parent_layer, node.parent_layer);
+                try t.expectEqual(before.aux_a, node.aux_a);
+                // Refraction is clamped to the short side of a scaling lens.
+                if (eqlRect(before.bounds, node.bounds)) try t.expectEqual(before.filter_sig, node.filter_sig);
+                try t.expectEqual(before.z_pos, node.z_pos);
+                try t.expectEqual(clip_z[index], parent_z);
+            }
+            previous[index] = node;
+            clip_z[index] = parent_z;
+            index += 1;
+        }
+        try t.expectEqual(previous.len, index);
+    }
+}
 
 test "a cached surface cannot be reused until every layer has let go" {
     const t = std.testing;
@@ -3531,4 +4112,191 @@ test "fractional maskQuad icon never shifts or blurs adjacent integer text glyph
     surface.Transaction.commit();
     try t.expectEqual(@as(u32, 1), text_cache.frame_misses);
     try t.expect(text_node.contents_surf != tree.active.items[1].contents_surf);
+
+    // A line break with both glyphs in the same batch must not leave a
+    // large transparent rectangle pinned between the tail and the next line.
+    insts[1].rect = .{ 260, 14, 16, 20 };
+    insts[2].rect = .{ 12, 58, 16, 20 };
+    batch.scissor.top = 0;
+    surface.Transaction.begin();
+    _ = try tree.syncInTransaction(root, &list, 2.0, lookup, &text_cache, &img_cache, 5, &sp);
+    surface.Transaction.commit();
+    try t.expectEqual(@as(usize, 2), tree.active.items.len);
+    try t.expectEqual(tree.active.items[0].contents_surf, tree.active.items[1].contents_surf);
+    // The same pixels are visible twice but occupy exactly one small surface.
+    text_cache.max_bytes = 0;
+    text_cache.trim(5, 240, false, false, &sp);
+    try t.expect(text_cache.entries.count() > 1);
+    tree.touchUsedCaches(&text_cache, &img_cache, 7);
+    text_cache.trim(7, 240, false, false, &sp);
+    try t.expectEqual(@as(usize, 1), text_cache.entries.count());
+    try t.expectEqual(std.heap.pageSize(), text_cache.total_bytes);
+    text_cache.trim(10, 240, false, false, &sp);
+    try t.expectEqual(@as(usize, 0), text_cache.total_bytes);
+}
+
+test "transformed glyph runs batch into one layer and reuse resting IOSurface across animation" {
+    const t = std.testing;
+    const ar = surface.Pool.init();
+    defer ar.deinit();
+
+    var sp = surface.SurfacePool{};
+    defer sp.deinit();
+    var text_cache = TextSurfaceCache{};
+    defer text_cache.deinit(&sp);
+    var img_cache = ImageSurfaceCache{};
+    defer img_cache.deinit(&sp);
+    var tree = CaLayerTree{};
+    defer {
+        surface.Transaction.begin();
+        tree.deinit();
+        surface.Transaction.commit();
+    }
+
+    const root = try surface.makeTypedLayer("CALayer");
+    defer surface.objc_release(root);
+    send(void, root, "setContentsScale:", .{@as(f64, 2.0)});
+
+    var atlas: [64 * 64]u8 = @splat(0);
+    for (4..24) |y| {
+        for (8..12) |x| atlas[y * 64 + x] = 255;
+    }
+    const Ctx = struct {
+        mask: TextureInfo,
+        img: TextureInfo,
+        fn lookup(raw: *const anyopaque, handle: u64) TextureInfo {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return switch (handle) {
+                1 => self.mask,
+                2 => self.img,
+                else => .{},
+            };
+        }
+    };
+    var rgba_img: [16 * 16 * 4]u8 = @splat(255);
+    const ctx = Ctx{
+        .mask = .{ .view = .{ .data = &atlas, .w = 64, .h = 64, .stride = 64, .format = .r8 }, .revision = 1 },
+        .img = .{ .view = .{ .data = &rgba_img, .w = 16, .h = 16, .stride = 64, .format = .rgba8 }, .revision = 1 },
+    };
+    const lookup = ResourceLookup{
+        .ctx = &ctx,
+        .get = Ctx.lookup,
+        .mark_sample = struct {
+            fn f(_: *const anyopaque, _: usize, _: u64) void {}
+        }.f,
+    };
+
+    // 4 consecutive glyphs forming a word at rest.
+    var insts: [4]Instance = std.mem.zeroes([4]Instance);
+    for (&insts, 0..) |*g, idx| {
+        g.rect = .{ 40.0 + @as(f32, @floatFromInt(idx)) * 18.0, 24.0, 14.0, 20.0 };
+        g.uv = .{ 4.0 / 64.0, 4.0 / 64.0, 18.0 / 64.0, 24.0 / 64.0 };
+        g.color = .{ 0.15, 0.2, 0.25, 1.0 };
+        g.radii = .{ 0.148054421, -0.894594550, 1.47590804, -0.324668258 };
+        g.inner[0] = 1.0;
+        g.params = .{ 2, 0, 0, 1 };
+        g.transform0 = .{ 1, 0, 0, 0 };
+        g.transform1 = .{ 0, 1, 0, 3 };
+        g.transform2 = .{ 0, 0, 0, 0 };
+    }
+    var batch = std.mem.zeroes(Batch);
+    batch.start = 0;
+    batch.count = 4;
+    batch.scissor = Box.full(600, 200);
+    batch.bounds = Box.full(600, 200);
+    var list = std.mem.zeroes(List);
+    list.width = 600;
+    list.height = 200;
+    list.clear_rgba = .{ 1, 1, 1, 1 };
+    list.mask_atlas = 1;
+    list.instances = @ptrCast(&insts);
+    list.instance_count = 4;
+    list.batches = @ptrCast(&batch);
+    list.batch_count = 1;
+
+    // Frame 1: at rest -> 1 batched layer.
+    surface.Transaction.begin();
+    const st1 = try tree.syncInTransaction(root, &list, 2.0, lookup, &text_cache, &img_cache, 1, &sp);
+    surface.Transaction.commit();
+    try t.expectEqual(@as(usize, 1), tree.active.items.len);
+    try t.expectEqual(@as(u32, 1), st1.created_layers);
+    const rest_layer = tree.active.items[0].layer;
+    const rest_surf = tree.active.items[0].contents_surf;
+
+    // Frame 2: identical draw list -> fast-skip path reuses all layers with 0 misses.
+    text_cache.resetFrameCounters();
+    surface.Transaction.begin();
+    const st2 = try tree.syncInTransaction(root, &list, 2.0, lookup, &text_cache, &img_cache, 2, &sp);
+    surface.Transaction.commit();
+    try t.expectEqual(@as(u32, 1), st2.reused_layers);
+    try t.expectEqual(@as(u32, 0), st2.created_layers);
+    try t.expectEqual(@as(u32, 1), text_cache.frame_hits);
+    try t.expectEqual(@as(u32, 0), text_cache.frame_misses);
+
+    // Frame 3: applyPoseAndOpacity-style affine scale+translate + 0.55 fade on all 4 glyphs.
+    // Must stay 1 single layer, reuse the exact resting CALayer & IOSurface, and incur 0 misses!
+    text_cache.resetFrameCounters();
+    for (&insts) |*g| {
+        g.transform0 = .{ 0.96, 0, 14.5, 1.0 };
+        g.transform1 = .{ 0, 0.96, 22.0, 3 };
+        g.transform2 = .{ 0, 0, 0, 0 };
+        g.params[3] = 0.55;
+    }
+    surface.Transaction.begin();
+    const st3 = try tree.syncInTransaction(root, &list, 2.0, lookup, &text_cache, &img_cache, 3, &sp);
+    surface.Transaction.commit();
+    try t.expectEqual(@as(usize, 1), tree.active.items.len);
+    try t.expectEqual(@as(u32, 1), st3.reused_layers);
+    try t.expectEqual(@as(u32, 0), st3.created_layers);
+    try t.expectEqual(rest_layer, tree.active.items[0].layer);
+    try t.expectEqual(rest_surf, tree.active.items[0].contents_surf);
+    try t.expectEqual(@as(u32, 1), text_cache.frame_hits);
+    try t.expectEqual(@as(u32, 0), text_cache.frame_misses);
+    try t.expectApproxEqAbs(@as(f32, 0.55), tree.active.items[0].opacity, 0.001);
+
+    // Frame 4: touchUsedCaches keeps active tree's text cache warm across force-trim.
+    tree.touchUsedCaches(&text_cache, &img_cache, 10);
+    text_cache.trim(10, 4, true, false, &sp);
+    try t.expectEqual(@as(usize, 1), text_cache.entries.count());
+
+    // Frame 5-6: tinted non-direct image sprite factors opacity onto CALayer with 0 misses across fade+slide.
+    var img_inst = std.mem.zeroes(Instance);
+    img_inst.rect = .{ 20, 30, 16, 16 };
+    img_inst.uv = .{ 0, 0, 1, 1 };
+    img_inst.color = .{ 0.2, 0.5, 0.9, 0.4 };
+    img_inst.params = .{ 3, 0, 0, 1 };
+    img_inst.transform1[3] = 3;
+    var img_batch = std.mem.zeroes(Batch);
+    img_batch.start = 0;
+    img_batch.count = 1;
+    img_batch.image = 2;
+    img_batch.scissor = Box.full(600, 200);
+    img_batch.bounds = Box.full(600, 200);
+    var img_list = std.mem.zeroes(List);
+    img_list.width = 600;
+    img_list.height = 200;
+    img_list.clear_rgba = .{ 1, 1, 1, 1 };
+    img_list.instances = @ptrCast(&img_inst);
+    img_list.instance_count = 1;
+    img_list.batches = @ptrCast(&img_batch);
+    img_list.batch_count = 1;
+
+    text_cache.resetFrameCounters();
+    surface.Transaction.begin();
+    _ = try tree.syncInTransaction(root, &img_list, 2.0, lookup, &text_cache, &img_cache, 11, &sp);
+    surface.Transaction.commit();
+    try t.expectEqual(@as(u32, 1), text_cache.frame_misses);
+    const sprite_surf = tree.active.items[0].contents_surf;
+
+    text_cache.resetFrameCounters();
+    img_inst.rect[0] = 52;
+    img_inst.rect[1] = 44;
+    img_inst.color[3] = 0.9;
+    surface.Transaction.begin();
+    _ = try tree.syncInTransaction(root, &img_list, 2.0, lookup, &text_cache, &img_cache, 12, &sp);
+    surface.Transaction.commit();
+    try t.expectEqual(@as(u32, 1), text_cache.frame_hits);
+    try t.expectEqual(@as(u32, 0), text_cache.frame_misses);
+    try t.expectEqual(sprite_surf, tree.active.items[0].contents_surf);
+    try t.expectApproxEqAbs(@as(f32, 0.9), tree.active.items[0].opacity, 0.001);
 }

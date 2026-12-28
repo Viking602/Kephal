@@ -213,6 +213,7 @@ JOBS = [
     ("down.comp.spv", "down_comp", "cs_5_0", False, True, None),
     ("blur_fused.comp.spv", "blur_fused_comp", "cs_5_0", False, True, None),
     ("glass_fast.spv", "glass_fast", "ps_5_0", False, False, None),
+    ("glass_transformed.spv", "glass_transformed", "ps_5_0", False, False, None),
     ("glass.spv", "glass", "ps_5_0", False, False, ALL_ON),
     ("blur_effect_fast.spv", "blur_effect_fast", "ps_5_0", False, False, None),
     ("blur_effect.spv", "blur_effect", "ps_5_0", False, False, ALL_ON),
