@@ -7239,7 +7239,9 @@ test "interactive auth uses the selected Claude and DimAgent profiles" {
     const a = t.allocator;
     const d = try Daemon.init(a, ":memory:", "test", "test", "test");
     defer d.deinit();
-    const exe = @import("test_options").mock_codex_probe;
+    // The auth PTY changes to the user's home before launching the mock.
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(t.io, @import("test_options").mock_codex_probe, a);
+    defer a.free(exe);
     const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{
         .claude = .{ .executable = exe, .env = &.{.{ .key = "CLAUDE_CONFIG_DIR", .value = "selected claude profile" }} },
         .dim = .{ .executable = exe, .env = &.{.{ .key = "DIMCODE_HOME", .value = "selected dim profile" }} },
