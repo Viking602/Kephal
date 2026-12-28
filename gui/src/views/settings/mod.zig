@@ -243,6 +243,8 @@ pub const UpdaterOpenParams = struct {
 const tn = protocol.Tailnet;
 
 pub const TailnetAction = union(enum) {
+    show_machines,
+    match: tn.MatchParams,
     config: tn.Config,
     login,
     logout,
@@ -290,8 +292,6 @@ pub const TailnetView = struct {
     sync_started: f64 = 0,
     history_loading: bool = false,
     history_error: Str = "",
-    last_arrival: f64 = 0,
-    arrival_seq: i64 = 0,
     restored_at: f64 = 0,
 
     pub fn slow(self: TailnetView, now: f64) bool {
@@ -318,10 +318,6 @@ pub const TailnetView = struct {
         return null;
     }
 };
-
-pub fn tailnetDraftKey(peer: Str, thread: Str) u64 {
-    return keyed(keyed(id("tn.draft"), peer), thread);
-}
 
 pub const SettingsAction = union(enum) {
     close_settings,
@@ -730,13 +726,14 @@ pub const SettingsState = struct {
     updater_notes_scroll: Scroll = .{},
     release_document: ?@import("rich").markdown.Document = null,
     remote_page: ?usize = null,
+    remote_controls: Scroll = .{},
+    tailnet_advanced: bool = false,
     tailnet_mode: tn.Mode = .system,
     tailnet_device: u64 = 0,
     tailnet_scope: u64 = 0,
     tailnet_control: bool = false,
     tailnet_approve: bool = false,
     tailnet_confirm: u64 = 0,
-    tailnet_messages: usize = 24,
     tailnet_expand_queue: bool = false,
     relay_enabled_override: ?bool = null,
     relay_reg_key_visible: bool = false,
@@ -1019,6 +1016,7 @@ pub const Frame = struct {
         return std.fmt.allocPrint(f.c.temp(), pattern, args);
     }
 };
+pub const paintDeliveryPopover = @import("tailnet_tab.zig").paintDeliveryPopover;
 pub const paintSettingsModal = @import("settings_modal.zig").paintSettingsModal;
 pub const sheetRect = @import("settings_modal.zig").sheetRect;
 pub const settingsScrimColor = @import("settings_modal.zig").settingsScrimColor;

@@ -1383,7 +1383,8 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     var bx = x;
     const allow_lbl = if (is_perm) f.s.tr("Allow for turn", "本轮允许") else f.s.tr("Allow once", "允许一次");
     const approve_w = @min(width * 0.44, if (bot_edit) 48 + try b.textWidth(c, allow_lbl, 12.5, .semibold) else 38 + try b.textWidth(c, allow_lbl, 12.5, b.weight(600)));
-    if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) {
+    const can_decide = f.s.machines.host == null or f.s.machines.ready;
+    if ((try b.w.button(c, b.keyId(key, "submit"), rect(bx, btn_y, approve_w, btn_h), .{ .disabled = !can_decide, .label = allow_lbl, .leading = .check, .variant = .primary })).clicked) {
         try decision(f, a, "accept");
         try state.markDecided(id, key, c.now);
         try state.beginExit(c, id, .approved, total_h, if (is_perm) f.s.tr("Allowed for turn", "本轮已允许") else f.s.tr("Approved", "已允许执行"), summary_detail);
@@ -1396,7 +1397,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
 
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
     const session_w = @min(@max(0, decline_r.x - bx - 8), 38 + try b.textWidth(c, session_lbl, 12, b.weight(560)));
-    if (!bot_edit and !foreground and session_w >= 84) {
+    if (f.s.machines.host == null and !bot_edit and !foreground and session_w >= 84) {
         if ((try b.w.button(c, b.keyId(key, "session"), rect(bx, btn_y, session_w, btn_h), .{ .label = session_lbl, .leading = .shield_check, .variant = .secondary })).clicked) {
             try decision(f, a, "acceptForSession");
             try state.markDecided(id, key, c.now);
@@ -1405,7 +1406,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     }
     // Right-aligned soft-danger full-capsule Decline button with unified ButtonPress optics
     const dec_key = b.keyId(key, "decline");
-    const dec_hit = try c.control(dec_key, decline_r, true);
+    const dec_hit = try c.control(dec_key, decline_r, can_decide);
     {
         const dec_press = try b.w.ButtonPress.begin(c, dec_key, dec_hit);
         defer dec_press.apply(c, decline_r);

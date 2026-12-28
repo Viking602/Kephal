@@ -720,7 +720,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             const bw = @min(edge - x, 53 + @ceil(@min(branch_cap, try monoTextWidth(c, shown, 11.5, b.weight(560)))));
             const br_rect = rect(x, bar.y + (bar.h - 28) / 2, bw, 28);
             s.chrome.branch_rect = br_rect;
-            if (try branchChip(f, br_rect, shown, s.chrome.branch_open)) {
+            if (try branchChip(f, br_rect, shown, s.chrome.branch_open) and s.machines.host == null) {
                 s.chrome.branch_open = !s.chrome.branch_open;
                 if (s.chrome.branch_open) {
                     try s.chrome.branch_search.setText("");

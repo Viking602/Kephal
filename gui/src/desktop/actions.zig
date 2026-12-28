@@ -877,6 +877,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     }
     const pref = &d.prefs.value;
     switch (action) {
+        .machine => |action_intent| try @import("tailnet.zig").machine(d, action_intent),
         .select_bot => |id| try bots.handle(d, .{ .select = id }),
         .bot_panel => |page| try bots.show(d, page),
         .bot_send => |msg| try bots.send(d, msg.id, msg.conversation, msg.text),
@@ -911,6 +912,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 d.new_perm_mode = "";
                 d.new_service_tier = "";
                 d.new_orchestrator = null;
+                d.work.compose.clearNewSessionOptions(target);
                 d.work.compose.has_resolved = false;
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {

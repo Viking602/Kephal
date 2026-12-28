@@ -359,6 +359,7 @@ pub fn project(d: *D) void {
     view.sandbox_test_result = m.sandbox_test_result;
     view.sandbox_policy_preview = m.sandbox_policy_preview;
     view.tailnet = m.tailnet.view();
+    d.work.machines = m.tailnet.machines(d.c.now);
     view.relay = m.relay;
     view.provider_status = m.provider_status;
     view.updater = m.updater;
@@ -2037,7 +2038,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("computer.status", null) catch {};
             d.rpc("computer.check_update", .{ .force = false }) catch {};
             d.rpc("relay.status", null) catch {};
-            if (d.modal.open and d.modal.tab == .relay) @import("tailnet.zig").refresh(d) catch {};
+            @import("tailnet.zig").refresh(d) catch {};
             d.rpc("sandbox.config.get", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
             if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
@@ -2247,6 +2248,7 @@ fn threadCreated(d: *D, node: *const Item, bytes: Str, message: ?root.Message) !
             d.new_perm_mode = "";
             d.new_service_tier = "";
             d.new_orchestrator = null;
+            d.work.compose.clearNewSessionOptions(thread.ProjectID);
         }
         var body = msg.params;
         body.ThreadID = thread.ID;
@@ -2626,6 +2628,10 @@ fn consume(d: *D, node: *const Item) !void {
                 if (finished) d.catalog.branches_dirty = true;
                 workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
+                if (same(ev.kind, "TailnetMatchChanged")) {
+                    d.catalog.tailnet.status_ticket = 0;
+                    @import("tailnet.zig").refresh(d) catch {};
+                }
                 if (d.subagentInspecting() and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
                     d.catalog.subagent_timeline_dirty = true;
                 }

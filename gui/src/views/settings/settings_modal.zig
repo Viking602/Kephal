@@ -26,7 +26,7 @@ const subtitles = [14][2]m.Str{
     .{ "New sessions use project settings first, then your global defaults.", "新会话优先使用项目设置，未设置的选项沿用全局默认值。" },
     .{ "Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation.", "统一管理各 Agent 的技能、MCP、插件与生命周期钩子，并以纯净启动隔离运行。" },
     .{ "Let connected agents inspect and interact with desktop apps safely.", "让智能体在安全护栏下查看并操作桌面应用。" },
-    .{ "Connect devices over Tailscale, follow remote conversations or set up Relay.", "通过 Tailscale 连接设备、同步远程会话，或配置中继访问。" },
+    .{ "Find computers on your LAN or Tailscale network, manage access or set up Relay.", "在局域网或 Tailscale 中发现机器、管理会话权限，或配置中继访问。" },
     .{ "Choose a terminal host and default shell, and customize the built-in terminal.", "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。" },
     .{ "Connect custom or preset model providers, inspect capabilities in cards, and route to agents by protocol.", "接入任意自定义或预设模型供应商，以卡片直观查看模型能力，并按协议动态分配执行 Agent。" },
     .{ "Restore projects to the sidebar or browse archived sessions by project.", "恢复已归档项目，或按项目查看和恢复会话。" },
@@ -491,7 +491,7 @@ fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
             break :blk .{ .text = lbl };
         },
         .relay => blk: {
-            if (d.tailnet.sync_error.len > 0 and d.tailnet.peer_id.len > 0 and f.s.remote_page == 1)
+            if (d.tailnet.sync_error.len > 0 and d.tailnet.peer_id.len > 0)
                 break :blk .{ .text = f.s.local("Offline", "离线"), .tone = .warning };
             for (d.tailnet.status.networks) |network| {
                 if (m.equal(network.state, "online")) break :blk .{ .text = f.s.local("Online", "在线"), .tone = .online };

@@ -34,6 +34,9 @@ pub const NavItem = struct {
 };
 
 const Row = union(enum) {
+    device,
+    device_note,
+    request: f32,
     project: usize,
     thread: usize,
     date_header: DateBucket,
@@ -44,9 +47,34 @@ const Row = union(enum) {
 
 const RowEntry = struct {
     kind: Row,
+    // Indices only. No cached row may borrow strings from a network reply.
+    computer: ?usize = null,
     project_key: u64 = 0,
     in_overflow: bool = false,
     subagent_parent_key: u64 = 0,
+
+    fn source(self: RowEntry, f: *const b.Frame) ?b.machines.Choice {
+        return if (self.computer) |i| f.computers[i] else null;
+    }
+    fn thread(self: RowEntry, f: *const b.Frame) b.p.Thread {
+        return if (self.source(f)) |dev| dev.catalog.threads[self.kind.thread] else f.snap.Threads.?[self.kind.thread];
+    }
+    fn selected(self: RowEntry, f: *const b.Frame) bool {
+        const v = f.s.machines;
+        if (self.source(f)) |dev| {
+            const host = v.host orelse return false;
+            return b.same(host.peer_id, dev.peer_id) and b.same(v.thread_id, dev.threads[self.kind.thread].ID);
+        }
+        return v.host == null and !f.s.bot_active and b.same(self.thread(f).ID, f.store.active_thread);
+    }
+    fn activate(self: RowEntry, f: *b.Frame) !void {
+        if (self.source(f)) |dev| return f.emit(.{ .machine = .{ .select = .{
+            .peer_id = try f.c.temp().dupe(u8, dev.peer_id),
+            .thread_id = try f.c.temp().dupe(u8, dev.threads[self.kind.thread].ID),
+        } } });
+        const t = self.thread(f);
+        try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
+    }
 };
 
 const FoldAnim = struct {
@@ -62,6 +90,8 @@ const CliRow = union(enum) {
 const Index = std.AutoHashMapUnmanaged(u64, usize);
 
 pub const State = struct {
+    machines: b.machines.State = .{},
+
     mode: enum { expanded, rail, hidden } = .expanded,
     /// Sidebar of the terminal surface. Separate from `mode`, so Desktop and TUI keep their own sidebar state.
     terminal_open: bool = false,
@@ -453,6 +483,9 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
 
 fn naturalRowHeight(kind: Row) f32 {
     return switch (kind) {
+        .device => 32,
+        .device_note => 30,
+        .request => |h| h,
         .project => 34,
         .thread => 38,
         .date_header => 26,
@@ -532,27 +565,20 @@ fn stepFolds(f: *b.Frame) void {
 
 fn rowThreadKey(f: *const b.Frame, row_idx: usize) u64 {
     const s = &f.s.side;
-    const threads = f.snap.Threads orelse &.{};
-    if (row_idx < s.rows.items.len) switch (s.rows.items[row_idx].kind) {
-        .thread => |ti| if (ti < threads.len) return hash(threads[ti].ID),
-        else => {},
-    };
+    if (row_idx < s.rows.items.len and s.rows.items[row_idx].kind == .thread)
+        return hash(s.rows.items[row_idx].thread(f).ID);
     return hash(f.store.active_thread);
 }
 
 fn prepareThreadGlide(f: *b.Frame, list_r: b.R) !void {
     const s = &f.s.side;
     const c = f.c;
-    const threads = f.snap.Threads orelse &.{};
     var active_idx: ?usize = null;
-    if (!f.s.bot_active and !f.s.surface.usesSessions() and f.s.mode == .chat and f.store.active_thread.len > 0) {
+    if (!f.s.surface.usesSessions() and f.s.mode == .chat) {
         for (s.rows.items, 0..) |item, idx| {
-            switch (item.kind) {
-                .thread => |ti| if (ti < threads.len and b.same(threads[ti].ID, f.store.active_thread)) {
-                    active_idx = idx;
-                    break;
-                },
-                else => {},
+            if (item.kind == .thread and item.selected(f)) {
+                active_idx = idx;
+                break;
             }
         }
     }
@@ -562,13 +588,13 @@ fn prepareThreadGlide(f: *b.Frame, list_r: b.R) !void {
     if (!s.renaming and !s.menu and !s.archive_confirm_open and !s.delete_confirm_open and !s.scope_open and c.layout.focus_trap == null) {
         for (s.rows.items, 0..) |item, idx| {
             switch (item.kind) {
-                .thread => |ti| if (ti < threads.len) {
+                .thread => {
                     const row_h: f32 = @floatCast(s.list.rowHeight(idx));
                     if (row_h <= 2.0) continue;
                     const full_h = naturalRowHeight(item.kind);
                     try scrub_items.append(c.temp(), .{
-                        .id = hash(threads[ti].ID),
-                        .key = hash(threads[ti].ID),
+                        .id = hash(item.thread(f).ID),
+                        .key = hash(item.thread(f).ID),
                         .index = idx,
                         .doc_y = @as(f32, @floatCast(s.list.rowOffset(idx))) + 1.0,
                         .h = @max(10, full_h - 2.0),
@@ -589,16 +615,11 @@ fn prepareThreadGlide(f: *b.Frame, list_r: b.R) !void {
         s.list.scroll_y = std.math.clamp(s.list.scroll_y + @as(f64, scrub.auto_scroll_dy), 0, max_s);
     }
     if (scrub.commit_index) |ci| {
-        if (ci < s.rows.items.len) switch (s.rows.items[ci].kind) {
-            .thread => |ti| if (ti < threads.len) {
-                active_idx = ci;
-                const t = threads[ti];
-                if (f.s.bot_active or !b.same(t.ID, f.store.active_thread)) {
-                    try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
-                }
-            },
-            else => {},
-        };
+        if (ci < s.rows.items.len and s.rows.items[ci].kind == .thread) {
+            const item = s.rows.items[ci];
+            active_idx = ci;
+            if (!item.selected(f)) try item.activate(f);
+        }
     }
     s.sel_scrub = scrub;
     s.sel_row_index = active_idx;
@@ -860,10 +881,23 @@ fn projectMatchesScope(s: *const State, project_id: []const u8) bool {
     return s.project_filter_ids.contains(hash(project_id));
 }
 
+fn groupByDevice(f: *const b.Frame) bool {
+    return f.s.surface == .desktop and !f.s.side.railVisible() and f.s.machines.status.anyNetworkEnabled();
+}
+
 fn filterFingerprint(f: *const b.Frame) u64 {
     const s = &f.s.side;
     var h = std.hash.Wyhash.init(0x51deba2);
     h.update(std.mem.asBytes(&s.running_only));
+    h.update(std.mem.asBytes(&groupByDevice(f)));
+    h.update(std.mem.asBytes(&s.machines.local_closed));
+    h.update(std.mem.asBytes(&f.s.machines.tree_revision));
+    h.update(std.mem.asBytes(&f.s.machines.revision));
+    h.update(std.mem.asBytes(&f.s.machines.offline));
+    h.update(std.mem.asBytes(&f.s.surface));
+    h.update(std.mem.asBytes(&s.railVisible()));
+    h.update(f.s.machines.thread_id);
+    if (f.s.machines.host) |host| h.update(host.peer_id);
     h.update(s.search.text());
     const fcount = s.project_filter_ids.count();
     h.update(std.mem.asBytes(&fcount));
@@ -925,17 +959,81 @@ fn sortThreadsByLastActive(threads: []const b.p.Thread, indices: []usize) void {
     std.mem.sort(usize, indices, Ctx{ .threads = threads }, Ctx.lessThan);
 }
 
+fn appendDevice(f: *b.Frame, dev: b.machines.Choice, index: usize) !void {
+    const s = &f.s.side;
+    const alloc = f.s.allocator;
+    const a = f.c.temp();
+    const query = if (b.contains(dev.name, s.search.text())) "" else s.search.text();
+    try s.rows.append(alloc, .{ .kind = .device, .computer = index });
+    if (dev.group == null) return;
+    const start = s.rows.items.len;
+    const folders = dev.catalog.projects;
+    const threads = dev.catalog.threads;
+    var ids: Index = .empty;
+    const groups = try a.alloc(std.ArrayList(usize), folders.len + 1);
+    @memset(groups, .empty);
+    for (folders, 0..) |folder, i| try ids.put(a, hash(folder.ID), i);
+    for (threads, 0..) |t, i| {
+        if (t.Archived or (s.running_only and dev.threads[i].ActiveRunID.len == 0)) continue;
+        const pi = ids.get(hash(t.ProjectID)) orelse folders.len;
+        if (query.len > 0 and !b.contains(t.Title, query) and !b.contains(t.Branch, query) and !b.contains(t.Model, query) and !b.contains(t.Runtime, query) and !(pi < folders.len and b.contains(folders[pi].Name, query))) continue;
+        try groups[pi].append(a, i);
+    }
+    for ([_]bool{ true, false }) |pinned| for (folders, 0..) |folder, i| {
+        if (folder.Pinned != pinned or folder.Archived) continue;
+        const list = groups[i].items;
+        if (list.len == 0 and (s.running_only or !b.contains(folder.Name, query))) continue;
+        const key = hash(folder.ID);
+        try s.rows.append(alloc, .{ .kind = .{ .project = i }, .computer = index });
+        const filtered = query.len > 0 or s.running_only;
+        if (!filtered and s.collapsed.contains(key) and !s.project_folds.contains(key)) continue;
+        sortThreadsByLastActive(threads, list);
+        const expanded = s.expanded_projects.contains(key);
+        const show_all = filtered or expanded or s.overflow_folds.contains(key);
+        var hidden: usize = 0;
+        for (list, 0..) |ti, pos| {
+            var entry = RowEntry{ .kind = .{ .thread = ti }, .computer = index, .project_key = key };
+            entry.in_overflow = pos >= s.max_visible_per_project and !entry.selected(f) and !filtered;
+            if (entry.in_overflow) {
+                hidden += 1;
+                if (!show_all) continue;
+            }
+            try s.rows.append(alloc, entry);
+        }
+        if (hidden > 0) try s.rows.append(alloc, .{ .kind = .{ .project_overflow = .{ .project_index = i, .hidden_count = hidden, .expanded = expanded } }, .computer = index, .project_key = key });
+    };
+    const orphans = groups[folders.len].items;
+    sortThreadsByLastActive(threads, orphans);
+    for (orphans) |ti| try s.rows.append(alloc, .{ .kind = .{ .thread = ti }, .computer = index });
+    if (s.rows.items.len == start) try s.rows.append(alloc, .{ .kind = .device_note, .computer = index });
+}
+
 fn rebuild(f: *b.Frame) !void {
     const s = &f.s.side;
     try subagent_tree.syncActiveNativeCache(f, &s.subagent_tree);
-    const query = s.search.text();
+    const grouped = groupByDevice(f);
+    if (grouped and f.computers.len == 0) f.computers = try b.machines.choices(f.c.temp(), f.s.machines);
     const stamp = filterFingerprint(f);
     if (s.filter_hash == stamp) return;
-    const a = f.c.temp();
     const alloc = f.s.allocator;
     s.rows.clearRetainingCapacity();
     try subagent_tree.computeNestedChildThreads(f, &s.subagent_tree);
     subagent_tree.beginRebuild(&s.subagent_tree, alloc);
+    if (grouped) try s.rows.append(alloc, .{ .kind = .device });
+    if (!grouped or !s.machines.local_closed) try appendLocalRows(f);
+    if (grouped) {
+        if (f.s.machines.pending()) |pending|
+            try s.rows.append(alloc, .{ .kind = .{ .request = if (pending.outgoing) 120 else 157 } });
+        for (f.computers, 0..) |device, i| try appendDevice(f, device, i);
+    }
+    s.filter_hash = stamp;
+}
+
+fn appendLocalRows(f: *b.Frame) !void {
+    const s = &f.s.side;
+    const a = f.c.temp();
+    const alloc = f.s.allocator;
+    const query = s.search.text();
     const projects = f.snap.Projects orelse &.{};
     const threads = f.snap.Threads orelse &.{};
     const groups = try a.alloc(std.ArrayList(usize), projects.len + 1);
@@ -1035,8 +1133,6 @@ fn rebuild(f: *b.Frame) !void {
         try dag_tree.appendOrphanRows(a, a, dag_runs, &s.dag_tree.expanded, placed_dags, &orphan_rows);
         for (orphan_rows.items) |dr| try s.rows.append(alloc, .{ .kind = .{ .dag = dr } });
     }
-
-    s.filter_hash = stamp;
 }
 
 fn paintHighlightedLabel(c: *b.C, r: b.R, text: []const u8, query: []const u8, px: f32, weight: w.FontWeight, ink: w.Color) !void {
@@ -1083,7 +1179,7 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
         const first_item = c.scene.items.items.len;
         const first_clip = c.scene.clips.items.len;
         const reg_start = c.layer.regions.items.len;
-        try paintRowContent(c, f, entry.kind, rect(r.x, r.y, r.w, full_h));
+        try paintRowContent(c, f, entry, rect(r.x, r.y, r.w, full_h));
         const smooth = reveal * reveal * (3.0 - 2.0 * reveal);
         const alpha = std.math.clamp(smooth * 1.15, 0.0, 1.0);
         const dy = if (c.scheduler.reduce_motion) @as(f32, 0) else -(1.0 - smooth) * 4.0 * c.scale;
@@ -1091,22 +1187,28 @@ fn row(c: *b.C, index: usize, r: b.R) !void {
         if (reveal < 0.6) c.layer.regions.shrinkRetainingCapacity(reg_start);
         return;
     }
-    try paintRowContent(c, f, entry.kind, r);
+    try paintRowContent(c, f, entry, r);
 }
 
-fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
+fn paintRowContent(c: *b.C, f: *b.Frame, entry: RowEntry, r: b.R) !void {
+    const device = entry.source(f);
+    const projects = if (device) |dev| dev.catalog.projects else f.snap.Projects orelse &.{};
     const s = &f.s.side;
     const rail = r.w < 60;
     const tile = r.inset(.symmetric(if (rail) 1 else 6, 1));
+    const indent: f32 = if (!rail and groupByDevice(f)) 8 else 0;
     const query = s.search.text();
-    switch (kind) {
+    switch (entry.kind) {
+        .device => try b.machines.heading(f, device, tile),
+        .device_note => try b.machines.note(f, device.?.group.?, tile),
+        .request => if (f.s.machines.pending()) |pending| try b.machines.request(f, tile.inset(.{ .bottom = 4 }), pending),
         .date_header => |bucket| {
             if (rail) return;
             try c.labelWeight(rect(tile.x + 16, tile.y + 4, tile.w - 24, tile.h - 4), bucket.label(f.s), 11, .medium, c.palette.text_subtle, false);
         },
         .project_overflow => |ov| {
             if (rail) return;
-            const project = f.snap.Projects.?[ov.project_index];
+            const project = projects[ov.project_index];
             const pkey = hash(project.ID);
             const key = b.keyId(b.id("side.more"), project.ID);
             const v = try c.control(key, tile, true);
@@ -1130,8 +1232,8 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                 1.0
             else
                 0.0;
-            try b.live_shimmer.paintDownChevron(c, rect(tile.x + 17, tile.y + (tile.h - 12) / 2, 12, 12), ov_p, c.palette.text_subtle);
-            try c.labelWeight(rect(tile.x + 35, tile.y, tile.w - 42, tile.h), lbl, 12, .medium, c.palette.text_subtle, false);
+            try b.live_shimmer.paintDownChevron(c, rect(tile.x + indent + 17, tile.y + (tile.h - 12) / 2, 12, 12), ov_p, c.palette.text_subtle);
+            try c.labelWeight(rect(tile.x + indent + 35, tile.y, tile.w - 42 - indent, tile.h), lbl, 12, .medium, c.palette.text_subtle, false);
         },
         .dag => |dag_item| {
             try dag_tree.paintRow(f, &s.dag_tree, dag_item, r);
@@ -1140,7 +1242,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             try subagent_tree.paintRow(f, &s.subagent_tree, sub_item, r);
         },
         .project => |i| {
-            const project = f.snap.Projects.?[i];
+            const project = projects[i];
             const project_key = hash(project.ID);
             const key = b.keyId(b.id("side.project"), project.ID);
             if (rail) {
@@ -1165,24 +1267,24 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             if (v.clicked) {
                 const now_collapsed = !s.collapsed.remove(project_key);
                 if (now_collapsed) try s.collapsed.put(f.s.allocator, project_key, {});
-                if (projectHasThreads(f, project.ID)) {
+                if (device != null or projectHasThreads(f, project.ID)) {
                     try startFold(f, &s.project_folds, project_key, !now_collapsed);
                 } else {
                     _ = s.project_folds.remove(project_key);
                 }
                 s.filter_hash = null;
-                try f.emit(.{ .toggle_project_collapsed = .{ .project_id = project.ID, .collapsed = now_collapsed } });
+                if (device == null) try f.emit(.{ .toggle_project_collapsed = .{ .project_id = project.ID, .collapsed = now_collapsed } });
                 c.requestFrame();
             }
             if (v.hovered or v.focused) try c.box(hdr_r, 8, c.palette.sidebar_row_hover);
             const folded = s.collapsed.contains(project_key);
             const folder_icon: w.IconId = if (is_ws) .layers else if (folded) .folder else .folder_open;
             const icon_ink = if (is_ws) (if (v.hovered) c.palette.accent else b.ui.theme.withAlpha(c.palette.accent, 0.85)) else if (v.hovered) c.palette.text else c.palette.icon_muted;
-            try c.icon(folder_icon, rect(hdr_r.x + 8, hdr_r.y + (hdr_r.h - 15.5) / 2, 15.5, 15.5), icon_ink);
+            try c.icon(folder_icon, rect(hdr_r.x + indent + 8, hdr_r.y + (hdr_r.h - 15.5) / 2, 15.5, 15.5), icon_ink);
 
             const name = b.fallback(project.Name, project.Path);
             var has_live_collapsed = false;
-            if (folded) {
+            if (folded and device == null) {
                 for (f.store.active_runs) |run| {
                     if (!b.isAnimatingRun(f, run)) continue;
                     if (s.threads.get(hash(run.ThreadID))) |ti| {
@@ -1194,10 +1296,10 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                 }
             }
             const spin_reserve: f32 = if (has_live_collapsed) 20 else 0;
-            const text_x = hdr_r.x + 31;
+            const text_x = hdr_r.x + indent + 31;
             const avail_w = @max(0, hdr_r.right() - text_x - 6 - spin_reserve);
             // A dedicated session worktree can be on a different branch from its project.
-            const in_project = b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.app.store.sameWorkspacePath(f.thread.Worktree, project.Path));
+            const in_project = device == null and b.same(project.ID, f.project.ID) and (f.thread.Worktree.len == 0 or b.app.store.sameWorkspacePath(f.thread.Worktree, project.Path));
             const ws_count: usize = if (project.Folders) |fls| fls.len else 0;
             const branch = if (is_ws)
                 try std.fmt.allocPrint(c.temp(), "{d}{s}", .{ ws_count, f.s.tr(" dirs", " 目录") })
@@ -1251,6 +1353,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             }
 
             // Always-visible subtle trailing SquarePen (28×28, 14px) new-session button.
+            if (device != null and !device.?.can_create) return;
             const add_key = w.childId(key, 1);
             const add = rect(tile.right() - 28, tile.y + (tile.h - 28) / 2, 28, 28);
             const pen = try c.control(add_key, add, true);
@@ -1261,26 +1364,34 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
                 const elapsed = c.now - c.hover_since;
                 if (elapsed >= 0.5) try w.tooltip(c, add, f.s.tr("New session", "新建会话")) else c.scheduleWake(0.5 - elapsed);
             }
-            if (pen.clicked) try f.emit(.{ .new_thread = project.ID });
+            if (pen.clicked) {
+                if (device) |dev| {
+                    try f.emit(.{ .machine = .{ .create = .{ .peer_id = try c.temp().dupe(u8, dev.peer_id), .project_id = try c.temp().dupe(u8, dev.projects[i].ID) } } });
+                } else try f.emit(.{ .new_thread = project.ID });
+            }
         },
         .thread => |i| {
-            const t = f.snap.Threads.?[i];
+            const t = entry.thread(f);
             const runtime = @import("model_catalog.zig").canonical(t.Runtime);
             const key = hash(t.ID);
             const v = try c.control(key, tile, true);
-            if (v.clicked and !s.sel_scrub.consumed_click) try f.emit(.{ .select_thread = .{ .project = t.ProjectID, .thread = t.ID } });
-            if (c.contextClick(key)) |pt| {
+            if (v.clicked and !s.sel_scrub.consumed_click) try entry.activate(f);
+            if (device == null) if (c.contextClick(key)) |pt| {
                 s.target = key;
                 s.anchor = rect(pt.x, pt.y, 1, 1);
                 s.menu = true;
-            }
-            const selected = !f.s.bot_active and b.same(t.ID, f.store.active_thread);
+            };
+            const selected = entry.selected(f);
             if (selected) {
                 if (!s.sel_pill_painted) try b.ui.glass.paintLiquidActivePill(c, tile, 8.5, 1);
             } else if (v.hovered and !s.sel_scrub.active()) {
                 try c.box(tile, 8.5, c.palette.sidebar_row_hover);
             }
-            const run: ?b.p.Run = if (s.runs.get(key)) |run_index| f.store.active_runs[run_index] else null;
+            const run: ?b.p.Run = if (device) |dev| blk: {
+                const remote = dev.threads[i];
+                if (remote.ActiveRunID.len == 0 or dev.group.?.failed) break :blk null;
+                break :blk .{ .ID = remote.ActiveRunID, .ThreadID = t.ID, .State = remote.ActiveState, .StartedAt = remote.ActiveSince };
+            } else if (s.runs.get(key)) |run_index| f.store.active_runs[run_index] else null;
             const badge = (s.wait_phases.get(key) orelse WaitPhase.none).badge(f.s);
             const waiting = badge.len != 0;
             const running = !waiting and b.isAnimatingRun(f, run);
@@ -1296,7 +1407,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
 
             // Leading 18×18 icon slot: animated 12px mini arc spinner while working,
             // amber dot when awaiting approval, 14.5px brand logo when idle.
-            const slot_cx = tile.x + 21;
+            const slot_cx = tile.x + indent + 21;
             const slot_cy = tile.y + tile.h / 2;
             if (waiting) {
                 try c.box(rect(slot_cx - 6.5, slot_cy - 6.5, 13, 13), 6.5, b.ui.theme.withAlpha(c.palette.wait_accent, 0.20));
@@ -1331,7 +1442,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             const title_first = c.scene.items.items.len;
             try paintHighlightedLabel(
                 c,
-                rect(tile.x + 38, tile.y, @max(0, title_right - (tile.x + 38)), tile.h),
+                rect(tile.x + indent + 38, tile.y, @max(0, title_right - (tile.x + indent + 38)), tile.h),
                 b.fallback(t.Title, f.s.tr("New thread", "新会话")),
                 query,
                 13.5,
@@ -1340,7 +1451,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, kind: Row, r: b.R) !void {
             );
             try b.applyGeneratedTitleRise(f, b.id("side.title.rise"), t, title_first);
 
-            if (row_hover and !t.Archived) {
+            if (device == null and row_hover and !t.Archived) {
                 const can_settle = !running and !waiting;
                 if (can_settle) {
                     const arch_btn = rect(tile.right() - 44, tile.y + (tile.h - 20) / 2, 20, 20);
@@ -1480,6 +1591,11 @@ fn scopePopoverContent(c: *b.C, r: b.R) !void {
     const projects = f.snap.Projects orelse &.{};
     const threads = f.snap.Threads orelse &.{};
     var y = r.y + 8;
+    const notice_h = b.machines.requestHeight(f);
+    if (notice_h > 0) {
+        try b.machines.scopeNotice(f, rect(r.x + 8, y, r.w - 16, notice_h));
+        y += notice_h;
+    }
     const sr = try b.searchField(c, b.id("side.scope.search"), rect(r.x + 8, y, r.w - 16, 30), &s.scope_search, f.s.tr("Filter projects…", "筛选项目…"), false);
     if (sr.changed) s.scope_scroll = 0;
     y += 36;
@@ -1567,7 +1683,9 @@ fn scopePopoverContent(c: *b.C, r: b.R) !void {
     }
 
     try c.box(rect(r.x + 8, r.bottom() - 38, r.w - 16, 1), 0, c.palette.border_subtle);
-    if ((try w.button(c, b.id("side.scope.add"), rect(r.x + 8, r.bottom() - 33, r.w - 16, 28), .{ .label = f.s.tr("Add project", "添加项目"), .leading = .folder_plus, .variant = .ghost })).clicked) {
+    const footer = rect(r.x + 8, r.bottom() - 33, r.w - 16, 28);
+    const reserved = try b.machines.scopeFooter(f, footer);
+    if ((try w.button(c, b.id("side.scope.add"), footer.inset(.{ .right = reserved }), .{ .label = f.s.tr("Add project", "添加项目"), .leading = .folder_plus, .variant = .ghost })).clicked) {
         s.scope_open = false;
         try f.emit(.open_project_picker);
     }
@@ -2071,7 +2189,8 @@ fn threadList(f: *b.Frame, r: b.R) !void {
             const row_len: usize = s.rows.items.len;
             const col_len: usize = s.collapsed.count();
             const total_h = s.list.totalHeight();
-            const active_t = hash(f.store.active_thread);
+            const active_t = if (f.s.machines.host != null) hash(f.s.machines.conversation.key) else hash(f.store.active_thread);
+            kh.update(std.mem.asBytes(&f.s.machines.tree_revision));
             const active_p = hash(f.store.active_project);
             // The filter stamp includes the clock. The scroll cache checks visible labels by band.
             if (!b.ui.gpu.tracks_drawables) {
@@ -2221,7 +2340,7 @@ fn paintRail(f: *b.Frame, area: b.R) !void {
             else => false,
         };
         if ((try utilityIconButton(c, key, slot, icon, active, tip)).clicked) switch (i) {
-            0 => if (s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project }),
+            0 => if (s.surface.usesSessions()) try b.cli_stage.newSession(f) else if (f.s.machines.host != null) try f.emit(.{ .machine = .new_current }) else try f.emit(.{ .new_thread = f.store.active_project }),
             1 => {
                 if (s.mode != .chat) try f.emit(.{ .switch_studio_mode = .chat });
                 if (s.surface.usesSessions()) try f.emit(.{ .set_surface = .desktop });
@@ -2278,13 +2397,25 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     const s = &f.s.side;
     const projects = f.snap.Projects orelse &.{};
     var active_projects: usize = 0;
+    var live_count: usize = s.runs.count();
+    if (groupByDevice(f)) {
+        f.computers = try b.machines.choices(c.temp(), f.s.machines);
+        for (f.computers) |dev| {
+            for (dev.projects) |project| {
+                if (!project.Archived) active_projects += 1;
+            }
+            for (dev.threads) |thread| {
+                if (!thread.Archived and thread.ActiveRunID.len != 0) live_count += 1;
+            }
+        }
+    }
     for (projects) |pr| if (!pr.Archived) {
         active_projects += 1;
     };
     var y = start_y + 4;
 
     // Shared searchable project scope strip (h=30, r=9, frosted liquid glass) + matching 30×30 Add project button
-    if (active_projects > 0) {
+    if (active_projects > 0 or f.s.surface == .desktop) {
         const trigger_r = rect(area.x + 10, y, @max(0, area.w - 56), 30);
         s.scope_anchor = trigger_r;
         const hit = try c.control(b.id("side.scope.open"), trigger_r, true);
@@ -2316,6 +2447,7 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
             const cnt_w = @ceil(cnt_line.metrics.width / c.scale);
             const chev_x = trigger_r.right() - 10 - 12.5;
             const cnt_x = chev_x - 5 - cnt_w;
+            if (f.s.machines.pending() != null) try c.box(rect(trigger_r.x + 20, trigger_r.y + 16, 6, 6), 3, c.palette.accent);
             const lbl = try scopeTriggerLabel(f);
             try c.labelWeight(rect(trigger_r.x + 30, trigger_r.y, @max(0, cnt_x - trigger_r.x - 34), trigger_r.h), lbl, 13, .medium, if (filtered or hit.hovered or s.scope_open) c.palette.text else c.palette.text_muted, false);
             try cnt_line.emitGlyphs(c.scene, cnt_x * c.scale, (trigger_r.y + trigger_r.h / 2) * c.scale - cnt_line.line_height / 2, b.ui.theme.withAlpha(c.palette.text_subtle, 0.78));
@@ -2323,7 +2455,11 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
         }
         if (hit.clicked) {
             s.scope_open = !s.scope_open;
-            if (s.scope_open) try s.scope_search.setText("");
+            if (s.scope_open) {
+                try s.scope_search.setText("");
+                s.scope_scroll = 0;
+                if (f.s.surface == .desktop) try f.emit(.{ .machine = .discover });
+            }
             c.requestFrame();
         }
 
@@ -2363,7 +2499,6 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     if (f.s.surface.usesSessions()) return y;
 
     // Desktop chat mode: render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
-    const live_count: usize = s.runs.count();
     const bar = rect(area.x + 12, y, area.w - 22, 24);
     const count_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), live_count });
     const toggle_x = try runningOnlyToggle(f, bar.right(), bar.y, bar.w * 0.56);
@@ -2511,7 +2646,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const min_side_w: f32 = 216;
     const default_side_w: f32 = 264;
     const chat = f.s.surface == .desktop and f.s.mode == .chat;
-    const split = f.s.workspace_open and !f.s.workspace_bottom;
+    const split = f.s.machines.host == null and f.s.workspace_open and !f.s.workspace_bottom;
     const dock_limit = r.w - 10 - (if (split) b.min_split_width else b.min_conversation_width);
     const compact = if (chat) dock_limit < min_side_w else r.w < 590 or (split and r.w - s.width < 490);
     const limit = if (!chat) r.w - 220 else if (compact) @min(300, r.w - 100) else dock_limit;
@@ -2639,6 +2774,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     }
 
     const rail = s.railVisible();
+    if (rail or s.mode == .hidden) s.scope_open = false;
     const expanded_w = @min(@max(min_side_w, s.width), max_side_w);
     const expanded = !rail and s.mode != .hidden;
     const live_drag_w: f32 = if (!s.drag_start_collapsed)
@@ -2665,6 +2801,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
         } else false;
         if (try b.paintDrawer(c, b.id("side.scrim"), r, area) or escape) {
             s.expand_in_compact = false;
+            s.scope_open = false;
             s.search_open = false;
             try s.search.setText("");
             c.requestFrame();
@@ -2738,7 +2875,8 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
     }
 
     if (rail and s.rail_flyout_project != null) try paintRailFlyout(f, area);
-    _ = try w.popover(c, b.id("side.scope.pop"), s.scope_anchor, .{ .w = 248, .h = 264 }, &s.scope_open, scopePopoverContent);
+    const extra_h = b.machines.requestHeight(f);
+    _ = try w.popover(c, b.id("side.scope.pop"), s.scope_anchor, .{ .w = 248, .h = @min(c.viewport.h - 28, 264 + extra_h) }, &s.scope_open, scopePopoverContent);
     try dag_tree.paintContextMenu(f, &s.dag_tree);
     try subagent_tree.paintContextMenu(f, &s.subagent_tree);
 
@@ -2881,7 +3019,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
         if (term) {
             // The terminal surface has no launchpad: the row starts a shell at once.
             try f.emit(.{ .cli_spawn = .{ .agent = "shell", .prompt = "", .project_id = f.s.surface.spawnProject(f.launch_project.ID) } });
-        } else if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else try f.emit(.{ .new_thread = f.store.active_project });
+        } else if (f.s.surface.usesSessions()) try b.cli_stage.newSession(f) else if (f.s.machines.host != null) try f.emit(.{ .machine = .new_current }) else try f.emit(.{ .new_thread = f.store.active_project });
     }
     if (show_shortcut) try c.labelStyled(rect(new.right() - shortcut_w - 7, new.y, shortcut_w, 34), shortcut_lbl, .{
         .px = 10.5,
@@ -3115,7 +3253,7 @@ test "sidebar hover actions stay out of scrolling rows and return at rest" {
     for ([_]bool{ true, false }) |scrolling| {
         state.side.suppress_row_hover = scrolling;
         const first = c.layer.regions.items.len;
-        try paintRowContent(c, &f, .{ .thread = 0 }, rect(0, 0, 300, 42));
+        try paintRowContent(c, &f, .{ .kind = .{ .thread = 0 } }, rect(0, 0, 300, 42));
         for ([_][]const u8{ "archive_btn", "more_btn" }) |action| {
             const id = b.keyId(hash("t"), action);
             const visible = for (c.layer.regions.items[first..]) |reg| {
@@ -3350,6 +3488,79 @@ test "sidebar project collapse and overflow expand animate smoothly and settle t
     try std.testing.expectEqual(@as(f64, 0), H.projectChildrenHeight(&state, p1_key));
 }
 
+test "sidebar grouping follows network switches independently of discovery and saved peers" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "device-switch");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    const snap = b.p.Snapshot{
+        .Projects = &.{.{ .ID = "local", .Name = "Local" }},
+        .Threads = &.{.{ .ID = "one", .ProjectID = "local", .Title = "Chat" }},
+    };
+    const saved = b.p.Tailnet.Peer{ .mode = .lan, .peer_id = "a", .node_id = "desk", .outgoing = true };
+    const modes = [_]b.p.Tailnet.Mode{ .lan, .system, .embedded };
+    for (modes, 0..) |mode, i| {
+        for ([_]bool{ true, false }, 0..) |enabled, j| {
+            try c.beginFrame(320, 720, 1, b.num(2 * i + j + 1));
+            var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+            state.machines.status.networks = &.{.{ .mode = mode, .enabled = enabled }};
+            state.machines.status.peers = if (enabled) &.{} else &.{saved};
+            // A collapsed device must never hide projects in the ungrouped list.
+            state.side.machines.local_closed = true;
+            try prepare(&f);
+            try rebuild(&f);
+            const rows = state.side.rows.items;
+            if (enabled) {
+                try t.expectEqual(1, rows.len);
+                try t.expect(rows[0].kind == .device and rows[0].computer == null);
+            } else {
+                try t.expectEqual(0, f.computers.len);
+                try t.expectEqual(2, rows.len);
+                try t.expect(rows[0].kind == .project and rows[1].kind == .thread);
+            }
+            _ = try c.finishFrame(false);
+        }
+    }
+}
+
+test "sidebar keeps this computer first across discovery, collapse and remote selection" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "device-order");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    const snap = b.p.Snapshot{ .Projects = &.{.{ .ID = "p", .Name = "Local" }} };
+    const desk = b.p.Tailnet.Peer{ .mode = .lan, .peer_id = "a", .node_id = "desk", .name = "Desk", .outgoing = true };
+    state.machines.status.networks = &.{.{ .mode = .lan, .enabled = true }};
+    state.machines.status.peers = &.{desk};
+    for ([_]bool{ false, true, false }, 0..) |closed, i| {
+        try c.beginFrame(320, 720, 1, b.num(i + 1));
+        var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = snap };
+        state.side.machines.local_closed = closed;
+        if (i == 1) {
+            state.machines.status.peers = &.{ desk, .{ .mode = .lan, .peer_id = "b", .node_id = "laptop", .outgoing = true } };
+            state.machines.tree_revision += 1;
+        }
+        if (i == 2) state.machines.host = desk;
+        try prepare(&f);
+        try rebuild(&f);
+        const rows = state.side.rows.items;
+        try t.expect(rows[0].kind == .device and rows[0].computer == null);
+        if (!closed) try t.expect(rows[1].kind == .project and rows[1].computer == null);
+        const first_remote: usize = if (closed) 1 else 2;
+        try t.expectEqual(first_remote + state.machines.status.peers.len, rows.len);
+        for (rows[first_remote..], 0..) |entry, idx| {
+            try t.expect(entry.kind == .device and entry.computer == idx);
+        }
+        _ = try c.finishFrame(false);
+    }
+}
+
 test "sidebar orders project threads by LastActiveAt descending so newly active historical sessions move to top" {
     const a = std.testing.allocator;
     const c = try b.C.init(a, null);
@@ -3372,8 +3583,8 @@ test "sidebar orders project threads by LastActiveAt descending so newly active 
     try rebuild(&frame);
     _ = try c.finishFrame(false);
 
-    // Row 0 is project header; rows 1..3 must be ordered 16m (08:00Z), 45m (07:30Z), 5h (03:00Z).
     try std.testing.expectEqual(@as(usize, 4), state.side.rows.items.len);
+    try std.testing.expect(state.side.rows.items[0].kind == .project);
     try std.testing.expectEqualStrings("t-16m", threads[state.side.rows.items[1].kind.thread].ID);
     try std.testing.expectEqualStrings("t-45m", threads[state.side.rows.items[2].kind.thread].ID);
     try std.testing.expectEqualStrings("t-5h", threads[state.side.rows.items[3].kind.thread].ID);
@@ -3424,7 +3635,8 @@ test "sidebar thread list supports press-hold lift, vertical drag scrub commit, 
 
     const H = struct {
         fn tick(c: *b.C, state: *b.WorkbenchState, store: *b.Store, s: b.p.Snapshot, r: b.R, now: f64) ![]const b.WorkbenchAction {
-            try c.beginFrame(1280, 720, 2, now);
+            // The shelf bounds are in DIP. beginFrame expects backing pixels.
+            try c.beginFrame(@intFromFloat(r.w * 2), @intFromFloat(r.h * 2), 2, now);
             var frame = b.Frame{ .c = c, .s = state, .store = store, .snap = s };
             c.user_data = &frame;
             defer c.user_data = null;

@@ -1611,7 +1611,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
     try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
-    const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
+    const ref_tokens = if (f.s.bot_active or f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
     var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
     pl.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
     data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
@@ -1623,7 +1623,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const width = @min(580, r.w, @max(media_w, if (bytes.len > 0) data.layout.metrics.width / c.scale + 2 * inner else 0) + 2 * padx);
     const gap: f32 = if (media and !only) 8 else 0;
     const bubble = rect(r.right() - width, r.y, width, top + media_h + gap + text_h + bottom);
-    const branchable = !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
+    const branchable = f.s.machines.host == null and !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
     const copy_r = rect(bubble.right() - 24, bubble.bottom() + 2, 24, 24);
     const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
     const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
@@ -2769,6 +2769,7 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
 }
 
 fn stop(f: *b.Frame, r: b.R) !void {
+    if (f.s.machines.host) |host| if (!host.control or !f.s.machines.ready) return;
     const hit = try f.c.control(b.id("trace.stop"), r, true);
     try paintStop(f, r, hit);
     if (hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
@@ -7232,7 +7233,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     var text_h: f32 = 0;
     var line_count: usize = 0;
     if (bytes.len > 0) {
-        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        const ref_tokens = if (f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
         var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
         pl.layout.line_height = line_h_dip * c.scale;
         line_count = pl.layout.lines.items.len;
@@ -7275,7 +7276,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     else
         18;
 
-    const can_drag = s.queued_runs.items.len >= 2 and !s.queue_edit.isActive() and !s.queue_collapsed;
+    const can_drag = f.s.machines.host == null and s.queued_runs.items.len >= 2 and !s.queue_edit.isActive() and !s.queue_collapsed;
     if (q_idx < QueueDrag.max_slots) {
         s.queue_drag.slot_rects[q_idx] = rect(bubble.x, bubble.y, bubble.w, full_item_h);
         s.queue_drag.slot_count = @max(s.queue_drag.slot_count, q_idx + 1);
@@ -7341,67 +7342,71 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     const bar_y = bubble.bottom() + 4;
     var rx = r.right() - 4;
 
-    // × Remove from queue
-    const cancel_r = rect(rx - 22, bar_y, 22, bar_h);
-    const cancel_hit = try c.control(b.keyId(rk, "cancel"), cancel_r, true);
-    if (cancel_hit.hovered or (c.focus_visible and cancel_hit.focused)) {
-        try c.box(cancel_r, 6, p.danger_surface);
+    if (f.s.machines.host == null or (f.s.machines.host.?.control and f.s.machines.ready)) {
+        // × Remove from queue
+        const cancel_r = rect(rx - 22, bar_y, 22, bar_h);
+        const cancel_hit = try c.control(b.keyId(rk, "cancel"), cancel_r, true);
+        if (cancel_hit.hovered or (c.focus_visible and cancel_hit.focused)) {
+            try c.box(cancel_r, 6, p.danger_surface);
+        }
+        try c.icon(.x, rect(cancel_r.x + 4.5, cancel_r.y + 4.5, 13, 13), if (cancel_hit.hovered) p.danger else p.text_muted);
+        if (cancel_hit.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, cancel_r, f.s.tr("Remove from queue", "从队列中移除")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (cancel_hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
+        rx = cancel_r.x - 6;
     }
-    try c.icon(.x, rect(cancel_r.x + 4.5, cancel_r.y + 4.5, 13, 13), if (cancel_hit.hovered) p.danger else p.text_muted);
-    if (cancel_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        if (hover_age >= 0.4) try w.tooltip(c, cancel_r, f.s.tr("Remove from queue", "从队列中移除")) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (cancel_hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
-    rx = cancel_r.x - 6;
 
-    // ✎ Inline edit
-    const edit_r = rect(rx - 22, bar_y, 22, bar_h);
-    const edit_hit = try c.control(b.keyId(rk, "edit"), edit_r, true);
-    if (edit_hit.hovered or (c.focus_visible and edit_hit.focused)) {
-        try c.box(edit_r, 6, p.surface_hover);
-    }
-    try c.icon(.pencil, rect(edit_r.x + 4.75, edit_r.y + 4.75, 12.5, 12.5), if (edit_hit.hovered) p.text else p.text_muted);
-    if (edit_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        if (hover_age >= 0.4) try w.tooltip(c, edit_r, f.s.tr("Edit", "编辑")) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (edit_hit.clicked) {
-        s.queue_drag.reset();
-        try s.queue_edit.startWithOrigin(f.s.allocator, run, full_item_h);
-        c.requestFrame();
-    }
-    rx = edit_r.x - 6;
+    if (f.s.machines.host == null) {
+        // ✎ Inline edit
+        const edit_r = rect(rx - 22, bar_y, 22, bar_h);
+        const edit_hit = try c.control(b.keyId(rk, "edit"), edit_r, true);
+        if (edit_hit.hovered or (c.focus_visible and edit_hit.focused)) {
+            try c.box(edit_r, 6, p.surface_hover);
+        }
+        try c.icon(.pencil, rect(edit_r.x + 4.75, edit_r.y + 4.75, 12.5, 12.5), if (edit_hit.hovered) p.text else p.text_muted);
+        if (edit_hit.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, edit_r, f.s.tr("Edit", "编辑")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (edit_hit.clicked) {
+            s.queue_drag.reset();
+            try s.queue_edit.startWithOrigin(f.s.allocator, run, full_item_h);
+            c.requestFrame();
+        }
+        rx = edit_r.x - 6;
 
-    // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
-    const promotion = queuePromotionFor(f, run);
-    const steering = b.same(promotion.Mode, "steer");
-    const send_lbl = if (steering) f.s.tr("Send now", "立即发送") else f.s.tr("Move to front", "移入队首");
-    const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
-    const send_w = 6 + 12 + 4 + send_tw + 6;
-    const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
-    const send_hit = try c.control(b.keyId(rk, "promote"), send_r, true);
-    if (send_hit.hovered or (c.focus_visible and send_hit.focused)) {
-        try c.box(send_r, 6, p.surface_hover);
+        // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
+        const promotion = queuePromotionFor(f, run);
+        const steering = b.same(promotion.Mode, "steer");
+        const send_lbl = if (steering) f.s.tr("Send now", "立即发送") else f.s.tr("Move to front", "移入队首");
+        const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
+        const send_w = 6 + 12 + 4 + send_tw + 6;
+        const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
+        const send_hit = try c.control(b.keyId(rk, "promote"), send_r, true);
+        if (send_hit.hovered or (c.focus_visible and send_hit.focused)) {
+            try c.box(send_r, 6, p.surface_hover);
+        }
+        const send_ink = if (send_hit.hovered) p.text else p.text_muted;
+        try c.icon(.arrow_up, rect(send_r.x + 6, send_r.y + 5, 12, 12), send_ink);
+        try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
+        if (send_hit.hovered) {
+            const hover_age = c.now - c.hover_since;
+            const tip = if (steering)
+                b.composer.steerHint(f, false)
+            else if (queuedSteerBlock(b.composer.activeRunRuntime(f), run)) |reason|
+                reason.hint(f.s)
+            else
+                f.s.tr("Steering is unavailable for this turn. Move to front of queue", "当前回合无法插话，可移至队列最前");
+            if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (send_hit.clicked) {
+            if (steering) recordLaunch(f, bubble, run.Input);
+            try f.emit(.{ .promote_queued_run = promotion });
+        }
+        rx = send_r.x - 10;
     }
-    const send_ink = if (send_hit.hovered) p.text else p.text_muted;
-    try c.icon(.arrow_up, rect(send_r.x + 6, send_r.y + 5, 12, 12), send_ink);
-    try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
-    if (send_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        const tip = if (steering)
-            b.composer.steerHint(f, false)
-        else if (queuedSteerBlock(b.composer.activeRunRuntime(f), run)) |reason|
-            reason.hint(f.s)
-        else
-            f.s.tr("Steering is unavailable for this turn. Move to front of queue", "当前回合无法插话，可移至队列最前");
-        if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (send_hit.clicked) {
-        if (steering) recordLaunch(f, bubble, run.Input);
-        try f.emit(.{ .promote_queued_run = promotion });
-    }
-    rx = send_r.x - 10;
 
     // Timestamp (HH:MM)
     if (clock_label.len > 0) {
@@ -7496,9 +7501,10 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     const ink = if (interrupted) p.text_muted else p.danger;
     const labels = [_][]const u8{ f.s.tr("Continue", "继续"), f.s.tr("Retry", "重试"), f.s.tr("Copy diagnostics", "复制诊断") };
     const count: usize = if (interrupted) 2 else 3;
+    const first_action: usize = if (f.s.machines.host != null) 2 else 0;
     var widths: [3]f32 = undefined;
     var actions_w: f32 = 0;
-    for (labels[0..count], widths[0..count]) |label, *width| {
+    for (labels[first_action..count], widths[first_action..count]) |label, *width| {
         width.* = 12 + 5 + try b.textWidth(c, label, 11.5, .medium) + 18;
         actions_w += width.* + 4;
     }
@@ -7517,7 +7523,7 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     var y = r.y + @as(f32, if (wrapped) 30 else 4);
     const ids = [_][]const u8{ "continue", "retry", "diag" };
     const icons = [_]w.IconId{ .corner_down_right, .rotate_cw, .copy };
-    for (0..count) |i| {
+    for (first_action..count) |i| {
         if (x > left + 0.1 and x + widths[i] > right + 0.1) {
             x = left;
             y += 26;
@@ -8201,6 +8207,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
 }
 
 pub fn installerHeight(f: *const b.Frame) f32 {
+    if (f.s.machines.host != null) return 0;
     for (f.s.runtimes) |rt| if (rt.Available) return 0;
     return 144;
 }
@@ -8352,7 +8359,9 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
         try c.labelWeight(rect(proj_r.x + 29, proj_r.y, @max(0, proj_r.w - 49), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
         try c.icon(.chevron_down, rect(proj_r.right() - 19, proj_r.y + 9.25, 11.5, 11.5), b.ui.theme.withAlpha(p.text, 0.56));
     }
-    if (p_hit.clicked) try f.emit(.open_project_picker);
+    if (f.s.machines.host != null) {
+        try b.remote.projectMenu(f, proj_r, p_hit.clicked);
+    } else if (p_hit.clicked) try f.emit(.open_project_picker);
     y += 38;
 
     if (installerHeight(f) > 0) {
@@ -8788,7 +8797,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         const streaming_tail = s.revision != null and s.revision == f.store.tail_delta_from and entries.len > 0 and
             tools.oneOf(entries[entries.len - 1].Kind, &.{ "assistant", "reasoning", "tool" });
         if (!streaming_tail) try ask_card.indexReplies(&s.ask_replies, f.s.allocator, f.c.temp(), entries, null);
-        var ei = f.store.timeline.len;
+        var ei = if (f.s.machines.host == null) f.store.timeline.len else 0;
         while (ei > 0) {
             ei -= 1;
             const e = f.store.timeline[ei];
@@ -8930,7 +8939,7 @@ fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     const line_h_dip: f32 = font_px * 1.5;
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        const ref_tokens = if (f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
         var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
         defer pl.layout.deinit();
         text_h = b.num(pl.layout.lines.items.len) * line_h_dip;
@@ -9832,7 +9841,7 @@ fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) 
     const available = @max(1, @min(580, width) - 2 * padx);
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
+        const ref_tokens = if (f.s.bot_active or f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
         if (ref_tokens.len > 0) {
             var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
             defer pl.layout.deinit();
@@ -10392,6 +10401,7 @@ fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
     const bar = rect(r.x + 12, r.y + 6, @max(0, r.w - 24), 34);
     try c.border(bar, 10, b.ui.theme.withAlpha(p.warning, 0.10), b.ui.theme.withAlpha(p.warning, 0.28), 1);
     try c.icon(.archive, rect(bar.x + 11, bar.y + 10, 14, 14), p.warning);
+    if (f.s.machines.host != null) return c.labelWeight(bar.inset(.{ .left = 31 }), f.s.tr("Archived session", "已归档会话"), 12.5, .medium, p.text, false);
     const btn_lbl = f.s.tr("Unarchive", "取消归档");
     const btn_w = 24 + try b.textWidth(c, btn_lbl, 12, .medium);
     const btn_r = rect(bar.right() - btn_w - 6, bar.y + 4, btn_w, 26);
@@ -10574,7 +10584,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
             }
         } else if (!has_docked_asks) {
-            if (f.s.bot_active) try b.bot.welcome(f, r) else try welcome(f, r);
+            if (f.s.bot_active) try b.bot.welcome(f, r) else if (f.s.machines.host == null) try welcome(f, r);
         }
         if (!f.s.bot_active and s.navigator.markers.items.len > 0) {
             try b.chat_navigator.paint(f, r);
