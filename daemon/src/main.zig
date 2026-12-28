@@ -280,6 +280,9 @@ pub fn main(init: std.process.Init) !void {
         try std.Io.Dir.cwd().createDirPath(io, data_dir);
         // A second launch must lose ownership before opening the store and
         // reconciling "orphaned" runs that the first daemon is still serving.
+        const unix = shared.transport_unix;
+        const data_lock = if (unix.is_supported) try unix.lockDataDir(a, data_dir) else -1;
+        defer if (unix.is_supported) unix.closeFd(data_lock);
         var listener = try shared.transport.Listener.bind(a, data_dir);
         defer listener.close();
         const bid = try computeBuildIdAlloc(a, self_exe);

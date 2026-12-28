@@ -116,7 +116,7 @@ fn waitForOwner(a: Allocator, client: ipc.Client, replacing_pid: ?i64, timeout_m
             if (replacing_pid == null or isDaemonSuccessor(replacing_pid.?, reply.value.PID)) return .reuse;
         } else |err| switch (err) {
             error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
-                if (unix.instanceLockReleased(a, client.data_dir)) return .launch;
+                if (unix.instanceLockReleased(a, client.data_dir, replacing_pid)) return .launch;
             },
             else => if (!isTransientIpcError(err)) return err,
         }
@@ -170,7 +170,7 @@ fn ensure(a: Allocator, exe_path: []const u8, data_dir: []const u8, expected_bui
         }
     } else |err| switch (err) {
         error.DaemonUnavailable, error.FileNotFound, error.ConnectionRefused => {
-            if (!unix.instanceLockReleased(a, dir) and try waitForOwner(a, client, null, startup_timeout_ms) == .reuse) return;
+            if (!unix.instanceLockReleased(a, dir, null) and try waitForOwner(a, client, null, startup_timeout_ms) == .reuse) return;
         },
         else => {
             if (!isTransientIpcError(err)) return err;
@@ -214,9 +214,14 @@ test "GUI waits through the gap between IPC closing and daemon ownership release
         defer listener.close();
         listener.stopAccepting();
         try std.testing.expectError(error.DaemonUnavailable, unix.dial(a, dir));
-        try std.testing.expect(!unix.instanceLockReleased(a, dir));
+        try std.testing.expect(!unix.instanceLockReleased(a, dir, null));
         try std.testing.expectError(error.DaemonStartTimeout, waitForOwner(a, client, null, 30));
         try std.testing.expectError(error.DaemonShutdownTimeout, waitForOwner(a, client, 1, 30));
+        // Older versions kept only the temporary lock and unlinked the socket last.
+        const lock = try std.fmt.allocPrint(a, "{s}.lock", .{listener.sock_path});
+        defer a.free(lock);
+        try Dir.cwd().deleteFile(std.testing.io, lock);
+        try std.testing.expectError(error.DaemonShutdownTimeout, waitForOwner(a, client, std.c.getpid(), 30));
     }
     try std.testing.expectEqual(.launch, try waitForOwner(a, client, null, 100));
 }
