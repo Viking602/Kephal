@@ -1,0 +1,32 @@
+name: Retry CI runner allocation
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure'
+    concurrency: retry-ci-${{ github.event.workflow_run.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      # workflow_run has write access. Only run the default branch's code.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Requeue checks that never acquired a hosted runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/retry_ci.py
