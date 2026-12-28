@@ -1,0 +1,7 @@
+{
+  "ID": "child-thread",
+  "ProjectID": "project",
+  "ParentThreadID": "parent-thread",
+  "Role": "subagent-readonly",
+  "SubagentClosed": true
+}

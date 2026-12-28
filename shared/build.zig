@@ -11,12 +11,19 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
-    if (target.result.os.tag == .windows) shared_mod.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
+    const network = b.addModule("network", .{
+        .root_source_file = b.path("src/network.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    shared_mod.addImport("network", network);
+    if (target.result.os.tag == .windows) network.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
     if (target.result.os.tag == .macos) shared_mod.linkSystemLibrary("z", .{ .use_pkg_config = .no });
 
     inline for (.{ "h2", "h3" }) |name| {
         const dep = b.dependency(name, .{ .target = target, .optimize = optimize });
-        shared_mod.addImport(name, dep.module(name));
+        network.addImport(name, dep.module(name));
         if (comptime std.mem.eql(u8, name, "h3")) {
             const protocol_tests = b.addRunArtifact(b.addTest(.{ .root_module = dep.module(name) }));
             b.step("test-h3", "Test the vendored HTTP/3 and QUIC library").dependOn(&protocol_tests.step);
@@ -27,4 +34,6 @@ pub fn build(b: *std.Build) void {
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run shared protocol, framing, transport, and SHM unit tests");
     test_step.dependOn(&run_tests.step);
+    const net_tests = b.addRunArtifact(b.addTest(.{ .root_module = network }));
+    test_step.dependOn(&net_tests.step);
 }

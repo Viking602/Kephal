@@ -35,6 +35,7 @@ pub const Node = struct {
     step_count: usize = 0,
     status: agents.Status = .completed,
     read_only: bool = false,
+    closed: bool = false,
 };
 
 pub const TreeRow = struct {
@@ -238,6 +239,7 @@ fn cloneNode(a: A, src: Node) !Node {
         .step_count = src.step_count,
         .status = src.status,
         .read_only = src.read_only,
+        .closed = src.closed,
     };
 }
 
@@ -331,6 +333,7 @@ pub fn syncActiveNativeCache(f: *b.Frame, tree: *TreeState) !void {
                 .run_id = data.run_id,
                 .step_count = data.step_count,
                 .status = data.status,
+                .closed = data.closed,
             });
         }
     }
@@ -375,7 +378,7 @@ pub fn computeNestedChildThreads(f: *const b.Frame, tree: *TreeState) !void {
 
     for (threads) |th| {
         if (th.Archived or isDagRole(th.Role)) continue;
-        if (th.ParentThreadID.len > 0 and !b.same(th.ParentThreadID, th.ID) and visible_parents.contains(TreeState.parentKey(th.ParentThreadID))) {
+        if (th.SubagentClosed == true or (th.ParentThreadID.len > 0 and !b.same(th.ParentThreadID, th.ID) and visible_parents.contains(TreeState.parentKey(th.ParentThreadID)))) {
             try tree.nested_child_threads.put(a, TreeState.parentKey(th.ID), {});
         }
     }
@@ -415,12 +418,18 @@ pub fn appendParentRows(
     const parent_title = b.fallback(parent.Title, f.s.tr("New thread", "新会话"));
 
     var list: std.ArrayList(Node) = .empty;
-    var seen_children: std.StringHashMapUnmanaged(usize) = .empty;
+    // A null index suppresses other representations of the same closed child.
+    var seen_children: std.StringHashMapUnmanaged(?usize) = .empty;
 
     // 1. Native / delegated timeline subagents from per-session cache (or ExtraTimelines).
     if (tree.native_cache.get(pkey)) |bucket| {
         for (bucket.nodes) |cached| {
             var n = cached;
+            if (agents.isClosed(f.snap.Threads orelse &.{}, n.child_thread_id, n.closed)) {
+                if (n.child_thread_id.len > 0) try seen_children.put(temp, n.child_thread_id, null);
+                continue;
+            }
+            n.closed = false;
             if (!b.same(parent.ID, f.store.active_thread)) n.entry_index = null;
             // Refresh live child-thread metadata & run status against current snapshot.
             if (n.child_thread_id.len > 0) {
@@ -441,6 +450,10 @@ pub fn appendParentRows(
     for (f.snap.Threads orelse &.{}) |th| {
         if (th.Archived or isDagRole(th.Role)) continue;
         if (th.ParentThreadID.len == 0 or !b.same(th.ParentThreadID, parent.ID) or b.same(th.ID, parent.ID)) continue;
+        if (th.SubagentClosed == true) {
+            try seen_children.put(temp, th.ID, null);
+            continue;
+        }
         const active_run = findActiveRun(f, th.ID);
         const latest_run = findLatestRun(f, th.ID);
         const status: agents.Status = if (active_run != null)
@@ -450,7 +463,7 @@ pub fn appendParentRows(
         else
             .completed;
         if (seen_children.get(th.ID)) |existing_idx| {
-            var existing = &list.items[existing_idx];
+            var existing = &list.items[existing_idx orelse continue];
             existing.status = status;
             if (th.Runtime.len > 0) existing.runtime = th.Runtime;
             if (th.Model.len > 0) existing.model = th.Model;
@@ -851,6 +864,10 @@ test "sidebar nests subagent child threads under parent session, toggles expand/
         \\"Runs":[
         \\  {"ID":"r-c1","ThreadID":"child-1","State":"running","StartedAt":"2026-12-26T06:21:00Z","Input":"Inspect sidebar layout"},
         \\  {"ID":"r-c2","ThreadID":"child-2","State":"completed","StartedAt":"2026-12-26T06:11:00Z","FinishedAt":"2026-12-26T06:12:00Z","Input":"Audit shaders"}
+        \\],"Timeline":[
+        \\  {"ID":"delegate","Seq":1,"Kind":"tool","Title":"kephal / delegate_task","Status":"completed",
+        \\   "Text":"{\"title\":\"Inspect sidebar\",\"prompt\":\"Inspect sidebar layout\",\"background\":true}",
+        \\   "OutputHead":"{\"structuredContent\":null,\"content\":[{\"type\":\"text\",\"text\":\"{\\\"Subagents\\\":[{\\\"ThreadID\\\":\\\"child-1\\\",\\\"RunID\\\":\\\"r-c1\\\",\\\"State\\\":\\\"running\\\"}]}\"}]}"}
         \\]}
     ;
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_json), "parent-active");
@@ -883,6 +900,14 @@ test "sidebar nests subagent child threads under parent session, toggles expand/
     try testing.expectEqual(@as(usize, 1), work.side.subagent_tree.parentSummary(active_pkey).total);
     try testing.expectEqual(@as(usize, 1), work.side.subagent_tree.parentSummary(active_pkey).running);
     try testing.expect(work.side.subagent_tree.parentSummary(active_pkey).expanded);
+    // The tool and persisted child share one row. Opening the tool must load the child's history.
+    const linked = work.side.subagent_tree.findNode(0, "child-1") orelse return error.MissingChild1Node;
+    try testing.expectEqual(@as(?usize, 0), linked.entry_index);
+    try testing.expectEqualStrings("", linked.summary);
+    var frame = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = store.snapshot.?.value };
+    agents.openModalForKey(&frame, b.w.childId(b.id("subagent.drawer.item"), b.chat.entryKey("parent-active", store.timeline[0])));
+    try testing.expectEqualStrings("child-1", work.subagent_drawer.wantedChildThread());
+    work.subagent_drawer.closeModal();
     // Inactive completed session defaults collapsed with count=1.
     try testing.expectEqual(@as(usize, 1), work.side.subagent_tree.parentSummary(other_pkey).total);
     try testing.expectEqual(@as(usize, 0), work.side.subagent_tree.parentSummary(other_pkey).running);
@@ -933,4 +958,24 @@ test "sidebar nests subagent child threads under parent session, toggles expand/
     try testing.expect(!work.subagent_drawer.modal_open);
     try testing.expectEqualStrings("", work.subagent_drawer.wantedChildThread());
     try testing.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+
+    // A thread-only update can close children of both the selected parent
+    // and an inactive parent whose timeline has never been loaded.
+    agents.openModalForNode(&frame, work.side.subagent_tree.findNode(0, "child-2").?);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"CutoffSeq":11,"Projects":[{"ID":"p1","Name":"Kephal","Path":"/repo"}],
+        \\"Threads":[{"ID":"parent-active","ProjectID":"p1"},{"ID":"parent-other","ProjectID":"p1"},
+        \\{"ID":"child-1","ProjectID":"p1","ParentThreadID":"parent-active","Role":"subagent","SubagentClosed":true},
+        \\{"ID":"child-2","ProjectID":"p1","ParentThreadID":"parent-other","Role":"subagent-readonly","SubagentClosed":true}],
+        \\"TimelineDelta":true,"Timeline":[]}
+    ), "parent-active");
+    try tester.frame();
+    try tester.frame();
+    try testing.expect(!work.subagent_drawer.modal_open);
+    try testing.expectEqualStrings("", work.subagent_drawer.wantedChildThread());
+    try testing.expectEqual(0, work.side.subagent_tree.parentSummary(active_pkey).total);
+    try testing.expectEqual(0, work.side.subagent_tree.parentSummary(other_pkey).total);
+    try testing.expect(work.side.subagent_tree.isNestedChildThread("child-1"));
+    try testing.expect(work.side.subagent_tree.isNestedChildThread("child-2"));
+    try testing.expectEqual(0, work.subagent_drawer.stats(&store).count);
 }

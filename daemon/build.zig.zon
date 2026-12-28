@@ -5,6 +5,7 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .shared = .{ .path = "../shared" },
+        .tailnet = .{ .path = "../zig-tailnet" },
         .third_party = .{ .path = "../third_party" },
         .assets = .{ .path = "../assets" },
     },

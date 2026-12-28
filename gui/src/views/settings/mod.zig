@@ -240,6 +240,89 @@ pub const UpdaterOpenParams = struct {
     reveal: bool = false,
 };
 
+const tn = protocol.Tailnet;
+
+pub const TailnetAction = union(enum) {
+    config: tn.Config,
+    login,
+    logout,
+    invite: tn.InviteParams,
+    pair: tn.PairParams,
+    revoke: Str,
+    select: struct { peer_id: Str, thread_id: Str = "" },
+    older,
+    send: tn.RunParams,
+    outbox: tn.OutboxParams,
+    cancel: tn.RunParams,
+    decide: tn.Decision,
+    receipt,
+    retry,
+    dismiss,
+};
+
+pub const TailnetView = struct {
+    pub const Catalog = struct {
+        projects: []const tn.Project = &.{},
+        threads: []const tn.Conversation = &.{},
+    };
+
+    status: tn.Status = .{},
+    catalog: Catalog = .{},
+    snapshot: ?tn.Snapshot = null,
+    invite: ?tn.Invite = null,
+    receipt: ?tn.Receipt = null,
+    peer_id: Str = "",
+    thread_id: Str = "",
+    command_id: Str = "",
+    error_name: Str = "",
+    sync_error: Str = "",
+    busy: bool = false,
+    loading: bool = false,
+    syncing: bool = false,
+    cached: bool = false,
+    saving: bool = false,
+    verifying_local: bool = false,
+    outbox_busy: bool = false,
+    outbox_error: Str = "",
+    deliveries: []const tn.Delivery = &.{},
+    last_synced: f64 = 0,
+    retry_at: f64 = 0,
+    sync_started: f64 = 0,
+    history_loading: bool = false,
+    history_error: Str = "",
+    last_arrival: f64 = 0,
+    arrival_seq: i64 = 0,
+    restored_at: f64 = 0,
+
+    pub fn slow(self: TailnetView, now: f64) bool {
+        if (self.syncing and self.sync_started > 0 and now - self.sync_started > 6) return true;
+        for (self.deliveries) |item| {
+            if (item.pending() and (item.uncertain or item.attempts > 1)) return true;
+        }
+        return false;
+    }
+
+    pub fn canQueue(self: TailnetView) bool {
+        const peer = self.host() orelse return false;
+        if (!peer.control or self.thread_id.len == 0 or self.saving) return false;
+        for ([_]Str{ "Forbidden", "WrongTarget", "Unpaired", "LocalIdentityChanged", "PeerChanged", "NotFound", "NodeExpired" }) |code|
+            if (equal(self.sync_error, code)) return false;
+        for (self.status.networks) |network| if (network.mode == peer.mode and network.enabled) return true;
+        return false;
+    }
+
+    pub fn host(self: TailnetView) ?tn.Peer {
+        for (self.status.peers) |peer| {
+            if (peer.outgoing and !peer.pending and equal(peer.peer_id, self.peer_id)) return peer;
+        }
+        return null;
+    }
+};
+
+pub fn tailnetDraftKey(peer: Str, thread: Str) u64 {
+    return keyed(keyed(id("tn.draft"), peer), thread);
+}
+
 pub const SettingsAction = union(enum) {
     close_settings,
     select_tab: SettingsTab,
@@ -346,6 +429,7 @@ pub const SettingsAction = union(enum) {
     computer_install_cancel,
     computer_grant_permissions,
     computer_list_tools,
+    tailnet: TailnetAction,
     relay_refresh,
     relay_save_config: protocol.RelayConfig,
     relay_pair_start,
@@ -454,6 +538,7 @@ pub const SettingsData = struct {
     magpie_base_url: Str = "",
     fetched_models: []const protocol.CustomModelEntry = &.{},
     fetched_provider_id: Str = "",
+    tailnet: TailnetView = .{},
     relay: ?protocol.RelayStatus = null,
     relay_loading: bool = false,
     terminal: Terminal = .{},
@@ -644,6 +729,15 @@ pub const SettingsState = struct {
     computer_log_job: u64 = 0,
     updater_notes_scroll: Scroll = .{},
     release_document: ?@import("rich").markdown.Document = null,
+    remote_page: ?usize = null,
+    tailnet_mode: tn.Mode = .system,
+    tailnet_device: u64 = 0,
+    tailnet_scope: u64 = 0,
+    tailnet_control: bool = false,
+    tailnet_approve: bool = false,
+    tailnet_confirm: u64 = 0,
+    tailnet_messages: usize = 24,
+    tailnet_expand_queue: bool = false,
     relay_enabled_override: ?bool = null,
     relay_reg_key_visible: bool = false,
     relay_refresh_deadline: f64 = 0,

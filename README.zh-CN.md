@@ -34,6 +34,7 @@
 - **原生 VT 终端与 CLI 工作台** — 内置 `libghostty-vt` 终端内核，由 Zig 原生 GPU 渲染器直接绘制，支持分屏、滚动历史、终端内活跃 Agent 自动识别（动态切换 Agent 图标并在侧栏单行汇总进行中 Agent 与普通终端会话）、**OSC 7501** 程序状态协议（实时运行/等待审批/进度/完成/异常状态展示）与 daemon 断线续接；同时提供 **CLI 工作台**模式，内置任务看板、终端标签页与原生 **DAG 工作流**编排画布。
 - **纯 Zig 内嵌浏览器与桌面自动化** — 集成**纯 Zig 实现的 CEF 158** 独立进程浏览器引擎（`browser-engine/`），在运行时加载 CEF C API（`dlopen` / `LoadLibraryExW`）并通过零拷贝共享内存传帧；支持基于 Chrome 的 Web 断言与截图取证，以及带密码框 / 安全输入拦截保护的渐进式 **Computer Use (CUA)**。
 - **内置 MCP、自定义模型供应商与生命周期 Hook** — 提供绑定活跃回合权限的三大内置 MCP 服务（`kephal`、`kephal_browser`、`kephal_computer`）；支持自定义 OpenAI Responses、OpenAI Chat Completions、Anthropic Messages、Google Gemini、OpenCode Go（本机已安装 OpenCode 时自动合并归类）与 **Magpie** 本地网关供应商，内置统一模型显示名解析与本地回环协议桥接；默认在 Codex、DimAgent、Pi 与 OpenCode 间共享 Codex OAuth（其余 OAuth 严格隔离）；支持生命周期 Hook（`hook-shim`，详见 [docs/lifecycle-hooks.md](docs/lifecycle-hooks.md)）、Skills、宿主 MCP 探测与 Pi 扩展市场兼容。
+- **[Tailscale 远程访问](docs/tailnet.md)** — 可用系统 Tailscale 或独立登录，两者可同时开启。按设备授权后，断网仍能阅读已加载的会话、排队发送消息，重连后自动核对回执。[体验弱网收发](docs/tailnet-preview.html)。
 - **端到端加密远程中继（E2EE Relay）** — 通过二维码或 SPAKE2 配对（`kephal relay`），无需暴露本地端口即可从远端设备加密连接并调用本机 daemon。
 - **Atelier 悬浮岛屿原生界面与系统通知** — 基于项目自研的 Zig 渲染后端（`gui/src/gpu/`、`gui/src/ui/` — Windows 原生 **Direct3D 11 + DXGI `Present1`**，macOS 使用 **AppKit + Core Animation**，Linux Wayland 使用 **Vulkan 1.3**）打造，具备光学校准的 Liquid Glass 玻璃材质、7 套主题（**FireFly**、**Nebula Glass**、**Graphite**、**Velvet Eclipse**、**Glacier Violet**、**Wonder Horizon**、**Aurora Slate**）、明暗模式切换、中英双语界面、Kubai 分层动态图标、**ProMotion 120 Hz VRR** 丝滑滚动与零拷贝 `scroll_blit`、带流畅入场/选中/提交动画的底部 `ask_user` 与审批卡片、系统原生桌面通知（Windows 原生 WinRT Toast + AUMID 注册、macOS UserNotifications、Linux freedesktop），以及严格的**静息 0 FPS** GPU 性能控制。
 - **本地优先 SQLite 存储与自动压缩** — 采用 SQLite WAL 与六域分段缓存，支持真实 `VACUUM` 与空闲自动压缩，以及可随机定位的 `.karc` 会话归档格式。
@@ -156,6 +157,7 @@ bash packaging/linux/package-linux-arch.sh   # -> dist/kephal-<version>-1-<arch>
 | `kephal ctl <METHOD> [JSON\|-]` | 调用单个 daemon IPC 方法并输出 JSON 回复（`-` 从 stdin 读取参数，`--command-id` 保证重试幂等）。 |
 | `kephal ctl restart [--force]` | 重启该数据目录对应的 daemon（有进行中任务时默认拒绝，加 `--force` 强制取消并重启）。 |
 | `kephal history [THREAD] [--list] [--limit N] [--markers] [--plain] [--json] [--top]` | 以文本、关键标记表或 JSON 输出会话内容（`--list` 列出全部会话）。 |
+| `kephal tailnet --help` | 管理 Tailscale 连接、授权会话、调用已配对的主机。参见[使用说明](docs/tailnet.md)。 |
 | `kephal relay <status\|pair\|revoke>` | 查看中继状态、配对本机（`--qr` 或 `--relay` + `--code`），或撤销已配对端（`--peer`）。 |
 | `kephal mcp` | `kephal` 工作区协作、提问、子 Agent 与 DAG MCP 服务（stdio）。 |
 | `kephal browser-mcp` | `kephal_browser` 内嵌 CEF 158 浏览器控制 MCP 服务（stdio）。 |

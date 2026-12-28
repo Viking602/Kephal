@@ -717,6 +717,39 @@ pub fn waitForHandoff(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i6
     }
 }
 
+// Windows CreateProcess inherits all inheritable handles, even with
+// STARTF_USESTDHANDLES and a separate log file. A detached daemon must not
+// keep the launching CLI's redirected pipes open after that CLI exits.
+const CliPipes = struct {
+    const Win = std.os.windows;
+    extern "kernel32" fn GetHandleInformation(handle: Win.HANDLE, flags: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn SetHandleInformation(handle: Win.HANDLE, mask: u32, flags: u32) callconv(.winapi) i32;
+    const inherit: u32 = 1;
+    saved: [3]?Win.HANDLE = @splat(null),
+
+    fn isolate() CliPipes {
+        var pipes: CliPipes = .{};
+        if (builtin.os.tag == .windows) {
+            const pp = Win.peb().ProcessParameters;
+            for ([_]?Win.HANDLE{ pp.hStdInput, pp.hStdOutput, pp.hStdError }, 0..) |opt, i| {
+                const handle = opt orelse continue;
+                var flags: u32 = 0;
+                if (GetHandleInformation(handle, &flags) != 0 and flags & inherit != 0 and
+                    SetHandleInformation(handle, inherit, 0) != 0) pipes.saved[i] = handle;
+            }
+        }
+        return pipes;
+    }
+
+    fn restore(pipes: CliPipes) void {
+        if (builtin.os.tag == .windows) {
+            for (pipes.saved) |opt| if (opt) |h| {
+                _ = SetHandleInformation(h, inherit, inherit);
+            };
+        }
+    }
+};
+
 /// Starts `<self_exe> daemon --data-dir <dir>` detached in its own process group.
 /// Output goes to <dir>/logs/daemon.log (rotated at 10 MiB), like the GUI launcher.
 pub fn spawnDaemon(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const u8) !void {
@@ -740,6 +773,8 @@ pub fn spawnDaemon(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const
     var environ = try (std.process.Environ{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } }).createMap(a);
     defer environ.deinit();
     for ([_][]const u8{ "CLAUDECODE", "CODEX_THREAD_ID", "KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID", "OSC7577_TOKEN" }) |key| _ = environ.swapRemove(key);
+    const pipes = CliPipes.isolate();
+    defer pipes.restore();
     _ = try std.process.spawn(tio, .{
         .argv = &.{ self_exe, "daemon", "--data-dir", data_dir },
         .environ_map = &environ,

@@ -19,6 +19,14 @@ fn oneOf(value: []const u8, names: []const []const u8) bool {
     return false;
 }
 
+// The GUI needs the returned ThreadID before any tool row is expanded.
+fn isSubagentResult(title: []const u8) bool {
+    const tool = for ([_][]const u8{ "kephal / ", "mcp__kephal__", "mcp_kephal_", "kephal." }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(title, prefix)) break title[prefix.len..];
+    } else title;
+    return oneOf(tool, &.{ "delegate_task", "subagent_start", "subagent_wait", "subagent_status", "subagent_close", "subagent_cancel", "subagent_followup" });
+}
+
 fn isOutput(title: []const u8) bool {
     const end = std.mem.indexOfAny(u8, title, " \t") orelse title.len;
     const name = title[0..end];
@@ -87,7 +95,7 @@ fn project(a: Allocator, raw: []const u8) !?[]u8 {
         }
     }
     const close = src.scanner.cursor - 1;
-    if (count == 0 or try src.next() != .end_of_document) return null;
+    if (count == 0 or try src.next() != .end_of_document or isSubagentResult(title)) return null;
     for ([_]Field{ .Kind, .Status, .Seq, .ID }) |field| if (!seen.contains(field)) return null;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
@@ -155,5 +163,26 @@ test "summary keeps arguments and nested fields, and only folds completed large 
         }, .{});
         defer a.free(raw);
         try t.expect(try summary(a, raw) == null);
+    }
+}
+
+test "large Kephal delegation results keep child IDs and reports in timeline summaries" {
+    const a = std.testing.allocator;
+    const filler: [threshold]u8 = @splat('x');
+    const result = "{\"Subagents\":[{\"ThreadID\":\"child\",\"Output\":\"" ++ filler ++ "\"}]}";
+    for ([_][]const u8{ "kephal / delegate_task", "kephal / subagent_wait", "mcp__kephal__subagent_status" }) |title| {
+        const raw = try std.json.Stringify.valueAlloc(a, .{
+            .ID = "call",
+            .Seq = 2,
+            .Kind = "tool",
+            .Status = "completed",
+            .Title = title,
+            .Text = "{\"agent\":\"codex\"}\n" ++ result,
+            .OutputHead = result,
+        }, .{});
+        defer a.free(raw);
+        const projected = try summary(a, raw);
+        defer if (projected) |bytes| a.free(bytes);
+        try std.testing.expect(projected == null);
     }
 }

@@ -30,6 +30,7 @@ const cua = @import("../cua/cua.zig");
 const providers_mod = @import("../providers/providers.zig");
 const updater_mod = @import("../updater/updater.zig");
 const relay_mod = @import("../relay/relay.zig");
+const TailnetManager = @import("../tailnet/manager.zig");
 const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
 const task_life = @import("task_life.zig");
@@ -121,6 +122,8 @@ pub const Daemon = struct {
     auth_mgr: auth_probe.RuntimeAuthManager,
     install_mgr: installer.Manager = .{},
     relay_mgr: *relay_mod.RelayManager,
+    tailnet_mgr: ?*TailnetManager = null,
+    tailnet_error: []const u8 = "",
     bot_http: shared.HttpClient,
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
     storage_mu: std.Io.Mutex = .init, // one maintenance pass at a time, always acquired before actor_mu
@@ -201,6 +204,11 @@ pub const Daemon = struct {
             .bot_http = .init(a, workspace.sharedProcIo(), .{ .max_in_flight = 16 }),
             .settings_json = def_settings,
             .probe_json = def_probe,
+        };
+        // A corrupt or unavailable optional profile must not break local IPC.
+        self.tailnet_mgr = TailnetManager.init(self) catch |err| blk: {
+            self.tailnet_error = @errorName(err);
+            break :blk null;
         };
         app_proxy.installFromSettings(def_settings) catch {};
         self.pty.setExitCallback(self, onCliTabExited);
@@ -391,6 +399,7 @@ pub const Daemon = struct {
 
     pub fn deinit(self: *Daemon) void {
         self.stopping.store(true, .release);
+        self.closeTailnet();
         cua.clearNotify(self);
         @import("../cua/driver_mcp.zig").closeAll();
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
@@ -2417,6 +2426,13 @@ pub const Daemon = struct {
         // A detail of an earlier request on this thread must not reach this reply.
         err_detail.clear();
         if (self.draining.load(.acquire) and admitsWork(method)) return error.DaemonRestarting;
+        // Never hold actor_mu across a network request or a pairing exchange.
+        if (std.mem.startsWith(u8, method, "tailnet.")) {
+            if (self.stopping.load(.acquire)) return error.DaemonStopping;
+            if (self.tailnet_mgr) |m| return .{ .body = try m.dispatch(method, command_id, params_json) };
+            if (std.mem.eql(u8, method, "tailnet.status")) return .{ .body = try std.json.Stringify.valueAlloc(a, shared.protocol.Tailnet.Status{ .last_error = self.tailnet_error }, .{}) };
+            return error.TailnetUnavailable;
+        }
 
         // ── 1. Zero-contention PTY & health hot path (no actor_mu, no SQLite F_FULLFSYNC) ──
         // A complete history can span hundreds of MiB of JSON. Use this
@@ -4558,10 +4574,18 @@ pub const Daemon = struct {
         for (ids.value) |id| self.drainThreadQueueLocked(id);
     }
 
+    fn closeTailnet(self: *Daemon) void {
+        if (self.tailnet_mgr) |m| m.deinit();
+        self.tailnet_mgr = null;
+    }
+
     /// Start accepting both legacy v1 AND persistent multiplexed v2 connections.
     pub fn serve(self: *Daemon, listener: *shared.transport.Listener) !void {
         task_life.reconcileOnStartup(self);
         try self.recoverRunQueues();
+        if (self.tailnet_mgr) |m| m.startConfigured();
+        // Stop network callbacks while the runtime router still exists.
+        defer self.closeTailnet();
         while (!self.stopping.load(.acquire)) {
             var conn = listener.accept() catch {
                 if (self.stopping.load(.acquire)) break;
@@ -4858,6 +4882,10 @@ pub const Daemon = struct {
         dummy.close(a);
     }
 };
+
+test {
+    _ = TailnetManager;
+}
 
 test "Codex persistent effort survives thread creation, resets on model change and respects the catalog" {
     const a = std.testing.allocator;

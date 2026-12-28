@@ -963,6 +963,10 @@ pub const Desktop = struct {
         d.c.requestFrame();
     }
     pub fn submit(d: *Desktop, method: Str, value: anytype) !u64 {
+        return d.submitWithTimeout(method, value, if (data.gitHubLoad(d, method) != null) 15000 else 45000);
+    }
+
+    pub fn submitWithTimeout(d: *Desktop, method: Str, value: anytype, timeout_ms: u32) !u64 {
         const q = d.worker orelse return error.DaemonOffline;
         const params = if (@TypeOf(value) == @TypeOf(.{})) struct {}{} else value;
         const json = try std.json.Stringify.valueAlloc(d.a, params, .{ .emit_null_optional_fields = false });
@@ -970,7 +974,7 @@ pub const Desktop = struct {
         var id: [64]u8 = undefined;
         d.request_id += 1;
         const cmd = try std.fmt.bufPrint(&id, "{s}-{d}", .{ d.attachment, d.request_id });
-        return q.submit(method, cmd, json, if (data.gitHubLoad(d, method) != null) 15000 else 45000);
+        return q.submit(method, cmd, json, timeout_ms);
     }
     pub fn projectName(d: *const Desktop, project_id: Str) Str {
         if (d.store.snapshot) |snap| {
@@ -2157,6 +2161,7 @@ pub const Desktop = struct {
         data.syncFileWatcher(d);
         data.project(d);
         data.pollAgentJobs(d) catch |err| d.noticeError(err);
+        @import("tailnet.zig").poll(d) catch |err| d.noticeError(err);
         data.pollComputerInstall(d) catch |err| d.noticeError(err);
         c.endLap(.project, proj_t0);
         if (d.refresh_change_summary and d.worker != null and d.store.snapshot != null and d.store.active_thread.len > 0) {

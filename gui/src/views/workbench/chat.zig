@@ -482,6 +482,7 @@ const CachedToolMeta = struct {
     is_plan_update: bool,
     listing: bool,
     is_subagent: bool,
+    agent_closed: bool = false,
     agent_runtime: []const u8,
     agent_model: []const u8,
     agent_status: agents.Status,
@@ -552,7 +553,8 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
     const s = &f.s.timeline;
     const key = entryKey(f.store.active_thread, e);
     const is_sub = e.isSubagentEntry();
-    const sig = toolEntrySig(e, live, is_sub) ^ (if (is_sub) s.agent_reports.signature else 0);
+    // A persisted child can finish without another tool result in the parent timeline.
+    const sig = toolEntrySig(e, live, is_sub) ^ (if (is_sub) s.agent_reports.signature ^ f.store.dirty_sidebar else 0);
     if (s.tool_cache.getPtr(key)) |cached| {
         if (cached.sig == sig) return cached;
     }
@@ -579,6 +581,7 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
         .is_plan_update = info.is_plan_update,
         .listing = info.listing,
         .is_subagent = is_sub,
+        .agent_closed = if (agent) |ag| ag.closed else false,
         .agent_runtime = if (agent) |ag| ag.runtime else "",
         .agent_model = if (agent) |ag| ag.model else "",
         .agent_status = if (agent) |ag| ag.status else .completed,
@@ -2206,6 +2209,11 @@ fn liveTurnStart(f: *b.Frame) TurnStart {
     if (entries.len == 0) return .{};
     const last = entries[entries.len - 1];
     if (!b.same(last.Kind, "tool") and !b.same(last.Kind, "reasoning") and !b.same(last.Kind, "assistant")) return .{};
+    // A late close or follow-up changes the badge on the original turn.
+    switch (last.agentEvent()) {
+        .control, .wait, .status => return .{},
+        else => {},
+    }
     var start = entries.len;
     while (start > 0 and b.same(entries[start - 1].RunID, run.ID)) start -= 1;
     if (start == 0 or start == entries.len or !inputEntry(entries[start])) return .{};
@@ -2239,6 +2247,7 @@ fn segments(f: *b.Frame) !usize {
     if (f.run != null) for (f.snap.Tasks orelse &.{}, 0..) |task, i| {
         const tid = f.store.active_thread;
         if (!agents.taskInThread(task, tid)) continue;
+        if (agents.isClosed(f.snap.Threads orelse &.{}, task.WorkerThreadID, false)) continue;
         if (agents.listedByDelegation(f.c.temp(), entries, task.WorkerThreadID)) continue;
         if (!agents.activeTask(task) and !b.same(task.WorkerRunID, f.run.?.ID)) {
             const run_start = timestamp(b.fallback(f.run.?.StartedAt, f.run.?.CreatedAt)) orelse continue;
@@ -2411,7 +2420,7 @@ fn segments(f: *b.Frame) !usize {
             }
             g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
-            if (tm.is_subagent) {
+            if (tm.is_subagent and !tm.agent_closed) {
                 g.subagents.add(tm.agent_runtime, tm.agent_status);
                 if (active) {
                     s.live_agents.add(tm.agent_runtime, tm.agent_status);
@@ -4166,14 +4175,14 @@ fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, active
     if (r.intersect(c.layer.clip).isEmpty()) return;
     const runtime = b.fallback(identity.runtime, f.thread.Runtime);
     const name = b.fallback(identity.title, assistantName(b.p.canonicalRuntimeId(runtime)) orelse f.s.tr("Subagent", "子智能体"));
-    const status = switch (identity.status) {
+    const status = if (identity.closed) f.s.tr("Closed", "已关闭") else switch (identity.status) {
         .running => f.s.tr("Running", "运行中"),
         .waiting => f.s.tr("Waiting", "等待中"),
         .completed => f.s.tr("Completed", "已完成"),
         .failed => f.s.tr("Failed", "失败"),
         .interrupted => f.s.tr("Interrupted", "已中断"),
     };
-    const ink = switch (identity.status) {
+    const ink = if (identity.closed) c.palette.text_muted else switch (identity.status) {
         .running => c.palette.run_accent,
         .waiting => c.palette.wait_accent,
         .failed => c.palette.fail_accent,
@@ -4181,7 +4190,7 @@ fn agentHeading(f: *b.Frame, key: u64, r: b.R, identity: agents.Identity, active
     };
     const cy = r.y + r.h / 2;
     const slot = rect(r.x + 2, cy - 10, 20, 20);
-    const live = identity.status == .running;
+    const live = !identity.closed and identity.status == .running;
     const moving = live and b.isAnimatingRun(f, f.run) and !c.scheduler.reduce_motion;
     if (live) try agents.paintSubagentAvatar(f, slot, runtime, moving) else try agents.paintBrand(c, runtime, b.live_shimmer.centered(slot, 13.5));
     const state_w = @min(@max(0, r.w * 0.38), 3 + try b.textWidth(c, status, 12, .regular));
@@ -4209,7 +4218,7 @@ fn childDisclosure(f: *b.Frame, key: u64, initial: bool, clicked: bool) !struct 
 }
 
 fn agentIdentity(tm: *const CachedToolMeta) agents.Identity {
-    return .{ .runtime = tm.agent_runtime, .title = tm.target, .model = tm.agent_model, .status = tm.agent_status };
+    return .{ .runtime = tm.agent_runtime, .title = tm.target, .model = tm.agent_model, .status = tm.agent_status, .closed = tm.agent_closed };
 }
 
 pub const SideConversation = struct {

@@ -7,6 +7,7 @@ pub fn build(b: *std.Build) void {
 
     const shared_dep = b.dependency("shared", .{ .target = target, .optimize = optimize });
     const shared_mod = shared_dep.module("shared");
+    const tailnet_mod = b.dependency("tailnet", .{ .target = target, .optimize = optimize }).module("tailnet");
 
     const assets_dep = b.dependency("assets", .{ .target = target, .optimize = optimize });
     const assets_mod = assets_dep.module("assets");
@@ -27,6 +28,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .shared = shared_mod,
+        .tailnet = tailnet_mod,
         .assets = assets_mod,
         .build_options = build_options,
         .libs = &.{ sqlite_lib, zstd_lib, qr_lib },
@@ -59,6 +61,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     test_options.addOptionPath("mock_codex_probe", mock_codex_probe.getEmittedBin());
+    test_options.addOption([]const u8, "tailnet_lab", b.option([]const u8, "tailnet-lab", "Loopback testcontrol origin for tailnet integration tests") orelse "");
+    test_options.addOption(u16, "tailnet_derp", b.option(u16, "tailnet-derp", "Loopback DERP test listener") orelse 0);
     test_mod.addOptions("test_options", test_options);
     const test_filter = b.option([]const u8, "test-filter", "Run daemon tests whose name contains the given text");
     const tests = b.addTest(.{ .root_module = test_mod, .filters = if (test_filter) |filter| &.{filter} else &.{} });
@@ -70,6 +74,7 @@ pub fn build(b: *std.Build) void {
         run_tests.setEnvironmentVariable("KEPHAL_TEST_BROWSER_ENGINE", engine);
     const test_step = b.step("test", "Run daemon unit & integration tests");
     test_step.dependOn(&run_tests.step);
+    b.step("test-unit", "Run daemon tests without the separate CLI binary suite").dependOn(&run_tests.step);
 
     // Runs only on demand. Test-local storage keeps benchmarks independent
     // from user databases, active daemons and their archive caches.
@@ -110,6 +115,7 @@ const ModuleDeps = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     shared: *std.Build.Module,
+    tailnet: *std.Build.Module,
     assets: *std.Build.Module,
     build_options: *std.Build.Step.Options,
     libs: []const *std.Build.Step.Compile,
@@ -154,6 +160,7 @@ fn daemonModule(b: *std.Build, deps: ModuleDeps, root: []const u8) *std.Build.Mo
         .link_libc = true,
     });
     mod.addImport("shared", deps.shared);
+    mod.addImport("tailnet", deps.tailnet);
     mod.addImport("assets", deps.assets);
     mod.addOptions("build_options", deps.build_options);
     for (deps.libs) |lib| mod.linkLibrary(lib);

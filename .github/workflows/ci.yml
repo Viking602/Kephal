@@ -78,13 +78,13 @@ jobs:
           NIX="false"
           # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
           # With pipefail that turns a successful match into a skipped job.
-          if grep -Eq '^(daemon/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if grep -Eq '^(gui/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
-          if grep -Eq '^(protocol/|shared/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(protocol/|shared/|zig-tailnet/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             PROTOCOL="true"
           fi
           if grep -Eq '^(flake\.nix$|flake\.lock$|packaging/nix/|packaging/linux/package-linux-nix\.sh$|packaging/linux/kephal\.desktop$|gui/build\.zig(\.zon)?$|daemon/build\.zig(\.zon)?$|browser-engine/build\.zig(\.zon)?$|scripts/ghostty-vt\.pin$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
@@ -120,6 +120,11 @@ jobs:
         working-directory: shared
         shell: bash
         run: zig build test test-h3 --test-timeout 120s --summary all
+
+      - name: Test pure Zig tailnet
+        working-directory: zig-tailnet
+        shell: bash
+        run: zig build test --test-timeout 120s --summary all
 
       - name: Test installer
         working-directory: installer
@@ -167,7 +172,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for dir in gui daemon browser-engine shared installer; do
+          for dir in gui daemon zig-tailnet browser-engine shared installer; do
             while IFS= read -r -d '' file; do
               zig ast-check "$file"
             done < <(find "$dir/src" -name '*.zig' -print0)
@@ -244,7 +249,7 @@ jobs:
           (cd gui && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
           (cd "$previous/gui" && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
           zig build-exe -OReleaseFast -lc --dep shared \
-            -Mroot=scripts/gui-memory-replay.zig -Mshared=shared/src/mod.zig \
+            -Mroot=scripts/gui-memory-replay.zig --dep network -Mshared=shared/src/mod.zig -Mnetwork=shared/src/network.zig \
             -femit-bin="$previous/replay"
           measure_desktop() (
             label=$1
@@ -311,6 +316,50 @@ jobs:
 
           test "golden fixtures decode cleanly into Zig protocol structs" {
               const a = std.testing.allocator;
+
+              const tn = protocol.Tailnet;
+              const remote = try protocol.parse(struct {
+                  status: tn.Status,
+                  config: tn.Config,
+                  invite: tn.InviteParams,
+                  invite_all: tn.InviteParams,
+                  call: tn.Call,
+                  snapshot: tn.Snapshot,
+                  sync_base: tn.SyncParams,
+                  append: tn.Snapshot,
+                  history: tn.History,
+                  receipt: tn.Receipt,
+                  enqueue: tn.EnqueueParams,
+                  check: tn.OutboxParams,
+                  delivery: tn.Delivery,
+                  outbox: tn.Outbox,
+              }, a, @embedFile("tailnet"));
+              defer remote.deinit();
+              const peer = remote.value.status.peers[0];
+              try std.testing.expect(remote.value.invite.validScope() and !remote.value.invite.all_threads);
+              try std.testing.expect(remote.value.invite_all.validScope() and remote.value.invite_all.all_threads);
+              try std.testing.expect(!remote.value.invite_all.control and !remote.value.invite_all.approve);
+              try std.testing.expectEqual(tn.Mode.embedded, remote.value.config.mode);
+              try std.testing.expect(peer.control and !peer.approve and remote.value.snapshot.TimelineDelta);
+              try std.testing.expectEqualStrings(peer.peer_id, remote.value.call.peer_id);
+              try std.testing.expectEqualStrings(peer.node_id, remote.value.snapshot.NodeID);
+              const base = remote.value.sync_base.Reuse.?;
+              const update = remote.value.append;
+              try std.testing.expect(update.SameState and update.TimelineDelta);
+              try std.testing.expectEqualStrings(base.StateID, update.StateID);
+              try std.testing.expectEqualStrings(base.Tail.?.SHA256, update.AppendTo.?.SHA256);
+              const prefix: [1024]u8 = @splat('a');
+              try std.testing.expect(update.AppendTo.?.matches(.{ .ID = update.Timeline[0].ID, .Text = &prefix }));
+              try std.testing.expectEqualStrings(peer.thread_id, remote.value.history.Entries[0].ThreadID);
+              try std.testing.expectEqualStrings(peer.thread_id, remote.value.receipt.thread_id);
+              try std.testing.expectEqualStrings(peer.peer_id, remote.value.enqueue.peer_id);
+              try std.testing.expectEqualStrings(remote.value.enqueue.command_id, remote.value.check.command_id);
+              try std.testing.expectEqualStrings(remote.value.enqueue.text, remote.value.delivery.text);
+              try std.testing.expect(remote.value.delivery.pending() and remote.value.delivery.cancelable());
+              const verifying = remote.value.outbox.items[0];
+              try std.testing.expectEqualStrings(verifying.command_id, remote.value.delivery.command_id);
+              try std.testing.expectEqualStrings(peer.thread_id, verifying.thread_id);
+              try std.testing.expect(verifying.pending() and !verifying.cancelable());
 
               const operations = try protocol.parse(struct {
                   query: protocol.RuntimeAuthStatusParams,
@@ -396,6 +445,12 @@ jobs:
               try std.testing.expectEqual(0, runs[1].Retry.?.Limit);
               try std.testing.expect(runs[2].Retry == null);
 
+              const closed = try protocol.parse(protocol.Thread, a, @embedFile("subagent_closed"));
+              defer closed.deinit();
+              try std.testing.expectEqualStrings("parent-thread", closed.value.ParentThreadID);
+              try std.testing.expect(closed.value.SubagentClosed == true);
+              try std.testing.expect(!closed.value.Archived and !closed.value.inSessionList());
+
               const ci = try protocol.parse(protocol.ConnectInfo, a, @embedFile("connect_info"));
               defer ci.deinit();
               try std.testing.expectEqualStrings("kephal", ci.value.Backend);
@@ -447,12 +502,13 @@ jobs:
           }
           ZIGTEST
           zig test \
-            --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 \
+            --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 --dep subagent_closed \
             --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
-            --dep history_forward --dep history_summary --dep history_codex_child --dep browser_handoff --dep runtime_operations \
+            --dep tailnet --dep history_forward --dep history_summary --dep history_codex_child --dep browser_handoff --dep runtime_operations \
             -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
-            -Mshared=shared/src/mod.zig \
+            --dep network -Mshared=shared/src/mod.zig -Mnetwork=shared/src/network.zig \
+            -Mtailnet=protocol/rpc-fixtures/tailnet.json \
             -Mconnect_info=protocol/rpc-fixtures/connect_info.json \
             -Mupdater_status=protocol/rpc-fixtures/updater_status.json \
             -Mcomputer_status=protocol/rpc-fixtures/computer_status.json \
@@ -468,7 +524,8 @@ jobs:
             -Mhistory_forward=protocol/rpc-fixtures/history_forward.json \
             -Mhistory_summary=protocol/rpc-fixtures/history_summary.json \
             -Mrun_retry=protocol/rpc-fixtures/run_retry.json \
-            -Mbot_requests=protocol/rpc-fixtures/bot_requests.json
+            -Mbot_requests=protocol/rpc-fixtures/bot_requests.json \
+            -Msubagent_closed=protocol/rpc-fixtures/subagent_closed.json
 
   nix-linux-check:
     name: Linux Nix Flake Check (x86_64)

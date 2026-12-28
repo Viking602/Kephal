@@ -116,6 +116,7 @@ pub fn paint(p: *Pane) !void {
     const c = f.c;
     const status = s.data.relay orelse pcol.RelayStatus{ .config = s.data.settings.relay };
     const cfg = status.config;
+    if (try @import("tailnet_tab.zig").paint(p, cfg.enabled)) return;
 
     // Bind host config editors up front so the Row 1 toggle switch and Save buttons share the latest drafts.
     const url_ed = try s.editor(id("relay.url"), cfg.relay_url, false);

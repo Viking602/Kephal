@@ -1,6 +1,7 @@
 //! JSON field names mirror the daemon. A Go nil slice or map may arrive as null.
 const std = @import("std");
 const wire = @import("shared").protocol;
+pub const Tailnet = wire.Tailnet;
 pub const String = []const u8;
 pub const BotModelRef = wire.BotModelRef;
 pub const BotModel = wire.BotModel;
@@ -153,6 +154,7 @@ pub const Thread = struct {
     ID: String = "",
     ProjectID: String = "",
     ParentThreadID: String = "",
+    SubagentClosed: ?bool = null,
     Title: String = "",
     Runtime: String = "",
     Model: String = "",
@@ -186,6 +188,10 @@ pub const Thread = struct {
     ArchiveBytes: i64 = 0,
     HandoffSummary: String = "",
     NativeEvicted: bool = false,
+
+    pub fn inSessionList(self: *const Thread) bool {
+        return !self.Archived and self.SubagentClosed != true;
+    }
 };
 
 pub const AgentMention = struct {

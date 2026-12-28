@@ -175,6 +175,7 @@ let
             "daemon"
             "gui"
             "shared"
+            "zig-tailnet"
             "third_party"
             "assets"
             "packaging"

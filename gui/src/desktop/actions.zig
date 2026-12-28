@@ -74,9 +74,9 @@ pub fn attachToQueueEditNamed(d: *D, path: Str, name: Str) !void {
     });
     d.c.requestFrame();
 }
-/// Selects the first thread of the project that is not archived, or a new blank session.
+/// Select the first visible project thread, or a new blank session.
 pub fn projectSelect(d: *D, id: Str) !void {
-    if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| if (same(thread.ProjectID, id) and !thread.Archived) return d.select(id, thread.ID);
+    if (d.store.snapshot) |snap| for (snap.value.Threads orelse &.{}) |thread| if (same(thread.ProjectID, id) and thread.inSessionList()) return d.select(id, thread.ID);
     try d.select(id, "");
 }
 fn restart(d: *D) !void {
@@ -1956,7 +1956,11 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             try pref.AutomationEnabled.?.map.put(d.prefs.arena.allocator(), try d.own(v.id), v.enabled);
             d.catalog.rules_dirty = true;
         },
-        .relay_refresh => return d.rpc("relay.status", .{}),
+        .tailnet => |intent| return @import("tailnet.zig").act(d, intent),
+        .relay_refresh => {
+            try @import("tailnet.zig").refresh(d);
+            return d.rpc("relay.status", .{});
+        },
         .relay_save_config => |cfg| return d.rpc("relay.config", cfg),
         .relay_pair_start => return d.rpc("relay.pair.start", .{}),
         .relay_pair_cancel => return d.rpc("relay.pair.cancel", .{}),
