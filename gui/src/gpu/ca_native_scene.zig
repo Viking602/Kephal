@@ -184,8 +184,10 @@ fn analyzeCorners(radii: Rect) CornerInfo {
 // Keep a small set of reusable widths and round height more finely.
 // A 34-pixel text run across the viewport should never rent 64 rows.
 fn textSurfaceSize(w: u32, h: u32) struct { w: u32, h: u32 } {
-    const width = std.mem.alignForward(u32, @max(w, 32), if (w <= 256) 32 else 64);
-    const height = std.mem.alignForward(u32, @max(h, 16), if (width >= 256) 8 else 16);
+    // BGRA needs 16 pixels per 64-byte row alignment. A few rows of
+    // vertical padding on a wide text line can consume a whole VM page.
+    const width = std.mem.alignForward(u32, @max(w, 32), if (w <= 256) 16 else 32);
+    const height = std.mem.alignForward(u32, @max(h, 16), if (width >= 256) 4 else 8);
     return .{ .w = width, .h = height };
 }
 
@@ -199,12 +201,18 @@ pub const TextSurfaceCache = struct {
         sw: u32,
         sh: u32,
         last_frame: u64,
+
+        fn allocationBytes(entry: CachedSurface) usize {
+            // Each IOSurface has its own mapping. Even a small changing
+            // badge occupies a full page until this cache releases it.
+            return std.mem.alignForward(usize, @as(usize, entry.sw) * entry.sh * 4, std.heap.pageSize());
+        }
     };
 
     entries: std.AutoHashMapUnmanaged(u64, CachedSurface) = .empty,
     scratch_insts: std.ArrayList(Instance) = .empty,
     total_bytes: usize = 0,
-    max_bytes: usize = 16 * 1024 * 1024,
+    max_bytes: usize = 6 * 1024 * 1024,
     frame_hits: u32 = 0,
     frame_misses: u32 = 0,
 
@@ -343,7 +351,7 @@ pub const TextSurfaceCache = struct {
             .last_frame = frame,
         };
         try self.entries.put(alloc, key, entry);
-        self.total_bytes += @as(usize, sw) * sh * 4;
+        self.total_bytes += entry.allocationBytes();
         return entry;
     }
 
@@ -425,7 +433,7 @@ pub const TextSurfaceCache = struct {
 
         const entry = CachedSurface{ .surf = surf, .w = w, .h = h, .sw = sw, .sh = sh, .last_frame = frame };
         try self.entries.put(alloc, key, entry);
-        self.total_bytes += @as(usize, sw) * sh * 4;
+        self.total_bytes += entry.allocationBytes();
         return entry;
     }
 
@@ -445,8 +453,7 @@ pub const TextSurfaceCache = struct {
             }
             for (stale[0..count]) |k| {
                 if (self.entries.fetchRemove(k)) |rem| {
-                    const bytes = @as(usize, rem.value.sw) * rem.value.sh * 4;
-                    self.total_bytes -|= bytes;
+                    self.total_bytes -= rem.value.allocationBytes();
                     pool.recycle(rem.value.surf, rem.value.sw, rem.value.sh);
                 }
             }
@@ -2559,6 +2566,10 @@ pub const CaLayerTree = struct {
 
                         const dy_jump = @abs(nxt.rect[1] - prev_r[1]);
                         if (dy_jump > 48.0) break;
+                        // A wrap back to the left on a separate line would
+                        // cache the transparent gap between both runs. Keep
+                        // each line reusable when only its neighbor changes.
+                        if (nxt.rect[0] < prev_r[0] and nxt.rect[1] > run_max_y + 2) break;
                         if (dy_jump <= 12.0) {
                             const dx_gap = @max(nxt.rect[0] - (prev_r[0] + prev_r[2]), prev_r[0] - (nxt.rect[0] + nxt.rect[2]));
                             if (dx_gap > 128.0) break;
@@ -3197,7 +3208,7 @@ test "wide text surface buckets preserve the entire row without doubling its hei
         }
     }
     const wide = textSurfaceSize(2048, 34);
-    try t.expectEqual(@as(u32, 40), wide.h);
+    try t.expectEqual(@as(u32, 36), wide.h);
 }
 
 test "native conic stops preserve physical rays on wide, tall and square layers" {

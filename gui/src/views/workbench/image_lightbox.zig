@@ -423,7 +423,7 @@ pub const ImageCache = struct {
         self.touch(c, entry, idx);
         self.gpu_bytes +|= textureGpuBytes(tex);
         if (entry.local_inline and idx == ImageSize.inline_view.slot()) self.local_bytes +|= textureGpuBytes(tex);
-        self.trim(r, c);
+        self.enforceBudget(r, c);
     }
     fn touch(self: *ImageCache, c: *const b.C, entry: *Entry, idx: usize) void {
         self.access_clock +%= 1;
@@ -484,6 +484,24 @@ pub const ImageCache = struct {
         }
     }
     pub fn trim(self: *ImageCache, r: *Renderer, c: *const b.C) void {
+        // Only sweep after painting. A full image can still be needed by
+        // the lightbox transition or by a replayed island later in the frame.
+        // Local files and CUA screenshots have a source for a fresh decode.
+        if (self.compact_local and self.gpu_bytes > 2 << 20) {
+            const idx = ImageSize.full.slot();
+            var it = self.entries.iterator();
+            while (it.next()) |item| {
+                const entry = item.value_ptr;
+                const tex = entry.textures[idx] orelse continue;
+                if (entry.last_serial[idx] == c.serial or textureGpuBytes(tex) <= 2 << 20) continue;
+                if (!entry.local_inline and !std.mem.startsWith(u8, item.key_ptr.*, "mem://cua/")) continue;
+                if (c.islandUsesTexture(tex.handle)) continue;
+                self.removeTexture(r, entry, idx);
+            }
+        }
+        self.enforceBudget(r, c);
+    }
+    fn enforceBudget(self: *ImageCache, r: *Renderer, c: *const b.C) void {
         while (self.gpu_bytes > self.max_gpu_bytes) {
             // Prefer stale lightbox textures before inline and thumbnail slots.
             for ([_]ImageSize{ .full, .inline_view, .thumbnail }) |size| {
@@ -1747,6 +1765,40 @@ test "lightbox durations follow activation source and remaining travel" {
     try std.testing.expectEqual(@as(f64, 0.2), lb.gallery_slide_tween.duration);
     lb.closeInput(true);
     try std.testing.expectEqual(@as(f64, 0.2), lb.morph.duration);
+}
+
+test "compact full images keep visible and remote textures and release stale local pixels" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    const r = try a.create(Renderer);
+    defer a.destroy(r);
+    r.resources.textures = .empty;
+    defer r.resources.textures.deinit(a);
+    var cache = ImageCache.init(a, t.io);
+    defer cache.entries.deinit(a);
+    const idx = ImageSize.full.slot();
+    const paths = [_][]const u8{ "closed.png", "mem://cua/shot.png", "https://example.org/photo", "visible.png" };
+    try c.beginFrame(640, 480, 1, 1);
+    for (paths, 1..) |path, i| {
+        try cache.entries.put(a, path, .{ .local_inline = i == 1 or i == 4 });
+        cache.storeTexture(c, r, cache.entries.getPtr(path).?, idx, .{ .handle = i, .width = 1024, .height = 1024, .original_width = 2048, .original_height = 2048 });
+    }
+    _ = try c.finishFrame(false);
+    try c.beginFrame(640, 480, 1, 2);
+    cache.touch(c, cache.entries.getPtr(paths[3]).?, idx);
+    cache.trim(r, c);
+    try t.expectEqual(16 << 20, cache.gpu_bytes);
+    cache.compact_local = true;
+    cache.trim(r, c);
+    try t.expectEqual(8 << 20, cache.gpu_bytes);
+    for (paths[0..2]) |path| {
+        try t.expect(cache.entries.getPtr(path).?.textures[idx] == null);
+        try t.expectEqual([2]u32{ 2048, 2048 }, cache.originalSize(path).?);
+    }
+    for (paths[2..]) |path| try t.expect(cache.entries.getPtr(path).?.textures[idx] != null);
+    _ = try c.finishFrame(false);
 }
 
 test "compact previews evict only unpinned local pixels and retain dimensions" {

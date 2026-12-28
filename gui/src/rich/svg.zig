@@ -796,7 +796,13 @@ fn blurSigma(n: Node, m: Matrix) P {
 }
 /// Caller owns the row-major, tightly packed premultiplied RGBA result.
 pub fn rasterizeRgba(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: Color, dark: bool) ![]u8 {
-    if (w == 0 or h == 0) return error.InvalidSize;
+    return rasterizeRgbaBanded(a, data, w, h, ink_rgba, dark, h);
+}
+
+/// Limit supersampled scratch to a strip of output rows. Use on filter-free
+/// icons: filters such as offsets can depend on pixels outside the strip.
+pub fn rasterizeRgbaBanded(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: Color, dark: bool, rows: u16) ![]u8 {
+    if (w == 0 or h == 0 or rows == 0) return error.InvalidSize;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const doc = try xml.Document.parse(arena.allocator(), data, dark);
@@ -815,32 +821,57 @@ pub fn rasterizeRgba(a: Allocator, data: []const u8, w: u16, h: u16, ink_rgba: C
     const fit = @min(grid[0] / size[0], grid[1] / size[1]);
     const pad = geom.times(grid - geom.times(size, fit), 0.5);
     const m: Matrix = .{ .a = fit, .d = fit, .e = pad[0] - origin[0] * fit, .f = pad[1] - origin[1] * fit };
-    const surface = try Surface.init(a, sw, sh, 0, 0);
-    defer a.free(surface.pixels);
     var pool = ScratchPool{ .a = a };
     defer pool.deinit();
     const renderer: Renderer = .{ .a = a, .doc = doc, .v = size, .ink = ink_rgba, .pool = &pool, .dark = dark };
-    try renderer.render(0, m, .{ .ink = ink_rgba }, surface, false, false, 0);
     const out = try a.alloc(u8, @as(usize, w) * h * 4);
+    errdefer a.free(out);
     const left: usize = @intFromFloat(@max(0, @ceil(pad[0] - 0.5)));
     const top: usize = @intFromFloat(@max(0, @ceil(pad[1] - 0.5)));
     const right: usize = @intFromFloat(@ceil(grid[0] - pad[0] - 0.5));
     const bottom: usize = @intFromFloat(@ceil(grid[1] - pad[1] - 0.5));
-    for (0..h) |y| for (0..w) |x| {
-        var sum = [4]u16{ 0, 0, 0, 0 };
-        for (0..aa) |dy| {
-            const row = y * aa + dy;
-            if (row < top or row >= bottom) continue;
-            for (0..aa) |dx| {
-                const col = x * aa + dx;
-                if (col < left or col >= right) continue;
-                for (surface.pixels[row * sw + col], 0..) |v, k| sum[k] += v;
+    var first: usize = 0;
+    while (first < h) : (first += rows) {
+        const end = @min(first + rows, h);
+        // Keep paths, gradients and clips in the original sample coordinates.
+        const surface = try Surface.init(a, sw, (end - first) * aa, 0, @intCast(first * aa));
+        defer a.free(surface.pixels);
+        try renderer.render(0, m, .{ .ink = ink_rgba }, surface, false, false, 0);
+        for (first..end) |y| for (0..w) |x| {
+            var sum = [4]u16{ 0, 0, 0, 0 };
+            for (0..aa) |dy| {
+                const row = y * aa + dy;
+                if (row < top or row >= bottom) continue;
+                const offset = (row - first * aa) * sw;
+                for (0..aa) |dx| {
+                    const col = x * aa + dx;
+                    if (col < left or col >= right) continue;
+                    for (surface.pixels[offset + col], 0..) |v, k| sum[k] += v;
+                }
             }
-        }
-        for (0..4) |k| out[(y * w + x) * 4 + k] = @intCast((sum[k] + aa * aa / 2) / (aa * aa));
-    };
+            for (0..4) |k| out[(y * w + x) * 4 + k] = @intCast((sum[k] + aa * aa / 2) / (aa * aa));
+        };
+    }
     return out;
 }
+
+test "banded supersampling preserves a clipped gradient across partial strips and viewBox padding" {
+    const a = std.testing.allocator;
+    const data =
+        \\<svg viewBox="-1 -1 12 12"><defs>
+        \\<linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#376"/><stop offset="1" stop-color="#fa0"/></linearGradient>
+        \\<clipPath id="c"><circle cx="5" cy="5" r="5"/></clipPath></defs>
+        \\<g clip-path="url(#c)"><rect width="10" height="10" fill="url(#g)"/><path d="M0 1L10 9" stroke="#fff"/></g></svg>
+    ;
+    const ink = Color{ 0, 0, 0, 255 };
+    const whole = try rasterizeRgba(a, data, 49, 61, ink, false);
+    defer a.free(whole);
+    const strips = try rasterizeRgbaBanded(a, data, 49, 61, ink, false, 8);
+    defer a.free(strips);
+    try std.testing.expect(whole[(30 * 49 + 24) * 4 + 3] > 0);
+    try std.testing.expectEqualSlices(u8, whole, strips);
+}
+
 pub const rasterize = rasterizeRgba;
 pub fn alphaFromRgba(a: Allocator, rgba: []const u8) ![]u8 {
     const out = try a.alloc(u8, rgba.len / 4);

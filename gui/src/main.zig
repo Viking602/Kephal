@@ -5,6 +5,14 @@ const app = @import("app");
 const root = @import("desktop/desktop.zig");
 const motion = @import("core").motion;
 const Window = kit.platform.Window;
+
+// Darwin materializes Zig's 256 KiB alternate signal stack as thread-local
+// storage on every worker. Keep it when Zig installs its crash handler.
+pub const std_options: std.Options = if (builtin.os.tag == .macos and !std.debug.default_enable_segfault_handler)
+    .{ .signal_stack_size = null }
+else
+    .{};
+
 const Opts = struct {
     dir: ?[]const u8 = null,
     exe: ?[]const u8 = null,
