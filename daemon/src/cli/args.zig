@@ -711,7 +711,7 @@ pub fn waitForHandoff(a: std.mem.Allocator, data_dir: []const u8, timeout_ms: i6
         if (raw) |r| a.free(r);
         if (reply) |info| {
             if (old_pid) |pid| if (shared.protocol.isDaemonSuccessor(pid, info.PID)) return .replaced;
-        } else if (shared.transport_unix.instanceLockReleased(a, data_dir)) return .released;
+        } else if (shared.transport_unix.instanceLockReleased(a, data_dir, old_pid)) return .released;
         if (nowMs() >= deadline) return .timeout;
         sleepMs(50);
     }

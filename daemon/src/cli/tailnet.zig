@@ -7,7 +7,7 @@ const gateway = @import("../core/rpc/tailnet.zig");
 const Call = args.Call;
 const Str = []const u8;
 const M = wire.Methods;
-const mode_arg = "<system|embedded>";
+const mode_arg = "<lan|system|embedded>";
 
 pub const commands = [_]cli.Command{.{ .command = "tailnet", .run = run }};
 
@@ -27,15 +27,15 @@ const outbox_flags = [_]args.Flag{
     .{ .flag = "--retry", .value = true }, .{ .flag = "--cancel", .value = true }, .{ .flag = "--dismiss", .value = true }, .{ .flag = "--find", .value = true },
 };
 pub const subs = [_]args.Sub{
-    .{ .path = "tailnet status", .flags = &status_flags, .run = status, .max_args = 0, .help = "Show both logins, stable device IDs and Kephal peers. --include-login reveals the local authorization URL." },
-    .{ .path = "tailnet enable", .flags = &config_flags, .run = enable, .args = mode_arg, .min_args = 1, .help = "Bind to system Tailscale or start the embedded node. Embedded options include --hostname, --direct and --derp-only." },
+    .{ .path = "tailnet status", .flags = &status_flags, .run = status, .max_args = 0, .help = "Show LAN and Tailscale connections, stable device IDs and Kephal peers. --include-login reveals the local authorization URL." },
+    .{ .path = "tailnet enable", .flags = &config_flags, .run = enable, .args = mode_arg, .min_args = 1, .help = "Enable LAN discovery, system Tailscale or independent login. Embedded options include --hostname, --direct and --derp-only." },
     .{ .path = "tailnet disable", .flags = &.{}, .run = disable, .args = mode_arg, .min_args = 1, .help = "Disconnect this transport without forgetting its identity or grants." },
     .{ .path = "tailnet login", .flags = &config_flags, .run = login, .max_args = 0, .help = "Start an independent login and print the browser authorization URL when required." },
     .{ .path = "tailnet logout", .flags = &.{}, .run = logout, .max_args = 0, .help = "Sign out the embedded device and remove its grants. System Tailscale is unchanged." },
     .{ .path = "tailnet invite", .flags = &invite_flags, .run = invite, .args = mode_arg ++ " DEVICE_ID", .min_args = 2, .max_args = 2, .help = "Issue a ten-minute invitation for one device. Default access is read-only. Choose --scope THREAD_ID or --all-threads (including future conversations). --control and --approve grant separate permissions." },
     .{ .path = "tailnet pair", .flags = &.{}, .run = pair, .args = mode_arg, .min_args = 1, .help = "Read an invitation from stdin and pair with the specified Kephal host." },
     .{ .path = "tailnet revoke", .flags = &.{}, .run = revoke, .args = "PEER_ID", .min_args = 1, .help = "Revoke one grant, pending invitation or outgoing pairing." },
-    .{ .path = "tailnet call", .flags = &.{}, .run = call, .args = "PEER_ID METHOD [JSON|-]", .min_args = 2, .max_args = 3, .help = "Call ping, events, sync, snapshot, history, run.send, run.steer, run.cancel, approval.decide or command.receipt. Use --command-id for mutations." },
+    .{ .path = "tailnet call", .flags = &.{}, .run = call, .args = "PEER_ID METHOD [JSON|-]", .min_args = 2, .max_args = 3, .help = "Call ping, events, sync, snapshot, history, thread.create, run.send, run.steer, run.cancel, approval.decide or command.receipt. Use --command-id for mutations." },
     .{ .path = "tailnet sync", .flags = &.{}, .run = sync, .args = "PEER_ID [THREAD_ID]", .min_args = 1, .max_args = 2, .help = "List shared conversations, or fetch the current tail of a conversation." },
     .{ .path = "tailnet send", .flags = &queue_flags, .run = send, .args = "PEER_ID THREAD_ID TEXT", .min_args = 3, .max_args = 3, .help = "Send text to the host. --queue stores it locally for up to 30 minutes until accepted. Pass --command-id to choose an idempotency key, or - for text on stdin." },
     .{ .path = "tailnet outbox", .flags = &outbox_flags, .run = outbox, .args = "PEER_ID THREAD_ID", .min_args = 2, .max_args = 2, .help = "Inspect local delivery, or choose --find, --retry, --cancel or --dismiss followed by a command ID. Only unambiguous queued messages can be canceled." },
@@ -43,7 +43,7 @@ pub const subs = [_]args.Sub{
 };
 
 fn mode(c: *Call) !wire.Mode {
-    return std.meta.stringToEnum(wire.Mode, c.p.arg(0)) orelse c.fail("choose system or embedded", .{});
+    return std.meta.stringToEnum(wire.Mode, c.p.arg(0)) orelse c.fail("choose lan, system or embedded", .{});
 }
 fn stdin(c: *Call, limit: usize) !Str {
     var buf: [4096]u8 = undefined;

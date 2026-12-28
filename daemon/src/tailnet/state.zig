@@ -41,6 +41,7 @@ pub const Data = struct {
     node_id: Str = "",
     system: Settings = .{},
     embedded: Settings = .{},
+    lan: Settings = .{ .port = wire.lan_port },
     hostname: Str = "kephal",
     direct: bool = true,
     grants: []const Grant = &.{},
@@ -49,6 +50,7 @@ pub const Data = struct {
         return switch (kind) {
             .system => d.system,
             .embedded => d.embedded,
+            .lan => d.lan,
         };
     }
     pub fn byId(d: Data, id: Str) ?Grant {
@@ -180,7 +182,7 @@ fn decode(v: *Vault, bytes: []u8) !Cached {
     const parsed = try std.json.parseFromSlice(Data, v.a, bytes, .{});
     errdefer parsed.deinit();
     const d = parsed.value;
-    if (d.version != 1 or !appId(d.node_id) or d.grants.len > limit or d.system.port == 0 or d.embedded.port == 0 or
+    if (d.version != 1 or !appId(d.node_id) or d.grants.len > limit or d.system.port == 0 or d.embedded.port == 0 or d.lan.port == 0 or
         !@import("tailnet").Control.validHostname(d.hostname)) return error.InvalidTailnetState;
     for (d.grants, 0..) |g, i| {
         if (!appId(g.peer.peer_id) or !deviceId(g.local_id) or !deviceId(g.peer.device_id) or

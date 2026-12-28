@@ -1,6 +1,6 @@
 # zig-tailnet
 
-Kephal 进程内的 Tailscale 应用节点库。用 Zig 0.17.1 实现，在同一进程里可以同时使用系统连接和一台独立登录的设备。应用只收发自己的 UDP 数据包。独立模式没有 Go、tsnet 运行时、系统网卡或路由表依赖。系统模式读取已安装的 Tailscale CLI 的状态。
+Kephal 进程内的局域网和 Tailscale 应用节点库。用 Zig 0.17.1 实现，同一进程可以同时使用局域网、系统 Tailscale 和独立登录。应用只收发自己的 UDP 数据包。独立模式没有 Go、tsnet 运行时、系统网卡或路由表依赖。系统模式读取已安装的 Tailscale CLI 的状态。
 
 接入 Kephal 的用户可以直接阅读[远程连接和消息同步](../docs/tailnet.md)。下面的内容面向使用[库接口](src/root.zig)的开发者。
 
@@ -18,6 +18,10 @@ Kephal 进程内的 Tailscale 应用节点库。用 Zig 0.17.1 实现，在同�
 const tailnet = b.dependency("tailnet", .{ .target = target, .optimize = optimize });
 mod.addImport("tailnet", tailnet.module("tailnet"));
 ```
+
+### 发现 Kephal 设备
+
+启用 `Node.Options.service` 后，`Rpc.discover` 会在系统或独立 Tailscale 网络中按设备表分批查询服务。局域网模式 `.lan` 使用独立的 IPv4 UDP 套接字和广播，仅从私有或链路本地源地址学习短期路由。应用使用 `Device.service` 和 `Device.service_port` 展示可用服务。公告不携带会话或授权。配对请求通过 `Rpc.sendMatch` 和 `Handler.matching` 传递，由应用层确认并建立限权的 QUIC 授权。
 
 ### 应用节点
 

@@ -195,10 +195,10 @@ pub fn take(b: *Box, a: A, data: Vault.Data, now: i64, wake: *?i64) !?Work {
     try b.expire(now);
     const row = blk: {
         const st = try b.prepare("SELECT " ++ columns ++ " FROM tailnet_outbox AS q WHERE state IN ('queued','confirming')" ++
-            " AND ((mode='system' AND ?) OR (mode='embedded' AND ?))" ++
+            " AND ((mode='system' AND ?) OR (mode='embedded' AND ?) OR (mode='lan' AND ?))" ++
             " AND NOT EXISTS (SELECT 1 FROM tailnet_outbox busy WHERE busy.peer=q.peer AND busy.state IN ('sending','checking'))" ++
             " AND NOT EXISTS (SELECT 1 FROM tailnet_outbox h WHERE h.peer=q.peer AND h.thread=q.thread AND h.seq<q.seq AND h.state IN " ++ active ++ ")" ++
-            " ORDER BY due,seq LIMIT 1", .{ @intFromBool(data.system.enabled), @intFromBool(data.embedded.enabled) });
+            " ORDER BY due,seq LIMIT 1", .{ @intFromBool(data.system.enabled), @intFromBool(data.embedded.enabled), @intFromBool(data.lan.enabled) });
         defer _ = sqlite.sqlite3_finalize(st);
         if (!try step(st)) return null;
         const due = sqlite.sqlite3_column_int64(st, 6);

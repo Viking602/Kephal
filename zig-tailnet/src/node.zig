@@ -1,5 +1,4 @@
-//! One independent endpoint. Create two Nodes for concurrent system and
-//! embedded access. They share neither peer tables, keys, sockets nor routes.
+//! One independent endpoint per LAN, system or embedded connection. They share neither peer tables, keys, sockets nor routes.
 const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
@@ -18,17 +17,20 @@ const Relay = @import("transport/relay.zig");
 const stun = @import("transport/stun.zig");
 const disco = @import("transport/disco.zig");
 const ip = @import("netstack/ip.zig");
+const discovery = @import("discovery.zig");
 const Node = @This();
 const Clock = Engine.Clock;
 const Socket = Io.net.Socket;
 const Flag = std.atomic.Value(bool);
 
-pub const Mode = enum { system, embedded };
+pub const Mode = enum { system, embedded, lan };
 pub const State = enum { starting, login_required, approval_required, online, reconnecting, failed };
 pub const Options = struct {
     mode: Mode,
     port: u16,
     sink: Engine.Sink,
+    service: ?discovery.Header = null,
+    lab_service_port: if (builtin.is_test) u16 else void = if (builtin.is_test) 0 else {},
     /// Must remain open until stop(). Used only by the embedded endpoint.
     dir: ?Io.Dir = null,
     hostname: Str = "kephal",
@@ -52,7 +54,7 @@ pub const Status = struct {
     last_error: Str,
     home_derp: u16,
     relay_connected: bool,
-    peers: []const Device,
+    peers: []Device,
 };
 
 pub const Device = struct {
@@ -63,6 +65,8 @@ pub const Device = struct {
     online: ?bool,
     usable: bool,
     path: Engine.Path,
+    service: ?discovery.Header = null,
+    service_port: u16 = 0,
 
     fn less(_: void, a: Device, b: Device) bool {
         return std.mem.order(u8, a.id, b.id) == .lt;
@@ -188,7 +192,7 @@ pub fn status(n: *Node, a: Allocator, include_login: bool) !Status {
             .ipv6 = try fmtIp(a, p.ipv6),
             .online = p.online,
             .usable = p.usable(now.wall) and p.stable_id.len > 0,
-            .path = if (n.opts.mode == .system) .system else if (n.active) |l| l.engine.path(p.key, now.ms) else .unknown,
+            .path = if (n.opts.mode == .lan) .direct else if (n.opts.mode == .system) .system else if (n.active) |l| l.engine.path(p.key, now.ms) else .unknown,
         };
     }
     std.mem.sort(Device, peers, {}, Device.less);
@@ -206,7 +210,7 @@ pub fn status(n: *Node, a: Allocator, include_login: bool) !Status {
         .domain = try a.dupe(u8, n.map.domain.slice()),
         .local_id = if (me) |p| try a.dupe(u8, p.stable_id.slice()) else "",
         .name = if (me) |p| try a.dupe(u8, p.name.slice()) else "",
-        .ipv4 = if (me) |p| try fmtIp(a, p.ipv4) else "",
+        .ipv4 = if (n.opts.mode == .lan) "" else if (me) |p| try fmtIp(a, p.ipv4) else "",
         .ipv6 = if (me) |p| try fmtIp(a, p.ipv6) else "",
         .home_derp = if (n.active) |l| l.home else 0,
         .relay_connected = connected,
@@ -247,7 +251,7 @@ fn permittedLocked(n: *Node, local_id: Str, target: Engine.Target, server: bool,
     const peer = n.map.byIp(target.address.ip) orelse return false;
     if (!target.matches(peer) or !me.usable(now) or !peer.usable(now)) return false;
     const local = (if (target.address.ip.is4()) me.ipv4 else me.ipv6) orelse return false;
-    return !server or n.opts.mode == .system or n.map.filter.allows(target.address, .{ .ip = local, .port = n.opts.port });
+    return !server or n.opts.mode != .embedded or n.map.filter.allows(target.address, .{ .ip = local, .port = n.opts.port });
 }
 
 pub fn permitted(n: *Node, local_id: Str, target: Engine.Target, server: bool) bool {
@@ -319,6 +323,7 @@ fn cycle(n: *Node) !void {
         for (l.sockets) |s| if (s) |sock| sock.close(n.io);
         l.engine.reset();
     }
+    if (n.opts.mode == .lan) return n.lanLoop(&l);
     if (n.opts.mode == .system) return n.systemLoop(&l);
     return n.embeddedLoop(&l);
 }
@@ -330,12 +335,48 @@ fn interrupt(n: *Node, l: *Link) void {
 }
 
 fn bind(n: *Node, l: *Link, addr: Io.net.IpAddress) !void {
-    const sock = try addr.bind(n.io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = if (addr == .ip6) true else null });
+    const sock = try addr.bind(n.io, .{ .mode = .dgram, .allow_broadcast = n.opts.mode == .lan, .protocol = .udp, .ip6_only = if (addr == .ip6) true else null });
     const i: usize = if (addr == .ip4) 0 else 1;
     n.mu.lockUncancelable(n.io);
     defer n.mu.unlock(n.io);
     l.sockets[i] = sock;
     try l.group.concurrent(n.io, udpRead, .{ n, l, sock });
+}
+
+fn lanLoop(n: *Node, l: *Link) !void {
+    const h = n.opts.service orelse return error.NoService;
+    const addr: Io.net.IpAddress = .{ .ip4 = if (builtin.is_test) .loopback(n.opts.port) else .unspecified(n.opts.port) };
+    try n.bind(l, addr);
+    {
+        n.mu.lockUncancelable(n.io);
+        defer n.mu.unlock(n.io);
+        n.map.local = .{ .id = 1, .stable_id = try .from(&h.node), .key = h.public, .name = try .from(h.name()), .ipv4 = .fromNet(addr) };
+        n.state = .online;
+        n.last_error = "";
+    }
+    var first = true;
+    while (!l.stop.load(.acquire)) {
+        n.announceLan(if (first) .query else .here) catch {};
+        first = false;
+        try Io.sleep(n.io, .fromSeconds(15), .awake);
+    }
+}
+
+pub fn announceLan(n: *Node, kind: discovery.Kind) !void {
+    n.mu.lockUncancelable(n.io);
+    defer n.mu.unlock(n.io);
+    if (n.opts.mode != .lan or n.state != .online) return error.NotConnected;
+    const l = n.active orelse return error.NotConnected;
+    const now = Clock.now(n.io).wall;
+    var it = n.map.peers.iterator();
+    while (it.next()) |entry| if (!entry.value_ptr.usable(now)) n.map.peers.removeByPtr(entry.key_ptr);
+    const dest: ip.Endpoint = .{
+        .ip = try ip.Ip.parse(if (builtin.is_test) "127.0.0.1" else "255.255.255.255"),
+        .port = if (builtin.is_test) n.opts.lab_service_port else n.opts.port,
+    };
+    var message = n.opts.service.?;
+    message.tag = @backingInt(kind);
+    if (dest.port != 0) try n.udpSend(l, dest, std.mem.asBytes(&message));
 }
 
 fn probeSystem(n: *Node) !Map {
@@ -662,7 +703,14 @@ fn udpRead(n: *Node, l: *Link, sock: Socket) void {
             continue;
         }
         if (n.state != .online) continue;
-        if (n.opts.mode == .system) {
+        if (n.opts.mode != .embedded) {
+            if (n.opts.mode == .lan) {
+                if (!discovery.localAddress(addr.ip) or (!builtin.is_test and addr.port != n.opts.port)) continue;
+                if (discovery.Header.parse(pkt.data)) |h| {
+                    if (std.mem.eql(u8, &h.node, &n.opts.service.?.node)) continue;
+                    discovery.learn(&n.map, n.a, addr, h, clock.wall) catch continue;
+                }
+            }
             if (pkt.data.len > ip.max_payload or addr.port == 0) continue;
             const self = n.map.local orelse continue;
             const p = n.map.byIp(addr.ip) orelse continue;

@@ -30,7 +30,7 @@ pub const Access = struct {
 };
 
 pub fn mutation(method: Str) bool {
-    return eq(method, "run.send") or eq(method, "run.cancel") or eq(method, "run.steer") or eq(method, "approval.decide");
+    return eq(method, "thread.create") or eq(method, "run.send") or eq(method, "run.cancel") or eq(method, "run.steer") or eq(method, "approval.decide");
 }
 
 pub fn allowed(method: Str) bool {
@@ -109,11 +109,27 @@ fn snapshot(d: *Daemon, a: A, auth: Access, p: wire.SyncParams) !Str {
     var entries: std.ArrayList(wire.Message) = .empty;
     var runs: std.ArrayList(wire.Run) = .empty;
     var approvals: std.ArrayList(wire.Approval) = .empty;
+    // The project list needs activity for all authorized rows. Keep inputs,
+    // error text and the full run list scoped to the opened conversation.
+    var active: std.StringHashMapUnmanaged(usize) = .empty;
+    for (full.Runs orelse &.{}, 0..) |run, i| {
+        if (auth.thread_id.len != 0 and !eq(auth.thread_id, run.ThreadID)) continue;
+        if (!eq(run.State, "running") and !eq(run.State, "dispatching") and !eq(run.State, "cancelling")) continue;
+        const slot = try active.getOrPut(a, run.ThreadID);
+        if (!slot.found_existing) slot.value_ptr.* = i;
+    }
     var project_id: Str = "";
     for (full.Threads orelse &.{}) |thread| {
         if (auth.thread_id.len > 0 and !eq(auth.thread_id, thread.ID)) continue;
         if (eq(thread.ID, id)) project_id = thread.ProjectID;
-        try threads.append(a, thread);
+        var row = thread;
+        if (active.get(thread.ID)) |i| {
+            const run = full.Runs.?[i];
+            row.ActiveRunID = run.ID;
+            row.ActiveState = run.State;
+            row.ActiveSince = if (run.StartedAt.len > 0) run.StartedAt else run.CreatedAt;
+        }
+        try threads.append(a, row);
     }
     for (full.Projects orelse &.{}) |item| {
         if (auth.thread_id.len == 0 or eq(project_id, item.ID)) try projects.append(a, item);
@@ -279,8 +295,48 @@ fn submit(d: *Daemon, a: A, auth: Access, receipt: wire.Receipt, p: wire.RunPara
     return result;
 }
 
+fn createThread(d: *Daemon, a: A, auth: Access, id: Str, params: Str) !Str {
+    if (!auth.control or auth.thread_id.len != 0) return error.Forbidden;
+    if (d.draining.load(.acquire)) return error.DaemonRestarting;
+    const p = try parse(wire.CreateParams, a, params);
+    if (p.ProjectID.len == 0 or p.ProjectID.len > 240 or std.mem.indexOfScalar(u8, p.ProjectID, 0) != null or
+        !eq(p.ProjectID, std.mem.trim(u8, p.ProjectID, " \r\n\t"))) return error.InvalidParams;
+    if (std.mem.trim(u8, p.Text, " \t\r\n").len == 0) return error.InvalidParams;
+    if (p.Text.len > 256 << 10) return error.TextTooLarge;
+    const body = try json(a, p);
+    const fp = workspace.sha256Hex(try std.mem.concat(a, u8, &.{ "thread.create\x00", body }));
+    try table(d);
+    if (try lookup(d, a, auth.peer_id, id, &fp)) |saved| return saved;
+    const raw = (try d.store.getProjectJsonAlloc(p.ProjectID)) orelse return error.NotFound;
+    defer d.allocator.free(raw);
+    const target = try project(wire.Project, a, raw);
+    if (target.Archived or !eq(target.ID, p.ProjectID)) return error.Forbidden;
+
+    // The ordinary thread creator defers publishing to its transaction owner.
+    // Persist the new ID and command receipt together, even across a lost reply.
+    try sqlite.exec(d.store.db, "BEGIN IMMEDIATE");
+    errdefer sqlite.exec(d.store.db, "ROLLBACK") catch {};
+    const created = try d.handleCoreLocked("thread.create", "", try json(a, .{ .ProjectID = p.ProjectID }), false);
+    defer created.deinit(d.allocator);
+    const thread = try project(wire.Conversation, a, created.body);
+    const seq = try d.store.maxEventSeq();
+    const run_id = try Vault.randomHex(a, io, 12);
+    const obj = try project(std.json.Value, a, created.body);
+    const q = try d.queueRunLocked(thread.ID, obj.object, run_id, p.Text, &.{}, try executor.formatIsoNowAlloc(a), .{});
+    defer d.allocator.free(q.raw);
+    const result = try json(a, wire.Receipt{ .command_id = id, .method = "thread.create", .thread_id = thread.ID, .run_id = run_id, .state = "accepted" });
+    try save(d, auth.peer_id, id, &fp, result);
+    try sqlite.exec(d.store.db, "COMMIT");
+    d.event_cv.broadcast(io);
+    d.broadcastDelta(seq, .{ .threads = true }, thread.ID, .thread_upsert, created.body);
+    d.broadcastDelta(q.seq, .{ .threads = true, .runs = true }, thread.ID, .run_upsert, q.raw);
+    d.drainThreadQueueLocked(thread.ID);
+    return result;
+}
+
 fn apply(d: *Daemon, a: A, auth: Access, method: Str, id: Str, params: Str) !Str {
     if (!Vault.deviceId(id) or id.len > 128) return error.CommandIdRequired;
+    if (eq(method, "thread.create")) return createThread(d, a, auth, id, params);
     const decision = eq(method, "approval.decide");
     if (if (decision) !auth.approve else !auth.control) return error.Forbidden;
     const action = if (decision) try parse(wire.Decision, a, params) else null;

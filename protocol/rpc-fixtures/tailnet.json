@@ -4,12 +4,24 @@
     "networks": [
       { "mode": "system", "enabled": true, "state": "online", "local_id": "nViewer", "ipv4": "100.64.1.2", "port": 48172,
         "peers": [{ "id": "nHost", "name": "workstation", "ipv4": "100.64.1.1", "online": true, "usable": true }] },
-      { "mode": "embedded", "enabled": true, "state": "login_required", "hostname": "kephal" }
+      { "mode": "embedded", "enabled": true, "state": "login_required", "hostname": "kephal" },
+      { "mode": "lan", "enabled": true, "state": "online", "port": 48173,
+        "peers": [{ "id": "abababababababababababababababab", "node_id": "abababababababababababababababab", "name": "laptop", "ipv4": "192.168.1.8", "online": true, "usable": true }] }
+    ],
+    "matches": [
+      { "mode": "lan", "device_id": "abababababababababababababababab", "node_id": "abababababababababababababababab", "name": "laptop",
+        "request_id": "acacacacacacacacacacacacacacacac", "outgoing": false, "verification": "12ABC 345DE", "expires": 1800000120 }
     ],
     "peers": [
       { "peer_id": "grant-1", "mode": "system", "device_id": "nHost", "node_id": "host-node", "name": "workstation", "outgoing": true, "thread_id": "thread-1", "control": true, "approve": false }
     ]
   },
+  "create": { "peer_id": "grant-1", "method": "thread.create", "command_id": "new-session", "params": { "ProjectID": "p", "Text": "First message" } },
+  "discover": { "discover": true },
+  "match": { "mode": "lan", "device_id": "abababababababababababababababab", "node_id": "abababababababababababababababab" },
+  "allow": { "mode": "lan", "device_id": "abababababababababababababababab", "node_id": "abababababababababababababababab",
+    "action": "allow", "request_id": "acacacacacacacacacacacacacacacac" },
+  "automatic": { "mode": "lan", "enabled": true, "include_system": true },
   "config": { "mode": "embedded", "enabled": true, "hostname": "kephal", "direct": false },
   "invite": { "mode": "embedded", "device_id": "nViewer", "thread_id": "thread-1", "control": true },
   "invite_all": { "mode": "system", "device_id": "nViewer", "all_threads": true },
@@ -34,8 +46,9 @@
   "snapshot": {
     "NodeID": "host-node", "PeerID": "grant-1", "ThreadID": "thread-1", "CutoffSeq": 42, "TimelineDelta": true,
     "Projects": [{ "ID": "project-1", "Name": "Remote project" }],
-    "Threads": [{ "ID": "thread-1", "ProjectID": "project-1", "Title": "Plan" }],
-    "Timeline": [{ "ID": "message-1", "ThreadID": "thread-1", "Seq": 3, "Kind": "assistant", "Text": "Updated text" }]
+    "Threads": [{ "ID": "thread-1", "ProjectID": "project-1", "Title": "Plan", "Runtime": "codex", "Model": "gpt-5.5", "Effort": "high" }],
+    "Runs": [{ "ID": "run-1", "ThreadID": "thread-1", "Kind": "agent", "Runtime": "codex", "State": "running", "StartedAt": "2026-05-01T12:30:00Z" }],
+    "Timeline": [{ "ID": "message-1", "ThreadID": "thread-1", "Seq": 3, "Kind": "assistant", "Runtime": "codex", "RunID": "run-1", "Text": "Updated text" }]
   },
   "history": {
     "NodeID": "host-node", "PeerID": "grant-1", "ThreadID": "thread-1",
