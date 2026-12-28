@@ -476,6 +476,9 @@ pub const Shaders = struct {
         flat_ui,
         flat_shadow,
         flat_image,
+        transformed_ui,
+        transformed_shadow,
+        transformed_image,
         mask_plain,
         mask_cont,
         fast_ui_frag,
@@ -504,13 +507,16 @@ pub const Shaders = struct {
     }
 
     fn fragment(s: *Shaders, b: *const DrawBatch) !*ComObj {
-        // Only specialize known untransformed classes with standard corners.
-        // Mixed UI batches may contain any combination of fills, borders and glyphs.
+        // Session and title reveals keep their original paint class under
+        // axis-aligned transforms. Avoid the all-features shader's first-draw
+        // driver cost. Class 1 alone can be any paint under a general pose.
         if (b.flags & 1 == 0) {
             const ui_classes: u32 = 2 | 4 | 16;
-            if (b.classes != 0 and b.classes & ~ui_classes == 0) return s.pixel(.flat_ui);
-            if (b.classes == 8) return s.pixel(.flat_shadow);
-            if (b.classes == 64) return s.pixel(.flat_image);
+            const local = b.classes & 1 != 0;
+            const paint = b.classes & ~@as(u32, 1);
+            if (paint != 0 and paint & ~ui_classes == 0) return if (local) s.pixel(.transformed_ui) else s.pixel(.flat_ui);
+            if (paint == 8) return if (local) s.pixel(.transformed_shadow) else s.pixel(.flat_shadow);
+            if (paint == 64) return if (local) s.pixel(.transformed_image) else s.pixel(.flat_image);
         }
         return s.pixel(.fragment);
     }
@@ -1740,6 +1746,64 @@ test "first partial D3D11 upload keeps untouched rows transparent across staging
 
 test {
     _ = common;
+}
+
+test "D3D11 thread reveal uses specialized shaders and matches the general path" {
+    const t = std.testing;
+    const w = 128;
+    const h = 48;
+    const r = try Renderer.open(null, w, h, 1);
+    defer r.close();
+    var items = std.mem.zeroes([5]Instance);
+    for (&items, 0..) |*item, idx| {
+        item.rect = .{ 4 + 25 * @as(f32, @floatFromInt(idx)), 8, 20, 26 };
+        item.transform0 = .{ 0.978, 0, 2.25, 1 };
+        item.transform1 = .{ 0, 0.978, 3.5, 3 };
+        item.params[3] = 0.76;
+        item.color = .{ 0.12, 0.36, 0.68, 1 };
+    }
+    items[1].radii = @splat(5);
+    items[1].border = .{ 0.4, 0.3, 0.1, 1 };
+    items[1].uv = @splat(1);
+    items[1].inner = @splat(4);
+    items[2].params[0] = 2;
+    items[2].uv = .{ 0, 0, 1, 1 };
+    items[3].params = .{ 1, 0, 3, 0.76 };
+    items[3].radii = @splat(4);
+    items[4].params[0] = 4;
+    items[4].uv = .{ 0, 0, 1, 1 };
+    var batches = std.mem.zeroes([3]DrawBatch);
+    for (&batches, [_]u32{ 0, 3, 4 }, [_]u32{ 1 | 2 | 4 | 16, 1 | 8, 1 | 64 }) |*batch, start, classes| {
+        batch.start = start;
+        batch.count = if (start == 0) 3 else 1;
+        batch.classes = classes;
+        batch.bounds = Scissor.full(w, h);
+        batch.scissor = batch.bounds;
+    }
+    var list = std.mem.zeroes(DrawList);
+    list.width = w;
+    list.height = h;
+    list.instances = @ptrCast(&items);
+    list.instance_count = items.len;
+    list.batches = &batches;
+    list.batch_count = batches.len;
+    try r.begin();
+    const box = UploadRect{ .x = 0, .y = 0, .w = 1, .h = 1 };
+    list.mask_atlas = try r.uploadImage(0, 1, 1, 0, box, &.{220}, 1);
+    batches[2].image = try r.uploadImage(0, 1, 1, 2, box, &.{ 25, 99, 123, 255 }, 4);
+    try r.submitFrame(0, &list, null, &.{}, false);
+    try t.expect(r.shaders.pixels.get(.fragment) == null);
+    var actual: [w * h * 4]u8 = undefined;
+    try r.readback(&actual, w * 4);
+    for (0..items.len) |idx| try t.expect(actual[(22 * w + 14 + 24 * idx) * 4 + 3] > 0);
+
+    for (&batches) |*batch| batch.classes = 1;
+    try r.begin();
+    try r.submitFrame(0, &list, null, &.{}, false);
+    try t.expect(r.shaders.pixels.get(.fragment) != null);
+    var expected: [actual.len]u8 = undefined;
+    try r.readback(&expected, w * 4);
+    for (actual, expected) |a, b| try t.expect(@abs(@as(i16, a) - b) <= 1);
 }
 
 test "D3D11 glass refracts a stroke and preserves frost through the moving rim" {

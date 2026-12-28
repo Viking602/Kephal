@@ -377,10 +377,13 @@ pub fn loadFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename) !std.jso
 
 const RawObject = p.Map(@import("framing.zig").Raw);
 
-fn encodedLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: Prefs) ![]const u8 {
+fn encode(a: Allocator, prefs: Prefs) ![]const u8 {
     var shared = prefs;
     if (std.mem.eql(u8, shared.Theme, "nebula-glass")) shared.Theme = "nebula";
-    const encoded = try std.json.Stringify.valueAlloc(a, shared, .{ .emit_null_optional_fields = false });
+    return std.json.Stringify.valueAlloc(a, shared, .{ .emit_null_optional_fields = false });
+}
+
+fn mergeLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, encoded: []const u8) ![]const u8 {
     const original = dir.readFileAlloc(io, filename.basename(), a, .limited(16 << 20)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return encoded,
@@ -416,9 +419,15 @@ fn encodedLayout(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: 
 }
 
 pub fn saveFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename, prefs: Prefs) !void {
+    const encoded = try encode(a, prefs);
+    defer a.free(encoded);
+    try writeFile(a, io, dir, filename, encoded);
+}
+
+fn writeFile(a: Allocator, io: std.Io, dir: Dir, filename: Filename, encoded: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const bytes = try encodedLayout(arena.allocator(), io, dir, filename, prefs);
+    const bytes = try mergeLayout(arena.allocator(), io, dir, filename, encoded);
     var temp = try dir.createFileAtomic(io, filename.basename(), .{ .replace = true, .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o600) });
     defer temp.deinit(io);
     try temp.file.writeStreamingAll(io, bytes);
@@ -436,11 +445,98 @@ pub fn load(a: Allocator, io: std.Io, data_dir: []const u8) !std.json.Parsed(Pre
 }
 
 pub fn save(a: Allocator, io: std.Io, data_dir: []const u8, prefs: Prefs) !void {
+    const encoded = try encode(a, prefs);
+    defer a.free(encoded);
+    try writeLayout(a, io, data_dir, encoded);
+}
+
+fn writeLayout(a: Allocator, io: std.Io, data_dir: []const u8, encoded: []const u8) !void {
     var dir = try Dir.cwd().createDirPathOpen(io, data_dir, .{
         .permissions = if (@import("builtin").os.tag == .windows) .default_dir else .fromMode(0o700),
     });
     defer dir.close(io);
-    try saveFile(a, io, dir, try preferred(io, dir), prefs);
+    try writeFile(a, io, dir, try preferred(io, dir), encoded);
+}
+
+/// The desktop owns the directory and joins this worker before teardown.
+/// Prefs contains borrowed slices. Only immutable JSON crosses threads.
+pub const Writer = struct {
+    thread: ?std.Thread = null,
+    mutex: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    pending: ?[]const u8 = null,
+    stopping: bool = false,
+    failure: ?anyerror = null,
+
+    pub fn submit(w: *Writer, a: Allocator, io: std.Io, dir: []const u8, prefs: Prefs) !void {
+        const bytes = try encode(a, prefs);
+        errdefer a.free(bytes);
+        if (w.thread == null)
+            w.thread = try std.Thread.spawn(@import("shared").worker_thread, run, .{ w, a, io, dir });
+        w.mutex.lockUncancelable(io);
+        const old = w.pending;
+        w.pending = bytes;
+        w.cv.signal(io);
+        w.mutex.unlock(io);
+        if (old) |discard| a.free(discard);
+    }
+
+    fn run(w: *Writer, a: Allocator, io: std.Io, dir: []const u8) void {
+        w.mutex.lockUncancelable(io);
+        defer w.mutex.unlock(io);
+        while (true) {
+            while (w.pending == null and !w.stopping) w.cv.waitUncancelable(io, &w.mutex);
+            const bytes = w.pending orelse return;
+            w.pending = null;
+            w.mutex.unlock(io);
+            const result = writeLayout(a, io, dir, bytes);
+            a.free(bytes);
+            w.mutex.lockUncancelable(io);
+            w.failure = if (result) |_| null else |err| err;
+        }
+    }
+
+    /// Drain the most recent write, including any replacement queued while
+    /// another write was in flight. Never wait for disk in an input frame.
+    pub fn finish(w: *Writer, io: std.Io) !void {
+        const thread = w.thread orelse return;
+        w.mutex.lockUncancelable(io);
+        w.stopping = true;
+        w.cv.signal(io);
+        w.mutex.unlock(io);
+        thread.join();
+        const failure = w.failure;
+        w.* = .{};
+        if (failure) |err| return err;
+    }
+};
+
+test "layout writer snapshots borrowed strings, preserves unknown fields and drains the newest selection" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "prefs.json", .data =
+        \\{"Project":"old","FutureField":{"count":7}}
+    });
+    var writer: Writer = .{};
+    defer writer.finish(t.io) catch {};
+    var buf: [32]u8 = undefined;
+    for (0..64) |i| {
+        const thread = try std.fmt.bufPrint(&buf, "thread-{d}", .{i});
+        try writer.submit(t.allocator, t.io, dir, .{ .Project = "p", .Thread = thread, .Theme = "nebula-glass" });
+        @memset(&buf, 'x');
+    }
+    try writer.finish(t.io);
+    const loaded = try load(t.allocator, t.io, dir);
+    defer loaded.deinit();
+    try t.expectEqualStrings("p", loaded.value.Project);
+    try t.expectEqualStrings("thread-63", loaded.value.Thread);
+    try t.expectEqualStrings("nebula-glass", loaded.value.Theme);
+    const data = try tmp.dir.readFileAlloc(t.io, "prefs.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(data);
+    try t.expect(std.mem.indexOf(u8, data, "\"FutureField\":{\"count\":7}") != null);
 }
 
 test "shared MyGo nebula spelling round trips through Zig appearance preferences" {

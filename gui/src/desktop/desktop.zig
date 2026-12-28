@@ -131,6 +131,7 @@ pub const Desktop = struct {
     store: app.AppStore,
     prefs: std.json.Parsed(app.prefs.Prefs),
     prefs_dirty: bool = false,
+    prefs_writer: app.prefs.Writer = .{},
     worker: ?*app.worker.AsyncWorker = null,
     starter: ?std.Thread = null,
     external_opener: actions.ExternalOpener = .{},
@@ -488,6 +489,7 @@ pub const Desktop = struct {
         };
     }
     pub fn deinit(d: *Desktop) void {
+        d.prefs_writer.finish(d.io) catch |err| std.log.warn("layout save failed: {s}", .{@errorName(err)});
         d.external_opener.jobs.cancel(d.io);
         d.clearWave();
         _ = d.dock_icon.finish(null);
@@ -1189,11 +1191,27 @@ pub const Desktop = struct {
         d.c.requestFrame();
     }
     pub fn flush(d: *Desktop) !void {
+        try d.savePrefs(false);
+    }
+    pub fn flushAtExit(d: *Desktop) !void {
+        // Retry a failed background save with the current layout. Drain
+        // first so a slow older replace cannot overwrite the final state.
+        d.prefs_writer.finish(d.io) catch {
+            d.prefs_dirty = true;
+        };
+        try d.savePrefs(true);
+    }
+    fn savePrefs(d: *Desktop, synchronous: bool) !void {
         if (!d.prefs_dirty) return;
         // Until the first live snapshot resolves a stale project, a legacy
         // layout still belongs to whichever project startup actually selects.
         if (!d.catalog.first_snapshot or d.prefs.value.ProjectWorkspaces != null) try project_workspace.save(d);
-        if (d.config.persist) try app.prefs.save(d.a, d.io, d.config.dir, d.prefs.value);
+        if (d.config.persist) {
+            if (synchronous)
+                try app.prefs.save(d.a, d.io, d.config.dir, d.prefs.value)
+            else
+                try d.prefs_writer.submit(d.a, d.io, d.config.dir, d.prefs.value);
+        }
         d.prefs_dirty = false;
     }
     pub fn own(d: *Desktop, s: Str) !Str {
@@ -1233,7 +1251,7 @@ pub const Desktop = struct {
         prefs.Thread = next_thread;
         d.scope_start = if (d.worker) |q| q.next_ticket else 0;
         if (d.worker) |q| {
-            q.cancelHistory();
+            q.cancelSelection();
             d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
         }
         d.changed();

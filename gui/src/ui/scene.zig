@@ -4176,27 +4176,50 @@ pub const Scene = struct {
             b.flags = it.flags;
             b.image = it.image;
             b.effect_id = it.effect;
-            // Lower pure 2D translation on compiled GPU instances (Settings tab reveal,
-            // stage slide, chat reveal, sheet enter) so GPU shaders skip the 4-loop 16x
-            // supersampled localCoverage path and use fast_ui / fast_grad / transparentCenter,
-            // while preserving transform0/transform1 on recorded Scene.items.
+            // Fold translation and uniform reveal scale into the compiled
+            // instance. Keep recorded poses intact for damage and animation.
+            // This reuses the ordinary paint pipelines on the very first
+            // session switch instead of compiling local-coverage shaders.
             // Only lower thin fills translated by a UI pose. Explicit local
             // geometry (class 1), e.g. diagram strokes, needs supersampling
             // even when a particular segment happens to be horizontal.
             const simple_fill = it.classes != 1 and i.params[0] == 0 and i.params[1] == 0 and i.border[3] == 0 and
                 (i.params[2] == 0 or i.params[2] == 4);
             const simple_glyph = it.classes != 1 and (i.params[0] == 2 or i.params[0] == 3);
+            const scale = i.transform0[0];
+            const kind = i.params[0];
+            const scalable = it.classes != 1 and ((kind == 0 and i.params[1] != 1) or
+                kind == 1 or kind == 2 or kind == 3 or kind == 4);
             if (b.effect_id == 0 and i.transform0[3] != 0 and
-                i.transform0[0] == 1 and i.transform0[1] == 0 and
-                i.transform1[0] == 0 and i.transform1[1] == 1 and
+                (scale == 1 or (scale > 0 and scalable)) and i.transform1[1] == scale and
+                i.transform0[1] == 0 and i.transform1[0] == 0 and
                 i.transform2[0] == 0 and i.transform2[1] == 0 and i.transform2[2] == 0 and
-                (simple_fill or simple_glyph or (i.rect[2] >= 2 and i.rect[3] >= 2)))
+                (simple_fill or simple_glyph or (i.rect[2] * scale >= 2 and i.rect[3] * scale >= 2)))
             {
                 const tx = i.transform0[2];
                 const ty = i.transform1[2];
+                if (scale != 1) {
+                    for (&i.rect) |*v| v.* *= scale;
+                    // Glyph radii/inner carry gamma coefficients and flags.
+                    // UVs are texture coordinates except on borders and shadows.
+                    if (!simple_glyph) {
+                        for (&i.radii) |*v| v.* *= scale;
+                    }
+                    if (kind == 0 or kind == 1) {
+                        for (&i.inner) |*v| v.* *= scale;
+                        for (&i.uv) |*v| v.* *= scale;
+                        if (kind == 1) {
+                            i.params[2] *= scale;
+                        } else if (i.params[2] != 0) {
+                            // Linear endpoints, radial center/radius, or
+                            // conic center. Keep the conic angle in radians.
+                            const n: usize = if (i.params[2] == 6) 2 else if (i.params[2] == 8) 3 else 4;
+                            for (i.grad[0..n]) |*v| v.* *= scale;
+                        }
+                    }
+                }
                 i.rect[0] += tx;
                 i.rect[1] += ty;
-                const kind = i.params[0];
                 if (kind == 1) {
                     i.uv[0] += tx;
                     i.uv[1] += ty;
@@ -5220,6 +5243,42 @@ test "translated hairlines move their fill and gradient together while strokes k
     try std.testing.expect(inst[2].transform0[3] != 0);
     try std.testing.expect(inst[3].transform0[3] != 0);
     try std.testing.expect(s.items.items[1].i.transform0[3] != 0);
+}
+
+test "session reveal folds uniform scale into bubble gradients, shadows and glyph positions" {
+    const t = std.testing;
+    const r = try R.open(null, 256, 128, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var s = Scene.init(t.allocator, 256, 128, @splat(0));
+    defer s.deinit();
+    const q = Rect{ 8, 12, 120, 40 };
+    try s.shadow(q, 8, @splat(0.5), 4, q, false);
+    try s.linearOklab(q, 8, .{ 8, 12, 128, 52 }, &.{
+        .{ .at = 0, .color = .{ 1, 0, 0, 1 } },
+        .{ .at = 1, .color = .{ 0, 0, 1, 1 } },
+    });
+    try s.glyph(.{ 16, 16, 12, 16 }, .{ 4, 8, 12, 16 }, @splat(1), false);
+    const glyph = s.items.items[2].i;
+    s.applyPoseAndOpacity(0, 0, 2, 3, 0.875, 0.875, 16, 24, 0.75);
+    const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
+    try t.expectEqual(3, list.instance_count);
+    const inst: [*]align(1) const gpu.Instance = @ptrCast(list.instances.?);
+    for (inst[0..3]) |item| {
+        try t.expectEqual(0, item.transform0[3]);
+        try t.expectEqual(0.75, item.params[3]);
+    }
+    try t.expectEqual(Rect{ 11, 16.5, 105, 35 }, inst[0].rect);
+    try t.expectEqual(inst[0].rect, inst[0].uv);
+    try t.expectEqual(3.5, inst[0].params[2]);
+    try t.expectEqual(7, inst[1].radii[0]);
+    try t.expectEqual(Vec4{ 11, 16.5, 116, 51.5 }, inst[1].grad);
+    try t.expectEqual(Rect{ 18, 20, 10.5, 14 }, inst[2].rect);
+    try t.expectEqual(glyph.uv, inst[2].uv);
+    try t.expectEqual(glyph.radii, inst[2].radii);
+    try t.expectEqual(glyph.inner, inst[2].inner);
+    try t.expectEqual(0.875, s.items.items[2].i.transform0[0]);
 }
 
 test "fractional translation preserves rounded clips, shadows, dashed outlines and opacity" {

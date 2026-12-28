@@ -555,6 +555,17 @@ test "workspace git reads stay off fg and coalesce redundant queued refreshes" {
     try std.testing.expect(q.head == null and q.len == 0);
 }
 
+// Only the lane that used the previous handle may rearm it, after its
+// blocking IPC call has returned. Allocation failure falls back to shutdown.
+fn armRead(slot: *?rpc.Stop) ?*rpc.Stop {
+    if (slot.*) |*flag| {
+        if (!flag.isSet()) return flag;
+        flag.deinit();
+    }
+    slot.* = rpc.Stop.init() catch null;
+    return if (slot.*) |*flag| flag else null;
+}
+
 /// A long remote read must be interruptible when the selection changes.
 /// The worker mutex guards the queue and stop handle. Only this lane's
 /// worker replaces its handle, after the previous IPC call has returned.
@@ -566,12 +577,7 @@ const RemoteRead = struct {
     cancel: ?rpc.Stop = null,
 
     fn begin(r: *RemoteRead) ?*const rpc.Stop {
-        if (r.cancel) |*flag| {
-            if (!flag.isSet()) return flag;
-            flag.deinit();
-        }
-        r.cancel = rpc.Stop.init() catch null;
-        return if (r.cancel) |*flag| flag else null;
+        return armRead(&r.cancel);
     }
 
     fn interrupt(r: *RemoteRead, io: std.Io) void {
@@ -659,6 +665,41 @@ test "switching a remote conversation interrupts the active read and starts the 
     try t.expect(!next.isSet());
 }
 
+test "switching local selection interrupts only its active reads and drops queued markers" {
+    const t = std.testing;
+    var w = AsyncWorker{
+        .allocator = t.allocator,
+        .client = .{ .io = t.io, .data_dir = "" },
+        .stopping = try rpc.Stop.init(),
+        .rpc_thread = undefined,
+        .query_thread = null,
+        .bg_thread = null,
+        .input_thread = null,
+        .event_thread = null,
+        .wake_fn = null,
+        .wake_context = null,
+    };
+    defer w.stopping.deinit();
+    var snapshot: ?rpc.Stop = null;
+    defer if (snapshot) |*flag| flag.deinit();
+    var history: ?rpc.Stop = null;
+    defer if (history) |*flag| flag.deinit();
+    w.selection_stops.set(.snapshot, armRead(&snapshot) orelse return error.NoHandle);
+    w.selection_stops.set(.history, armRead(&history) orelse return error.NoHandle);
+    w.history_ticket.store(77, .release);
+    _ = try w.submit("run.send", "id", "{}", 1000);
+    defer while (w.pending.pop()) |node| node.deinit();
+    _ = try w.submitSelection(.@"thread.markers", "{}");
+    w.cancelSelection();
+    try t.expect(snapshot.?.isSet() and history.?.isSet());
+    try t.expect(!w.stopping.isSet());
+    try t.expectEqual(0, w.history_ticket.load(.acquire));
+    try t.expectEqual(1, w.pending.len);
+    try t.expectEqualStrings("run.send", w.pending.head.?.method);
+    const next = armRead(&snapshot) orelse return error.NoHandle;
+    try t.expect(!next.isSet());
+}
+
 pub const AsyncWorker = struct {
     allocator: Allocator,
     client: rpc.Client,
@@ -682,6 +723,9 @@ pub const AsyncWorker = struct {
     input_pending: Queue = .{},
     ready: Queue = .{},
     stopping: rpc.Stop,
+    // Borrowed from runLane only while a selection read is in flight.
+    // The query and RPC-only lanes also serve unrelated requests.
+    selection_stops: std.EnumArray(Lane, ?*rpc.Stop) = .initFill(null),
     notify_on_poll: std.atomic.Value(bool) = .init(false),
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
@@ -783,7 +827,7 @@ pub const AsyncWorker = struct {
         self.tailnet_watch.interrupt(io);
         self.tailnet_page.interrupt(io);
         for (&self.tailnet_catalog.readers) |*r| r.interrupt(io);
-        self.cancelHistory();
+        self.interruptSelectionLocked();
         self.cv.broadcast(io);
     }
 
@@ -878,6 +922,28 @@ pub const AsyncWorker = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.tailnet_catalog.cancel(io, ticket);
+    }
+
+    fn interruptSelectionLocked(self: *AsyncWorker) void {
+        for (self.selection_stops.values) |active| {
+            if (active) |flag| flag.set(self.client.io);
+        }
+        self.cancelHistory();
+    }
+
+    pub fn cancelSelection(self: *AsyncWorker) void {
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.interruptSelectionLocked();
+        // A new selection need not request every domain (e.g. a new chat
+        // has no markers). Drop obsolete reads even in those lanes.
+        const snapshots = if (self.snapshot_thread != null) &self.snapshot_pending else &self.pending;
+        const markers = if (self.query_thread != null) &self.query_pending else &self.pending;
+        if (snapshots.removeSelectionRead("snapshot")) |job| job.deinit();
+        if (markers.removeSelectionRead("thread.markers")) |job| job.deinit();
+        if (self.history_pending.removeSelectionRead("history")) |job| job.deinit();
+        if (self.detail_pending.removeSelectionRead("history")) |job| job.deinit();
     }
 
     pub fn cancelHistory(self: *AsyncWorker) void {
@@ -1191,6 +1257,8 @@ pub const AsyncWorker = struct {
 
     fn runLane(self: *AsyncWorker, lane: Lane, read: ?*RemoteRead) void {
         const io = self.client.io;
+        var local_stop: ?rpc.Stop = null;
+        defer if (local_stop) |*flag| flag.deinit();
         var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
         defer conn.deinit();
         const queue = switch (lane) {
@@ -1230,16 +1298,22 @@ pub const AsyncWorker = struct {
                 self.cv.waitUncancelable(io, &self.mutex);
             const node = if (self.stopping.isSet()) null else queue.pop();
             busy.* = node != null;
-            if (node) |job| if (read) |r| {
-                r.active_ticket = job.ticket;
-                conn.stop = r.begin() orelse self.client.stop;
-            };
+            const selection = if (node != null and node.?.selection_read) armRead(&local_stop) else null;
+            if (read) |r| {
+                if (node) |job| {
+                    r.active_ticket = job.ticket;
+                    conn.stop = r.begin() orelse self.client.stop;
+                }
+            } else {
+                self.selection_stops.set(lane, selection);
+                conn.stop = selection orelse self.client.stop;
+            }
             self.mutex.unlock(io);
             const job = node orelse return;
             defer {
                 self.mutex.lockUncancelable(io);
                 busy.* = false;
-                if (read) |r| r.active_ticket = 0;
+                if (read) |r| r.active_ticket = 0 else self.selection_stops.set(lane, null);
                 self.cv.broadcast(io);
                 self.mutex.unlock(io);
             }
@@ -1252,7 +1326,7 @@ pub const AsyncWorker = struct {
                 self.client.request(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms, self, deliverStream)
             else
                 conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms);
-            if (!job.streaming) {
+            if (!job.streaming and (selection == null or !selection.?.isSet())) {
                 if (call_res) |res| {
                     job.decoded = preDecode(self.allocator, job.method, res);
                 } else |_| {}
