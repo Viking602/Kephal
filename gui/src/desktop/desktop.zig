@@ -1648,7 +1648,7 @@ pub const Desktop = struct {
     }
     pub fn shortcut(d: *Desktop, key: ui.platform.Key) !bool {
         if (key.code == 27) {
-            if (d.work.lightbox.open) d.work.lightbox.close() else if (d.modal.picker.open) d.modal.picker.open = false else if (d.modal.palette.open) d.modal.palette.open = false else if (d.modal.menu != null) d.modal.menu = null else if (d.modal.open) {
+            if (d.work.lightbox.open) d.work.lightbox.close() else if (d.modal.picker.open) d.modal.dismissProjectPicker() else if (d.modal.palette.open) d.modal.palette.open = false else if (d.modal.menu != null) d.modal.menu = null else if (d.modal.open) {
                 d.modal.open = false;
                 d.modal.confirm_restart = false;
             } else return false;
