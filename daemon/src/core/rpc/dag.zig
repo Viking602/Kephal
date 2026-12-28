@@ -603,6 +603,13 @@ fn runLog(ctx: *const rpc.Ctx) anyerror![]u8 {
                 const text = try threadTextAlloc(ctx, aa, x.thread_id orelse "", x.run_id orelse "", p.value.all);
                 if (offset < text.len) data = text[offset..@min(text.len, offset + max)];
                 end = @max(offset, offset + data.len);
+                // A turn that failed before the CLI started has no text. The
+                // engine wrote its error to the attempt log.
+                if (text.len == 0) if (x.output_rel) |rel| if (rel.len > 0) {
+                    path = try std.fs.path.join(aa, &.{ s.run.run_dir, rel });
+                    data = try readFrom(aa, path, offset, max);
+                    end = offset + data.len;
+                };
             },
             .human => {
                 const text = if (x.summary) |sm| (if (sm.len > 0) try std.fmt.allocPrint(aa, "{s}\n", .{sm}) else "") else "";

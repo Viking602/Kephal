@@ -5320,6 +5320,34 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     }
 }
 
+/// The error message when the turn cannot start in `cwd`, else null. A process
+/// spawn reports a missing cwd as FileNotFound, the same error as a missing
+/// executable. So the turn checks the directory before it starts the CLI.
+fn cwdMessageAlloc(a: Allocator, rt: []const u8, cwd: []const u8) ?[]u8 {
+    if (cwd.len == 0) return null;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, cwd, .{}) catch |e| return switch (e) {
+        error.FileNotFound => std.fmt.allocPrint(a, "Failed to run {s}: the working directory {s} does not exist", .{ rt, cwd }),
+        error.NotDir => std.fmt.allocPrint(a, "Failed to run {s}: the working directory {s} is not a directory", .{ rt, cwd }),
+        else => std.fmt.allocPrint(a, "Failed to run {s}: cannot open the working directory {s}: {s}", .{ rt, cwd, @errorName(e) }),
+    } catch null;
+    dir.close(io);
+    return null;
+}
+
+/// The error message for a runtime CLI that did not start. FileNotFound
+/// names the missing file: the executable, or else the interpreter of an
+/// executable that exists (its #! line or its ELF loader).
+fn spawnMessageAlloc(a: Allocator, rt: []const u8, exe: []const u8, err: anyerror) ![]u8 {
+    if (err == error.FileNotFound) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        _ = std.Io.Dir.cwd().statFile(io, exe, .{}) catch
+            return std.fmt.allocPrint(a, "Failed to run {s}: executable not found: {s}", .{ rt, exe });
+        return std.fmt.allocPrint(a, "Failed to run {s}: {s} exists, but its interpreter (#! line or ELF loader) was not found", .{ rt, exe });
+    }
+    return std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) });
+}
+
 /// Spawned on a detached worker thread by `run.send` so the IPC RPC returns immediately.
 /// Enforces single-writer ownership via cross-process `TurnLockGuard` + monotonic writer `epoch`,
 /// and NEVER releases the thread lease or drains queued runs until AFTER the child process exits.
@@ -5595,6 +5623,10 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                     sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
                     break :blk error.SandboxUnavailable;
                 }
+                if (cwdMessageAlloc(a, rt, spec.cwd)) |msg| {
+                    sink.outcome.error_message = msg;
+                    break :blk error.WorkingDirectoryUnavailable;
+                }
                 watchdog.start(wd_host.hooks());
                 defer watchdog.stop();
                 if (std.mem.eql(u8, rt, "codex")) {
@@ -5655,7 +5687,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 sink.finishOpenTools("failed");
                 sink.outcome.failed = true;
                 if (sink.outcome.error_message.len == 0) {
-                    sink.outcome.error_message = std.fmt.allocPrint(a, "Failed to run {s} ({s}): {s}", .{ rt, exe, @errorName(err) }) catch &.{};
+                    sink.outcome.error_message = spawnMessageAlloc(a, rt, exe, err) catch &.{};
                 }
             } else if (!sink.outcome.completed and !sink.outcome.failed) {
                 if (sink.outcome.text_bytes > 0) {

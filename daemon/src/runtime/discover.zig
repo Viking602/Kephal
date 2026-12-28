@@ -2624,6 +2624,10 @@ fn probeRuntimeAlloc(
     };
     errdefer res.deinit(a);
     if (command.canceled(cancel)) return error.Canceled;
+    // A CLI that is slow to print its version still runs (a wrapper such as
+    // ccp starts a proxy first): the status probe keeps it available with an
+    // unknown version. Install checks (verifyExecutableAlloc) need a version.
+    if (res.timed_out) res.available = true;
     res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     if (res.available) {
         if (latest_th == null and probe_network) latest_job.run();
@@ -3079,7 +3083,7 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
         // If a previously verified executable at the exact same path suffered only a
         // transient `--version` timeout, keep the cached entry rather than falsely marking
         // an installed CLI as "not installed" and purging it from probe_cache.json.
-        if (!jobs[i].result.available and jobs[i].result.timed_out and jobs[i].result.path.len > 0) {
+        if (jobs[i].result.timed_out and jobs[i].result.path.len > 0) {
             if (prev_entry) |entry| if (entry == .object) {
                 const prev_avail = if (entry.object.get("Available")) |v| (v == .bool and v.bool) else false;
                 const prev_path = jsonStrField(entry.object, "Path");
@@ -3379,6 +3383,47 @@ test "AGY discovery verifies the CLI and finishes usage before starting ACP" {
     try testing.expect(result.available);
     try testing.expect(result.quota != null);
     try testing.expect(std.mem.indexOf(u8, result.models_json, "gemini-4-neon") != null);
+}
+
+test "probe keeps a runtime available when --version is slower than the timeout" {
+    // A wrapper script (for example ccp) starts a proxy before the CLI
+    // prints its version. The CLI runs, so the status probe keeps it
+    // available with an unknown version. An install check still needs a
+    // version, so verifyExecutableAlloc alone stays unavailable.
+    if (is_windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(d);
+    const path = try std.fs.path.join(a, &.{ d, "claude" });
+    defer a.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = "#!/bin/sh\nsleep 3\necho 2.1.337 (Claude Code)\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    // The script needs `sleep` from the host PATH (NixOS has no /bin/sleep).
+    var penv = try Env.initProcess(a);
+    defer penv.deinit();
+    const search = try std.fmt.allocPrint(a, "{s}:{s}", .{ d, penv.get("PATH") orelse "" });
+    defer a.free(search);
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    try env.map.put("PATH", search);
+
+    var verify = try verifyExecutableAlloc(a, path, 300, &env.map);
+    defer verify.deinit(a);
+    try testing.expect(!verify.available);
+    try testing.expectEqualStrings("", verify.version);
+
+    var r = try probeRuntimeAlloc(a, findSpec("claude").?, path, &.{d}, &env.map, null, "", 300, false, false, null);
+    defer r.deinit(a);
+    try testing.expect(r.available);
+    try testing.expectEqualStrings(path, r.path);
+    try testing.expectEqualStrings("", r.version);
+    try testing.expect(r.timed_out);
 }
 
 test "infoJson recomputes UpdateAvailable against cached LatestVersion when version changes" {

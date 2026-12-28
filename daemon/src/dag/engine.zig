@@ -1304,6 +1304,11 @@ fn workerMain(j: *Job) void {
         },
         .human => unreachable,
     };
+    if (j.exec != .shell) switch (outcome) {
+        .failed, .timeout_cancelled => |msg| writeAgentLog(j, msg),
+        .interrupted => |x| writeAgentLog(j, x.msg),
+        .ok, .cancelled => {},
+    };
     eng.onJobDone(j, outcome, thread_id, agent_run);
     j.arena.deinit();
     eng.allocator.destroy(j);
@@ -1465,6 +1470,17 @@ test "single-output Jev judge requires affirmative probability and configured co
     try std.testing.expect(!jevMayProceed(0.5, 0));
     try std.testing.expect(!jevMayProceed(0.7, 0.8));
     try std.testing.expect(jevMayProceed(0.8, 0.8));
+}
+
+/// Write the error of a failed agent or judge attempt to its node log. The
+/// node thread holds the transcript, but a turn that fails before the CLI
+/// starts has no transcript. The run result and `kephal flow logs` point to
+/// this file.
+fn writeAgentLog(j: *Job, msg: []const u8) void {
+    const io = gio();
+    if (std.fs.path.dirname(j.log_path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+    const line = std.fmt.allocPrint(j.arena.allocator(), "{s}\n", .{msg}) catch return;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.log_path, .data = line }) catch {};
 }
 
 fn watchdog(j: *Job, deadline_ms: i64) void {
@@ -1630,7 +1646,11 @@ fn ensureHeadlessProject(eng: *Engine) !void {
     try st.upsertProject(headless_project, path, json);
 }
 
-fn markThreadRole(eng: *Engine, thread_id: []const u8) void {
+/// Mark the thread of an agent node: role "dag-node", and the run cwd as its
+/// Worktree, so the turn runs in the run cwd (Go dagAgentRunner: Worktree =
+/// attempt.Cwd). Without it the turn runs in the project path. The headless
+/// project path of a Go store is the placeholder "__dag_headless__".
+fn markThreadRole(eng: *Engine, thread_id: []const u8, cwd: []const u8) void {
     const st = eng.store();
     const a = eng.allocator;
     const raw = (st.getThreadJsonAlloc(thread_id) catch return) orelse return;
@@ -1639,6 +1659,7 @@ fn markThreadRole(eng: *Engine, thread_id: []const u8) void {
     defer parsed.deinit();
     if (parsed.value != .object) return;
     parsed.value.object.put(parsed.arena.allocator(), "Role", .{ .string = "dag-node" }) catch return;
+    if (cwd.len > 0) parsed.value.object.put(parsed.arena.allocator(), "Worktree", .{ .string = cwd }) catch return;
     const out = std.json.Stringify.valueAlloc(a, parsed.value, .{}) catch return;
     defer a.free(out);
     st.updateThreadJson(thread_id, out) catch {};
@@ -1677,7 +1698,7 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
     {
         d.actor_mu.lockUncancelable(io);
         defer d.actor_mu.unlock(io);
-        markThreadRole(eng, thread_id);
+        markThreadRole(eng, thread_id, req.cwd);
         job.agent_thread_id = bound_thread;
     }
     const sparams = std.json.Stringify.valueAlloc(a, .{ .ThreadID = thread_id, .Text = req.prompt }, .{}) catch |e| {
