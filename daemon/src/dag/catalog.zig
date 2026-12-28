@@ -4,12 +4,14 @@
 //!   <data_dir>/dag/nodes/<hex(id)>.json
 //! The file name is the hex of the id because the GUI uses the display name
 //! as the id of a new workflow (gui/src/desktop/actions.zig:1355).
+//! For ids whose hex name would exceed 255 bytes use a prefixed digest.
 //! The Go daemon layout is read too: <data_dir>/workflows/<id>/flow.json,
 //! <data_dir>/nodes/<id>/node.json and the flat <data_dir>/<workflows|nodes>/<id>.json.
 //! A ":memory:" data dir (tests) has no catalog: lists are empty and saves fail.
 const std = @import("std");
 const model = @import("model.zig");
 const Allocator = std.mem.Allocator;
+const entry_limit = 8 << 20;
 
 pub const Kind = enum {
     workflows,
@@ -42,6 +44,12 @@ fn filePathAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) ![
     if (!model.validId(id)) return error.InvalidParams;
     const dir = try dirPathAlloc(a, data_dir, k);
     defer a.free(dir);
+    if (id.len * 2 + ".json".len > 255) {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(id, &digest, .{});
+        const name = "long-" ++ std.fmt.bytesToHex(digest, .lower) ++ ".json";
+        return std.fs.path.join(a, &.{ dir, name });
+    }
     const hex = try a.alloc(u8, id.len * 2);
     defer a.free(hex);
     const digits = "0123456789abcdef";
@@ -54,13 +62,33 @@ fn filePathAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) ![
     return std.fs.path.join(a, &.{ dir, name });
 }
 
+// Raw entries are spliced into studio RPC results. A partial JSON document
+// must never invalidate the response containing the other entries.
+fn entryId(a: Allocator, raw: []const u8) ![]const u8 {
+    const parsed = std.json.parseFromSliceLeaky(struct { id: []const u8 }, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidCatalogEntry,
+    };
+    if (!model.validId(parsed.id)) return error.InvalidCatalogEntry;
+    return parsed.id;
+}
+
+fn readEntry(a: Allocator, path: []const u8) ![]u8 {
+    const data = try std.Io.Dir.cwd().readFileAlloc(io(), path, a, .limited(entry_limit));
+    errdefer a.free(data);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    _ = try entryId(arena.allocator(), data);
+    return data;
+}
+
 pub fn loadAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !?[]u8 {
     const path = filePathAlloc(a, data_dir, k, id) catch |e| switch (e) {
         error.NotOnDisk, error.InvalidParams => return null,
         else => return e,
     };
     defer a.free(path);
-    if (std.Io.Dir.cwd().readFileAlloc(io(), path, a, .limited(8 << 20))) |raw| {
+    if (readEntry(a, path)) |raw| {
         return raw;
     } else |e| switch (e) {
         error.FileNotFound => {},
@@ -71,7 +99,7 @@ pub fn loadAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !?
     if (std.mem.indexOfAny(u8, id, "/\\") == null and !std.mem.eql(u8, id, "..") and !std.mem.eql(u8, id, ".")) {
         const package_path = try std.fs.path.join(a, &.{ data_dir, k.dirName(), id, k.packageFile() });
         defer a.free(package_path);
-        if (std.Io.Dir.cwd().readFileAlloc(io(), package_path, a, .limited(8 << 20))) |raw| {
+        if (readEntry(a, package_path)) |raw| {
             return raw;
         } else |e| switch (e) {
             error.FileNotFound, error.NotDir => {},
@@ -81,7 +109,7 @@ pub fn loadAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !?
         defer a.free(legacy_name);
         const legacy_path = try std.fs.path.join(a, &.{ data_dir, k.dirName(), legacy_name });
         defer a.free(legacy_path);
-        return std.Io.Dir.cwd().readFileAlloc(io(), legacy_path, a, .limited(8 << 20)) catch |e| switch (e) {
+        return readEntry(a, legacy_path) catch |e| switch (e) {
             error.FileNotFound => null,
             else => e,
         };
@@ -90,15 +118,17 @@ pub fn loadAlloc(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !?
 }
 
 pub fn save(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8, json: []const u8) !void {
-    const dir = try dirPathAlloc(a, data_dir, k);
-    defer a.free(dir);
-    try std.Io.Dir.cwd().createDirPath(io(), dir);
+    if (json.len > entry_limit) return error.StreamTooLong;
     const path = try filePathAlloc(a, data_dir, k, id);
     defer a.free(path);
-    const tmp = try std.fmt.allocPrint(a, "{s}.tmp", .{path});
-    defer a.free(tmp);
-    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = tmp, .data = json });
-    try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp, std.Io.Dir.cwd(), path, io());
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    if (!std.mem.eql(u8, id, try entryId(arena.allocator(), json))) return error.InvalidCatalogEntry;
+    var file = try std.Io.Dir.cwd().createFileAtomic(io(), path, .{ .replace = true, .make_path = true });
+    defer file.deinit(io());
+    try file.file.writeStreamingAll(io(), json);
+    try file.file.sync(io());
+    try file.replace(io());
 }
 
 pub fn delete(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !void {
@@ -112,7 +142,7 @@ pub fn delete(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !void
 
 /// Appends every <name>.json file of dir_path and, for the Go package layout,
 /// every <name>/<flow|node>.json, sorted by name.
-fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayList([]u8)) !void {
+fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayList([]u8), ids: *std.StringHashMap(void)) !void {
     var dir = std.Io.Dir.cwd().openDir(io(), dir_path, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound, error.NotDir => return,
         else => return e,
@@ -125,12 +155,14 @@ fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayLis
     }
     var it = dir.iterate();
     while (try it.next(io())) |entry| {
-        if (entry.kind == .directory) {
-            try names.append(a, try std.fs.path.join(a, &.{ entry.name, k.packageFile() }));
+        const name = if (entry.kind == .directory)
+            try std.fs.path.join(a, &.{ entry.name, k.packageFile() })
+        else if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".json"))
+            try a.dupe(u8, entry.name)
+        else
             continue;
-        }
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
-        try names.append(a, try a.dupe(u8, entry.name));
+        errdefer a.free(name);
+        try names.append(a, name);
     }
     std.mem.sort([]u8, names.items, {}, struct {
         fn lt(_: void, x: []u8, y: []u8) bool {
@@ -138,9 +170,19 @@ fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayLis
         }
     }.lt);
     for (names.items) |n| {
-        const raw = dir.readFileAlloc(io(), n, a, .limited(8 << 20)) catch continue;
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len == 0 or trimmed[0] != '{') {
+        const raw = dir.readFileAlloc(io(), n, a, .limited(entry_limit)) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        errdefer a.free(raw);
+        const id = entryId(ids.allocator, raw) catch |err| switch (err) {
+            error.InvalidCatalogEntry => {
+                a.free(raw);
+                continue;
+            },
+            else => return err,
+        };
+        if ((try ids.getOrPut(id)).found_existing) {
             a.free(raw);
             continue;
         }
@@ -160,33 +202,16 @@ pub fn listAlloc(a: Allocator, data_dir: []const u8, k: Kind) ![][]u8 {
         else => return e,
     };
     defer a.free(dir_path);
-    try appendJsonDir(a, dir_path, k, &out);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var ids = std.StringHashMap(void).init(arena.allocator());
+    try appendJsonDir(a, dir_path, k, &out, &ids);
     // The Go layout stays readable after the first save in the new layout. A saved
     // entry wins over a Go entry with the same id.
     const legacy_dir = try std.fs.path.join(a, &.{ data_dir, k.dirName() });
     defer a.free(legacy_dir);
-    const saved = out.items.len;
-    try appendJsonDir(a, legacy_dir, k, &out);
-    var i = saved;
-    while (i < out.items.len) {
-        const id = idOf(a, out.items[i]);
-        defer if (id) |x| a.free(x);
-        const dup = for (out.items[0..i]) |prev| {
-            const prev_id = idOf(a, prev) orelse continue;
-            defer a.free(prev_id);
-            if (id != null and std.mem.eql(u8, prev_id, id.?)) break true;
-        } else false;
-        if (dup) {
-            a.free(out.orderedRemove(i));
-        } else i += 1;
-    }
+    try appendJsonDir(a, legacy_dir, k, &out, &ids);
     return out.toOwnedSlice(a);
-}
-
-fn idOf(a: Allocator, raw: []const u8) ?[]u8 {
-    const parsed = std.json.parseFromSlice(struct { id: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true }) catch return null;
-    defer parsed.deinit();
-    return a.dupe(u8, parsed.value.id) catch null;
 }
 
 pub fn freeList(a: Allocator, list: [][]u8) void {
@@ -214,6 +239,45 @@ test "catalog save, list, load and delete through files" {
     const mem = try listAlloc(a, ":memory:", .nodes);
     defer freeList(a, mem);
     try std.testing.expectEqual(@as(usize, 0), mem.len);
+}
+
+test "catalog keeps the last good copy and skips incomplete raw plugin documents" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io(), ".", a);
+    defer a.free(root);
+    try tmp.dir.createDirPath(io(), "nodes");
+    try tmp.dir.writeFile(io(), .{ .sub_path = "nodes/bad.json", .data = "{\"id\":\"bad\",\"more\":" });
+    try t.expectError(error.InvalidCatalogEntry, loadAlloc(a, root, .nodes, "bad"));
+    const good = "{\"id\":\"ok\"}";
+    try save(a, root, .nodes, "ok", good);
+    try t.expectError(error.InvalidCatalogEntry, save(a, root, .nodes, "ok", "{\"id\":\"other\"}"));
+    const too_big = try a.alloc(u8, entry_limit + 1);
+    defer a.free(too_big);
+    try t.expectError(error.StreamTooLong, save(a, root, .nodes, "ok", too_big));
+    const nodes = try listAlloc(a, root, .nodes);
+    defer freeList(a, nodes);
+    try t.expectEqual(1, nodes.len);
+    try t.expectEqualStrings(good, nodes[0]);
+}
+
+test "long workflow names fit a single path component and round trip" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io(), ".", a);
+    defer a.free(root);
+    const part = "项目工作流批量编排和自动化操作";
+    const id = part ++ part ++ part ++ part;
+    const raw = "{\"id\":\"" ++ id ++ "\"}";
+    try save(a, root, .workflows, id, raw);
+    const data = (try loadAlloc(a, root, .workflows, id)).?;
+    defer a.free(data);
+    try std.testing.expectEqualStrings(raw, data);
+    try delete(a, root, .workflows, id);
+    try std.testing.expect(try loadAlloc(a, root, .workflows, id) == null);
 }
 
 test "catalog lists and loads the Go package layout next to saved entries" {
