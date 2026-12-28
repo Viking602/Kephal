@@ -1,5 +1,6 @@
 //! Private, per-application tailnet endpoints. No system routing changes.
 const std = @import("std");
+pub const Discovery = @import("discovery.zig");
 pub const Rpc = @import("quic/rpc.zig");
 pub const Quic = @import("quic/session.zig");
 pub const Node = @import("node.zig");

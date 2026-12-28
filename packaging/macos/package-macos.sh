@@ -361,11 +361,18 @@ cat > "$CONTENTS/Info.plist" <<PLIST
 	<string>1</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Find nearby Kephal computers and connect to sessions you authorize.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>
 </plist>
 PLIST
+
+mkdir -p "$RES_DIR/zh-Hans.lproj"
+cat > "$RES_DIR/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS'
+"NSLocalNetworkUsageDescription" = "在局域网中发现运行 Kephal 的电脑，并连接已获授权的会话。";
+STRINGS
 
 if command -v codesign >/dev/null 2>&1; then
   SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")

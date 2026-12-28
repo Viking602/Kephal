@@ -352,7 +352,7 @@ pub const State = struct {
 
     pub fn bind(s: *State, f: *b.Frame) !void {
         f.thread_model = if (f.s.bot_active) .{ .runtime = "bot", .model = f.thread.Model } else threadModel(f);
-        const key = if (f.s.bot_active) b.keyId(b.id("bot.draft"), f.thread.ID) else b.keyId(b.keyId(b.id("draft"), f.store.active_project), f.store.active_thread);
+        const key = if (f.s.machines.host) |host| (if (f.s.machines.new_project.len > 0) b.remote.newDraftKey(host.peer_id, f.s.machines.new_project) else b.remote.draftKey(host.peer_id, f.s.machines.thread_id)) else if (f.s.bot_active) b.keyId(b.id("bot.draft"), f.thread.ID) else b.keyId(b.keyId(b.id("draft"), f.store.active_project), f.store.active_thread);
         if (!s.drafts.contains(key)) {
             var d = try Draft.init(f.s.allocator, f.thread.Draft);
             errdefer d.deinit();
@@ -381,7 +381,7 @@ pub const State = struct {
         s.current = key;
         s.actions = .{};
         s.picker.row_effort = null;
-        if (f.thread.Model.len != 0) s.picker.remember(modelKey(selection(f)));
+        if (f.s.machines.host == null and f.thread.Model.len != 0) s.picker.remember(modelKey(selection(f)));
         s.trigger_key = null;
         s.hidden_trigger = null;
         closeAllMenus(s);
@@ -395,6 +395,19 @@ pub const State = struct {
         s.prev_new_session = null;
         s.prev_new_session_project = 0;
         s.dock_transition = null;
+    }
+
+    pub fn clearNewSessionOptions(s: *State, project: []const u8) void {
+        const key = b.keyId(b.keyId(b.id("draft"), project), "");
+        if (s.drafts.getPtr(key)) |d| {
+            d.perm_bytes.clearRetainingCapacity();
+            d.tier_bytes.clearRetainingCapacity();
+            d.orch_pending = false;
+            d.orch_planner_model.clearRetainingCapacity();
+            d.orch_planner_effort.clearRetainingCapacity();
+            d.orch_executor_model.clearRetainingCapacity();
+            d.orch_executor_effort.clearRetainingCapacity();
+        }
     }
 
     pub fn draft(s: *State) *Draft {
@@ -745,7 +758,7 @@ fn attachmentTargetHeight(f: *const b.Frame, files: []const b.p.Attachment, widt
     if (files.len == 0) return 0;
     const side: f32 = if (width < 680) 11 else 15;
     var flow = b.image_lightbox.AttachmentLayout{ .area = rect(0, 0, @max(1, width - side * 2), 0) };
-    for (files) |file| _ = flow.next(f.s.images != null and b.image_lightbox.isImage(file));
+    for (files) |file| _ = flow.next(f, file);
     return @max(62, flow.heightUsed() + 14);
 }
 
@@ -797,7 +810,7 @@ fn hasSavedNativeSession(thread: b.p.Thread, runtime: []const u8) bool {
 /// Detect when the user has switched execution Agent on an existing conversation
 /// with prior history so the composer can show how context will carry over.
 pub fn crossAgentNotice(f: *b.Frame) ?CrossAgentNotice {
-    if (f.s.bot_active or f.thread.ID.len == 0) return null;
+    if (f.s.bot_active or f.s.machines.host != null or f.thread.ID.len == 0) return null;
     const entries = f.snap.Timeline orelse return null;
     if (entries.len == 0) return null;
     const from_rt = lastExecutedRuntime(f);
@@ -1075,16 +1088,116 @@ test "Bot sends always address the conversation, including while busy" {
     _ = try c.finishFrame(false);
 }
 
+test "remote session uses ordinary composer Enter, steer, stop and permission actions with scoped drafts" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var local = try b.Store.init(t.allocator, "local");
+    defer local.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    try c.beginFrame(960, 720, 1, 1);
+    const snapshot = b.p.Tailnet.Snapshot{
+        .PeerID = "grant",
+        .ThreadID = "one",
+        .Threads = &.{.{ .ID = "one", .ProjectID = "p", .Runtime = "codex", .Title = "A" }},
+        .Projects = &.{.{ .ID = "p", .Name = "Remote project" }},
+        .Timeline = &.{
+            .{ .ID = "u", .Kind = "input", .Seq = 1, .Text = "Hello" },
+            .{ .ID = "a", .Kind = "assistant", .Seq = 2, .Text = "**Hello**", .Runtime = "codex" },
+        },
+        .Runs = &.{.{ .ThreadID = "one", .ID = "run", .State = "running", .Kind = "agent", .Runtime = "codex" }},
+        .Approvals = &.{
+            .{ .ThreadID = "one", .ID = "review", .RunID = "run", .State = "pending", .Summary = "Review", .Digest = "v1", .Reviewable = true },
+            .{ .ThreadID = "one", .ID = "host-only", .RunID = "run", .State = "pending" },
+        },
+        .HasOlder = true,
+    };
+    state.machines = .{
+        .host = .{ .peer_id = "grant", .control = true, .approve = true },
+        .thread_id = "one",
+        .threads = snapshot.Threads,
+        .projects = snapshot.Projects,
+        .conversation = try b.remote.Conversation.init(c.temp(), snapshot, 1024),
+        .enabled = true,
+        .ready = true,
+        .can_send = true,
+    };
+    var f = b.Frame{ .c = c, .s = &state, .store = &local, .snap = .{} };
+    var chat_store: b.Store = undefined;
+    try b.remote.bind(&f, &chat_store);
+    try t.expectEqualStrings("Remote project", f.project.Name);
+    try t.expectEqualStrings("Hello", f.store.timeline[0].Text);
+    try t.expectEqualStrings("**Hello**", f.store.timeline[1].Text);
+    try t.expectEqualStrings(f.thread.ID, f.run.?.ThreadID);
+    try t.expectEqual(1, f.snap.Approvals.?.len);
+    try t.expect(state.machines.conversation.host_review);
+    state.compose.send_on_enter = true;
+    const ed = &state.compose.draft().editor;
+    try ed.setText("hello");
+    try t.expect(try intercept(&f, .enter, .{}));
+    try t.expectEqualStrings("hello", ed.text());
+    try ed.setText("steer");
+    try t.expect(try intercept(&f, .enter, .{ .alt = true }));
+    try f.emit(.{ .cancel_run = .{ .RunID = "run" } });
+    try f.emit(.{ .decide_approval = .{ .ID = "review", .Digest = "v1", .Decision = "accept" } });
+    try f.emit(.{ .load_history_to_seq = 0 });
+    try f.emit(.{ .save_draft = .{ .thread_id = "one", .text = "private" } });
+    try f.emit(.{ .open_link = "file:///private" });
+    try f.emit(.{ .decide_approval = .{ .ID = "review", .Digest = "v1", .Decision = "acceptForSession" } });
+    state.machines.ready = false;
+    state.machines.can_send = false;
+    try t.expect(try intercept(&f, .enter, .{}));
+    try f.emit(.{ .cancel_run = .{ .RunID = "run" } });
+    const actions = f.actions.items;
+    try t.expectEqual(5, actions.len);
+    for (actions) |action| {
+        try t.expectEqualStrings("grant", action.machine.operate.peer);
+        try t.expectEqualStrings("one", action.machine.operate.thread);
+    }
+    try t.expectEqualStrings("hello", actions[0].machine.operate.intent.send.text);
+    try t.expectEqualStrings("", actions[0].machine.operate.intent.send.run);
+    try t.expectEqualStrings("run", actions[1].machine.operate.intent.send.run);
+    try t.expectEqualStrings("run", actions[2].machine.operate.intent.cancel);
+    try t.expectEqualStrings("allow_once", actions[3].machine.operate.intent.decide.Decision);
+    try t.expectEqualStrings("v1", actions[3].machine.operate.intent.decide.Digest);
+    try t.expect(actions[4].machine.operate.intent == .older);
+
+    state.machines.thread_id = "";
+    state.machines.new_project = "p";
+    state.machines.conversation = .{};
+    state.machines.can_send = true;
+    f.actions.clearRetainingCapacity();
+    try b.remote.bind(&f, &chat_store);
+    try t.expect(isNewSessionCanvas(&f));
+    try t.expect(!hasInstallCard(&f));
+    try t.expectEqual(b.remote.newDraftKey("grant", "p"), state.compose.current.?);
+    try state.compose.draft().editor.setText("First message");
+    try t.expect(try intercept(&f, .enter, .{}));
+    try t.expectEqual(1, f.actions.items.len);
+    const first = f.actions.items[0].machine.operate;
+    try t.expectEqualStrings("p", first.intent.start.project);
+    try t.expectEqualStrings("grant", first.peer);
+    try t.expectEqualStrings("", first.thread);
+    try t.expectEqualStrings("First message", first.intent.start.text);
+    _ = try c.finishFrame(false);
+}
+
 fn submitMode(f: *b.Frame, force_steer: bool) !void {
     if (f.s.bot_active) return submitBot(f);
     const d = f.s.compose.draft();
     if (d.editor.composition() != null) return;
     const raw_src = std.mem.trim(u8, d.editor.text(), " \n\r\t");
-    const has_ann = f.s.timeline.annotations.items.items.len > 0;
+    const has_ann = f.s.machines.host == null and f.s.timeline.annotations.items.items.len > 0;
     if (raw_src.len == 0 and !hasStructuredDraft(d) and !has_ann) return;
     const steer = f.run != null and force_steer;
     const run_rt = activeRunRuntime(f);
     if (steer and (!f.store.connected or !canSteer(f.run, run_rt) or draftSteerBlock(d, run_rt) != null)) return;
+    if (f.s.machines.host != null) {
+        // Keep the draft until the outbox confirms the durable write.
+        if (steer and d.editor.text().len > 32 * 1024) return;
+        return b.remote.send(f, d.editor.text(), steer);
+    }
     const a = f.c.temp();
     const formatted = if (has_ann) try b.chat_annotations.formatForPrompt(a, f.s.timeline.annotations.items.items, raw_src) else try a.dupe(u8, raw_src);
     if (steer and formatted.len > 32 * 1024) return;
@@ -1153,7 +1266,7 @@ fn addChoice(a: A, items: *std.ArrayList(Choice), choice: Choice, query: []const
 }
 
 fn candidates(f: *b.Frame, tr: b.core.editor_core.Trigger) ![]const Choice {
-    if (f.s.bot_active) return &.{};
+    if (f.s.bot_active or f.s.machines.host != null) return &.{};
     var items: std.ArrayList(Choice) = .empty;
     const a = f.c.temp();
     if (tr.kind == .mention) {
@@ -1313,6 +1426,10 @@ fn intercept(f: *b.Frame, k: w.Key, mods: w.Mods) !bool {
 }
 
 fn composerPlaceholder(f: *b.Frame) []const u8 {
+    if (f.s.machines.host) |host| {
+        if (!host.control or f.thread.Archived) return f.s.tr("Read-only session", "此会话仅可查看");
+        if (f.s.machines.offline and f.s.machines.can_send) return f.s.tr("Offline · Send when reconnected", "当前离线，恢复连接后发送");
+    }
     if (f.s.bot_active) {
         return std.fmt.allocPrint(f.c.temp(), "{s}{s}{s}", .{ f.s.tr("Message ", "给 "), f.thread.Title, f.s.tr("", " 发消息") }) catch f.s.tr("Message your bot…", "给 Bot 发消息…");
     }
@@ -1373,14 +1490,16 @@ fn textArea(f: *b.Frame, r: b.R) !void {
             if (pt.y < s.dock_rect.bottom() - 42) ev.target = editor_id;
         }
     }
+    const plain = f.s.bot_active or f.s.machines.host != null;
     const options = w.EditorOptions{
         .font = .{ .px = f.s.chat_font_size },
         .borderless = true,
         .placeholder = composerPlaceholder(f),
+        .read_only = if (f.s.machines.host) |host| !host.control or f.thread.Archived else false,
         .auto_grow_lines = s.editor_max_lines,
-        .before_paste = if (f.s.bot_active) null else pasteComposerAttachment,
-        .paste_text = if (f.s.bot_active) null else pasteMessage,
-        .inline_tokens = if (f.s.bot_active) null else sessionRefTokens,
+        .before_paste = if (plain) null else pasteComposerAttachment,
+        .paste_text = if (plain) null else pasteMessage,
+        .inline_tokens = if (plain) null else sessionRefTokens,
     };
     var start: usize = 0;
     for (routed, 0..) |ev, i| {
@@ -1403,13 +1522,13 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     const d = s.draft();
     const result = try w.textArea(c, editor_id, r, &d.editor, options);
     if (result.changed) {
-        if (!f.s.bot_active) {
+        if (!plain) {
             d.dirty_draft = true;
             d.last_edit_time = c.now;
         }
         c.requestFrame();
     }
-    if (!f.s.bot_active and d.dirty_draft and f.thread.ID.len > 0 and c.now > d.last_edit_time and c.now - d.last_edit_time >= f.s.draft_save_debounce_sec) {
+    if (!plain and d.dirty_draft and f.thread.ID.len > 0 and c.now > d.last_edit_time and c.now - d.last_edit_time >= f.s.draft_save_debounce_sec) {
         d.dirty_draft = false;
         try f.emit(.{ .save_draft = .{ .thread_id = f.thread.ID, .text = try c.temp().dupe(u8, d.editor.text()) } });
     }
@@ -1816,7 +1935,9 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
 
 pub fn selectRow(f: *b.Frame, row: models.Row, explicit_effort: ?[]const u8) !void {
     const s = &f.s.compose;
-    const changing = !row.matches(selection(f));
+    const prev = selection(f);
+    const changing = !row.matches(prev);
+    const switching_runtime = changing and !b.same(models.canonical(prev.runtime), models.canonical(row.choice.runtime));
     const inherited = (try savedEffort(f, row)) orelse b.fallback(s.draft().effort_bytes.items, f.thread.Effort);
     const level = explicit_effort orelse try rowEffort(f, row);
     const switching_mode = b.same(level, "persistent") or b.same(inherited, "persistent") or b.same(s.draft().effort_bytes.items, "persistent") or b.same(f.s.last_effort, "persistent");
@@ -1825,6 +1946,7 @@ pub fn selectRow(f: *b.Frame, row: models.Row, explicit_effort: ?[]const u8) !vo
         try s.draft().setModel(row.choice);
         s.draft().effort_bytes.clearRetainingCapacity();
         s.draft().effort_pending = false;
+        if (switching_runtime and f.thread.ID.len > 0) s.draft().perm_bytes.clearRetainingCapacity();
     }
     s.picker.remember(modelKey(row.choice));
     try f.emit(.{ .select_model = row.choice });
@@ -2161,6 +2283,45 @@ const Toolbar = struct {
     }
 };
 
+test "playing a draft video preserves the attachment and its remove button never plays it" {
+    const t = std.testing;
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(t.allocator, 740, 235, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            const frame = b.Frame.get(c);
+            frame.actions = .empty;
+            try frame.s.compose.bind(frame);
+            try paint(frame, area);
+        }
+    };
+    tester.setView(View.draw, &f);
+    try tester.frame();
+    try work.compose.addAttachment(.{ .name = "clip.mp4", .path = if (std.fs.path.sep == '/') "/tmp/clip.mp4" else "C:\\clip.mp4" });
+    tester.ctx.requestFrame();
+    try tester.advance(16);
+    try tester.advance(400);
+    const key = w.childId(b.id("attachment"), 0);
+    for ([_]u64{ key, b.keyId(key, "remove") }, 0..) |id, index| {
+        const r = for (tester.ctx.layout.hitRegions()) |hit| {
+            if (hit.id == id) break hit.rect.intersect(hit.clip);
+        } else return error.MissingControl;
+        const x = r.x + r.w / 2;
+        const y = r.y + r.h / 2;
+        try t.expectEqual(id, tester.hitIdAt(x, y).?);
+        try tester.click(x, y);
+        try tester.advance(16);
+        try t.expectEqual(1 - index, work.compose.draft().files.items.len);
+        try t.expectEqual(1 - index, f.actions.items.len);
+        if (index == 0) try t.expect(f.actions.items[0] == .play_video);
+    }
+}
+
 test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
     const t = std.testing;
     for ([_]f32{ 0, 71, 104 }) |tier| {
@@ -2218,9 +2379,9 @@ fn paintUnifiedCapsule(
     s.orch_rect = if (has_orch) r_right else .{};
 
     // Hit controls registered before painting capsule interior.
-    const left_hit = try c.control(b.id("model.open"), r_left, true);
+    const left_hit = try c.control(b.id("model.open"), r_left, f.s.machines.host == null);
     const right_hit: w.Interaction = if (has_effort)
-        try c.control(b.id("composer.effort"), r_right, true)
+        try c.control(b.id("composer.effort"), r_right, f.s.machines.host == null)
     else if (has_orch)
         try c.control(b.id("composer.orch"), r_right, true)
     else
@@ -2326,7 +2487,7 @@ fn paintUnifiedCapsule(
         try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, 12), null);
         zx += 16;
 
-        if (has_effort and b.same(effort_level, "persistent")) {
+        if (has_effort and (current == null or b.same(effort_level, "persistent"))) {
             try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, p.accent, true);
             zx += 19;
             try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, p.accent, false);
@@ -2373,20 +2534,21 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
     const s = &f.s.compose;
     const p = c.palette;
     const active_mode = b.fallback(f.thread.WorkspaceMode, f.s.workspace_mode);
-    const is_wt = b.same(active_mode, "worktree");
-    const mode_lbl = if (is_wt) f.s.tr("Isolated worktree", "独立工作树") else f.s.tr("Current checkout", "当前工作副本");
+    const remote = f.s.machines.host != null;
+    const is_wt = !remote and b.same(active_mode, "worktree");
+    const mode_lbl = if (f.s.machines.host) |host| b.fallback(host.name, host.device_id) else if (is_wt) f.s.tr("Isolated worktree", "独立工作树") else f.s.tr("Current checkout", "当前工作副本");
     const wt_w = @min(strip.w * 0.64, 42 + try b.textWidth(c, mode_lbl, 12, .medium));
     const wt_r = rect(strip.x, strip.y, wt_w, 24);
     s.worktree_rect = wt_r;
 
-    const wt_hit = try c.control(b.id("composer.worktree"), wt_r, true);
+    const wt_hit = try c.control(b.id("composer.worktree"), wt_r, !remote);
     if (wt_hit.hovered or s.worktree_open) try c.box(wt_r, 7, b.ui.glass.glassHoverBg(p));
     if (wt_hit.focused and c.focus_visible) try c.border(wt_r, 7, @splat(0), p.focus, 1);
     const wt_ink = if (is_wt) p.accent else if (wt_hit.hovered) p.text else p.text_muted;
-    try c.icon(if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, wt_r.y + 5.75, 12.5, 12.5), wt_ink);
+    try c.icon(if (remote) .monitor else if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, wt_r.y + 5.75, 12.5, 12.5), wt_ink);
     try c.labelWeight(rect(wt_r.x + 23, wt_r.y, @max(0, wt_r.w - 40), wt_r.h), mode_lbl, 12, .medium, wt_ink, false);
     const wt_chev = try c.tween(b.id("composer.worktree.chev"), if (s.worktree_open) 1 else 0, 0.16, .easeOut);
-    try b.live_shimmer.paintDownChevron(c, rect(wt_r.right() - 16, wt_r.y + 6.25, 11.5, 11.5), wt_chev, wt_ink);
+    if (!remote) try b.live_shimmer.paintDownChevron(c, rect(wt_r.right() - 16, wt_r.y + 6.25, 11.5, 11.5), wt_chev, wt_ink);
     if (wt_hit.clicked) {
         const next_open = !s.worktree_open;
         closeAllMenus(s);
@@ -2416,7 +2578,6 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     const focused = c.layout.focused == b.id("composer.editor");
     try c.region(b.id("composer.dock"), r, false, .default);
     try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .liquid);
-    try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 25, 1);
     state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
     try textArea(f, state.editor_rect);
     const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
@@ -2473,9 +2634,6 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     try b.ui.glass.paintFloatingSurface(c, r, 14, focused, .liquid);
     try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
-    if (s.marquee.focus_alpha < 0.99 and !f.s.dragging_files) {
-        try b.ui.glass.paintFloatingDockTopCatchlight(c, r, 14, 1 - s.marquee.focus_alpha);
-    }
 
     var top = r.y + 13;
 
@@ -2527,10 +2685,9 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         if (clip_h < target_att_h - 0.5) try c.scene.pushClip(c.pixels(rect(r.x + side_pad - 2, att_top - 4, r.w - side_pad * 2 + 4, clip_h + 4)), 0);
         var flow = b.image_lightbox.AttachmentLayout{ .area = rect(r.x + side_pad, att_top, r.w - side_pad * 2, 0) };
         for (d.files.items, 0..) |file, i| {
-            const image = f.s.images != null and b.image_lightbox.isImage(file);
-            const chip = flow.next(image);
+            const chip = flow.next(f, file);
             const key = w.childId(b.id("attachment"), i);
-            if (image) {
+            if (b.image_lightbox.hasPreview(f, file)) {
                 try b.image_lightbox.attachmentThumbnail(f, key, chip, file);
                 const close = rect(chip.right() - 15, chip.y - 2, 17, 17);
                 const hit = try c.control(b.keyId(key, "remove"), close, true);
@@ -2560,10 +2717,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             try c.scene.pushClip(c.pixels(clip_r), 0);
             var flow = b.image_lightbox.AttachmentLayout{ .area = rect(r.x + side_pad, att_top, r.w - side_pad * 2, 0) };
             for (d.exiting_files.items) |file| {
-                const image = f.s.images != null and b.image_lightbox.isImage(file);
-                const chip = flow.next(image);
-                try c.border(chip, if (image) 10 else 12, p.surface_raised, p.border_subtle, 1);
-                if (!image) {
+                const preview = b.image_lightbox.hasPreview(f, file);
+                const chip = flow.next(f, file);
+                try c.border(chip, if (preview) 10 else 12, p.surface_raised, p.border_subtle, 1);
+                if (!preview) {
                     try c.fileIcon(b.fallback(file.path, file.name), rect(chip.x + 8, chip.y + (chip.h - 14) / 2, 14, 14));
                     try c.labelWeight(rect(chip.x + 26, chip.y, @max(0, chip.w - 34), chip.h), b.fallback(file.name, file.path), 12, .medium, p.text, false);
                 }
@@ -2589,16 +2746,18 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const full_catalog = s.picker_open or w.popoverMounted(c, picker_id) or s.effort_open;
     const catalog = try models.Catalog.init(f, selected, full_catalog);
     const current = catalog.find(selected);
-    const model_label = if (current) |row| row.label else models.runtimeName(selected.runtime);
-    const effort_level = if (current) |row| composerEffort(f, row) else "";
+    const model_label = if (f.s.machines.new_project.len != 0) f.s.tr("Project default", "项目默认") else if (current) |row| row.label else if (f.s.machines.host != null and f.thread.Model.len > 0) f.thread.Model else models.runtimeName(selected.runtime);
+    const effort_level = if (f.s.machines.host != null) f.thread.Effort else if (current) |row| composerEffort(f, row) else "";
     if (f.thread.ID.len == 0) s.recordResolved(selected, effort_level);
     const effort_label = models.effortLabel(f.s, effort_level);
-    const ready = std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or hasStructuredDraft(d) or f.s.timeline.annotations.items.items.len > 0;
+    const remote_view = f.s.machines;
+    const on_host = remote_view.host != null;
+    const ready = if (on_host) remote_view.can_send and std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 else std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or hasStructuredDraft(d) or f.s.timeline.annotations.items.items.len > 0;
 
     // 4a. Bottom-RIGHT actions: Send circle (30x30 r=15), Stop circle (30x30 r=15) left of Send, optional Steer.
     const run_rt = activeRunRuntime(f);
-    const steer = canSteer(f.run, run_rt) and ready and draftSteerBlock(d, run_rt) == null;
-    const pose = s.actions.sample(c, f.run != null, ready, steer);
+    const steer = (!on_host or remote_view.ready) and canSteer(f.run, run_rt) and ready and draftSteerBlock(d, run_rt) == null;
+    const pose = s.actions.sample(c, f.run != null and (!on_host or (remote_view.host.?.control and remote_view.ready)), ready, steer);
     const slot = Toolbar.height + Toolbar.gap;
     const end = r.right() - side_pad;
     const circles = pose.circles(end, toolbar_y);
@@ -2738,7 +2897,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     }
 
     // 4b. Measure both groups before allocating the remaining model width.
-    const has_tiers = current != null and current.?.service_tiers.len > 0;
+    const has_tiers = !on_host and current != null and current.?.service_tiers.len > 0;
     const show_speed = has_tiers or supportsSpeedRuntime(selected.runtime);
     const cur_tier = activeServiceTier(f, current);
     const tier_index = if (has_tiers) speedIndex(current.?.service_tiers, cur_tier) else 0;
@@ -2746,9 +2905,9 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const tier_lbl = localizedSpeedTitle(f.s, tier_opt.tier, tier_opt.name);
     const active_perm = activePermissionMode(f);
     const pm = findPermissionMode(active_perm);
-    const perm_lbl = f.s.tr(pm.en, pm.zh);
-    const has_orch = isOrchestratorAvailable(f, selected, current);
-    const has_effort = !has_orch and current != null and selected.runtime.len > 0;
+    const perm_lbl = if (on_host and !remote_view.host.?.control) f.s.tr("Read only", "只读") else if (on_host and f.thread.PermissionMode.len == 0) f.s.tr("Host policy", "主机权限") else f.s.tr(pm.en, pm.zh);
+    const has_orch = !on_host and isOrchestratorAvailable(f, selected, current);
+    const has_effort = if (on_host) f.thread.Effort.len != 0 else !has_orch and current != null and selected.runtime.len > 0;
     const orch_label: []const u8 = if (has_orch) blk: {
         const cfg = activeOrchestrator(f, try orchestratorRoles(f, current));
         break :blk try std.fmt.allocPrint(c.temp(), "{s}/{s}", .{ shortOrchToken(cfg.planner_model), shortOrchToken(cfg.executor_model) });
@@ -2795,7 +2954,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             (c.layout.focus_trap == null or (s.picker_open and !c.scheduler.modal_occludes_workbench)))
             toggle_picker = true;
     }
-    if (toggle_picker) {
+    if (!on_host and toggle_picker) {
         const next_open = !s.picker_open;
         closeAllMenus(s);
         s.picker_open = next_open;
@@ -2827,7 +2986,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     // 4c. The leading controls use the same geometry in every interaction state.
     const attach_r = Toolbar.button(r.x + side_pad, toolbar_y, Toolbar.height);
-    const att_hit = try c.control(b.id("composer.attach"), attach_r, true);
+    const att_hit = try c.control(b.id("composer.attach"), attach_r, !on_host);
     const attach_press = try w.ButtonPress.begin(c, b.id("composer.attach"), att_hit);
     try Toolbar.surface(c, attach_r, att_hit, attach_press);
     try c.icon(.paperclip, Toolbar.centered(attach_r, Toolbar.icon_size), if (att_hit.hovered) p.text else p.icon_muted);
@@ -2870,7 +3029,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
 
     const pr = Toolbar.button(left_x, toolbar_y, sizes.perm);
     s.perm_rect = pr;
-    const p_hit = try c.control(b.id("composer.perm"), pr, true);
+    const p_hit = try c.control(b.id("composer.perm"), pr, !on_host);
     const perm_press = try w.ButtonPress.begin(c, b.id("composer.perm"), .{ .hovered = p_hit.hovered or s.perm_open, .pressed = p_hit.pressed, .clicked = p_hit.clicked });
     try Toolbar.surface(c, pr, p_hit, perm_press);
     const p_ink = if (p_hit.hovered) p.text else if (b.same(pm.id, "full-access")) p.text_muted else p.accent;
@@ -3013,6 +3172,56 @@ test "composer permission precedence normalizes runtime defaults, saved threads 
     for ([_][]const u8{ "", "unrecognized", "full-access", "bypassPermissions", "bypass" }) |raw| try std.testing.expectEqualStrings("full-access", normalizePermissionMode(raw));
     for ([_][]const u8{ "approval-required", "default", "supervised" }) |raw| try std.testing.expectEqualStrings("approval-required", normalizePermissionMode(raw));
     for ([_][]const u8{ "auto-accept-edits", "accept-edits", "acceptEdits" }) |raw| try std.testing.expectEqualStrings("auto-accept-edits", normalizePermissionMode(raw));
+}
+
+test "switching runtime clears stale draft permission on existing threads and new-session reset clears draft options" {
+    const a = std.testing.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "perm-switch-test");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    try c.beginFrame(900, 500, 1, 1);
+
+    // 1. Existing thread: same-runtime model change keeps pending draft permission,
+    // while cross-runtime switch clears it so the daemon's normalized permission wins.
+    try store.select("p1", "t1");
+    var f = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = .{},
+        .thread = .{ .ID = "t1", .ProjectID = "p1", .Runtime = "claude", .Model = "claude-sonnet-4-6", .PermissionMode = "auto" },
+    };
+    try state.compose.bind(&f);
+    try setOwnedBytes(a, &state.compose.draft().perm_bytes, "auto");
+    try selectRow(&f, .{ .choice = .{ .runtime = "claude", .model = "claude-opus-4-6" }, .label = "Claude Opus" }, null);
+    try std.testing.expectEqualStrings("auto", state.compose.draft().perm_bytes.items);
+
+    try selectRow(&f, .{ .choice = .{ .runtime = "codex", .model = "gpt-5.4" }, .label = "GPT-5.4" }, null);
+    try std.testing.expectEqualStrings("", state.compose.draft().perm_bytes.items);
+    f.thread.Runtime = "codex";
+    f.thread.PermissionMode = "approval-required";
+    try std.testing.expectEqualStrings("approval-required", activePermissionMode(&f));
+
+    // 2. New session canvas: cross-runtime switch preserves explicit user choice,
+    // and clearNewSessionOptions resets it when starting a fresh session.
+    try store.select("p1", "");
+    var nf = b.Frame{
+        .c = c,
+        .s = &state,
+        .store = &store,
+        .snap = .{},
+        .thread = .{ .ID = "", .ProjectID = "p1" },
+    };
+    try state.compose.bind(&nf);
+    try setOwnedBytes(a, &state.compose.draft().perm_bytes, "approval-required");
+    try selectRow(&nf, .{ .choice = .{ .runtime = "claude", .model = "claude-sonnet-4-6" }, .label = "Claude Sonnet" }, null);
+    try std.testing.expectEqualStrings("approval-required", activePermissionMode(&nf));
+    state.compose.clearNewSessionOptions("p1");
+    try std.testing.expectEqualStrings("full-access", activePermissionMode(&nf));
+    _ = try c.finishFrame(false);
 }
 
 test "speed menu and pill resolve stale tiers and aliases against the current model" {

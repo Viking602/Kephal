@@ -444,7 +444,7 @@ fn hangingGlass(c: *b.C, r: b.R, radius: f32, is_sheet: bool, elevated: bool) !v
         // True frosted Liquid Glass pulldown sheet (matching floating composer & interactive docks):
         // real GPU Gaussian frost + curved edge bezel refraction + sculpted bevel + floating shadows,
         // without any opaque pre-veil blocking backdrop translucency.
-        const p = c.palette;
+        const p = b.ui.glass.overlayPalette(c.palette);
         const theme = b.ui.theme;
         const white = theme.hex(0xffffff);
         const q = c.pixels(surface);
@@ -468,10 +468,8 @@ fn hangingGlass(c: *b.C, r: b.R, radius: f32, is_sheet: bool, elevated: bool) !v
             0.36;
         const fill = alpha(tint, theme.glassTint(base_a, p.glass_level));
         var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.54, @splat(0));
-        lens.blur = theme.glassBlur(8.5, p.glass_level) * c.scale;
-        b.ui.glass.shapeLens(&lens, radius, c.scale, 1.72);
+        b.ui.glass.shapeOverlayLens(&lens, p, radius, 1.72);
         try c.scene.backdropGlassLens(q, rad_px, lens);
-        try b.ui.glass.paintFrostedLiquidRimWithBorder(c, surface, radius, true, b.ui.glass.floatingDockGlassBorder(p));
     } else try b.ui.glass.paintFloatingSurface(c, surface, radius, elevated, .liquid);
 }
 

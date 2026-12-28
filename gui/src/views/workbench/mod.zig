@@ -17,6 +17,8 @@ pub const min_split_width = min_conversation_width + 10 + min_workspace_width;
 pub const Point = core.geometry.Vec2;
 pub const quota_popover = @import("quota_popover.zig");
 pub const titlebar = @import("titlebar.zig");
+pub const remote = @import("remote.zig");
+pub const machines = @import("machines.zig");
 pub const sidebar = @import("sidebar.zig");
 pub const sidebar_dag_tree = @import("sidebar_dag_tree.zig");
 pub const sidebar_subagent_tree = @import("sidebar_subagent_tree.zig");
@@ -113,6 +115,7 @@ const chrome_table = std.enums.directEnumArray(Surface, Chrome, 0, .{
 });
 pub const PasteTarget = enum { composer, queue_edit };
 pub const WorkbenchAction = union(enum) {
+    machine: machines.Action,
     select_bot: []const u8,
     bot_panel: bot.Panel,
     bot_send: struct { id: []const u8, conversation: []const u8, text: []const u8 },
@@ -159,6 +162,7 @@ pub const WorkbenchAction = union(enum) {
     close,
     copy_text: []const u8,
     open_link: []const u8,
+    play_video: struct { file: markdown_view.ExternalFile, title: []const u8 },
     open_external_link: []const u8,
     reveal_link: []const u8,
     pick_attachments,
@@ -236,7 +240,7 @@ pub fn isAnimatingRun(f: *const Frame, maybe_run: ?p.Run) bool {
 pub fn runAllowsMotion(f: *const Frame, maybe_run: ?p.Run, kind: RunMotion) bool {
     const run = maybe_run orelse return false;
     if (!f.store.connected or !(same(run.State, "dispatching") or same(run.State, "running") or same(run.State, "cancelling"))) return false;
-    if (f.s.needs_reconcile and same(f.thread.ID, run.ThreadID)) return false;
+    if (f.s.machines.host == null and f.s.needs_reconcile and same(f.thread.ID, run.ThreadID)) return false;
     // A question parks activity indicators, but received text can still
     // finish revealing. The text pacer alone requests frames until it settles.
     return switch (sidebar.currentWaitPhase(f, run)) {
@@ -493,6 +497,7 @@ pub const WorkbenchState = struct {
     lightbox: image_lightbox.LightboxState = .{},
     mention_files: []const []const u8 = &.{},
     side: sidebar.State,
+    machines: machines.View = .{},
     timeline: chat.State,
     compose: composer.State,
     chrome: titlebar.State,
@@ -576,6 +581,8 @@ pub const Frame = struct {
     s: *WorkbenchState,
     store: *const Store,
     measured_telemetry: ?SessionTelemetry = null,
+    remote_chat: bool = false,
+    computers: []const machines.Choice = &.{},
     actions: std.ArrayList(WorkbenchAction) = .empty,
     context_link: []const u8 = "",
     bot_activity: []const bot.Activity = &.{},
@@ -592,6 +599,7 @@ pub const Frame = struct {
         return @ptrCast(@alignCast(c.user_data.?));
     }
     pub fn branchHead(f: *const Frame) p.GitHead {
+        if (f.s.machines.host != null) return .{ .name = fallback(f.thread.Branch, f.project.Branch) };
         if (f.s.branch_head) |head| return head;
         if (f.s.branches.len > 0) return p.GitHead.resolve("", false, "", f.s.branches);
         if (f.s.branches_loading) return .{};
@@ -621,11 +629,16 @@ pub const Frame = struct {
         }
     }
 
-    pub fn emit(f: *Frame, action: WorkbenchAction) !void {
+    pub fn emit(f: *Frame, input: WorkbenchAction) !void {
+        const action = if (f.remote_chat) (try remote.route(f, input)) orelse return else input;
         // Link targets can belong to Markdown caches evicted later in this frame.
         const a = f.c.temp();
         try f.actions.append(a, switch (action) {
             .open_link => |url| .{ .open_link = try a.dupe(u8, url) },
+            .play_video => |v| .{ .play_video = .{
+                .file = .{ .path = try a.dupe(u8, v.file.path), .project_root_len = v.file.project_root_len },
+                .title = try a.dupe(u8, v.title),
+            } },
             .preview_local_web => |url| .{ .preview_local_web = try a.dupe(u8, url) },
             else => action,
         });
@@ -822,7 +835,7 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
         try c.labelWeight(rect(bar.x + 98, bar.y, bar.w - 114, bar.h), label, 13, .medium, p_pal.text, false);
         return;
     }
-    var needs_reconcile = s.needs_reconcile;
+    var needs_reconcile = s.machines.host == null and s.needs_reconcile;
     for (f.snap.Runs orelse &.{}) |run| {
         if (same(run.ThreadID, f.thread.ID) and same(run.State, "needs_reconcile")) {
             needs_reconcile = true;
@@ -874,143 +887,145 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
     var edge = bar.right() - 14;
     const stats_first = c.scene.items.items.len;
     edge = try telemetry.paintSessionPill(f, bar, edge);
-    s.changes_fx.update(f);
-    const ch_vis: f32 = @floatCast(std.math.clamp(s.changes_fx.vis.value, 0, 1));
-    if ((ch_vis > 0.005 or s.changes.files > 0) and bar.w > 230) {
-        const shown_files: usize = @max(@as(usize, 1), @as(usize, @intFromFloat(@round(@max(0, s.changes_fx.disp_files.value)))));
-        const shown_added: i64 = @intFromFloat(@round(@max(0, s.changes_fx.disp_added.value)));
-        const shown_removed: i64 = @intFromFloat(@round(@max(0, s.changes_fx.disp_removed.value)));
-        const labels = [_][]const u8{
-            try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ shown_files, s.tr(if (shown_files == 1) "file" else "files", "个文件") }),
-            try std.fmt.allocPrint(c.temp(), "+{d}", .{shown_added}),
-            try std.fmt.allocPrint(c.temp(), "-{d}", .{shown_removed}),
-        };
-        const weights = [_]w.FontWeight{ .medium, .semibold, .semibold };
-        var widths: [3]f32 = undefined;
-        var shown_w: f32 = 30;
-        for (labels, weights, &widths) |label, face_weight, *tw| {
-            tw.* = try tnumWidth(c, label, 11, face_weight);
-            shown_w += tw.*;
-        }
-        // Measure target width and fixed column widths from settled change counts so the
-        // capsule unfolds cleanly and digits never wobble sideways while rolling.
-        var goal_widths = widths;
-        var target_w = shown_w;
-        if (s.changes.files > 0) {
-            const goal_labels = [_][]const u8{
-                try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
-                try std.fmt.allocPrint(c.temp(), "+{d}", .{@max(@as(i64, 0), s.changes.added)}),
-                try std.fmt.allocPrint(c.temp(), "-{d}", .{@max(@as(i64, 0), s.changes.removed)}),
+    if (s.machines.host == null) {
+        s.changes_fx.update(f);
+        const ch_vis: f32 = @floatCast(std.math.clamp(s.changes_fx.vis.value, 0, 1));
+        if ((ch_vis > 0.005 or s.changes.files > 0) and bar.w > 230) {
+            const shown_files: usize = @max(@as(usize, 1), @as(usize, @intFromFloat(@round(@max(0, s.changes_fx.disp_files.value)))));
+            const shown_added: i64 = @intFromFloat(@round(@max(0, s.changes_fx.disp_added.value)));
+            const shown_removed: i64 = @intFromFloat(@round(@max(0, s.changes_fx.disp_removed.value)));
+            const labels = [_][]const u8{
+                try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ shown_files, s.tr(if (shown_files == 1) "file" else "files", "个文件") }),
+                try std.fmt.allocPrint(c.temp(), "+{d}", .{shown_added}),
+                try std.fmt.allocPrint(c.temp(), "-{d}", .{shown_removed}),
             };
-            target_w = 30;
-            for (goal_labels, weights, &goal_widths) |label, face_weight, *gw| {
-                gw.* = try tnumWidth(c, label, 11, face_weight);
-                target_w += gw.*;
+            const weights = [_]w.FontWeight{ .medium, .semibold, .semibold };
+            var widths: [3]f32 = undefined;
+            var shown_w: f32 = 30;
+            for (labels, weights, &widths) |label, face_weight, *tw| {
+                tw.* = try tnumWidth(c, label, 11, face_weight);
+                shown_w += tw.*;
             }
-        }
-        const width_key = id("header.changes.width");
-        const live_w: f32 = if (ch_vis < 0.995 and s.changes.files > 0) blk: {
-            (try c.memory(width_key)).tween = .init(target_w, target_w, 0, .disclosureOpen);
-            break :blk target_w;
-        } else try c.tweenInteractive(width_key, target_w, 0.22, .disclosureOpen);
-        const width = @max(shown_w, live_w);
-        const edge_key = id("header.changes.edge");
-        const raw_edge: f32 = if (hdr_starting or ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
-            (try c.memory(edge_key)).tween = .init(edge, edge, 0, .disclosureOpen);
-            break :blk edge;
-        } else try c.tweenInteractive(edge_key, edge, 0.18, .disclosureOpen);
-        const live_edge = @min(raw_edge, edge);
-        if (live_edge - width >= bar.x + 80) {
-            const entering = s.changes.files > 0;
-            const anim_unfold = ch_vis < 0.999 and !c.scheduler.reduce_motion;
-            const min_w: f32 = if (entering) @min(width, 36.0) else @min(width, width * 0.68);
-            const vis_w: f32 = if (anim_unfold) min_w + (width - min_w) * ch_vis else width;
-            const pill = rect(live_edge - width, bar.y + (bar.h - 24) / 2, width, 24);
-            const pill_vis = rect(live_edge - vis_w, pill.y, vis_w, pill.h);
-            const interactive = s.changes.files > 0;
-            const v: w.Interaction = if (interactive) try c.control(id("header.changes"), pill, true) else .{};
-            if (ch_vis > 0.005) {
-                const press = try w.ButtonPress.begin(c, id("header.changes"), v);
-                defer press.apply(c, pill_vis);
-                if (interactive) press.trackPointer(c, pill_vis);
-                // Layer 1: true-radius Liquid Glass capsule shell unfolding leftward from `live_edge`
-                // (never squashes semicircular endcaps or blurs the 1px hairline border).
-                const shell_first = c.scene.items.items.len;
-                const shell_clip = c.scene.clips.items.len;
-                try ui.glass.paintLiquidButtonEx(
-                    c,
-                    pill_vis,
-                    pill_vis.h * 0.5,
-                    .glass,
-                    v.hovered,
-                    v.pressed,
-                    v.focused,
-                    false,
-                    press.hover,
-                    press.lean(c, pill_vis),
-                    std.math.clamp(press.amount, 0, 1),
-                    press.light,
-                );
-                const pulse_v: f32 = @floatCast(std.math.clamp(s.changes_fx.pulse.value, 0, 1));
-                if (pulse_v > 0.005) {
-                    const pulse_ink = switch (s.changes_fx.tone) {
-                        .added => p_pal.ok_text,
-                        .removed => p_pal.fail_accent,
-                        .neutral => p_pal.accent,
-                    };
-                    const fill_a: f32 = (if (p_pal.dark) @as(f32, 0.11) else 0.08) * pulse_v;
-                    const edge_a: f32 = (if (p_pal.dark) @as(f32, 0.42) else 0.30) * pulse_v;
-                    try c.border(pill_vis, pill_vis.h * 0.5, ui.theme.withAlpha(pulse_ink, fill_a), ui.theme.withAlpha(pulse_ink, edge_a), 1 / c.scale);
-                    if (p_pal.glass_level > 0.005 and !ui.theme.system_high_contrast) {
-                        const sheen = if (p_pal.dark) ui.theme.rgba(255, 255, 255, 0.09 * pulse_v) else ui.theme.rgba(255, 255, 255, 0.34 * pulse_v);
-                        try ui.glass.paintGlassOpticalSheen(c, pill_vis, pill_vis.h * 0.5, sheen, ui.theme.withAlpha(pulse_ink, edge_a * 0.70));
-                    }
+            // Measure target width and fixed column widths from settled change counts so the
+            // capsule unfolds cleanly and digits never wobble sideways while rolling.
+            var goal_widths = widths;
+            var target_w = shown_w;
+            if (s.changes.files > 0) {
+                const goal_labels = [_][]const u8{
+                    try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ s.changes.files, s.tr(if (s.changes.files == 1) "file" else "files", "个文件") }),
+                    try std.fmt.allocPrint(c.temp(), "+{d}", .{@max(@as(i64, 0), s.changes.added)}),
+                    try std.fmt.allocPrint(c.temp(), "-{d}", .{@max(@as(i64, 0), s.changes.removed)}),
+                };
+                target_w = 30;
+                for (goal_labels, weights, &goal_widths) |label, face_weight, *gw| {
+                    gw.* = try tnumWidth(c, label, 11, face_weight);
+                    target_w += gw.*;
                 }
-                if (ch_vis < 0.999) {
-                    const shell_op: f32 = if (entering) std.math.clamp(ch_vis / 0.44, 0, 1) else std.math.clamp(ch_vis / 0.85, 0, 1);
-                    const sy: f32 = if (c.scheduler.reduce_motion) 1.0 else 0.94 + 0.06 * ch_vis;
-                    c.scene.applyPoseAndOpacity(shell_first, shell_clip, 0, 0, 1.0, sy, (pill_vis.x + pill_vis.w * 0.5) * c.scale, (pill_vis.y + pill_vis.h * 0.5) * c.scale, shell_op);
-                }
-
-                // Layer 2: staggered, jitter-free tabular counters clipped strictly inside the unfolding capsule.
-                const text_op: f32 = if (ch_vis >= 0.999) 1.0 else if (entering)
-                    std.math.clamp(std.math.clamp((ch_vis - 0.16) / 0.84, 0, 1) / 0.52, 0, 1)
-                else
-                    std.math.clamp((ch_vis - 0.25) / 0.75, 0, 1);
-                if (text_op > 0.005) {
-                    if (anim_unfold) try c.scene.pushClip(c.pixels(pill_vis.inset(.symmetric(5, 0))), 0);
-                    defer if (anim_unfold) c.scene.popClip() catch unreachable;
-                    const text_first = c.scene.items.items.len;
-                    const text_clip = c.scene.clips.items.len;
-                    const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
-                    const slot_total: f32 = 30 + goal_widths[0] + goal_widths[1] + goal_widths[2];
-                    var slot_x = pill.x + (pill.w - slot_total) * 0.5 + 9;
-                    for (labels, weights, widths, goal_widths, inks) |label, face_weight, tw, gw, text_ink| {
-                        const slot_w = @max(tw, gw);
-                        const draw_x = slot_x + (slot_w - tw);
-                        try composer.drawTnumLabel(c, rect(draw_x, pill.y, tw + 1, pill.h), label, 11, face_weight, false, text_ink);
-                        slot_x += slot_w + 6;
-                    }
-                    if (ch_vis < 0.999) {
-                        if (c.scheduler.reduce_motion) {
-                            c.scene.applyPoseAndOpacity(text_first, text_clip, 0, 0, 1, 1, 0, 0, text_op);
-                        } else if (entering) {
-                            const content_u: f32 = std.math.clamp((ch_vis - 0.16) / 0.84, 0, 1);
-                            const sc: f32 = 0.965 + 0.035 * content_u;
-                            const dx: f32 = (1.0 - content_u) * 5.0 * c.scale;
-                            c.scene.applyPoseAndOpacity(text_first, text_clip, dx, 0, sc, sc, (pill.x + pill.w * 0.5) * c.scale, (pill.y + pill.h * 0.5) * c.scale, text_op);
-                        } else {
-                            c.scene.applyPoseAndOpacity(text_first, text_clip, 0, 0, 1, 1, 0, 0, text_op);
+            }
+            const width_key = id("header.changes.width");
+            const live_w: f32 = if (ch_vis < 0.995 and s.changes.files > 0) blk: {
+                (try c.memory(width_key)).tween = .init(target_w, target_w, 0, .disclosureOpen);
+                break :blk target_w;
+            } else try c.tweenInteractive(width_key, target_w, 0.22, .disclosureOpen);
+            const width = @max(shown_w, live_w);
+            const edge_key = id("header.changes.edge");
+            const raw_edge: f32 = if (hdr_starting or ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
+                (try c.memory(edge_key)).tween = .init(edge, edge, 0, .disclosureOpen);
+                break :blk edge;
+            } else try c.tweenInteractive(edge_key, edge, 0.18, .disclosureOpen);
+            const live_edge = @min(raw_edge, edge);
+            if (live_edge - width >= bar.x + 80) {
+                const entering = s.changes.files > 0;
+                const anim_unfold = ch_vis < 0.999 and !c.scheduler.reduce_motion;
+                const min_w: f32 = if (entering) @min(width, 36.0) else @min(width, width * 0.68);
+                const vis_w: f32 = if (anim_unfold) min_w + (width - min_w) * ch_vis else width;
+                const pill = rect(live_edge - width, bar.y + (bar.h - 24) / 2, width, 24);
+                const pill_vis = rect(live_edge - vis_w, pill.y, vis_w, pill.h);
+                const interactive = s.changes.files > 0;
+                const v: w.Interaction = if (interactive) try c.control(id("header.changes"), pill, true) else .{};
+                if (ch_vis > 0.005) {
+                    const press = try w.ButtonPress.begin(c, id("header.changes"), v);
+                    defer press.apply(c, pill_vis);
+                    if (interactive) press.trackPointer(c, pill_vis);
+                    // Layer 1: true-radius Liquid Glass capsule shell unfolding leftward from `live_edge`
+                    // (never squashes semicircular endcaps or blurs the 1px hairline border).
+                    const shell_first = c.scene.items.items.len;
+                    const shell_clip = c.scene.clips.items.len;
+                    try ui.glass.paintLiquidButtonEx(
+                        c,
+                        pill_vis,
+                        pill_vis.h * 0.5,
+                        .glass,
+                        v.hovered,
+                        v.pressed,
+                        v.focused,
+                        false,
+                        press.hover,
+                        press.lean(c, pill_vis),
+                        std.math.clamp(press.amount, 0, 1),
+                        press.light,
+                    );
+                    const pulse_v: f32 = @floatCast(std.math.clamp(s.changes_fx.pulse.value, 0, 1));
+                    if (pulse_v > 0.005) {
+                        const pulse_ink = switch (s.changes_fx.tone) {
+                            .added => p_pal.ok_text,
+                            .removed => p_pal.fail_accent,
+                            .neutral => p_pal.accent,
+                        };
+                        const fill_a: f32 = (if (p_pal.dark) @as(f32, 0.11) else 0.08) * pulse_v;
+                        const edge_a: f32 = (if (p_pal.dark) @as(f32, 0.42) else 0.30) * pulse_v;
+                        try c.border(pill_vis, pill_vis.h * 0.5, ui.theme.withAlpha(pulse_ink, fill_a), ui.theme.withAlpha(pulse_ink, edge_a), 1 / c.scale);
+                        if (p_pal.glass_level > 0.005 and !ui.theme.system_high_contrast) {
+                            const sheen = if (p_pal.dark) ui.theme.rgba(255, 255, 255, 0.09 * pulse_v) else ui.theme.rgba(255, 255, 255, 0.34 * pulse_v);
+                            try ui.glass.paintGlassOpticalSheen(c, pill_vis, pill_vis.h * 0.5, sheen, ui.theme.withAlpha(pulse_ink, edge_a * 0.70));
                         }
                     }
+                    if (ch_vis < 0.999) {
+                        const shell_op: f32 = if (entering) std.math.clamp(ch_vis / 0.44, 0, 1) else std.math.clamp(ch_vis / 0.85, 0, 1);
+                        const sy: f32 = if (c.scheduler.reduce_motion) 1.0 else 0.94 + 0.06 * ch_vis;
+                        c.scene.applyPoseAndOpacity(shell_first, shell_clip, 0, 0, 1.0, sy, (pill_vis.x + pill_vis.w * 0.5) * c.scale, (pill_vis.y + pill_vis.h * 0.5) * c.scale, shell_op);
+                    }
+
+                    // Layer 2: staggered, jitter-free tabular counters clipped strictly inside the unfolding capsule.
+                    const text_op: f32 = if (ch_vis >= 0.999) 1.0 else if (entering)
+                        std.math.clamp(std.math.clamp((ch_vis - 0.16) / 0.84, 0, 1) / 0.52, 0, 1)
+                    else
+                        std.math.clamp((ch_vis - 0.25) / 0.75, 0, 1);
+                    if (text_op > 0.005) {
+                        if (anim_unfold) try c.scene.pushClip(c.pixels(pill_vis.inset(.symmetric(5, 0))), 0);
+                        defer if (anim_unfold) c.scene.popClip() catch unreachable;
+                        const text_first = c.scene.items.items.len;
+                        const text_clip = c.scene.clips.items.len;
+                        const inks = [_]ui.theme.Color{ p_pal.text_muted, p_pal.ok_text, p_pal.fail_accent };
+                        const slot_total: f32 = 30 + goal_widths[0] + goal_widths[1] + goal_widths[2];
+                        var slot_x = pill.x + (pill.w - slot_total) * 0.5 + 9;
+                        for (labels, weights, widths, goal_widths, inks) |label, face_weight, tw, gw, text_ink| {
+                            const slot_w = @max(tw, gw);
+                            const draw_x = slot_x + (slot_w - tw);
+                            try composer.drawTnumLabel(c, rect(draw_x, pill.y, tw + 1, pill.h), label, 11, face_weight, false, text_ink);
+                            slot_x += slot_w + 6;
+                        }
+                        if (ch_vis < 0.999) {
+                            if (c.scheduler.reduce_motion) {
+                                c.scene.applyPoseAndOpacity(text_first, text_clip, 0, 0, 1, 1, 0, 0, text_op);
+                            } else if (entering) {
+                                const content_u: f32 = std.math.clamp((ch_vis - 0.16) / 0.84, 0, 1);
+                                const sc: f32 = 0.965 + 0.035 * content_u;
+                                const dx: f32 = (1.0 - content_u) * 5.0 * c.scale;
+                                c.scene.applyPoseAndOpacity(text_first, text_clip, dx, 0, sc, sc, (pill.x + pill.w * 0.5) * c.scale, (pill.y + pill.h * 0.5) * c.scale, text_op);
+                            } else {
+                                c.scene.applyPoseAndOpacity(text_first, text_clip, 0, 0, 1, 1, 0, 0, text_op);
+                            }
+                        }
+                    }
+                    if (v.hovered and !v.pressed) {
+                        const hover_age = c.now - c.hover_since;
+                        if (hover_age >= 0.45) try w.tooltip(c, pill_vis, s.tr("View changed files", "查看变更文件")) else c.scheduleWake(0.45 - hover_age);
+                    }
                 }
-                if (v.hovered and !v.pressed) {
-                    const hover_age = c.now - c.hover_since;
-                    if (hover_age >= 0.45) try w.tooltip(c, pill_vis, s.tr("View changed files", "查看变更文件")) else c.scheduleWake(0.45 - hover_age);
-                }
+                if (v.clicked) try f.emit(.{ .open_changes = "" });
+                edge = pill_vis.x - 7;
             }
-            if (v.clicked) try f.emit(.{ .open_changes = "" });
-            edge = pill_vis.x - 7;
         }
     }
     if (c.scene.scroll_blit) |*scroll| {
@@ -1046,7 +1061,10 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
         const op: f32 = std.math.clamp(hdr_p / 0.56, 0.0, 1.0);
         c.scene.applyPoseAndOpacity(title_first_item, title_first_clip, 0, dy, sc, sc, title_x * c.scale, (bar.y + bar.h * 0.5) * c.scale, op);
     }
-    if (show_menu) {
+    if (show_menu and s.machines.host != null) {
+        s.session_menu_open = false;
+        try remote.delivery(f, rect(title_x + title_w + 2, bar.y + (bar.h - 24) / 2, 24, 24));
+    } else if (show_menu) {
         const button = rect(title_x + title_w + 2, bar.y + (bar.h - 24) / 2, 24, 24);
         const hit = try w.iconButton(c, id("header.session.actions"), button, .ellipsis, .{ .active = s.session_menu_open });
         if (hit.clicked) s.session_menu_open = !s.session_menu_open;
@@ -1099,8 +1117,7 @@ pub fn paintSubagentPanel(c: *C, s: *WorkbenchState, store: *const Store, bounds
 }
 
 pub fn paintDrawer(c: *C, key: u64, bounds: R, panel: R) !bool {
-    const tint = if (c.palette.dark) ui.theme.rgba(0, 0, 0, 0.36) else ui.theme.rgba(12, 16, 28, 0.16);
-    try c.box(bounds, 14, tint);
+    try c.box(bounds, 14, ui.glass.modalScrim(c.palette));
     try c.region(key, bounds, false, .default);
     try c.region(w.childId(key, 1), panel, false, .default);
     try ui.glass.paintOverlayGlass(c, panel, 14, .popover);
@@ -1112,6 +1129,12 @@ fn titlebarIslandSig(f: *const Frame) u64 {
     const s = f.s;
     const c = f.c;
     var h = std.hash.Wyhash.init(0x7171eba4);
+    if (s.machines.host) |host| {
+        h.update(host.peer_id);
+        h.update(host.name);
+        h.update(f.project.Name);
+        h.update(&.{ @intFromBool(s.machines.busy), @intFromBool(s.side.compact) });
+    }
     const insets = if (c.window) |win| win.titlebarInsets() else ui.platform.TitlebarInsets{};
     const insets_h: f32 = if (@hasField(@TypeOf(insets), "height")) insets.height else 0;
     const max_flag: u8 = if (c.window) |win| @intFromBool(win.isMaximized()) else 0;
@@ -1202,6 +1225,7 @@ fn titlebarIslandSig(f: *const Frame) u64 {
 
 fn sidebarCanCache(f: *const Frame) bool {
     const s = f.s;
+    if (s.machines.host != null or s.machines.pending() != null or s.machines.groups.len != 0) return false;
     if (s.bot_active or s.surface.usesSessions()) return false;
     if (s.side.runs.count() != 0 or s.side.active_run_count != 0) return false;
     if (s.title_jobs.count() != 0 or s.side.wait_phases.count() != 0) return false;
@@ -1222,6 +1246,9 @@ fn sidebarCanCache(f: *const Frame) bool {
 fn sidebarIslandSig(f: *const Frame, body_w: f32) u64 {
     const s = f.s;
     var h = std.hash.Wyhash.init(0x51deba41);
+    h.update(std.mem.asBytes(&s.machines.status.anyNetworkEnabled()));
+    h.update(std.mem.asBytes(&s.machines.tree_revision));
+    h.update(std.mem.asBytes(&s.side.machines.local_closed));
     const minute_bucket: i64 = @divFloor(@as(i64, @intFromFloat(@max(0, f.c.now))), 60);
     h.update(&.{
         @backingInt(s.side.mode),
@@ -1274,12 +1301,19 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     const caller = c.user_data;
     c.user_data = &f;
     defer c.user_data = caller;
-    try sidebar.prepare(&f);
-    if (!s.bot_active) try s.compose.bind(&f);
-    if (c.layout.focus_trap == null) for (c.events.items) |event| {
-        if (event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
-    };
+    // Keep selection, history, provider data and drafts isolated by host.
+    // Layout, timeline rendering and editor event handling are shared.
+    var conversation: Store = undefined;
+    const on_host = s.machines.host != null;
     f.quota_providers = try quota_popover.providers(&f);
+    try sidebar.prepare(&f);
+    // The shelf always owns the local project tree, even with a remote
+    // editor. A local row click must reach the local dispatcher unchanged.
+    var shelf = f;
+    if (on_host) try remote.bind(&f, &conversation) else if (!s.bot_active) try s.compose.bind(&f);
+    if (c.layout.focus_trap == null) for (c.events.items) |event| {
+        if (s.machines.host == null and event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
+    };
     const tb_t0 = c.beginLap();
     const tb_bounds = rect(viewport.x, viewport.y, viewport.w, 10 + titlebar.height);
     const tb_sig = titlebarIslandSig(&f);
@@ -1303,7 +1337,11 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         s.cached_sidebar_w
     else blk: {
         const rec = if (sb_can_cache) c.beginIslandRecord(id("island.sidebar"), sb_bounds, sb_sig) else w.IslandRecorder{};
-        const painted_w = try sidebar.paint(&f, body);
+        shelf.actions = f.actions;
+        c.user_data = &shelf;
+        const painted_w = try sidebar.paint(&shelf, body);
+        c.user_data = &f;
+        f.actions = shelf.actions;
         s.cached_sidebar_w = painted_w;
         if (f.actions.items.len == 0 and painted_w > 0 and @abs(painted_w - sb_w_hint) < 0.5) {
             try c.finishIslandRecord(rec);
@@ -1313,10 +1351,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
         break :blk painted_w;
     };
     c.endLap(.sidebar, sb_t0);
-    // Keep the original project store for the sidebar and workspace. Only
-    // the shared conversation surface sees the selected Bot's transcript.
-    var conversation: Store = undefined;
-    if (s.bot_active) {
+    if (!on_host and s.bot_active) {
         try bot.bind(&f, &conversation);
         try s.compose.bind(&f);
     }
@@ -1325,7 +1360,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
 
     // Coordinate Expand / Close chrome actions emitted by the Right Workspace Island header.
     const ws_chrome = try c.memory(id("ws.chrome"));
-    if (ws_chrome.index == 1) {
+    if (!on_host and ws_chrome.index == 1) {
         ws_chrome.index = 0;
         ws_chrome.flag = false;
         if (s.workspace_open) try f.emit(.toggle_workspace_pane);
@@ -1352,7 +1387,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     ws_reveal_mem.scalar = 0;
     s.workspace_rect = .{};
     s.workspace_overlay = false;
-    if (ws_p > 0.005) {
+    if (!on_host and ws_p > 0.005) {
         const fraction = if (s.bot_active) std.math.clamp(stage.w * 0.27, 280, 348) / @max(stage.w - 10, 1) else std.math.clamp(s.workspace_fraction, 0.18, 0.8);
         if (!s.bot_active and s.workspace_bottom and stage.h > 160) {
             const base_h = (stage.h - 10) * fraction;
@@ -1444,7 +1479,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             pane.h -= h;
         }
         // Bottom Terminal Drawer Reveal: 220ms open / 175ms close .softEase; snap closed in CLI stage to avoid VT conflict.
-        if (!s.surface.chrome().drawer and s.mode == .chat) {
+        if (on_host or (!s.surface.chrome().drawer and s.mode == .chat)) {
             (try c.memory(id("drawer.reveal"))).tween = core.motion.Tween.init(0, 0, 0, .softEase);
         } else {
             const want_drawer = s.drawer_open and pane.h > 130;
@@ -1495,7 +1530,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             const dock = composer.animatedBounds(&f, pane, rest_dock);
             s.compose.dock_rect = dock;
             const live = f.store;
-            if (!s.bot_active) f.store = try live.historyView(&conversation);
+            if (!on_host and !s.bot_active) f.store = try live.historyView(&conversation);
             defer f.store = live;
             const anchor = try chat.prepare(&f);
             const plan = try chat.activePlan(&f);
@@ -1525,7 +1560,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 }
             }
             if (plan) |data| _ = try plan_card.paintTopPulldown(&f, pane, data, &s.timeline.dock_expanded);
-            if (!s.bot_active) {
+            if (!s.bot_active and !on_host) {
                 try chat_annotations.paintSelectionPill(&f);
                 try chat_annotations.paintContextMenu(&f);
             }

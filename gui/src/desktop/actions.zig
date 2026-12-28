@@ -10,6 +10,7 @@ const platform = root.ui.platform;
 const Str = root.Str;
 const same = wb.same;
 const inferAttachmentMime = root.app.attachment.inferMimeType;
+const videoMimeType = root.app.attachment.videoMimeType;
 
 fn attachmentSizeBytes(io: std.Io, path: Str) !i64 {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
@@ -380,9 +381,26 @@ fn previewFile(d: *D, path: Str, index: u64, force_hex: bool) !void {
     d.c.requestFrame();
 }
 
+fn playVideo(d: *D, file: wb.markdown_view.ExternalFile, title: Str) !void {
+    const temp = d.c.temp();
+    const path = try file.checkedPath(temp, d.io);
+    if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidFilePath;
+    const stat = try std.Io.Dir.cwd().statFile(d.io, path, .{});
+    if (stat.kind != .file) return error.InvalidFilePath;
+    const failure = d.work.tr("Unable to play this video. Check the file or codec.", "无法播放此视频，请检查文件或编码格式。");
+    platform.playVideo(d.window, path, wb.fallback(title, std.fs.path.basename(path)), failure) catch |err| {
+        if (err != error.UnsupportedPlatform) return d.notice(failure);
+        // A display name or MIME hint alone must never launch an application.
+        const real = try std.Io.Dir.cwd().realPathFileAlloc(d.io, path, temp);
+        if (videoMimeType(real).len == 0 or videoMimeType(path).len == 0 or
+            (std.Io.File.Permissions.has_executable_bit and stat.permissions.toMode() & 0o111 != 0)) return error.InvalidFilePath;
+        try ExternalOpener.submit(d, .{ .action = .open, .path = real });
+    };
+}
+
 fn preferSystemViewer(path: Str) bool {
     const ext = std.fs.path.extension(path);
-    for ([_]Str{ ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".mp3", ".wav", ".m4a", ".flac", ".mp4", ".mov", ".webm", ".mkv" }) |suffix| {
+    for ([_]Str{ ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".mp3", ".wav", ".m4a", ".flac" }) |suffix| {
         if (std.ascii.eqlIgnoreCase(ext, suffix)) return true;
     }
     return false;
@@ -411,6 +429,7 @@ fn isBuildArtifactPath(path: Str) bool {
 
 const ChatLinkMode = enum { normal, external, reveal };
 const ChatFileTarget = union(enum) {
+    video: Str,
     workspace: Str,
     locate_workspace: Str,
     reveal: Str,
@@ -448,6 +467,7 @@ fn chatFileTarget(io: std.Io, link: LocalLink, mode: ChatLinkMode) !ChatFileTarg
     }
     if (stat.kind != .file) return error.InvalidFilePath;
     if (mode == .external) return .{ .external = path };
+    if (videoMimeType(path).len != 0) return .{ .video = path };
     const too_large = stat.size > max_editor_file_bytes and !wb.markdown_view.isLocalImagePath(path);
     if (artifact or too_large) {
         if (link.relative) |rel| return .{ .locate_workspace = rel };
@@ -530,6 +550,7 @@ fn openChatLink(d: *D, url: Str, mode: ChatLinkMode) !void {
         .relative = link.relative,
     });
     const file = switch (try chatFileTarget(d.io, link, mode)) {
+        .video => |path| return playVideo(d, .{ .path = path }, ""),
         .workspace => |rel| return openWorkspaceCitation(d, lines, rel),
         .locate_workspace => |rel| return locateWorkspaceFile(d, rel),
         .reveal => |full| return platform.revealPath(d.a, full),
@@ -591,6 +612,22 @@ test "default app action lets the next frame render while file inspection waits 
     try d.drain();
     try t.expectEqualStrings(d.work.tr("File not found", "文件不存在"), d.toast[0..d.toast_len]);
     try t.expect(d.external_opener.takeError() == null);
+}
+
+test "local video links use the player even above the editor limit and keep explicit file actions" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const name = "screen #1.MP4";
+    const file = try tmp.dir.createFile(t.io, name, .{});
+    defer file.close(t.io);
+    try file.setLength(t.io, max_editor_file_bytes + 1);
+    const path = try tmp.dir.realPathFileAlloc(t.io, name, t.allocator);
+    defer t.allocator.free(path);
+    const local = LocalLink{ .absolute = path, .relative = name };
+    try t.expectEqualStrings(path, (try chatFileTarget(t.io, local, .normal)).video);
+    try t.expectEqualStrings(path, (try chatFileTarget(t.io, local, .external)).external);
+    try t.expectEqualStrings(path, (try chatFileTarget(t.io, local, .reveal)).reveal);
 }
 
 test "chat locates workspace build artifacts in file tree and reveals external ones without editing or executing them" {
@@ -840,6 +877,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
     }
     const pref = &d.prefs.value;
     switch (action) {
+        .machine => |action_intent| try @import("tailnet.zig").machine(d, action_intent),
         .select_bot => |id| try bots.handle(d, .{ .select = id }),
         .bot_panel => |page| try bots.show(d, page),
         .bot_send => |msg| try bots.send(d, msg.id, msg.conversation, msg.text),
@@ -874,6 +912,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 d.new_perm_mode = "";
                 d.new_service_tier = "";
                 d.new_orchestrator = null;
+                d.work.compose.clearNewSessionOptions(target);
                 d.work.compose.has_resolved = false;
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {
@@ -1076,6 +1115,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
             d.noticeKind(.success, d.work.tr("Copied", "已复制"));
         },
         .open_link => |s| try openChatLink(d, s, .normal),
+        .play_video => |v| try playVideo(d, v.file, v.title),
         .open_external_link => |s| try openChatLink(d, s, .external),
         .reveal_link => |s| try openChatLink(d, s, .reveal),
         .pick_attachments => {
@@ -2030,6 +2070,11 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
     const pid = d.store.active_project;
     switch (a) {
         .open_file => |path| {
+            if (videoMimeType(path).len != 0) {
+                const folders: []const p.WorkspaceFolder = if (activeProject(d)) |pr| (pr.Folders orelse &.{}) else &.{};
+                const full = try resolveWorkspaceDiskPath(d.c.temp(), try workspaceRoot(d), folders, path);
+                return playVideo(d, .{ .path = full }, "");
+            }
             d.pane.closeExternalPreview();
             try openDocument(d, path, 0, 0, false);
         },

@@ -1,5 +1,4 @@
-//! Remote access is a separate view. It never changes the local workspace
-//! selection, attaches a local runtime, or feeds the local draft machinery.
+//! Connection preferences and the optional delivery popover.
 const std = @import("std");
 const w = @import("ui").widgets;
 const m = @import("mod.zig");
@@ -30,7 +29,11 @@ fn network(st: t.Status, mode: t.Mode) t.Network {
 }
 
 fn modeText(s: *m.SettingsState, mode: t.Mode) Str {
-    return if (mode == .system) s.local("System", "系统") else s.local("Independent", "独立登录");
+    return switch (mode) {
+        .lan => s.local("LAN", "局域网"),
+        .system => s.local("System", "系统"),
+        .embedded => s.local("Independent", "独立登录"),
+    };
 }
 
 fn errorText(s: *m.SettingsState, raw: Str) Str {
@@ -49,10 +52,10 @@ fn errorText(s: *m.SettingsState, raw: Str) Str {
     if (eq(raw, "InvalidInvitation")) return s.local("Check the invitation code and the selected network.", "请检查邀请码和所选网络。");
     if (eq(raw, "AlreadyPaired")) return s.local("This device is already paired. Revoke its existing grant to pair again.", "设备已配对。如需重新配对，请先撤销现有授权。");
     if (eq(raw, "DeliveryUnknown")) return s.local("Delivery is uncertain. Check the receipt before sending again.", "送达状态不确定，请先查回执再决定是否重发。");
-    if (eq(raw, "Offline") or eq(raw, "Timeout")) return s.local("Cannot reach the host. Check both devices and the tailnet access rules.", "无法连接主机，请检查两端设备和 Tailscale 网络访问规则。");
+    if (eq(raw, "Offline") or eq(raw, "Timeout")) return s.local("Cannot reach the host. Check the network on both devices.", "无法连接主机，请检查两端设备的网络连接。");
     if (eq(raw, "Unpaired")) return s.local("This pairing is no longer active.", "该配对已失效。");
     if (eq(raw, "LocalIdentityChanged")) return s.local("The Tailscale identity changed. Check the account used for pairing.", "Tailscale 身份已更改，请检查配对时使用的账号。");
-    if (eq(raw, "PeerUnavailable") or eq(raw, "PeerChanged") or eq(raw, "UnknownPeer")) return s.local("The paired device is unavailable. Check its Tailscale connection and access rules.", "配对设备不可用，请检查其 Tailscale 连接和访问规则。");
+    if (eq(raw, "PeerUnavailable") or eq(raw, "PeerChanged") or eq(raw, "UnknownPeer")) return s.local("The paired device is unavailable. Check its network and access rules.", "配对设备不可用，请检查其网络连接和访问规则。");
     if (eq(raw, "NodeExpired")) return s.local("The device identity expired. Sign out and sign in again.", "设备身份已过期，请退出后重新登录。");
     if (eq(raw, "TailnetLockUnsupported")) return s.local("This network requires Tailnet Lock. Use the system Tailscale connection.", "此网络要求 Tailnet Lock，请使用系统 Tailscale 连接。");
     if (eq(raw, "SystemNotInstalled")) return s.local("Tailscale CLI was not found. Install Tailscale or use independent login.", "未找到 Tailscale 命令行程序，请安装 Tailscale 或使用独立登录。");
@@ -81,6 +84,15 @@ fn paintNetwork(p: *Pane, n: t.Network) !void {
     const c = f.c;
     const embedded = n.mode == .embedded;
     const ready = !s.data.tailnet.busy and s.data.connected;
+    if (n.mode == .lan) {
+        const row = try p.flatRow(s.local("LAN discovery", "局域网发现"), s.local("Show this computer on the local network. Access requires your confirmation.", "同一局域网中的设备可以发现本机，访问会话需经你确认。"), w.ControlMetrics.switch_w, 24, false);
+        if (!row.intersect(p.view).isEmpty()) {
+            if (try p.toggleAtEnabled(id("tn.lan"), row, n.enabled, ready)) |v|
+                try emit(p, .{ .config = .{ .mode = .lan, .enabled = v } });
+        }
+        if (n.enabled and n.last_error.len > 0) try l.wrapNote(p, errorText(s, n.last_error), c.palette.warning);
+        return p.cardDivider();
+    }
     const desc = if (embedded)
         s.local("A separate Tailscale device for Kephal. You can sign in to another tailnet.", "Kephal 会注册为独立设备，可登录另一个 Tailscale 网络。")
     else
@@ -97,7 +109,7 @@ fn paintNetwork(p: *Pane, n: t.Network) !void {
         const text = if (address.len > 0) try f.fmt("{s}  ·  {s}  ·  {s}  ·  UDP {d}", .{ statusText(s, n), m.fallback(n.name, n.hostname), address, n.port }) else statusText(s, n);
         try l.wrapNote(p, text, if (eq(n.state, "online")) c.palette.ok_text else c.palette.text_subtle);
         if (n.last_error.len > 0) try l.wrapNote(p, errorText(s, n.last_error), c.palette.warning);
-        if (n.local_id.len != 0) {
+        if (s.tailnet_advanced and n.local_id.len != 0) {
             const copy = p.row(30);
             if (try l.glassButton(c, m.keyed(key, "copy"), copy, try f.fmt("{s}   {s}", .{ s.local("Copy device ID", "复制设备 ID"), n.local_id }), .copy, true))
                 try f.emit(.{ .copy_text = n.local_id });
@@ -109,7 +121,7 @@ fn paintNetwork(p: *Pane, n: t.Network) !void {
             if (try l.glassButton(c, id("tn.link"), l.column(row, 1, 2, 8), s.local("Copy sign-in link", "复制登录链接"), .copy, ready))
                 try f.emit(.{ .copy_text = n.login_url });
         }
-        if (embedded) {
+        if (embedded and s.tailnet_advanced) {
             if (try p.toggleAtEnabled(id("tn.direct"), try p.field(s.local("Allow direct paths", "允许直连")), n.direct, ready)) |v| try emit(p, .{ .config = .{ .mode = n.mode, .enabled = true, .direct = v } });
             const signout = try p.flatRow(s.local("Sign out", "退出独立登录"), s.local("Removes this device’s independent login and pairings.", "同时清除独立节点的配对记录。"), 90, 30, false);
             if (!signout.intersect(p.view).isEmpty() and try confirmation(p, id("tn.logout"), signout, s.local("Sign out", "退出登录"), ready))
@@ -137,7 +149,7 @@ fn paired(p: *Pane, v: m.TailnetView) !void {
         });
         const row = try p.flatRow(m.fallback(peer.name, peer.device_id), detail, if (peer.outgoing) 158 else 76, 30, index + 1 != v.status.peers.len);
         if (row.intersect(p.view).isEmpty()) continue;
-        if (peer.outgoing and try l.glassButton(f.c, m.keyed(key, "open"), l.column(row, 0, 2, 6), s.local("Open", "打开"), null, !v.busy)) {
+        if (peer.outgoing and try l.glassButton(f.c, m.keyed(key, "open"), l.column(row, 0, 2, 6), s.local("Open", "打开"), null, !v.busy and network(v.status, peer.mode).enabled)) {
             p.scroll.offset = 0;
             try emit(p, .{ .select = .{ .peer_id = peer.peer_id, .thread_id = peer.thread_id } });
         }
@@ -213,26 +225,37 @@ fn pairing(p: *Pane, v: m.TailnetView, n: t.Network) !void {
 
 fn connections(p: *Pane, v: m.TailnetView) !void {
     const s = p.f.s;
-    const system = network(v.status, .system);
-    const embedded = network(v.status, .embedded);
-    try p.section(s.local("Tailscale connections", "Tailscale 连接"));
-    try paintNetwork(p, system);
-    try paintNetwork(p, embedded);
+    try p.section(s.local("Find computers", "发现机器"));
+    try paintNetwork(p, network(v.status, .lan));
+    try paintNetwork(p, network(v.status, .system));
+    try paintNetwork(p, network(v.status, .embedded));
     try p.endSection();
+    const pending = v.status.matches.len != 0;
+    if (v.status.anyNetworkEnabled() and try l.accentButton(p.f.c, id("tn.machines"), p.row(34), if (pending) s.local("Review connection requests", "查看连接请求") else s.local("Choose a computer", "选择机器"), .monitor, !v.busy))
+        try emit(p, .show_machines);
+    try l.wrapNote(p, s.local("Turn on auto discovery on both computers. Confirm the first connection on the host.", "在两台电脑上开启自动发现，首次连接时在目标电脑上确认。"), p.f.c.palette.text_muted);
     try paired(p, v);
-    const a = eq(system.state, "online");
-    const b = eq(embedded.state, "online");
-    if (!a and !b) {
-        try l.wrapNote(p, s.local("Enable either or both connections. Kephal shares no conversations until you invite a device.", "可同时启用两种连接。只有受邀并完成配对的设备才能读取会话。"), p.f.c.palette.text_muted);
-        return;
+    if (try l.glassButton(p.f.c, id("tn.advanced"), p.row(32), s.local("Advanced options & invitations", "高级选项与邀请码"), if (s.tailnet_advanced) .chevron_up else .chevron_down, true)) {
+        s.tailnet_advanced = !s.tailnet_advanced;
+        p.f.c.requestFrame();
     }
-    if (a and b) {
-        if (try p.segmentAt(id("tn.mode"), p.row(32), &.{ modeText(s, .system), modeText(s, .embedded) }, @intFromBool(s.tailnet_mode == .embedded))) |idx| {
-            s.tailnet_mode = if (idx == 1) .embedded else .system;
-            s.tailnet_device = 0;
-        }
-    } else s.tailnet_mode = if (a) .system else .embedded;
-    try pairing(p, v, if (s.tailnet_mode == .system) system else embedded);
+    if (!s.tailnet_advanced) return;
+    var modes: std.ArrayList(t.Mode) = .empty;
+    var labels: std.ArrayList(Str) = .empty;
+    var selected: usize = 0;
+    for (v.status.networks) |n| {
+        if (!eq(n.state, "online")) continue;
+        if (n.mode == s.tailnet_mode) selected = modes.items.len;
+        try modes.append(p.f.c.temp(), n.mode);
+        try labels.append(p.f.c.temp(), modeText(s, n.mode));
+    }
+    if (modes.items.len == 0) return;
+    if (modes.items.len > 1) {
+        if (try p.segmentAt(id("tn.mode"), p.row(32), labels.items, selected)) |idx| selected = idx;
+    }
+    if (s.tailnet_mode != modes.items[selected]) s.tailnet_device = 0;
+    s.tailnet_mode = modes.items[selected];
+    try pairing(p, v, network(v.status, s.tailnet_mode));
 }
 
 fn localFmt(f: *m.Frame, comptime en: Str, comptime zh: Str, args: anytype) !Str {
@@ -452,280 +475,42 @@ fn receiptPanel(p: *Pane, v: m.TailnetView) !bool {
     return true;
 }
 
-fn compose(p: *Pane, v: m.TailnetView, host: t.Peer, snap: t.Snapshot) !void {
-    const f = p.f;
-    const c = f.c;
-    const s = f.s;
-    const blocked = try receiptPanel(p, v);
-    const ready = !blocked and !v.busy and !v.saving and !v.cached and !v.slow(c.now) and v.snapshot != null and v.sync_error.len == 0;
-    const key = m.tailnetDraftKey(host.peer_id, snap.ThreadID);
-    for (snap.Approvals) |approval| {
-        if (approval.State.len != 0 and !eq(approval.State, "pending")) continue;
-        const approval_key = m.keyed(m.keyed(m.keyed(key, "tn.decision"), approval.ID), approval.Digest);
-        try l.wrapNote(p, m.fallback(approval.Title, m.fallback(approval.Method, approval.Kind)), c.palette.warning);
-        if (host.approve and approval.Reviewable and approval.Digest.len > 0 and approval.Summary.len > 0) {
-            try l.wrapNote(p, approval.Summary, c.palette.text);
-            try l.wrapNote(p, approval.Detail, c.palette.text_muted);
-            const row = p.row(32);
-            if (try l.glassButton(c, m.keyed(approval_key, "deny"), l.column(row, 0, 2, 8), s.local("Deny", "拒绝"), null, ready))
-                try emit(p, .{ .decide = .{ .ThreadID = snap.ThreadID, .ID = approval.ID, .Digest = approval.Digest, .Decision = "deny" } });
-            if (try confirmation(p, approval_key, l.column(row, 1, 2, 8), s.local("Allow once", "允许一次"), ready))
-                try emit(p, .{ .decide = .{ .ThreadID = snap.ThreadID, .ID = approval.ID, .Digest = approval.Digest, .Decision = "allow_once" } });
-        } else try l.wrapNote(p, s.local("Review this request on the host.", "请在主机上处理该请求。"), c.palette.text_muted);
-    }
-    var running: ?t.Run = null;
-    for (snap.Runs) |run| {
-        if (eq(run.State, "running")) running = run;
-        if (!eq(run.State, "running") and !eq(run.State, "queued")) continue;
-        const label = if (eq(run.State, "running")) s.local("Running", "运行中") else s.local("Queued", "排队中");
-        const row = try p.flatRow(label, clipped(run.Input, 160), if (host.control) 86 else 0, 30, false);
-        if (host.control and try confirmation(p, m.keyed(m.keyed(key, "tn.cancel"), run.ID), row, s.local("Cancel", "取消运行"), ready))
-            try emit(p, .{ .cancel = .{ .ThreadID = snap.ThreadID, .RunID = run.ID } });
-    }
-    if (!host.control) {
-        try l.wrapNote(p, s.local("The host has not granted run control.", "主机未授权控制运行。"), c.palette.text_subtle);
-        return;
-    }
-    const draft = try s.editor(key, "", true);
-    const input = p.row(74);
-    if (!input.intersect(p.view).isEmpty())
-        _ = try w.textArea(c, key, input, draft, .{ .placeholder = s.local("Message the remote host", "给远程主机发送消息"), .font = .{ .px = 13 } });
-    const has_text = std.mem.trim(u8, draft.text(), " \t\r\n").len != 0;
-    const queue = !blocked and v.canQueue() and has_text;
-    const offline = v.cached or v.snapshot == null or v.sync_error.len != 0;
-    const label = if (v.saving) s.local("Saving…", "保存中…") else if (offline) s.local("Queue message", "排队发送") else s.local("Send to host", "发送到主机");
-    const row = p.row(32);
-    const controls: f32 = if (running != null) 280 else 144;
-    const stack = row.w < controls + 235;
-    const actions = if (stack) row else w.rect(row.right() - controls, row.y, controls, row.h);
-    const status = if (stack) p.spacedRow(22, 5) else row.inset(.{ .right = controls + 10 });
-    if (try l.accentButton(c, m.keyed(key, "send"), if (running != null) l.column(actions, 1, 2, 8) else actions, label, .arrow_up, queue))
-        try emit(p, .{ .send = .{ .ThreadID = snap.ThreadID, .Text = draft.text() } });
-    if (running) |run| {
-        if (try l.glassButton(c, m.keyed(key, "steer"), l.column(actions, 0, 2, 8), s.local("Steer run", "引导当前运行"), null, ready and has_text))
-            try emit(p, .{ .send = .{ .ThreadID = snap.ThreadID, .Text = draft.text(), .RunID = run.ID } });
-    }
-    try deliveryPanel(p, v, status);
-}
-
 fn clipped(text: Str, limit: usize) Str {
     var i = @min(text.len, limit);
     while (i != 0 and i < text.len and (text[i] & 0xc0) == 0x80) i -= 1;
     return text[0..i];
 }
 
-fn reveal(elapsed: f64, reduce_motion: bool) f32 {
-    if (reduce_motion or elapsed < 0 or elapsed >= 0.20) return 1;
-    const left: f32 = @floatCast(1 - elapsed / 0.20);
-    return 1 - left * left * left;
-}
-
-fn timeText(f: *m.Frame, at: Str) !Str {
-    if (at.len >= 20 and at[10] == 'T' and at[at.len - 1] == 'Z')
-        return f.fmt("{s}  {s} UTC", .{ at[0..10], at[11..16] });
-    return at;
-}
-
-const page_size = 4096;
-
-/// Prefer a line break or word boundary near the end of the page. The
-/// bounded lookback keeps random access independent of earlier pages.
-fn pageBoundary(text: Str, at: usize) usize {
-    if (at >= text.len) return text.len;
-    const start = at -| 256;
-    const tail = text[start..at];
-    for ([_]u8{ '\n', ' ', '\t' }) |separator| {
-        if (std.mem.lastIndexOfScalar(u8, tail, separator)) |idx| return start + idx + 1;
-    }
-    return clipped(text, at).len;
-}
-
-/// Adjacent pages always compute the same UTF-8 boundary.
-fn messagePage(text: Str, page: usize) Str {
-    return text[pageBoundary(text, page * page_size)..pageBoundary(text, (page + 1) * page_size)];
-}
-
-fn pageButtons(p: *Pane, key: u64, group: u64, row: w.Rect, page: usize, pages: usize, anchor: f32) !void {
-    if (row.intersect(p.view).isEmpty()) return;
-    const f = p.f;
-    const c = f.c;
+fn deliveryContent(c: *w.UiContext, r: w.Rect) !void {
+    const f = m.Frame.get(c);
     const s = f.s;
-    const previous = try w.iconButton(c, w.childId(group, 1), w.rect(row.x, row.y, 28, 28), .chevron_left, .{ .disabled = page == 0, .tooltip = s.local("Previous page", "上一页") });
-    const next = try w.iconButton(c, w.childId(group, 2), w.rect(row.right() - 28, row.y, 28, 28), .chevron_right, .{ .disabled = page + 1 == pages, .tooltip = s.local("Next page", "下一页") });
-    try l.numericLabel(c, w.rect(row.x + 28, row.y, row.w - 56, 28), try f.fmt("{d} / {d}", .{ page + 1, pages }), 11.5, c.palette.text_muted);
-    if (previous.clicked or next.clicked) {
-        (try c.memory(key)).index = if (previous.clicked) page -| 1 else @min(page + 1, pages - 1);
-        if (anchor < p.view.y) p.scroll.offset = @max(0, anchor - p.start - 6);
-        c.requestFrame();
-    }
+    const v = s.data.tailnet;
+    var p = try Pane.begin(f, r.inset(.all(10)), r.w - 24, id("tn.delivery.list"), &s.remote_controls);
+    defer p.restore();
+    try syncBar(&p, v);
+    if (v.error_name.len != 0) try l.wrapNote(&p, errorText(s, v.error_name), c.palette.warning);
+    _ = try receiptPanel(&p, v);
+    try deliveryPanel(&p, v, p.row(26));
+    try p.finish();
 }
 
-test "tailnet reading a long cached message keeps every Unicode scalar across page edges" {
-    const first: [page_size - 1]u8 = @splat('a');
-    const middle: [page_size - 4]u8 = @splat('b');
-    const body = first ++ "好" ++ middle ++ "🟢完成";
-    const a = messagePage(body, 0);
-    const b = messagePage(body, 1);
-    const c = messagePage(body, 2);
-    try std.testing.expectEqual(page_size - 1, a.len);
-    try std.testing.expectEqualStrings("好" ++ middle, b);
-    try std.testing.expectEqualStrings("🟢完成", c);
-    try std.testing.expectEqual(body.len, a.len + b.len + c.len);
-    const lines = middle ++ "\n这一行保留在下一页。";
-    try std.testing.expectEqualStrings("这一行保留在下一页。", messagePage(lines, 1));
-    try std.testing.expectEqual(lines.len, messagePage(lines, 0).len + messagePage(lines, 1).len);
-}
-
-fn message(p: *Pane, v: m.TailnetView, item: t.Message) !void {
-    const f = p.f;
-    const c = f.c;
-    const s = f.s;
-    const theme = @import("ui").theme;
-    const human = eq(item.Kind, "user") or eq(item.Kind, "input");
-    const title = if (human) s.local("You", "我") else if (eq(item.Kind, "assistant")) s.local("Assistant", "助手") else m.fallback(item.Title, item.Kind);
-    const content = m.fallback(item.Text, m.fallback(item.OutputHead, item.OutputTail));
-    const key = m.keyed(m.tailnetDraftKey(v.peer_id, v.thread_id), item.ID);
-    const pages = (content.len + page_size - 1) / page_size;
-    const page = if (pages > 1) @min((try c.memory(key)).index, pages - 1) else 0;
-    const preview = messagePage(content, page);
-    const body = m.fallback(preview, m.fallback(item.Status, title));
-    var layout = try c.text.layoutLinesReadOnly(c.temp(), body, .{ .px = 13 * c.scale }, @max(1, (p.body.w - 26) * c.scale), .word, false);
-    defer layout.deinit();
-    const lines = layout.get().*;
-    // Size the row once. The text may slide by four DIP without moving the
-    // next message, the copy button or the scroll hit region.
-    const card = p.spacedRow(@max(18, lines.metrics.height / c.scale) + 46, 10);
-    if (!card.intersect(p.view).isEmpty()) {
-        const fresh = v.last_arrival > 0 and item.Seq > v.arrival_seq;
-        const progress = if (fresh) reveal(c.now - v.last_arrival, c.scheduler.reduce_motion or c.paused()) else 1;
-        if (progress < 1) c.animateSubtle();
-        const dy = (1 - progress) * 4;
-        const opacity: f32 = if (s.reduceTransparency() or theme.system_high_contrast) 1 else 0.55 + 0.45 * progress;
-        const ink = if (human) c.palette.accent else c.palette.text_muted;
-        if (human) try c.box(card, 10, c.palette.accent_surface);
-        const page_width: f32 = if (pages > 1) 128 else 0;
-        const label = w.rect(card.x + 12, card.y + 6 + dy, @max(1, card.w - 61 - page_width), 22);
-        if (pages > 1) try pageButtons(p, key, w.childId(key, 1), w.rect(card.right() - 46 - page_width, card.y + 3, page_width, 28), page, pages, card.y);
-        const at = try timeText(f, m.fallback(item.At, item.StartedAt));
-        const header = if (at.len == 0) title else try f.fmt("{s}   ·   {s}", .{ title, at });
-        try c.labelStyled(label, header, .{ .px = 11.5, .tnum = true, .weight = .medium, .color = theme.withAlpha(ink, ink[3] * opacity), .ellipsis = true });
-        if (try l.glassButton(c, w.childId(key, 3), w.rect(card.right() - 39, card.y + 5, 31, 24), "", .copy, content.len > 0))
-            try f.emit(.{ .copy_text = content });
-        try lines.emitGlyphs(c.scene, (card.x + 12) * c.scale, (card.y + 32 + dy) * c.scale, theme.withAlpha(c.palette.text, c.palette.text[3] * opacity));
-    }
-    if (pages > 1) {
-        const footer = p.spacedRow(28, 10);
-        try pageButtons(p, key, w.childId(key, 2), l.centered(footer, 128, 28), page, pages, card.y);
-    }
-}
-
-test "tailnet message arrival eases out, snaps when motion is reduced and settles at rest" {
-    try std.testing.expectEqual(0, reveal(0, false));
-    try std.testing.expectEqual(0.875, reveal(0.10, false));
-    try std.testing.expectEqual(1, reveal(0.20, false));
-    try std.testing.expectEqual(1, reveal(0.01, true));
-    try std.testing.expectEqual(1, reveal(5, false));
-}
-
-fn transcript(p: *Pane, v: m.TailnetView, snap: t.Snapshot) !void {
-    const c = p.f.c;
-    const s = p.f.s;
-    const items = snap.Timeline;
-    try p.section(if (v.cached) s.local("Cached messages · newest first", "已缓存消息 · 从新到旧") else s.local("Messages · newest first", "消息 · 从新到旧"));
-    p.pad(10);
-    if (items.len == 0) try l.wrapNote(p, s.local("No messages yet.", "暂无消息。"), c.palette.text_subtle);
-    const count = @min(items.len, s.tailnet_messages);
-    for (0..count) |index| {
-        try message(p, v, items[items.len - 1 - index]);
-    }
-    if (count < items.len or (snap.HasOlder and items.len < 1024 and items.len != 0)) {
-        const fetch = count == items.len;
-        const loading = fetch and v.history_loading;
-        const retry = fetch and v.history_error.len != 0;
-        if (retry) try l.wrapNote(p, errorText(s, v.history_error), c.palette.warning);
-        const label = if (loading) s.local("Loading earlier messages…", "正在加载更早的消息…") else if (retry) s.local("Retry earlier messages", "重新加载更早的消息") else s.local("Earlier messages", "更早的消息");
-        if (try l.glassButtonState(c, id("tn.more"), p.row(32), label, null, !fetch or (!v.busy and !loading), loading)) {
-            if (count < items.len) s.tailnet_messages += 24 else try emit(p, .older);
-            c.requestFrame();
-        }
-    }
-    p.pad(4);
-    try p.endSection();
-}
-
-fn messages(p: *Pane, v: m.TailnetView) !void {
-    const f = p.f;
-    const s = f.s;
-    const c = f.c;
-    var labels: std.ArrayList(Str) = .empty;
-    var peers: std.ArrayList(t.Peer) = .empty;
-    const offset: usize = @intFromBool(v.host() == null);
-    if (offset > 0) try labels.append(c.temp(), s.local("Select a host", "选择远程主机"));
-    var selected: usize = 0;
-    for (v.status.peers) |peer| {
-        if (!peer.outgoing or peer.pending) continue;
-        if (eq(peer.peer_id, v.peer_id)) selected = labels.items.len;
-        try peers.append(c.temp(), peer);
-        try labels.append(c.temp(), try f.fmt("{s}  ·  {s}", .{ m.fallback(peer.name, peer.device_id), modeText(s, peer.mode) }));
-    }
-    if (peers.items.len == 0) {
-        try l.banner(p, s.local("Pair with a host on the Tailscale tab to read its conversations here.", "请先在 Tailscale 页配对一台主机，再在这里查看远程会话。"), .info);
-        return;
-    }
-    try p.section(s.local("Remote host", "远程主机"));
-    p.pad(12);
-    if (try l.choice(f, id("tn.host"), p.row(34), labels.items, selected)) |idx| {
-        if (idx >= offset and idx - offset < peers.items.len) try emit(p, .{ .select = .{ .peer_id = peers.items[idx - offset].peer_id } });
-    }
-    const host = v.host() orelse return p.endSection();
-    if (!network(v.status, host.mode).enabled) {
-        try l.wrapNote(p, if (host.mode == .system)
-            s.local("Enable System Tailscale to reconnect to this host.", "请启用系统 Tailscale 以重新连接这台主机。")
-        else
-            s.local("Enable Independent login to reconnect to this host.", "请启用独立登录以重新连接这台主机。"), c.palette.text_muted);
-        return p.endSection();
-    }
-    try syncBar(p, v);
-    if (v.sync_error.len != 0 and !(eq(v.sync_error, "Offline") or eq(v.sync_error, "NotConnected") or eq(v.sync_error, "Timeout")))
-        try l.wrapNote(p, errorText(s, v.sync_error), c.palette.warning);
-    var choices: std.ArrayList(Str) = .empty;
-    try choices.append(c.temp(), s.local("Select a conversation", "选择远程会话"));
-    var current: usize = 0;
-    for (v.catalog.threads, 0..) |item, i| {
-        if (eq(item.ID, v.thread_id)) current = i + 1;
-        const project = for (v.catalog.projects) |pr| {
-            if (eq(pr.ID, item.ProjectID)) break pr.Name;
-        } else "";
-        const title = m.fallback(item.Title, item.ID);
-        try choices.append(c.temp(), if (project.len == 0) title else try f.fmt("{s}  ·  {s}", .{ project, title }));
-    }
-    if (choices.items.len == 1) {
-        if (v.snapshot != null) try l.wrapNote(p, s.local("No conversations available on this host.", "主机上没有可用会话。"), c.palette.text_subtle);
-    } else if (host.thread_id.len == 0) {
-        if (try l.choice(f, m.keyed(id("tn.thread"), host.peer_id), p.row(34), choices.items, current)) |idx| {
-            try emit(p, .{ .select = .{ .peer_id = host.peer_id, .thread_id = if (idx == 0) "" else v.catalog.threads[idx - 1].ID } });
-        }
-    } else if (current != 0) try l.wrapNote(p, choices.items[current], c.palette.text);
-    const snap = v.snapshot orelse {
-        if (v.thread_id.len != 0 and host.control and (v.canQueue() or v.saving)) {
-            if (current == 0) try l.wrapNote(p, try f.fmt("{s}  ·  {s}", .{ s.local("Conversation", "会话"), v.thread_id }), c.palette.text_muted);
-            try compose(p, v, host, .{ .ThreadID = v.thread_id });
-        }
-        p.pad(4);
-        return p.endSection();
-    };
-    if (current != 0) try compose(p, v, host, snap);
-    p.pad(4);
-    try p.endSection();
-    if (current != 0) try transcript(p, v, snap);
+pub fn paintDeliveryPopover(c: *w.UiContext, s: *m.SettingsState, anchor: w.Rect, open: *bool) ![]const m.SettingsAction {
+    var frame = m.Frame{ .s = s, .c = c };
+    const caller = c.user_data;
+    c.user_data = &frame;
+    defer c.user_data = caller;
+    const v = s.data.tailnet;
+    const height: f32 = if (v.deliveries.len != 0 or v.command_id.len != 0) 268 else if (v.error_name.len != 0 or v.sync_error.len != 0) 140 else 92;
+    _ = try w.popover(c, id("tn.delivery.pop"), anchor, .{ .w = 428, .h = height, .align_end = true }, open, deliveryContent);
+    return frame.actions.items;
 }
 
 /// Returns false when the existing Relay controls should paint below the tabs.
 pub fn paint(p: *Pane, relay_enabled: bool) !bool {
     const s = p.f.s;
     const v = s.data.tailnet;
-    const default: usize = if (relay_enabled) 2 else 0;
-    const options: []const Str = &.{ "Tailscale", s.local("Messages", "远程会话"), s.local("Relay", "中继") };
+    const default: usize = if (relay_enabled) 1 else 0;
+    const options: []const Str = &.{ s.local("Computers", "机器"), s.local("Relay", "中继") };
     if (try p.segmentAt(id("tn.tabs"), p.row(34), options, s.remote_page orelse default)) |page| {
         s.remote_page = page;
         p.scroll.offset = 0;
@@ -735,9 +520,9 @@ pub fn paint(p: *Pane, relay_enabled: bool) !bool {
     }
     p.pad(6);
     const page = s.remote_page orelse default;
-    if (page == 2) return false;
+    if (page == 1) return false;
     const failure = m.fallback(v.error_name, v.status.last_error);
     if (failure.len > 0) try l.banner(p, errorText(s, failure), .warning);
-    if (page == 1) try messages(p, v) else try connections(p, v);
+    try connections(p, v);
     return true;
 }

@@ -2234,36 +2234,20 @@ const GlassTone = struct {
         return @mulAdd(Color, col255, splat(t.gain), t.offset255) + splat(corr);
     }
 
-    inline fn applyFrostedEdge255(rgb255: Color, raw255: Color, edge_prof: f32, crystal: bool, tint_a: f32) Color {
-        if (!crystal or edge_prof <= 0.001 or tint_a <= 0.005) return rgb255;
-        const clear_k = 0.62 * edge_prof;
-        var out = rgb255 * splat(1.0 - clear_k) + raw255 * splat(clear_k);
-        const luma = (out[0] * 0.0722 + out[1] * 0.7152 + out[2] * 0.2126) * (1.0 / 255.0);
-        const u = std.math.clamp((luma - 0.60) / 0.36, 0.0, 1.0);
-        const sm = u * u * (3.0 - 2.0 * u);
-        const depth = sm * edge_prof * (1.0 - edge_prof) * 0.045;
-        out = out * splat(1.0 - depth);
-        return out;
-    }
-
-    inline fn applyFrostedEdge(rgb: Color, raw: Color, edge_prof: f32, crystal: bool, tint_a: f32) Color {
-        if (!crystal or edge_prof <= 0.001 or tint_a <= 0.005) return rgb;
-        const clear_k = 0.62 * edge_prof;
-        var out = rgb * splat(1.0 - clear_k) + raw * splat(clear_k);
-        const luma = out[0] * 0.0722 + out[1] * 0.7152 + out[2] * 0.2126;
-        const u = std.math.clamp((luma - 0.60) / 0.36, 0.0, 1.0);
-        const sm = u * u * (3.0 - 2.0 * u);
-        const depth = sm * edge_prof * (1.0 - edge_prof) * 0.045;
-        out = out * splat(1.0 - depth);
-        return out;
+    // The background sample is already filtered at the chosen blur tier.
+    // Mix in the same color space for the byte and normalized scanlines.
+    inline fn applyFrostedEdge(rgb: Color, raw: Color, edge_prof: f32, bleed: f32) Color {
+        if (edge_prof <= 0.001 or bleed <= 0) return rgb;
+        const k = bleed * edge_prof;
+        return rgb * splat(1.0 - k) + raw * splat(k);
     }
 
     inline fn finish255(t: *const GlassTone, v255: Color, rim_w: f32, light255: f32, alpha: f32, dst: *Pixel, comptime blend: Blend) void {
-        t.finish255Edge(v255, v255, 0.0, false, 0.0, rim_w, light255, alpha, dst, blend);
+        t.finish255Edge(v255, v255, 0.0, 0.0, rim_w, light255, alpha, dst, blend);
     }
 
-    inline fn finish255Edge(t: *const GlassTone, v255: Color, raw255: Color, edge_prof: f32, crystal: bool, tint_a: f32, rim_w: f32, light255: f32, alpha: f32, dst: *Pixel, comptime blend: Blend) void {
-        var rgb = applyFrostedEdge255(@min(t.high255, @max(t.low255, v255)), raw255, edge_prof, crystal, tint_a);
+    inline fn finish255Edge(t: *const GlassTone, v255: Color, raw255: Color, edge_prof: f32, bleed: f32, rim_w: f32, light255: f32, alpha: f32, dst: *Pixel, comptime blend: Blend) void {
+        var rgb = applyFrostedEdge(@min(t.high255, @max(t.low255, v255)), raw255, edge_prof, bleed);
         if (rim_w > 0.0) {
             rgb = rgb * splat(1.0 - rim_w) + splat(light255 * rim_w);
         }
@@ -2349,6 +2333,11 @@ fn domeOffset(t: f32, bezel: f32) f32 {
     return 1.0 - @sqrt(x * (2.0 - x));
 }
 
+inline fn dispersionOffset(i: *const Instance, dist_in: f32) f32 {
+    if (i.border[3] <= 0) return 0;
+    return i.inner[1] * i.border[3] * domeOffset(dist_in, i.inner[0] * 0.5);
+}
+
 inline fn combineDispersedBgra(c0: Color, c1: Color, c2: Color, c3: Color, c4: Color) Color {
     // BGRA channel order: [0]=B (shallowest), [1]=G (mid), [2]=R (deepest), [3]=A.
     return Color{
@@ -2380,7 +2369,7 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
     // Four output pixels per blur tap with flat-run memset and once-per-row Snell/rim/vertical lerp.
     const simple_clip = i.transform1[3] > 2.5 or i.transform1[3] < 0.5;
     if (!fr.transformed and simple_clip and lens.format == .bgra8 and lens.tile_src == null) {
-        const margin = @max(cornerMargin(i.radii), maxAbs4(r_abs) * 1.5, i.inner[0], 3.0 * i.inner[3]) + 1.0;
+        const margin = @max(cornerMargin(i.radii), i.inner[0], 3.0 * i.inner[3]) + 1.0;
         const inner_l_f = @ceil(q[0] + margin);
         const inner_r_f = @floor(q[0] + q[2] - margin);
         const is_down4 = down == 4.0 and i.uv[0] == @floor(i.uv[0]);
@@ -2410,7 +2399,6 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                 const d = sdRoundRect(wx, wy, rq, r_a);
                 const dist_in = @max(-d, 0.0);
                 const crystal = inst.border[2] > 0.5;
-                const disp_k = inst.border[3];
                 const in_refract = dist_in < inst.inner[0] and inst.inner[0] > 0.0 and inst.inner[1] > 0.0;
                 const in_rim = inst.inner[2] > 0.0 and inst.inner[3] > 0.0 and dist_in < 3.0 * inst.inner[3];
                 var base_disp: f32 = 0.0;
@@ -2423,7 +2411,7 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                     const dx = wx - rq[0] - hw;
                     const dy = wy - rq[1] - hh;
                     const cr = cornerRadius(wx, wy, rq, r_a);
-                    const rad = @min(cr * 1.5, @min(hw, hh));
+                    const rad = @min(cr, @min(hw, hh));
                     const ax = @abs(dx) - (hw - rad);
                     const ay = @abs(dy) - (hh - rad);
                     if (ax > 0.0 and ay > 0.0) {
@@ -2440,8 +2428,8 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                         base_disp = inst.inner[1] * edge_prof;
                     }
                 }
-                const raw255 = if (in_refract and disp_k > 0.0001 and base_disp > 0.05) blk: {
-                    const delta = base_disp * disp_k;
+                const delta = dispersionOffset(inst, dist_in);
+                const raw255 = if (delta > 0.0001) blk: {
                     const d0 = base_disp + delta;
                     const d1 = base_disp + 0.5 * delta;
                     const d3 = base_disp - 0.5 * delta;
@@ -2470,7 +2458,7 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                         light255 = ndl * 255.0;
                     }
                 }
-                tn.finish255Edge(tn.apply255Unclamped(raw255), raw255, edge_prof, crystal, inst.color[3], rim_w, light255, alpha, dst, blend);
+                tn.finish255Edge(tn.apply255Unclamped(raw255), raw255, edge_prof, inst.grad[1], rim_w, light255, alpha, dst, blend);
             }
         }.f;
 
@@ -2512,7 +2500,6 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                 const d = sdRoundRect(probe_x, wy, q, r_abs);
                 const dist_in = @max(-d, 0.0);
                 const crystal = i.border[2] > 0.5;
-                const disp_k = i.border[3];
                 const in_refract = dist_in < i.inner[0] and i.inner[0] > 0.0 and i.inner[1] > 0.0;
                 const in_rim = i.inner[2] > 0.0 and i.inner[3] > 0.0 and dist_in < 3.0 * i.inner[3];
                 const dy = wy - (q[1] + q[3] * 0.5);
@@ -2526,7 +2513,7 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                     const rr = dist_in / @max(i.inner[3], 1e-4);
                     const ndl = @abs(ny * i.border[1]);
                     if (crystal) {
-                        const spec = 0.28 + 0.72 * std.math.pow(f32, ndl, 1.5);
+                        const spec = 0.54 + 0.46 * std.math.pow(f32, ndl, 1.25);
                         rim_w = i.inner[2] * @exp(-rr * rr) * spec;
                         light255 = 255.0;
                     } else {
@@ -2537,8 +2524,8 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                 const sl = LensScanline.init(lens, sample_y, i.uv[1], inv_down, lim_u, lim_v);
 
                 col = mid_l;
-                if (in_refract and disp_k > 0.0001 and base_disp > 0.05) {
-                    const delta = base_disp * disp_k;
+                const delta = dispersionOffset(i, dist_in);
+                if (delta > 0.0001) {
                     const sl0 = LensScanline.init(lens, wy - ny * (base_disp + delta), i.uv[1], inv_down, lim_u, lim_v);
                     const sl1 = LensScanline.init(lens, wy - ny * (base_disp + 0.5 * delta), i.uv[1], inv_down, lim_u, lim_v);
                     const sl3 = LensScanline.init(lens, wy - ny * (base_disp - 0.5 * delta), i.uv[1], inv_down, lim_u, lim_v);
@@ -2552,12 +2539,12 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                             sl3.sample255(wx, i.uv[0], inv_down),
                             sl4.sample255(wx, i.uv[0], inv_down),
                         );
-                        tone.finish255Edge(tone.apply255Unclamped(raw255), raw255, edge_prof, crystal, i.color[3], rim_w, light255, alpha, &line[@intCast(col - t.ox)], blend);
+                        tone.finish255Edge(tone.apply255Unclamped(raw255), raw255, edge_prof, i.grad[1], rim_w, light255, alpha, &line[@intCast(col - t.ox)], blend);
                     }
-                } else if (crystal and edge_prof > 0.001 and i.color[3] > 0.005) {
+                } else if (edge_prof > 0.001 and i.grad[1] > 0) {
                     while (col < mid_r) : (col += 1) {
                         const raw255 = sl.sample255(num(col) + 0.5, i.uv[0], inv_down);
-                        tone.finish255Edge(tone.apply255Unclamped(raw255), raw255, edge_prof, crystal, i.color[3], rim_w, light255, alpha, &line[@intCast(col - t.ox)], blend);
+                        tone.finish255Edge(tone.apply255Unclamped(raw255), raw255, edge_prof, i.grad[1], rim_w, light255, alpha, &line[@intCast(col - t.ox)], blend);
                     }
                 } else if (is_down4) {
                     const max_u_span = @min(@as(f32, @floatFromInt(sl.max_col)), sl.max_u);
@@ -2647,7 +2634,6 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
             const d = sdRoundRect(lp[0], lp[1], q, r_abs);
             const dist_in = @max(-d, 0.0);
             const crystal = i.border[2] > 0.5;
-            const disp_k = i.border[3];
             const in_refract = dist_in < i.inner[0] and i.inner[0] > 0.0 and i.inner[1] > 0.0;
             const in_rim = i.inner[2] > 0.0 and i.inner[3] > 0.0 and dist_in < 3.0 * i.inner[3];
 
@@ -2661,7 +2647,7 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                 const dx = lp[0] - q[0] - hw;
                 const dy = lp[1] - q[1] - hh;
                 const cr = cornerRadius(lp[0], lp[1], q, r_abs);
-                const rad = @min(cr * 1.5, @min(hw, hh));
+                const rad = @min(cr, @min(hw, hh));
                 const ax = @abs(dx) - (hw - rad);
                 const ay = @abs(dy) - (hh - rad);
                 if (ax > 0.0 and ay > 0.0) {
@@ -2704,8 +2690,8 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                 }
             }.f;
 
-            const raw = if (in_refract and disp_k > 0.0001 and base_disp > 0.05) blk: {
-                const delta = base_disp * disp_k;
+            const delta = dispersionOffset(i, dist_in);
+            const raw = if (delta > 0.0001) blk: {
                 break :blk combineDispersedBgra(
                     sampleAt(lens, fr, i, lp, wx, wy, nx, ny, base_disp + delta, inv_down, lim_u, lim_v, inv_lw, inv_lh),
                     sampleAt(lens, fr, i, lp, wx, wy, nx, ny, base_disp + 0.5 * delta, inv_down, lim_u, lim_v, inv_lw, inv_lh),
@@ -2715,7 +2701,7 @@ fn paintGlass(t: Target, i: *const Instance, lens: TextureView, clip: Box, clip_
                 );
             } else sampleAt(lens, fr, i, lp, wx, wy, nx, ny, base_disp, inv_down, lim_u, lim_v, inv_lw, inv_lh);
 
-            var rgb = GlassTone.applyFrostedEdge(tone.apply(raw), raw, edge_prof, crystal, i.color[3]);
+            var rgb = GlassTone.applyFrostedEdge(tone.apply(raw), raw, edge_prof, i.grad[1]);
             if (in_rim) {
                 const rr = dist_in / @max(i.inner[3], 1e-4);
                 const ndl = @abs(nx * i.border[0] + ny * i.border[1]);
@@ -3167,8 +3153,11 @@ fn paintLiquidButton(t: Target, i: *const Instance, clip: Box, clip_tex: Texture
     const cx = i.rect[0] + half_x;
     const cy = i.rect[1] + half_y;
     const r_px = std.math.clamp(@abs(i.radii[0]), 0.0, @min(half_x, half_y));
+    const hx_r = half_x - r_px;
+    const hy_r = half_y - r_px;
 
     const dpi = @max(i.inner[0], 0.5);
+    const inv_dpi = 1.0 / dpi;
     const press = unit(i.inner[1]);
     const is_clear = i.inner[2] >= 0.5;
     const u_inner = i.inner[3];
@@ -3177,11 +3166,13 @@ fn paintLiquidButton(t: Target, i: *const Instance, clip: Box, clip_tex: Texture
     const light_dir_y = i.uv[1];
     const light_mix = unit(i.grad[3]);
     const glow_rad = @max(i.uv[2], 1.0);
+    const inv_glow_rad = 1.0 / glow_rad;
     const glow_amt = i.uv[3];
     const light_rad = @max(i.radii[3], 1.0);
+    const inv_light_rad = 1.0 / light_rad;
     const light_a = i.params[1];
     const bw_px = i.params[2];
-    const bw_css = bw_px / dpi;
+    const bw_css = bw_px * inv_dpi;
     const u_caustic = i.transform2[3];
     const press_x = i.radii[1];
     const press_y = i.radii[2];
@@ -3193,100 +3184,232 @@ fn paintLiquidButton(t: Target, i: *const Instance, clip: Box, clip_tex: Texture
         const s_min = @max(@min(sx, sy), 0.001);
         break :blk @max(1.0 / s_min, 0.5);
     } else 1.0;
+    const inv_px_step = 1.0 / px_step;
+    const inv_half_y = 1.0 / half_y;
+
+    const has_rim = u_rim > 0.001;
+    const has_inner_dark = !is_clear and u_inner > 0.0005;
+    const has_press_inset = !is_clear and press > 0.005;
+    const has_caustic = u_caustic > 0.0005;
+    const has_glow = glow_amt > 0.001;
+    const has_light = light_a > 0.001;
+    const has_border = bw_px > 0.0 and i.border[3] > 0.001;
+    const has_light_glint = light_mix > 0.005 and has_border and bw_css <= 1.25;
+    const need_facing = light_mix > 0.005 and (has_rim or has_light_glint);
+
+    const max_rim_css: f32 = if (has_rim) (if (is_clear) @as(f32, 5.5) else 7.5) else 0.0;
+    const max_inner_css: f32 = if (has_rim or has_inner_dark) inset_start + 1.15 else 0.0;
+    const max_press_css: f32 = if (has_press_inset) 4.0 else 0.0;
+    const max_caustic_css: f32 = if (has_caustic) 6.0 else 0.0;
+    const edge_band_css = @max(@max(max_rim_css, max_inner_css), @max(max_press_css, max_caustic_css));
+    const border_band_px: f32 = if (has_border) bw_px + 0.5 * px_step else 0.5 * px_step;
+    const interior_margin_px: f32 = @max(edge_band_css * dpi, border_band_px) + 0.5;
+    const interior_r: f32 = r_px - interior_margin_px;
+    const interior_r_sq: f32 = if (interior_r > 0.0) interior_r * interior_r else 0.0;
+    const fast_span_ok = !fr.transformed and i.transform1[3] >= 2.5 and clip_tex.empty() and !has_glow and !has_light and
+        half_x > interior_margin_px + 1.0 and half_y > interior_margin_px + 1.0;
+
+    const base_a = unit(i.color[3]);
+    const inst_op = i.params[3];
 
     var row = hit.top;
     while (row < hit.bottom) : (row += 1) {
         const line = t.rowSlice(row);
         const wy = num(row) + 0.5;
+
+        // Compute the exact flat-interior column span [span_l, span_r) where mask == 1
+        // and all rim/sheen/caustic/border terms are identically zero.
+        var span_l: i32 = hit.right;
+        var span_r: i32 = hit.right;
+        if (fast_span_ok) {
+            const ly = @abs(wy - cy);
+            if (ly <= half_y - interior_margin_px) {
+                var max_lx: f32 = -1.0;
+                if (ly <= hy_r) {
+                    max_lx = half_x - interior_margin_px;
+                } else {
+                    const oy = ly - hy_r;
+                    if (interior_r > 0.0 and oy < interior_r) {
+                        max_lx = @min(half_x - interior_margin_px, hx_r + @sqrt(interior_r_sq - oy * oy));
+                    }
+                }
+                if (max_lx > 1.0) {
+                    const fl: i32 = @intFromFloat(@ceil(cx - max_lx - 0.5));
+                    const fr_c: i32 = @intFromFloat(@floor(cx + max_lx - 0.5));
+                    const cl = std.math.clamp(fl, hit.left, hit.right);
+                    const cr = std.math.clamp(fr_c + 1, cl, hit.right);
+                    if (cr > cl) {
+                        span_l = cl;
+                        span_r = cr;
+                    }
+                }
+            }
+        }
+
+        const v_t_row = unit(((wy - cy) * inv_half_y) * 0.5 + 0.5);
+        const row_r = i.color[0] + (i.color2[0] - i.color[0]) * v_t_row;
+        const row_g = i.color[1] + (i.color2[1] - i.color[1]) * v_t_row;
+        const row_b = i.color[2] + (i.color2[2] - i.color[2]) * v_t_row;
+
         var col = hit.left;
-        while (col < hit.right) : (col += 1) {
+        while (col < hit.right) {
+            if (col == span_l and span_r > span_l) {
+                const fill_a = base_a * inst_op;
+                if (fill_a > 0.0001) {
+                    const px_col = Color{ unit(row_b) * fill_a, unit(row_g) * fill_a, unit(row_r) * fill_a, fill_a };
+                    const dst = line[@intCast(span_l - t.ox)..@intCast(span_r - t.ox)];
+                    for (dst) |*p| blendPixel(p, px_col, blend);
+                }
+                col = span_r;
+                continue;
+            }
+
             const wx = num(col) + 0.5;
             const clip_op = clipOpacity(i, wx, wy, fr, clip_tex);
-            if (clip_op <= 0.0001) continue;
+            if (clip_op <= 0.0001) {
+                col += 1;
+                continue;
+            }
 
-            const loc = fr.toLocal(wx, wy);
+            const loc = if (fr.transformed) fr.toLocal(wx, wy) else [2]f32{ wx, wy };
             const lp_x = loc[0] - cx;
             const lp_y = loc[1] - cy;
-            const dist_px = lbSdRoundRect(lp_x, lp_y, half_x, half_y, r_px);
-            const mask = unit(0.5 - dist_px / px_step);
-            if (mask <= 0.0001) continue;
+            const abs_x = @abs(lp_x);
+            const abs_y = @abs(lp_y);
+            const ax = abs_x - hx_r;
+            const ay = abs_y - hy_r;
+            const ox = @max(ax, 0.0);
+            const oy = @max(ay, 0.0);
+            const corner_len = if (ox > 0.0 and oy > 0.0) @sqrt(ox * ox + oy * oy) else ox + oy;
+            const dist_px = corner_len + @min(@max(ax, ay), 0.0) - r_px;
+            const mask = unit(0.5 - dist_px * inv_px_step);
+            if (mask <= 0.0001) {
+                col += 1;
+                continue;
+            }
 
-            const depth_css = @max(-dist_px, 0.0) / dpi;
-            const d_xp = lbSdRoundRect(lp_x + e_px, lp_y, half_x, half_y, r_px);
-            const d_xm = lbSdRoundRect(lp_x - e_px, lp_y, half_x, half_y, r_px);
-            const d_yp = lbSdRoundRect(lp_x, lp_y + e_px, half_x, half_y, r_px);
-            const d_ym = lbSdRoundRect(lp_x, lp_y - e_px, half_x, half_y, r_px);
-            const gx = d_xp - d_xm;
-            const gy = d_yp - d_ym;
-            const gl = @sqrt(gx * gx + gy * gy);
-            const dir_x = if (gl > 1e-5) gx / gl else 0.0;
-            const dir_y = if (gl > 1e-5) gy / gl else -1.0;
+            const v_t = if (!fr.transformed) v_t_row else unit((lp_y * inv_half_y) * 0.5 + 0.5);
+            var r = if (!fr.transformed) row_r else i.color[0] + (i.color2[0] - i.color[0]) * v_t;
+            var g = if (!fr.transformed) row_g else i.color[1] + (i.color2[1] - i.color[1]) * v_t;
+            var b = if (!fr.transformed) row_b else i.color[2] + (i.color2[2] - i.color[2]) * v_t;
+            var body_a = base_a;
 
-            const up = unit(-dir_y);
-            const down = unit(dir_y);
-            const top_arc = std.math.pow(f32, up, 1.85);
-            const facing = std.math.pow(f32, unit(dir_x * light_dir_x + dir_y * light_dir_y), 2.2);
+            const neg_dist = @max(-dist_px, 0.0);
+            const depth_css = neg_dist * inv_dpi;
+            const in_edge_band = depth_css < edge_band_css;
+            const in_border_band = has_border and neg_dist < border_band_px;
 
-            const v_t = unit((lp_y / half_y) * 0.5 + 0.5);
-            var r = i.color[0] + (i.color2[0] - i.color[0]) * v_t;
-            var g = i.color[1] + (i.color2[1] - i.color[1]) * v_t;
-            var b = i.color[2] + (i.color2[2] - i.color[2]) * v_t;
-            var body_a = unit(i.color[3]);
-
-            const inner_line = lbSmoothstep(inset_start - 0.20, inset_start + 0.25, depth_css) *
-                (1.0 - lbSmoothstep(inset_start + 0.45, inset_start + 1.15, depth_css));
-
-            if (is_clear) {
-                if (u_rim > 0.001) {
-                    const aim_dir = @max(top_arc * 0.60, facing * 1.05);
-                    const spec_dir = top_arc * 0.65 + (aim_dir - top_arc * 0.65) * light_mix;
-                    const spec_amt = std.math.clamp(inner_line * spec_dir * u_rim, 0.0, 0.72);
-                    r += (1.0 - r) * spec_amt;
-                    g += (1.0 - g) * spec_amt;
-                    b += (1.0 - b) * spec_amt;
-                    body_a = unit(body_a + spec_amt * 0.25);
-
-                    const top_sheen = std.math.clamp(@max(top_arc * 0.45, facing * light_mix) * @max(1.0 - depth_css / 5.5, 0.0) * u_rim * 0.075, 0.0, 0.10);
-                    r += (1.0 - r) * top_sheen;
-                    g += (1.0 - g) * top_sheen;
-                    b += (1.0 - b) * top_sheen;
-                }
-            } else {
-                if (u_rim > 0.001) {
-                    const top_sheen = std.math.clamp(up * @max(1.0 - depth_css / 7.5, 0.0) * u_rim * 0.11 * (1.0 - 0.5 * press), 0.0, 0.16);
-                    r += (1.0 - r) * top_sheen;
-                    g += (1.0 - g) * top_sheen;
-                    b += (1.0 - b) * top_sheen;
-
-                    const aim_dir = @max(top_arc * 0.80, facing * 1.12);
-                    const spec_dir = top_arc * 0.88 + (aim_dir - top_arc * 0.88) * light_mix;
-                    const spec_amt = std.math.clamp(inner_line * spec_dir * u_rim * (1.0 - 0.45 * press), 0.0, 0.92);
-                    r += (1.0 - r) * spec_amt;
-                    g += (1.0 - g) * spec_amt;
-                    b += (1.0 - b) * spec_amt;
-                    body_a = unit(body_a + spec_amt * 0.35);
+            var facing: f32 = 0.0;
+            if (in_edge_band or (in_border_band and has_light_glint)) {
+                var dir_x: f32 = 0.0;
+                var dir_y: f32 = -1.0;
+                if (ax > e_px and ay > e_px and corner_len > 3.0) {
+                    const inv_l = 1.0 / corner_len;
+                    dir_x = if (lp_x >= 0.0) ax * inv_l else -ax * inv_l;
+                    dir_y = if (lp_y >= 0.0) ay * inv_l else -ay * inv_l;
+                } else if (ay <= -e_px and ax > ay + 2.0 * e_px and abs_x > e_px) {
+                    dir_x = if (lp_x >= 0.0) 1.0 else -1.0;
+                    dir_y = 0.0;
+                } else if (ax <= -e_px and ay > ax + 2.0 * e_px and abs_y > e_px) {
+                    dir_x = 0.0;
+                    dir_y = if (lp_y >= 0.0) 1.0 else -1.0;
+                } else {
+                    const d_xp = lbSdRoundRect(lp_x + e_px, lp_y, half_x, half_y, r_px);
+                    const d_xm = lbSdRoundRect(lp_x - e_px, lp_y, half_x, half_y, r_px);
+                    const d_yp = lbSdRoundRect(lp_x, lp_y + e_px, half_x, half_y, r_px);
+                    const d_ym = lbSdRoundRect(lp_x, lp_y - e_px, half_x, half_y, r_px);
+                    const gx = d_xp - d_xm;
+                    const gy = d_yp - d_ym;
+                    const gl = @sqrt(gx * gx + gy * gy);
+                    if (gl > 1e-5) {
+                        dir_x = gx / gl;
+                        dir_y = gy / gl;
+                    }
                 }
 
-                if (u_inner > 0.0005) {
-                    const bot_line = inner_line * std.math.pow(f32, down, 1.9);
-                    const mul = 1.0 - bot_line * u_inner;
-                    r *= mul;
-                    g *= mul;
-                    b *= mul;
+                if (need_facing) {
+                    const fdot = unit(dir_x * light_dir_x + dir_y * light_dir_y);
+                    facing = if (fdot <= 0.0) 0.0 else if (fdot >= 1.0) 1.0 else std.math.pow(f32, fdot, 2.2);
                 }
 
-                if (press > 0.005) {
-                    const press_inset = lbSmoothstep(0.0, 2.6, depth_css) * (1.0 - lbSmoothstep(1.2, 4.0, depth_css)) * up * press;
-                    const mul = 1.0 - press_inset * 0.055;
-                    r *= mul;
-                    g *= mul;
-                    b *= mul;
+                if (in_edge_band) {
+                    const up = unit(-dir_y);
+                    const down = unit(dir_y);
+                    const inner_line = if (depth_css > inset_start - 0.20 and depth_css < inset_start + 1.15)
+                        lbSmoothstep(inset_start - 0.20, inset_start + 0.25, depth_css) *
+                            (1.0 - lbSmoothstep(inset_start + 0.45, inset_start + 1.15, depth_css))
+                    else
+                        0.0;
+
+                    if (is_clear) {
+                        if (has_rim) {
+                            const top_arc: f32 = if (up <= 0.0) 0.0 else if (up >= 1.0) 1.0 else std.math.pow(f32, up, 1.85);
+                            if (inner_line > 0.0) {
+                                const aim_dir = @max(top_arc * 0.60, facing * 1.05);
+                                const spec_dir = top_arc * 0.65 + (aim_dir - top_arc * 0.65) * light_mix;
+                                const spec_amt = std.math.clamp(inner_line * spec_dir * u_rim, 0.0, 0.72);
+                                r += (1.0 - r) * spec_amt;
+                                g += (1.0 - g) * spec_amt;
+                                b += (1.0 - b) * spec_amt;
+                                body_a = unit(body_a + spec_amt * 0.25);
+                            }
+                            if (depth_css < 5.5) {
+                                const top_sheen = std.math.clamp(@max(top_arc * 0.45, facing * light_mix) * (1.0 - depth_css / 5.5) * u_rim * 0.075, 0.0, 0.10);
+                                r += (1.0 - r) * top_sheen;
+                                g += (1.0 - g) * top_sheen;
+                                b += (1.0 - b) * top_sheen;
+                            }
+                        }
+                    } else {
+                        if (has_rim) {
+                            if (up > 0.0 and depth_css < 7.5) {
+                                const top_sheen = std.math.clamp(up * (1.0 - depth_css / 7.5) * u_rim * 0.11 * (1.0 - 0.5 * press), 0.0, 0.16);
+                                r += (1.0 - r) * top_sheen;
+                                g += (1.0 - g) * top_sheen;
+                                b += (1.0 - b) * top_sheen;
+                            }
+                            if (inner_line > 0.0) {
+                                const top_arc: f32 = if (up <= 0.0) 0.0 else if (up >= 1.0) 1.0 else std.math.pow(f32, up, 1.85);
+                                const aim_dir = @max(top_arc * 0.80, facing * 1.12);
+                                const spec_dir = top_arc * 0.88 + (aim_dir - top_arc * 0.88) * light_mix;
+                                const spec_amt = std.math.clamp(inner_line * spec_dir * u_rim * (1.0 - 0.45 * press), 0.0, 0.92);
+                                r += (1.0 - r) * spec_amt;
+                                g += (1.0 - g) * spec_amt;
+                                b += (1.0 - b) * spec_amt;
+                                body_a = unit(body_a + spec_amt * 0.35);
+                            }
+                        }
+
+                        if (has_inner_dark and inner_line > 0.0 and down > 0.0) {
+                            const down_pow: f32 = if (down >= 1.0) 1.0 else std.math.pow(f32, down, 1.9);
+                            const mul = 1.0 - inner_line * down_pow * u_inner;
+                            r *= mul;
+                            g *= mul;
+                            b *= mul;
+                        }
+
+                        if (has_press_inset and up > 0.0 and depth_css < 4.0) {
+                            const press_inset = lbSmoothstep(0.0, 2.6, depth_css) * (1.0 - lbSmoothstep(1.2, 4.0, depth_css)) * up * press;
+                            const mul = 1.0 - press_inset * 0.055;
+                            r *= mul;
+                            g *= mul;
+                            b *= mul;
+                        }
+                    }
+
+                    if (has_caustic and down > 0.01 and depth_css < 6.0) {
+                        const bounce_band = lbSmoothstep(0.0, 3.0, depth_css) * (1.0 - lbSmoothstep(1.8, 6.0, depth_css));
+                        const caust = bounce_band * down * u_caustic;
+                        r += 1.0 * caust;
+                        g += 0.96 * caust;
+                        b += 0.92 * caust;
+                    }
                 }
             }
 
-            if (glow_amt > 0.001) {
-                const gdx = (lp_x - press_x) / glow_rad;
-                const gdy = (lp_y - press_y) / glow_rad;
+            if (has_glow) {
+                const gdx = (lp_x - press_x) * inv_glow_rad;
+                const gdy = (lp_y - press_y) * inv_glow_rad;
                 const glow_here = glow_amt * @exp(-(gdx * gdx + gdy * gdy));
                 if (glow_here > 0.002) {
                     const luma = @max(r * 0.2126 + g * 0.7152 + b * 0.0722, 1e-4);
@@ -3303,31 +3426,26 @@ fn paintLiquidButton(t: Target, i: *const Instance, clip: Box, clip_tex: Texture
                 }
             }
 
-            if (light_a > 0.001) {
+            if (has_light) {
                 const ldx = lp_x - press_x;
                 const ldy = lp_y - press_y;
-                const lt = @max(1.0 - @sqrt(ldx * ldx + ldy * ldy) / light_rad, 0.0);
-                const w_amt = light_a * lt * lt;
-                if (w_amt > 0.001) {
-                    const peak = @max(r, @max(g, b));
-                    const damp = 1.0 - 0.55 * lbSmoothstep(0.55, 0.92, peak);
-                    const mix_w = @min(w_amt * damp, 0.14);
-                    r += (1.0 - r) * mix_w;
-                    g += (1.0 - g) * mix_w;
-                    b += (1.0 - b) * mix_w;
-                    body_a = unit(body_a + mix_w * 0.18);
+                const d2 = ldx * ldx + ldy * ldy;
+                if (d2 < light_rad * light_rad) {
+                    const lt = @max(1.0 - @sqrt(d2) * inv_light_rad, 0.0);
+                    const w_amt = light_a * lt * lt;
+                    if (w_amt > 0.001) {
+                        const peak = @max(r, @max(g, b));
+                        const damp = 1.0 - 0.55 * lbSmoothstep(0.55, 0.92, peak);
+                        const mix_w = @min(w_amt * damp, 0.14);
+                        r += (1.0 - r) * mix_w;
+                        g += (1.0 - g) * mix_w;
+                        b += (1.0 - b) * mix_w;
+                        body_a = unit(body_a + mix_w * 0.18);
+                    }
                 }
             }
 
-            if (u_caustic > 0.0005 and down > 0.01) {
-                const bounce_band = lbSmoothstep(0.0, 3.0, depth_css) * (1.0 - lbSmoothstep(1.8, 6.0, depth_css));
-                const caust = bounce_band * down * u_caustic;
-                r += 1.0 * caust;
-                g += 0.96 * caust;
-                b += 0.92 * caust;
-            }
-
-            const op = clip_op * i.params[3];
+            const op = clip_op;
             const fill_a = unit(body_a) * mask;
             const fill_r = unit(r) * fill_a;
             const fill_g = unit(g) * fill_a;
@@ -3337,24 +3455,26 @@ fn paintLiquidButton(t: Target, i: *const Instance, clip: Box, clip_tex: Texture
             var out_b = fill_b;
             var out_a = fill_a;
 
-            if (bw_px > 0.0 and i.border[3] > 0.001) {
-                const inner_cov = unit(0.5 - (dist_px + bw_px) / px_step);
+            if (in_border_band) {
+                const inner_cov = unit(0.5 - (dist_px + bw_px) * inv_px_step);
                 const ring_cov = unit(mask - inner_cov);
-                const ba = ring_cov * i.border[3];
-                var br = i.border[0];
-                var bg = i.border[1];
-                var bb = i.border[2];
-                if (light_mix > 0.005 and bw_css <= 1.25) {
-                    const glt = facing * light_mix * 0.16;
-                    br += (1.0 - br) * glt;
-                    bg += (1.0 - bg) * glt;
-                    bb += (1.0 - bb) * glt;
+                if (ring_cov > 0.0001) {
+                    const ba = ring_cov * i.border[3];
+                    var br = i.border[0];
+                    var bg = i.border[1];
+                    var bb = i.border[2];
+                    if (has_light_glint) {
+                        const glt = facing * light_mix * 0.16;
+                        br += (1.0 - br) * glt;
+                        bg += (1.0 - bg) * glt;
+                        bb += (1.0 - bb) * glt;
+                    }
+                    const inv_ba = 1.0 - ba;
+                    out_r = unit(br) * ba + fill_r * inv_ba;
+                    out_g = unit(bg) * ba + fill_g * inv_ba;
+                    out_b = unit(bb) * ba + fill_b * inv_ba;
+                    out_a = ba + fill_a * inv_ba;
                 }
-                const inv_ba = 1.0 - ba;
-                out_r = unit(br) * ba + fill_r * inv_ba;
-                out_g = unit(bg) * ba + fill_g * inv_ba;
-                out_b = unit(bb) * ba + fill_b * inv_ba;
-                out_a = ba + fill_a * inv_ba;
             }
 
             out_r *= op;
@@ -3364,6 +3484,7 @@ fn paintLiquidButton(t: Target, i: *const Instance, clip: Box, clip_tex: Texture
             if (out_a > 0.0001) {
                 blendPixel(&line[@intCast(col - t.ox)], Color{ out_b, out_g, out_r, out_a }, blend);
             }
+            col += 1;
         }
     }
 }
@@ -3680,9 +3801,12 @@ test "ca_raster renders liquid_button tinted bevel and hue-preserving press GLOW
     try t.expectEqual(Pixel{ 244, 244, 245, 255 }, outside);
     // Blue channel dominates red in resting tinted blue button.
     try t.expect(rest_mid[0] > rest_mid[2] + 80);
-    // Press GLOW + LIGHT substantially brightens the pressed center while preserving blue dominance.
-    try t.expect(press_mid[1] > rest_mid[1] + 40);
-    try t.expect(press_mid[0] >= rest_mid[0]);
+    // At a blue peak of 0.922 the glow rolls off at 0.94. The damped
+    // quadratic light then mixes in about 13% white at the center.
+    try t.expectApproxEqAbs(@as(f32, 121), num(press_mid[1]), 2);
+    try t.expect(press_mid[1] > rest_mid[1]);
+    try t.expect(press_mid[0] > rest_mid[0] and press_mid[0] < 255);
+    try t.expect(press_mid[0] > press_mid[2] + 80);
 }
 
 test "ca_raster crystal glass lens keeps interior 1:1 transparent and splits rim strokes spectrally" {
@@ -3690,8 +3814,9 @@ test "ca_raster crystal glass lens keeps interior 1:1 transparent and splits rim
     const w: u32 = 160;
     const h: u32 = 80;
     var backdrop_buf: [w * h]Pixel = @splat(.{ 245, 245, 245, 255 });
-    // High-contrast horizontal dark stroke sitting inside the glass interior near the lower bezel.
-    for (46..54) |y| {
+    // At the last covered pixel the red taps land above y=49, while
+    // blue still samples the stroke. A wider bar hides that second edge.
+    for (49..54) |y| {
         for (30..130) |x| {
             backdrop_buf[y * w + x] = .{ 16, 16, 16, 255 };
         }
@@ -3761,7 +3886,7 @@ test "ca_raster crystal glass lens keeps interior 1:1 transparent and splits rim
     // cyan/blue (B > R) on the inner edge of the refracted stroke, warm orange/gold (R > B) closer to outer lip.
     var saw_cyan_inner = false;
     var saw_gold_outer = false;
-    for (55..71) |y| {
+    for (55..72) |y| {
         const px = out_buf[y * w + 80]; // BGRA: [0]=B, [2]=R
         if (@as(i32, px[0]) - @as(i32, px[2]) > 45) saw_cyan_inner = true;
         if (@as(i32, px[2]) - @as(i32, px[0]) > 45) saw_gold_outer = true;
@@ -3821,6 +3946,10 @@ test "ca_raster frosted Liquid Glass keeps planar interior tinted while glassify
     inst.color = .{ 1.0, 1.0, 1.0, 0.60 }; // heavy light-mode frosted white veil
     inst.color2 = .{ 0.25, 1.0, 1.15, 1.4 };
     inst.border = .{ 0.4629, -0.8864, 1.0, 0.24 };
+    var frost = std.mem.zeroes(Backdrop);
+    frost.has_blur = 1;
+    frost.blur_h.sigma = 4;
+    inst.resolveGlass(&frost);
     inst.uv = .{ 0, 0, @floatFromInt(w), @floatFromInt(h) };
     inst.params = .{ 6, 0, 1.0, 1.0 };
     inst.transform1[3] = 3;
@@ -3851,4 +3980,109 @@ test "ca_raster frosted Liquid Glass keeps planar interior tinted while glassify
     const rim_chroma = @as(i32, rim[0]) - @as(i32, rim[2]);
     try t.expect(center[2] > 165); // calm bright frosted reading surface
     try t.expect(rim_chroma > center_chroma + 35); // curved bevel visibly glassifies toward refracted backdrop
+
+    // Horizontal middle-scanline specular rim matches glass_fast.frag (0.54 + 0.46 * |n·L|^1.25).
+    @memset(&backdrop_buf, .{ 0, 0, 0, 255 });
+    @memset(&out_buf, .{ 0, 0, 0, 255 });
+    inst.inner = .{ 18.0, 24.0, 0.50, 2.0 };
+    inst.color = .{ 0, 0, 0, 0 };
+    inst.color2 = .{ 0.0, 1.0, 1.0, 1.0 };
+    inst.border = .{ 1.0, 0.0, 1.0, 0.0 }; // horizontal light -> vertical normal has ndl=0, spec must be 0.54 (not 0.28)
+    rasterize(.{ .im = .{ .base = &out_buf, .stride = w, .w = w, .h = h } }, &list, &.{Box.full(w, h)}, false, res);
+    // Top outer lip at y=8 (dist_in = 0.5, rr = 0.25): rw = 0.50 * exp(-0.0625) * 0.54 = 0.2536 -> ~65/255.
+    const lip = out_buf[8 * w + 80];
+    try t.expectApproxEqAbs(@as(f32, 65.0), num(lip[1]), 2.0);
+}
+
+test "paintLiquidButton fast interior span and analytical normal match reference formula" {
+    const t = std.testing;
+    const w: u32 = 240;
+    const h: u32 = 64;
+    var fast_buf: [w * h]Pixel = undefined;
+    var ref_buf: [w * h]Pixel = undefined;
+
+    const Case = struct {
+        rect: [4]f32,
+        radius: f32,
+        clear: bool,
+        press: f32,
+        light_mix: f32,
+        glow: f32,
+        light_a: f32,
+        bw: f32,
+        caustic: f32,
+    };
+    const cases = [_]Case{
+        // Wide frosted pill (e.g. Settings modelPicker / tab capsule) -> hits fast_span_ok
+        .{ .rect = .{ 4, 6, 232, 52 }, .radius = 26, .clear = false, .press = 0.0, .light_mix = 0.0, .glow = 0.0, .light_a = 0.0, .bw = 2.0, .caustic = 0.06 },
+        // Wide clear pill with angled specular light -> hits fast_span_ok + clear rim
+        .{ .rect = .{ 8, 8, 224, 48 }, .radius = 16, .clear = true, .press = 0.0, .light_mix = 0.85, .glow = 0.0, .light_a = 0.0, .bw = 1.5, .caustic = 0.0 },
+        // Pressed frosted pill with hover spotlight + touch glow
+        .{ .rect = .{ 20, 8, 180, 48 }, .radius = 24, .clear = false, .press = 0.65, .light_mix = 0.7, .glow = 0.32, .light_a = 0.22, .bw = 2.0, .caustic = 0.05 },
+        // Small circular badge button
+        .{ .rect = .{ 96, 8, 48, 48 }, .radius = 24, .clear = false, .press = 0.2, .light_mix = 0.5, .glow = 0.0, .light_a = 0.0, .bw = 1.5, .caustic = 0.04 },
+    };
+
+    const res = Resolver{
+        .ctx = &cases,
+        .texture = struct {
+            fn f(_: *const anyopaque, _: u64) TextureView {
+                return .{};
+            }
+        }.f,
+        .backdrop = struct {
+            fn f(_: *const anyopaque, _: usize) TextureView {
+                return .{};
+            }
+        }.f,
+    };
+
+    for (cases) |tc| {
+        @memset(&fast_buf, .{ 44, 52, 60, 255 });
+        @memset(&ref_buf, .{ 44, 52, 60, 255 });
+
+        var inst = std.mem.zeroes(Instance);
+        inst.rect = tc.rect;
+        inst.radii = .{ tc.radius, 18.0, -4.0, 60.0 };
+        inst.inner = .{ 2.0, tc.press, if (tc.clear) 1.0 else 0.0, 0.08 };
+        inst.color = .{ 0.92, 0.94, 0.97, if (tc.clear) 0.14 else 0.76 };
+        inst.color2 = .{ 0.84, 0.87, 0.92, 0.55 };
+        inst.border = .{ 1.0, 1.0, 1.0, 0.34 };
+        inst.uv = .{ 0.55, -0.835, 52.0, tc.glow };
+        inst.grad = .{ 1.0, 0.98, 0.95, tc.light_mix };
+        inst.params = .{ 7, tc.light_a, tc.bw, 0.94 };
+        inst.transform0 = .{ 1, 0, 0, 0 };
+        inst.transform1 = .{ 0, 1, 0, 3 };
+        inst.transform2 = .{ 0, 0, 0, tc.caustic };
+
+        var batch = std.mem.zeroes(Batch);
+        batch.start = 0;
+        batch.count = 1;
+        batch.scissor = Box.full(w, h);
+        batch.bounds = Box.full(w, h);
+        var list = std.mem.zeroes(List);
+        list.width = w;
+        list.height = h;
+        list.clear_rgba = .{ 0, 0, 0, 0 };
+        list.instances = @ptrCast(&inst);
+        list.instance_count = 1;
+        list.batches = @ptrCast(&batch);
+        list.batch_count = 1;
+
+        // Render via fast path (untransformed -> uses fast_span_ok when glow/light == 0).
+        rasterize(.{ .im = .{ .base = &fast_buf, .stride = w, .w = w, .h = h } }, &list, &.{Box.full(w, h)}, false, res);
+
+        // Render via identity transform0[3] = 1 (bypasses fast_span_ok) as reference.
+        inst.transform0[3] = 1.0;
+        rasterize(.{ .im = .{ .base = &ref_buf, .stride = w, .w = w, .h = h } }, &list, &.{Box.full(w, h)}, false, res);
+
+        var max_diff: i32 = 0;
+        for (fast_buf, ref_buf) |fp, rp| {
+            inline for (0..4) |ch| {
+                const d = @as(i32, fp[ch]) - @as(i32, rp[ch]);
+                max_diff = @max(max_diff, if (d < 0) -d else d);
+            }
+        }
+        try t.expect(max_diff <= 1);
+    }
 }

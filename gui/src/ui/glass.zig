@@ -260,49 +260,6 @@ pub fn paintLiquidMenuHighlight(c: *C, r: Rect, radius: f32, danger_mix: f32, al
     try c.box(r, rad, fade(bg, op));
 }
 
-/// MyGo `paintFloatingDockTopCatchlight`: 1px sculpted specular top lip + 1.4px chromatic prism kiss.
-pub fn paintFloatingDockTopCatchlight(c: *C, r: Rect, _: f32, alpha_val: f32) !void {
-    const p = c.palette;
-    const op = std.math.clamp(alpha_val, 0, 1);
-    if (p.glass_level <= 0.005 or op <= 0.01 or r.w <= 64 or r.h <= 12) return;
-    const inset = @min(r.w * 0.12, 28);
-    const spec_a: f32 = (if (p.dark) @as(f32, 0.24) else 0.84) * op;
-    const spec = scaleGlassSheen(alpha(white, spec_a), p.glass_level);
-    if (spec[3] > 0.001) {
-        const span = r.w - inset * 1.3;
-        if (span > 4) {
-            const q_top = c.pixels(ui.rect(r.x + inset * 0.65, r.y + 0.5, span, 1.0));
-            try c.scene.gradient(q_top, 0.5 * c.scale, false, .{ q_top[0], q_top[1], q_top[0] + q_top[2], q_top[1] }, &.{
-                stop(0, clear),
-                stop(0.16, spec),
-                stop(0.65, alpha(spec, spec[3] * 0.72)),
-                stop(1, clear),
-            });
-        }
-    }
-    if (p.preset == .graphite) return;
-    const prism_span = r.w - inset * 2;
-    if (prism_span <= 4) return;
-    const q_prism = c.pixels(ui.rect(r.x + inset, r.y, prism_span, 1.4));
-    const left_col, const right_col, const a1, const a2 = switch (p.preset) {
-        .spring_missive => .{ hex(0x248f83), hex(0xcbb27d), (if (p.dark) @as(f32, 0.24) else 0.32) * op, (if (p.dark) @as(f32, 0.28) else 0.42) * op },
-        .nebula => .{ p.send_grad[0], p.send_grad[1], (if (p.dark) @as(f32, 0.28) else 0.22) * op, (if (p.dark) @as(f32, 0.28) else 0.22) * op },
-        .velvet_eclipse => .{ hex(0xcfa06a), hex(0x9a2e4b), (if (p.dark) @as(f32, 0.28) else 0.24) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
-        .glacier_violet => .{ hex(0xdde4f4), hex(0x7c6eb8), (if (p.dark) @as(f32, 0.26) else 0.22) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
-        .wonder_horizon => .{ hex(0xd7b7a6), hex(0xc64a9e), (if (p.dark) @as(f32, 0.28) else 0.24) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
-        .aurora_slate => .{ hex(0xbbe9f4), hex(0x2b8b84), (if (p.dark) @as(f32, 0.26) else 0.24) * op, (if (p.dark) @as(f32, 0.28) else 0.24) * op },
-        .graphite => unreachable,
-    };
-    const c1 = scaleGlassSheen(alpha(left_col, a1), p.glass_level);
-    const c2 = scaleGlassSheen(alpha(right_col, a2), p.glass_level);
-    try c.scene.gradient(q_prism, 0.7 * c.scale, false, .{ q_prism[0], q_prism[1], q_prism[0] + q_prism[2], q_prism[1] }, &.{
-        stop(0, clear),
-        stop(0.20, c1),
-        stop(0.80, c2),
-        stop(1, clear),
-    });
-}
-
 pub fn paintGlassOpticalSheen(c: *C, r: Rect, radius: f32, sheen_top: Color, spec_edge: Color) !void {
     if (!r.isEmpty()) try c.scene.opticalSheen(c.pixels(r), radius * c.scale, sheen_top, spec_edge, c.scale);
 }
@@ -1026,6 +983,10 @@ pub fn paintSearchPill(c: *C, r: Rect, hovered: bool, focused: bool) !void {
 /// caustic + press-point `LIGHT`/`GLOW`.
 pub fn paintControlOptics(c: *C, r: Rect, radius: f32, strength: f32, lean: f32, pressure: f32, light: @import("liquid.zig").LightSample) !void {
     try paintControlLens(c, r, radius, strength, lean, pressure);
+    try paintControlLight(c, r, radius, strength, lean, light);
+}
+
+fn paintControlLight(c: *C, r: Rect, radius: f32, strength: f32, lean: f32, light: @import("liquid.zig").LightSample) !void {
     const p = c.palette;
     if (p.glass_level > 0.005 and !theme.system_high_contrast and @min(r.w, r.h) >= 12) {
         const level = @min(1, p.glass_level / 0.6) * std.math.clamp(strength, 0, 1);
@@ -1082,14 +1043,10 @@ pub fn shapeLens(lens: *theme.GlassMaterial, radius: f32, scale: f32, depth: f32
     const eff_depth = if (clear_mode) @min(depth, 1.72) else depth;
     lens.lens[0] = bezel;
     lens.lens[1] = bezel * eff_depth;
-    lens.lens[3] = @max(1.25, 1.65 * scale);
 }
 
 pub fn paintLiquidGlassBevel(c: *C, r: Rect, radius: f32, prominent: bool) !void {
-    return paintLiquidGlassBevelMode(c, r, radius, prominent, c.palette.dark);
-}
-
-fn paintLiquidGlassBevelMode(c: *C, r: Rect, radius: f32, prominent: bool, dark: bool) !void {
+    const dark = c.palette.dark;
     const level = std.math.clamp(c.palette.glass_level, 0, 1);
     if (r.w <= 8 or r.h <= 8 or level <= 0.005) return;
     const clear_u = theme.glassClearMix(level);
@@ -1099,61 +1056,6 @@ fn paintLiquidGlassBevelMode(c: *C, r: Rect, radius: f32, prominent: bool, dark:
     const sheen: f32 = (if (dark) (if (prominent) @as(f32, 0.070) else 0.046) else if (prominent) @as(f32, 0.33) else 0.23) * (1.0 - clear_u);
     const spec: f32 = if (dark) (if (prominent) @as(f32, 0.27) else 0.19) else if (prominent) @as(f32, 0.94) else 0.85;
     try paintGlassOpticalSheen(c, r, radius, fade(alpha(white, sheen), mult), fade(alpha(white, spec), mult));
-}
-
-/// Sculpted diagonal Fresnel specular glass rim + crisp outer optical edge contour +
-/// molded top bevel sheen shared by all frosted Liquid Glass panels, popovers, dropdowns,
-/// modals, floating docks, tooltips, and pills. Emits zero backdrop passes.
-pub fn paintFrostedLiquidRim(c: *C, r: Rect, radius: f32, prominent: bool) !void {
-    return paintFrostedLiquidRimMode(c, r, radius, prominent, c.palette.dark, null);
-}
-
-/// Like `paintFrostedLiquidRim`, keeping a caller-specified outer semantic border color
-/// (e.g. approval/ask cards with accent or warning outlines) while still rendering the
-/// inner diagonal studio Fresnel catchlight and glass bevel.
-pub fn paintFrostedLiquidRimWithBorder(c: *C, r: Rect, radius: f32, prominent: bool, border_col: Color) !void {
-    return paintFrostedLiquidRimMode(c, r, radius, prominent, c.palette.dark, border_col);
-}
-
-/// Always-dark variant of `paintFrostedLiquidRim` for dark floating HUD surfaces
-/// (browser handoff bar, image lightbox pills) even while the app theme is Light.
-pub fn paintDarkFrostedLiquidRim(c: *C, r: Rect, radius: f32, prominent: bool) !void {
-    return paintFrostedLiquidRimMode(c, r, radius, prominent, true, null);
-}
-
-fn paintFrostedLiquidRimMode(c: *C, r: Rect, radius: f32, prominent: bool, dark: bool, border_override: ?Color) !void {
-    if (r.isEmpty()) return;
-    const p = c.palette;
-    const rad = @min(radius, @min(r.w, r.h) * 0.5);
-    if (p.glass_level <= 0.005 or theme.system_high_contrast) {
-        const edge = border_override orelse if (theme.system_high_contrast) p.border_strong else p.border;
-        try c.border(r, rad, clear, edge, 1 / c.scale);
-        return;
-    }
-    const level = std.math.clamp(p.glass_level, 0, 1);
-    const mult: f32 = if (level <= 0.60) level / 0.60 else 1.0 + 0.16 * (level - 0.60) / 0.40;
-    const outer_rim = border_override orelse if (dark)
-        alpha(white, @min(0.30, (if (prominent) @as(f32, 0.19) else 0.145) * mult))
-    else
-        ink(0x0f172a, (if (prominent) @as(f32, 0.062) else 0.052) * mult);
-    // Use crisp 1 physical-pixel optical hairline for glass contours; preserve 1 DIP for saturated semantic borders.
-    const semantic_border = if (border_override) |ov| ov[3] > 0.25 else false;
-    try c.border(r, rad, clear, outer_rim, if (semantic_border) 1 else 1 / c.scale);
-    const inner_r = r.inset(.all(0.5));
-    if (inner_r.w > 4 and inner_r.h > 4) {
-        const iq = c.pixels(inner_r);
-        const irad = @max(0, rad - 0.5) * c.scale;
-        const key = alpha(white, @min(0.98, (if (dark) (if (prominent) @as(f32, 0.46) else 0.36) else (if (prominent) @as(f32, 0.96) else 0.88)) * mult));
-        const bounce = alpha(white, @min(0.88, (if (dark) (if (prominent) @as(f32, 0.28) else 0.22) else (if (prominent) @as(f32, 0.74) else 0.64)) * mult));
-        const soft = alpha(white, @min(0.70, (if (dark) (if (prominent) @as(f32, 0.18) else 0.14) else (if (prominent) @as(f32, 0.58) else 0.48)) * mult));
-        const contour = alpha(white, @min(0.54, (if (dark) (if (prominent) @as(f32, 0.12) else 0.09) else (if (prominent) @as(f32, 0.44) else 0.36)) * mult));
-        try c.scene.conicBorder(iq, irad, @max(1, c.scale * 1.15), -2.356, &.{
-            stop(0, key),      stop(0.16, soft), stop(0.28, contour), stop(0.40, soft),
-            stop(0.5, bounce), stop(0.66, soft), stop(0.78, contour), stop(0.90, soft),
-            stop(1, key),
-        });
-    }
-    try paintLiquidGlassBevelMode(c, r, rad, prominent, dark);
 }
 
 pub fn liquidGlassBorder(p: Palette) Color {
@@ -1167,6 +1069,48 @@ pub fn liquidGlassBorder(p: Palette) Color {
 
 pub fn liquidGlassShadow(p: Palette) Color {
     return if (p.dark) ink(0, 0.58) else ink(0x121826, 0.14);
+}
+
+/// Overlapping text needs a diffuse background even with a clear workbench.
+/// Keep the user's full range on non-occluding glass and compress only the
+/// last 40% on menus and modal panels. Reuse the panel's own backdrop pass.
+pub fn overlayPalette(p: Palette) Palette {
+    var panel = p;
+    if (theme.system_high_contrast) {
+        panel.glass_level = 0;
+    } else if (p.glass_level > 0.60) {
+        panel.glass_level = 0.60 + 0.10 * theme.glassClearMix(p.glass_level);
+    }
+    return panel;
+}
+
+/// Diffuse rows of text before they reach the foreground controls. This
+/// adjusts the existing lens so a sheet still needs just one backdrop.
+pub fn shapeModalLens(lens: *theme.GlassMaterial, p: Palette, radius: f32, depth: f32) void {
+    lens.blur = @max(lens.blur, theme.glassBlur(21, p.glass_level) * lens.scale);
+    lens.tint[3] = @max(lens.tint[3], theme.glassTint(if (p.dark) 0.66 else 0.72, p.glass_level));
+    shapeLens(lens, radius, lens.scale, depth);
+}
+
+/// This is painted behind the glass, at viewport scale, so focus stays on
+/// the panel as the workbench becomes more transparent.
+pub fn modalScrim(p: Palette) Color {
+    if (p.glass_level <= 0.005 or theme.system_high_contrast)
+        return if (p.dark) ink(0x060412, 0.62) else ink(0x1c1838, 0.28);
+    const clear_mix = theme.glassClearMix(p.glass_level);
+    return if (p.dark)
+        ink(0x04060e, 0.46 + 0.16 * clear_mix)
+    else
+        ink(0x121826, 0.22 + 0.12 * clear_mix);
+}
+
+pub fn overlayShadow(c: *C, r: Rect, radius: f32, y: f32, blur: f32) !void {
+    const p = c.palette;
+    try shadow(c, r, radius, y, blur, liquidGlassShadow(p));
+    // The wide shadow can fall outside a nearly full-window sheet. A short
+    // contact shadow keeps the top edge and the two sides visible as well.
+    const lift = theme.glassClearMix(p.glass_level);
+    try shadow(c, r, radius, 3, 14, if (p.dark) ink(0, 0.26 + 0.08 * lift) else ink(0x101625, 0.11 + 0.06 * lift));
 }
 
 fn shadow(c: *C, r: Rect, radius: f32, y: f32, blur: f32, color: Color) !void {
@@ -1257,7 +1201,8 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
         return;
     }
     const fill = alpha(tint.rgb, theme.glassTint(tint.opacity, p.glass_level));
-    if (c.wallpaper_visible and fill[3] < 1) {
+    const live_lens = c.wallpaper_visible and fill[3] < 1;
+    if (live_lens) {
         const q = c.pixels(r);
         var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.48, clear);
         const raw_blur = theme.glassBlur(8, p.glass_level) * c.scale;
@@ -1373,6 +1318,7 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
             },
         }
     }
+    if (live_lens and !theme.system_high_contrast) return;
     try c.border(r, radius, clear, islandBorder(p, kind), 1);
     if (p.glass_level > 0.005 and !theme.system_high_contrast and r.w > 24 and r.h > 24) {
         // Molded inner diagonal studio Fresnel cushion rim matching Liquid Glass geometry (0 blur passes).
@@ -1398,7 +1344,7 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
 /// (`down=4`, `blur >= 8px`) retained `backdropGlassLens` so scrolled messages frost
 /// smoothly behind the header while keeping GPU cost flat (0 blur passes at rest or
 /// when only the composer/bottom updates, and ~1/16th pixel area during scroll),
-/// paired with a luminous inner edge catchlight, crisp 1px bottom divider hairline,
+/// paired with a crisp 1px bottom divider hairline,
 /// and a soft 7px downward scroll-lip shadow (`conv-scroll-lip`).
 pub fn paintIslandHeaderGlass(c: *C, r: Rect, scroll_y: f64, live_glass: bool) !void {
     if (r.isEmpty()) return;
@@ -1427,23 +1373,14 @@ pub fn paintIslandHeaderGlass(c: *C, r: Rect, scroll_y: f64, live_glass: bool) !
         lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (p.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
         lens.lens[0] = @min(lens.lens[0], 11 * c.scale);
         lens.lens[1] = lens.lens[0] * 1.45;
-        lens.lens[2] = 0;
         lens.dispersion = 0.18;
-        // Preserve authentic theme luminance & chroma (exact 1:1 identity at 100% clear glass).
-        const clear_u = theme.glassClearMix(p.glass_level);
-        const base_tone: [4]f32 = if (p.dark) .{ 0.02, 0.98, 1.0, 1.14 } else .{ 0.0, 1.0, 1.0, 1.12 };
-        lens.tone = .{
-            std.math.lerp(base_tone[0], 0.0, clear_u),
-            std.math.lerp(base_tone[1], 1.0, clear_u),
-            1.0,
-            std.math.lerp(base_tone[3], 1.0, clear_u),
-        };
+        lens.tone = theme.neutralGlassTone(p);
         try c.scene.backdropGlassLens(q, 0, lens);
     } else {
         try c.box(r, 0, alpha(tint_rgb, theme.glassTint(if (p.dark) 0.38 else 0.44, p.glass_level)));
     }
 
-    if (p.glass_level > 0.005 and r.h > 2) {
+    if (!live_glass and p.glass_level > 0.005 and r.h > 2) {
         const lip_glint = scaleGlassSheen(alpha(white, if (p.dark) 0.06 else 0.26), p.glass_level);
         if (lip_glint[3] > 0.001) {
             try c.box(ui.rect(r.x, r.bottom() - 2, r.w, 1), 0, lip_glint);
@@ -1507,11 +1444,8 @@ pub fn paintFloatingGlass(c: *C, r: Rect, radius: f32, elevated: bool) !void {
     return paintFloatingSurface(c, r, radius, elevated, .liquid);
 }
 
-/// Authentic frosted Liquid Glass floating action capsule (e.g. Chat "Scroll to bottom"
-/// / "回到底部") floating directly over scrolling content:
-/// real GPU `backdropGlassLens` Gaussian frost + circular-dome edge refraction &
-/// chromatic dispersion + neutral floating elevation shadows + diagonal studio Fresnel
-/// glass rim + `paintControlOptics`.
+/// The backdrop provides the entire curved edge. Draw only interactive
+/// lighting and keyboard focus above it.
 pub fn paintFloatingLiquidPill(
     c: *C,
     r: Rect,
@@ -1551,29 +1485,8 @@ pub fn paintFloatingLiquidPill(
     shapeLens(&lens, rad, c.scale, 1.75);
     try c.scene.backdropGlassLens(q, rad * c.scale, lens);
 
-    const outer_rim = if (focus_on)
-        p.focus
-    else if (p.dark)
-        alpha(white, 0.19 + 0.09 * hm)
-    else
-        ink(0x0f172a, 0.065 + 0.030 * hm);
-    try c.border(r, rad, clear, outer_rim, if (focus_on) 1.5 else 1 / c.scale);
-    const inner_r = r.inset(.all(0.5));
-    if (inner_r.w > 4 and inner_r.h > 4) {
-        const iq = c.pixels(inner_r);
-        const irad = @max(0, rad - 0.5) * c.scale;
-        const lvl = @min(1, p.glass_level / 0.6);
-        const key = alpha(white, @min(0.98, lvl * (if (p.dark) @as(f32, 0.46) + 0.08 * hm else 0.96)));
-        const bounce = alpha(white, @min(0.88, lvl * (if (p.dark) @as(f32, 0.28) + 0.06 * hm else 0.72)));
-        const soft = alpha(white, @min(0.70, lvl * (if (p.dark) @as(f32, 0.17) else 0.54)));
-        const contour = alpha(white, @min(0.54, lvl * (if (p.dark) @as(f32, 0.11) else 0.40)));
-        try c.scene.conicBorder(iq, irad, @max(1, c.scale * 1.15), -2.356 + lean * 0.3, &.{
-            stop(0, key),      stop(0.16, soft), stop(0.28, contour), stop(0.40, soft),
-            stop(0.5, bounce), stop(0.66, soft), stop(0.78, contour), stop(0.90, soft),
-            stop(1, key),
-        });
-    }
-    try paintControlOptics(c, r, rad, 0.72 + 0.24 * hm, lean, pc, light);
+    if (focus_on) try c.border(r, rad, clear, p.focus, 1.5);
+    try paintControlLight(c, r, rad, @max(hm, pc), lean, light);
 }
 pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, material: enum { frosted, liquid }) !void {
     if (r.isEmpty()) return;
@@ -1586,27 +1499,21 @@ pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, materia
         const q = c.pixels(r);
         var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, if (material == .liquid) 0.68 else 0.56, clear);
         // Keep text behind the dock soft without losing the shapes of passing messages.
-        // Use >= 4.75 DIP so 2x Retina reaches the quarter-resolution (d=4) blur tier
-        // even at high glass_level (theme.glassBlur scales down to 0.85x at level=1.0).
+        // At the default frost a 2x display reaches the quarter-resolution blur tier.
+        // The dock itself still becomes clear at 100% transparency.
         lens.blur = theme.glassBlur(if (material == .liquid) (if (elevated) 5.5 else 4.75) else @max(@as(f32, 5.25), std.math.clamp(@min(r.w, r.h) * 0.10, 5.25, 14)), p.glass_level) * c.scale;
         shapeLens(&lens, radius, c.scale, if (material == .liquid) 1.65 else 1.72);
-        try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-        try paintFrostedLiquidRimWithBorder(c, r, radius, elevated, floatingDockGlassBorder(p));
-        return;
+        return c.scene.backdropGlassLens(q, radius * c.scale, lens);
     }
     try c.border(r, radius, fill, floatingDockGlassBorder(p), 1);
     try paintLiquidGlassBevel(c, r, radius, elevated);
 }
 
-fn overlayPaneBlur(m: f32, clarity: f32, level: f32) f32 {
-    const l = std.math.clamp(level, 0, 1);
-    if (l <= 0.005 or l >= 0.995) return 0;
-    const t = std.math.clamp((m - 100) / 100, 0, 1);
-    const weight = t * t * (3 - 2 * t);
-    const k = theme.glassClarity(clarity, l);
-    const at = if (k <= 0.5) std.math.lerp(@as(f32, 10), 5, k * 2) else std.math.lerp(@as(f32, 5), 2, 2 * k - 1);
-    const cap = std.math.lerp(@as(f32, 10), at, weight);
-    return @min(@max(m * 0.035, 1), cap) * (1.0 - theme.glassClearMix(l));
+/// Compact overlays need enough diffusion to break up underlying glyphs,
+/// but less than a sheet that covers most of the window.
+pub fn shapeOverlayLens(lens: *theme.GlassMaterial, p: Palette, radius: f32, depth: f32) void {
+    lens.blur = @max(lens.blur, theme.glassBlur(10, p.glass_level) * lens.scale);
+    shapeLens(lens, radius, lens.scale, depth);
 }
 
 pub const OverlayKind = enum { modal, popover, dropdown };
@@ -1625,12 +1532,12 @@ pub fn paintOverlayGlassAnchored(c: *C, r: Rect, radius: f32, sample_bounds: Rec
 }
 fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, kind: OverlayKind, min_opacity: f32) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
+    const p = overlayPalette(c.palette);
     const sh_y: f32 = if (kind == .modal) 28 else 16;
     const sh_blur: f32 = if (kind == .modal) 84 else 40;
     const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
     const fixed_sample = kind != .modal and !solid;
-    if (!fixed_sample) try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
+    if (!fixed_sample) try overlayShadow(c, r, radius, sh_y, sh_blur);
     const surface = if (kind == .modal) theme.settingsSheetBase(p) else p.panel_opaque;
     if (solid) return c.border(r, radius, alpha(surface, 1), p.border_strong, 1);
     const q = c.pixels(r);
@@ -1639,15 +1546,12 @@ fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, 
     const short = @min(ref_q[2], ref_q[3]);
     if (kind == .modal) {
         var sheet = theme.settingsGlass(p, short, c.scale);
-        shapeLens(&sheet, radius, c.scale, 1.95);
-        try c.scene.backdropGlassLens(q, radius * c.scale, sheet);
-        try paintFrostedLiquidRim(c, r, radius, true);
-        return;
+        shapeModalLens(&sheet, p, radius, 1.95);
+        return c.scene.backdropGlassLens(q, radius * c.scale, sheet);
     }
     const eff_min_opacity = min_opacity * (1.0 - theme.glassClearMix(p.glass_level));
     if (kind == .dropdown) {
-        // Apple Liquid Glass menu: airy frosted translucent body matching popovers at 60%
-        // default, smoothly clearing to 100% pure crystal-clear Liquid Glass at 100%.
+        // Keep the menu legible over the text of the underlying page.
         const menu_surface = if (p.dark) darkGlassBody(p, 0.08) else theme.mix(white, p.panel_opaque, 0.18);
         const menu_base: f32 = if (p.preset == .graphite)
             (if (p.dark) @as(f32, 0.42) else 0.40)
@@ -1657,9 +1561,7 @@ fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, 
             0.34;
         const tint_a = @max(eff_min_opacity, @min(theme.glassTint(menu_base, p.glass_level) * 0.90, 1));
         var lens = theme.regularGlass(p, short, c.scale, alpha(menu_surface, tint_a), 0.44, clear);
-        const base_blur = overlayPaneBlur(short / c.scale, 0.44, p.glass_level);
-        lens.blur = @max(base_blur, theme.glassBlur(5.5, p.glass_level)) * c.scale;
-        shapeLens(&lens, radius, c.scale, 2.02);
+        shapeOverlayLens(&lens, p, radius, 2.02);
         try c.scene.menuGlass(q, radius * c.scale, lens, 6 * c.scale);
         if (sample_bounds != null) {
             const pad_px = 6 * c.scale;
@@ -1672,12 +1574,10 @@ fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, 
         }
         try shadow(c, r, radius, 14, 44, if (p.dark) ink(0, 0.42) else ink(0, 0.11));
         try shadow(c, r, radius, 3, 11, if (p.dark) ink(0, 0.22) else ink(0, 0.045));
-        try paintFrostedLiquidRim(c, r, radius, true);
         return;
     }
     // Liquid Glass popover (Runtime Monitor, Quota, Model Picker, Suggest Menu,
-    // Sidebar Flyout, Annotations, Navigator, Toast, Drawer): frosted at 60% default,
-    // smoothly opening to 100% completely transparent crystal Liquid Glass at 100%.
+    // Sidebar Flyout, Annotations, Navigator, Toast, Drawer).
     const base: f32 = if (p.preset == .graphite)
         (if (p.dark) @as(f32, 0.44) else 0.40)
     else if (p.dark)
@@ -1687,8 +1587,7 @@ fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, 
     const clarity: f32 = 0.44;
     const tint_a = @max(eff_min_opacity, @min(theme.glassTint(base, p.glass_level) * 0.88, 1));
     var lens = theme.regularGlass(p, short, c.scale, alpha(surface, tint_a), clarity, clear);
-    lens.blur = @max(overlayPaneBlur(short / c.scale, clarity, p.glass_level), theme.glassBlur(5.0, p.glass_level)) * c.scale;
-    shapeLens(&lens, radius, c.scale, 2.05);
+    shapeOverlayLens(&lens, p, radius, 2.05);
     if (fixed_sample) {
         // The outer shadow cuts out the menu interior. Draw it after taking
         // the sample so the menu never blurs its own moving shadow.
@@ -1702,9 +1601,8 @@ fn paintOverlayGlassInternal(c: *C, r: Rect, radius: f32, sample_bounds: ?Rect, 
                 @max(q[1] + q[3], ref_q[1] + ref_q[3]) - @min(q[1], ref_q[1]) + 2 * pad_px,
             };
         }
-        try shadow(c, r, radius, sh_y, sh_blur, liquidGlassShadow(p));
+        try overlayShadow(c, r, radius, sh_y, sh_blur);
     } else try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-    try paintFrostedLiquidRim(c, r, radius, true);
 }
 
 pub const ChoiceTrack = struct { bg: Color, rim: Color };
@@ -1835,7 +1733,7 @@ pub fn paintRaisedPill(c: *C, r: Rect, radius: f32, lift: f32, lean: f32, opacit
 /// - Interior (`t >= bezel`): 100% completely transparent (`tint = clear`, `blur = 0`,
 ///   exact 1:1 identity tone, zero milky washout, zero flat-center zoom).
 /// - Curved rim (`t < bezel`): circular-dome meniscus edge glassification with 5-tap
-///   normalized spectral chromatic dispersion + perimeter-only studio specular contour.
+///   spectral dispersion of the sampled background near the curve.
 /// - At rest (`lift <= 0.01`): emits zero backdrop passes (`0 FPS`).
 pub fn paintCrystalTabLensOverlay(c: *C, r: Rect, radius: f32, lift: f32, lean: f32) !void {
     const p = c.palette;
@@ -1853,13 +1751,9 @@ pub fn paintCrystalTabLensOverlay(c: *C, r: Rect, radius: f32, lift: f32, lean: 
     const ly: f32 = -0.88;
     const ll = @sqrt(lx * lx + ly * ly);
     const mat = theme.GlassMaterial{
+        .scale = c.scale,
         .tint = clear,
-        .lens = .{
-            bezel,
-            refract_k,
-            (if (p.dark) @as(f32, 0.34) else 0.42) * u_vis,
-            1.65 * c.scale,
-        },
+        .lens = .{ bezel, refract_k, 0, 0 },
         .tone = .{ 0.0, 1.0, 1.0, 1.0 },
         .blur = 0,
         .sheen = clear,
@@ -1868,23 +1762,6 @@ pub fn paintCrystalTabLensOverlay(c: *C, r: Rect, radius: f32, lift: f32, lean: 
         .dispersion = 0.22 * u_vis,
     };
     try c.scene.backdropGlassLens(q, rad * c.scale, mat);
-    // Crisp outer glass hairline + perimeter-only white studio Fresnel specular (zero interior wash).
-    try c.border(r, rad, clear, if (p.dark) alpha(white, 0.28 * u_vis) else ink(0x0f172a, 0.125 * u_vis), 1 / c.scale);
-    const inner_r = r.inset(.all(0.75));
-    if (inner_r.w > 4 and inner_r.h > 4) {
-        const iq = c.pixels(inner_r);
-        const irad = @max(0, rad - 0.75) * c.scale;
-        const level = @min(1, p.glass_level / 0.6) * u_vis;
-        const key = alpha(white, level * (if (p.dark) @as(f32, 0.50) else 0.92));
-        const bounce = alpha(white, level * (if (p.dark) @as(f32, 0.30) else 0.56));
-        const soft = alpha(white, level * (if (p.dark) @as(f32, 0.14) else 0.28));
-        const contour = alpha(white, level * (if (p.dark) @as(f32, 0.06) else 0.14));
-        try c.scene.conicBorder(iq, irad, @max(1, c.scale * 1.15), -2.25 + tilt * 0.48, &.{
-            stop(0, key),      stop(0.16, soft), stop(0.28, contour), stop(0.40, soft),
-            stop(0.5, bounce), stop(0.66, soft), stop(0.78, contour), stop(0.90, soft),
-            stop(1, key),
-        });
-    }
 }
 
 /// Real GPU crystal-clear overhanging refraction lens for separated card & capsule strips
@@ -2294,6 +2171,42 @@ test "crystal tab travel lens keeps interior 100% transparent with dome refracti
     }
 }
 
+test "live glass uses the refracted backdrop for its edge without a painted outline" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    var frame: f64 = 0;
+    for ([_]bool{ false, true }) |dark| {
+        for ([_]f32{ 0.60, 1.0 }) |level| {
+            frame += 1;
+            c.palette = theme.palette(.spring_missive, dark);
+            c.palette.glass_level = level;
+            try c.beginFrame(900, 640, 2, frame);
+            try paintFloatingSurface(c, ui.rect(32, 470, 792, 118), 14, true, .liquid);
+            try paintOverlayGlass(c, ui.rect(40, 20, 260, 160), 14, .popover);
+            try paintOverlayGlass(c, ui.rect(320, 20, 260, 160), 14, .dropdown);
+            try paintFloatingLiquidPill(c, ui.rect(400, 400, 124, 32), 16, false, false, false, 0, 0, 0, .{});
+            try paintCrystalTabLensOverlay(c, ui.rect(670, 30, 96, 36), 18, 1, 0);
+            var lenses: usize = 0;
+            for (c.scene.items.items) |it| {
+                if (it.effect == 1) {
+                    lenses += 1;
+                    try t.expect(it.i.inner[0] > 0 and it.i.inner[1] > 0 and it.i.border[3] > 0);
+                    try t.expectEqual(@as(f32, 0), it.i.inner[2]);
+                } else {
+                    // Only the elevation shadows can accompany a resting lens.
+                    try t.expectEqual(@as(f32, 1), it.i.params[0]);
+                }
+            }
+            try t.expectEqual(@as(usize, 5), lenses);
+            _ = try c.finishFrame(false);
+        }
+    }
+}
+
 test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome optics and zero plain blur" {
     const t = std.testing;
     const c = try C.init(t.allocator, null);
@@ -2365,9 +2278,7 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
             _ = try c.finishFrame(false);
         }
 
-        // 4. 100% transparency (glass_level = 1.0) turns EVERY frosted surface into
-        //    completely transparent crystal Liquid Glass (zero blur, zero veil, 1:1 interior,
-        //    circular-dome curved rim refraction + chromatic dispersion).
+        // 4. Only overlapping panels keep a diffuse reading surface at 100%.
         frame += 1;
         theme.system_high_contrast = false;
         c.palette = theme.palette(.spring_missive, dark);
@@ -2378,6 +2289,16 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
         try paintOverlayGlassMinOpacity(c, ui.rect(20, 20, 240, 60), 14, .popover, 0.84);
         try paintOverlayGlass(c, ui.rect(280, 20, 180, 160), 14, .dropdown);
         try paintOverlayGlass(c, ui.rect(480, 20, 260, 180), 18, .modal);
+        const overlay_end = c.scene.items.items.len;
+        var panels: usize = 0;
+        for (c.scene.items.items) |it| {
+            if (it.effect == 0) continue;
+            try t.expectEqual(@as(u64, 1), it.effect);
+            try t.expect(it.blur > 0 and it.i.color[3] > 0);
+            try t.expect(it.i.border[2] > 0.5 and it.i.inner[2] == 0);
+            panels += 1;
+        }
+        try t.expectEqual(@as(usize, 4), panels);
         try paintFloatingGlass(c, ui.rect(20, 220, 240, 48), 14, true);
         try paintFloatingSurface(c, ui.rect(280, 220, 240, 115), 14, true, .liquid);
         try paintFloatingSurface(c, ui.rect(540, 220, 200, 60), 14, false, .frosted);
@@ -2386,7 +2307,7 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
         try paintIslandGlass(c, ui.rect(20, 470, 300, 100), 14, .stage);
 
         var clear_lenses: usize = 0;
-        for (c.scene.items.items) |it| {
+        for (c.scene.items.items[overlay_end..]) |it| {
             try t.expect(it.effect != 2);
             if (it.effect == 1) {
                 clear_lenses += 1;
@@ -2398,7 +2319,43 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
                 try t.expect(it.i.inner[0] > 0 and it.i.inner[1] > it.i.inner[0]);
             }
         }
-        try t.expectEqual(@as(usize, 10), clear_lenses);
+        try t.expectEqual(@as(usize, 6), clear_lenses);
         _ = try c.finishFrame(false);
+    }
+}
+
+test "sheets keep a dark scrim, contact shadow and diffuse text separation at maximum transparency" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    var frame: f64 = 0;
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            c.palette = theme.palette(preset, dark);
+            var previous: f32 = 0;
+            for ([_]f32{ 0.6, 0.8, 1.0 }) |level| {
+                frame += 1;
+                c.palette.glass_level = level;
+                const dim = modalScrim(c.palette);
+                try t.expect(dim[3] > previous and dim[3] >= 0.20);
+                try t.expect(@max(dim[0], dim[1], dim[2]) < 0.18);
+                previous = dim[3];
+                try c.beginFrame(900, 640, 2, frame);
+                try paintOverlayGlass(c, ui.rect(30, 40, 840, 560), 14, .modal);
+                const items = c.scene.items.items;
+                try t.expectEqual(@as(usize, 3), items.len);
+                for (items[0..2]) |it| {
+                    try t.expectEqual(@as(f32, 1), it.i.params[0]);
+                    try t.expect(it.i.color[3] > 0);
+                }
+                try t.expectEqual(@as(u64, 1), items[2].effect);
+                try t.expect(items[2].blur >= 15 * c.scale and items[2].i.color[3] >= 0.49);
+                try t.expectEqual(level, c.palette.glass_level);
+                _ = try c.finishFrame(false);
+            }
+        }
     }
 }

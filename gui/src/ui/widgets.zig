@@ -25,7 +25,6 @@ pub const glassTrackBg = glass.glassTrackBg;
 pub const glassActivePillBg = glass.glassActivePillBg;
 pub const paintGlassRowHighlight = glass.paintGlassRowHighlight;
 pub const paintLiquidMenuHighlight = glass.paintLiquidMenuHighlight;
-pub const paintFloatingDockTopCatchlight = glass.paintFloatingDockTopCatchlight;
 pub const IslandKind = glass.IslandKind;
 pub const OverlayKind = glass.OverlayKind;
 pub const paintOverlayGlass = glass.paintOverlayGlass;
@@ -1454,7 +1453,8 @@ pub fn glassCard(c: *UiContext, r: Rect, o: GlassOptions) !void {
     if (r.isEmpty()) return;
     try elevation(c, r, o.radius, 5, 10, 1);
     try c.scene.backdropGlass(c.pixels(r), o.radius * c.scale, c.palette, c.scale);
-    try glass.paintFrostedLiquidRim(c, r, o.radius, false);
+    if (theme.system_high_contrast or c.palette.glass_level <= 0.005)
+        try c.border(r, o.radius, @splat(0), if (theme.system_high_contrast) c.palette.border_strong else c.palette.border, 1 / c.scale);
 }
 pub fn sectionCard(c: *UiContext, r: Rect, opts: SectionCardOptions) !void {
     if (!c.palette.dark) try elevation(c, r, opts.radius, 2, 4, 0.55);

@@ -601,6 +601,24 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
     return slot.value_ptr;
 }
 
+// A closed turn only displays counts. Keep the edit classification across
+// switches, without retaining command text, history arenas or UI state.
+// Plans and subagents still need the full path even when folded.
+fn foldedToolEdit(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry) !?bool {
+    if (e.Text.len > 8192 or e.OutputHead.len + e.OutputTail.len > 8192) return null;
+    var key = b.id("chat.folded.tool");
+    for ([_][]const u8{ e.Kind, e.Title, e.Text, e.OutputHead, e.OutputTail }) |field| key = b.keyId(key, field);
+    const edits = &f.s.timeline.folded_edits;
+    if (edits.get(key)) |edit| return edit;
+    if (e.isSubagentEntry()) return null;
+    const info = try tools.classifyIn(scratch, e);
+    if (info.is_plan_update) return null;
+    const edit = info.category == .edit;
+    if (edits.count() >= 4096) edits.clearRetainingCapacity();
+    try edits.put(f.s.allocator, key, edit);
+    return edit;
+}
+
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     // Keep a closing detail mounted until its last visible frame.
@@ -642,6 +660,7 @@ pub const State = struct {
     docs: std.AutoHashMapUnmanaged(u64, Document) = .empty,
     doc_bytes: usize = 0,
     tool_cache: std.AutoHashMapUnmanaged(u64, CachedToolMeta) = .empty,
+    folded_edits: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     history_version: u64 = 0,
     live_floor: i64 = 0,
     agent_reports: agents.Reports = .{},
@@ -910,6 +929,7 @@ pub const State = struct {
         while (iter.next()) |d| d.deinit();
         s.docs.deinit(a);
         s.clearToolCache(a);
+        s.folded_edits.deinit(a);
         s.agent_reports.sources.deinit(a);
         s.segments.deinit(a);
         s.inspected.deinit(a);
@@ -1591,7 +1611,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const available = @max(1, @min(580, r.w) - 2 * padx);
     const data = try c.temp().create(BubbleText);
     try f.s.timeline.bubble_layouts.ensureUnusedCapacity(f.s.allocator, 1);
-    const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
+    const ref_tokens = if (f.s.bot_active or f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
     var pl = try w.layoutProjectedTokens(c, f.s.allocator, bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
     pl.layout.line_height = f.s.chat_font_size * 1.56 * c.scale;
     data.* = .{ .layout = pl.layout, .scale = c.scale, .proj = pl.proj };
@@ -1603,7 +1623,7 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const width = @min(580, r.w, @max(media_w, if (bytes.len > 0) data.layout.metrics.width / c.scale + 2 * inner else 0) + 2 * padx);
     const gap: f32 = if (media and !only) 8 else 0;
     const bubble = rect(r.right() - width, r.y, width, top + media_h + gap + text_h + bottom);
-    const branchable = !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
+    const branchable = f.s.machines.host == null and !f.s.bot_active and !delegated and entry.ID.len > 0 and f.thread.ID.len > 0;
     const copy_r = rect(bubble.right() - 24, bubble.bottom() + 2, 24, 24);
     const branch_r = rect(copy_r.x - 26, copy_r.y, 24, 24);
     const edit_r = rect(branch_r.x - 26, copy_r.y, 24, 24);
@@ -2272,7 +2292,7 @@ fn segments(f: *b.Frame) !usize {
     var last_work: usize = entries.len;
     var reply: ?usize = null;
     var replies: std.StringHashMapUnmanaged(usize) = .empty;
-    var indexed_until = start.entry;
+    var indexed_replies = false;
     for (entries[start.entry..], start.entry..) |e, i| {
         if (!hiddenEntry(e)) last_work = i;
         if (f.run) |run| {
@@ -2284,14 +2304,18 @@ fn segments(f: *b.Frame) !usize {
         }
         if (b.same(e.Kind, "assistant") and !hiddenEntry(e)) reply = i;
         if (b.same(e.Kind, "usage")) {
-            // Most receipts belong to the preceding reply. Index only the
-            // prefix needed by a delayed receipt from a different run.
+            // A partial page can start mid-turn. The daemon puts missing
+            // usage at the head of that page, before the matching reply.
+            // Keep the usual adjacent case cheap, but resolve out-of-order
+            // receipts against the whole rebuilt range once, by run ID.
             var owner = reply;
-            if (e.RunID.len != 0 and (reply == null or !b.same(entries[reply.?].RunID, e.RunID))) {
-                for (entries[indexed_until..i], indexed_until..) |prev, j| {
-                    if (b.same(prev.Kind, "assistant") and !hiddenEntry(prev)) try replies.put(f.c.temp(), prev.RunID, j);
+            if (e.RunID.len != 0 and (indexed_replies or reply == null or !b.same(entries[reply.?].RunID, e.RunID))) {
+                if (!indexed_replies) {
+                    for (entries[start.entry..], start.entry..) |item, j| {
+                        if (item.RunID.len != 0 and b.same(item.Kind, "assistant") and !hiddenEntry(item)) try replies.put(f.c.temp(), item.RunID, j);
+                    }
+                    indexed_replies = true;
                 }
-                indexed_until = i;
                 owner = replies.get(e.RunID);
             }
             if (owner) |j| try s.usage.put(f.s.allocator, j, i);
@@ -2319,6 +2343,7 @@ fn segments(f: *b.Frame) !usize {
     var raw_keys: std.ArrayList(u64) = .empty;
     var group_run: []const u8 = "";
     var group_live = false;
+    var group_folded = false;
     var emitted_live = false;
     var run_meta_key: ?u64 = null;
     var run_slot_key: u64 = 0;
@@ -2341,6 +2366,9 @@ fn segments(f: *b.Frame) !usize {
             raw.clearRetainingCapacity();
             group_run = run_id;
             group_live = active;
+            const turn = turnKey(f.store.active_thread, run_id);
+            group_folded = !active and run_id.len > 0 and !f.s.bot_active and
+                s.live_turn_key != turn and !s.expanded.contains(turn) and !s.turn_folds.contains(turn);
             run_meta_key = null;
             run_slot_key = 0;
             run_slot_was_known = false;
@@ -2348,12 +2376,14 @@ fn segments(f: *b.Frame) !usize {
         }
         if (active) s.latest = i;
         _ = scratch.reset(.retain_capacity);
-        const tool_meta = if (isFoldableWorkRow(e)) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
+        const tool = isFoldableWorkRow(e);
+        const folded_edit = if (tool and group_folded) try foldedToolEdit(f, scratch.allocator(), e) else null;
+        const tool_meta = if (tool and folded_edit == null) try cachedToolMeta(f, scratch.allocator(), e, active) else null;
         const parsed_plan = if (b.same(e.Kind, "plan") or (tool_meta != null and tool_meta.?.is_plan_update))
             try plans.parsePlan(scratch.allocator(), planEntry(e))
         else
             null;
-        const kind: Kind = if (b.same(e.Kind, "plan") or parsed_plan != null) .plan else if (tool_meta != null) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
+        const kind: Kind = if (b.same(e.Kind, "plan") or parsed_plan != null) .plan else if (tool) .tools else if (b.same(e.Kind, "reasoning")) .reasoning else .entry;
         if (kind == .plan and parsed_plan != null) s.latest_plan = i;
         const merge = (kind == .tools or kind == .reasoning) and raw.items.len != 0 and raw.items[raw.items.len - 1].kind == kind;
         if (!merge) {
@@ -2381,6 +2411,12 @@ fn segments(f: *b.Frame) !usize {
             // the latest invocation, while `g.calls` still reports total invocations.
             const step = toolStepKey(f, e);
             const known = try s.known_entries.getOrPut(f.s.allocator, step);
+            g.calls += 1;
+            if (folded_edit) |edit| {
+                g.edits += @intFromBool(edit);
+                run_meta_key = null;
+                continue;
+            }
             const tm = tool_meta.?;
             const prev_meta = if (run_meta_key) |rk| s.tool_cache.getPtr(rk) else null;
             const merged_into_run = prev_meta != null and sameToolRun(prev_meta.?, tm);
@@ -2418,7 +2454,6 @@ fn segments(f: *b.Frame) !usize {
                     new_calls += 1;
                 }
             }
-            g.calls += 1;
             if (tm.category == .edit) g.edits += 1;
             if (tm.is_subagent and !tm.agent_closed) {
                 g.subagents.add(tm.agent_runtime, tm.agent_status);
@@ -2734,6 +2769,7 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
 }
 
 fn stop(f: *b.Frame, r: b.R) !void {
+    if (f.s.machines.host) |host| if (!host.control or !f.s.machines.ready) return;
     const hit = try f.c.control(b.id("trace.stop"), r, true);
     try paintStop(f, r, hit);
     if (hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
@@ -4814,7 +4850,7 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
             try std.testing.expectEqual(5000, before);
             return b.p.parse(b.p.History, std.testing.allocator,
                 \\{"Entries":[{"Seq":1,"ID":"question","RunID":"run","Kind":"input","Text":"one prompt"},
-                \\{"Seq":2,"ID":"old","Kind":"tool","RunID":"run","Title":"shell","Text":"ls","Status":"completed"}]}
+                \\{"Seq":2,"ID":"old","Kind":"tool","RunID":"run","Title":"File change","Text":"file.txt","Status":"completed"}]}
             );
         }
     };
@@ -4830,10 +4866,18 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     for (s.segments.items) |g| if (g.kind == .turn) {
         turns += 1;
         try std.testing.expectEqual(2, g.calls);
+        try std.testing.expectEqual(1, g.edits);
     };
     try std.testing.expectEqual(1, turns);
+    try std.testing.expectEqual(0, s.tool_cache.count());
+    try std.testing.expectEqual(2, s.folded_edits.count());
+    // Opening the turn must build the real labels for both pages.
+    try s.expanded.put(a, turnKey("a", "run"), {});
+    s.revision = null;
     s.list.setStickToBottom(true);
     try t.advance(33);
+    try std.testing.expectEqual(2, s.tool_cache.count());
+    try std.testing.expectEqual(tools.ToolCategory.edit, s.tool_cache.get(entryKey("a", f.store.timeline[1])).?.category);
     try std.testing.expectEqual(4, (try store.historyView(&view)).timeline.len);
     try std.testing.expectEqual(2, store.timeline.len);
 }
@@ -5067,6 +5111,58 @@ test "delayed usage is attached to the latest reply in the matching run" {
     try std.testing.expectEqual(2, usage.get(0).?);
     try std.testing.expectEqual(4, usage.get(1).?);
     try std.testing.expectEqual(5, usage.get(3).?);
+}
+
+test "a partial turn keeps its receipt and bottom position when history arrives during the reveal" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "partial-turn");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Seq":50,"ID":"call","RunID":"r","Kind":"tool","Title":"shell","Status":"completed","Text":"pwd"},
+        \\{"Seq":50,"ID":"other-usage-ctx","RunID":"other","Kind":"usage"},
+        \\{"Seq":50,"ID":"r-usage-ctx","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":72}"},
+        \\{"Seq":51,"ID":"note","RunID":"r","Kind":"assistant","Phase":"commentary","Text":"Checking"},
+        \\{"Seq":52,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Done"}]}
+    ), "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 820, 560, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(ChatTestView.draw, &f);
+    try tester.frame();
+    const s = &work.timeline;
+    try t.expectEqual(1, s.usage.count());
+    try t.expectEqual(2, s.usage.get(4).?);
+    try t.expect(s.paint_offset > 0);
+    const start = s.reveal_start;
+    const height = s.list.rowHeight(s.list.itemCount() - 2);
+    const y = s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y + s.paint_offset;
+    const Source = struct {
+        pub fn read(_: @This(), _: i64) !std.json.Parsed(b.p.History) {
+            return b.p.parse(b.p.History, t.allocator,
+                \\{"Entries":[
+                \\{"Seq":1,"ID":"older","Kind":"assistant","Text":"1\n\n2\n\n3\n\n4\n\n5\n\n6\n\n7\n\n8\n\n9\n\n10\n\n11\n\n12\n\n13\n\n14\n\n15\n\n16\n\n17\n\n18\n\n19\n\n20"},
+                \\{"Seq":2,"ID":"question","RunID":"r","Kind":"input","Text":"Check"},
+                \\{"Seq":3,"ID":"usage","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":72}"}]}
+            );
+        }
+    };
+    const Cache = @typeInfo(@TypeOf(store.history_cache.?)).pointer.child;
+    store.history_cache = try Cache.collect(a, 50, Source{}, .{});
+    store.dirty_chat += 1;
+    var view: b.Store = undefined;
+    f.store = try store.historyView(&view);
+    try tester.advance(80);
+    try t.expectEqual(1, s.usage.count());
+    try t.expectEqual(start, s.reveal_start);
+    try t.expect(s.list.scroll_y > 0 and s.paint_offset == 0);
+    try t.expectEqual(height, s.list.rowHeight(s.list.itemCount() - 2));
+    try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
 }
 
 test "an interrupted Markdown cache fill can retry the same bytes" {
@@ -5694,6 +5790,62 @@ test "opening a blocking question drains the visible reply and paces later delta
     try t.expectEqual(store.timeline[1].Text.len, streams.get(key).?.shown);
     try t.expect(!streams.get(key).?.active(tester.ctx.now));
     try t.expectEqual(0, tester.ctx.animationRate());
+}
+
+test "a tool handing off to incomplete Markdown shows one normal reply emblem and no placeholder row" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "reply-wait");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.stream_config.wait_figure = true;
+    const host = try b.ui.tester.Tester.init(a, 1720, 960, false);
+    defer host.deinit();
+    host.scale = 2;
+    var frame = b.Frame{ .c = host.ctx, .s = &work, .store = &store, .snap = .{} };
+    host.setView(ChatTestView.draw, &frame);
+    const start =
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"Runs":[{"ID":"r","ThreadID":"a","State":"running"}],"Timeline":[
+        \\{"Seq":1,"ID":"q","Kind":"input","RunID":"r","Text":"检查"},
+        \\{"Seq":2,"ID":"t","Kind":"tool","RunID":"r","Title":"shell","Text":"test","Status":"completed"}
+    ;
+    const reply = start ++
+        \\,{"Seq":3,"ID":"answer","Kind":"assistant","RunID":"r","Phase":"final_answer","Status":"running","Text":"**能
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "]}"), "a");
+    try host.frame();
+    try host.advance(400);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, reply ++ "\"}]}"), "a");
+    const s = &work.timeline;
+    for (0..24) |_| {
+        try host.advance(16);
+        try t.expect(ChatTestView.visible(host, b.id("trace.stop")));
+    }
+    const g = s.segments.items[s.segments.items.len - 1];
+    try t.expect(g.live and g.activity_footer and g.omit_avatar);
+    try t.expectEqual(0, s.streams.get(g.key).?.shown);
+    try t.expectEqual(@as(f32, activity_slot), s.row_heights.get(g.key).?);
+    const ring = try host.ctx.icons.motionMask(.kephal_loop_left, 17 * host.scale);
+    var rings: usize = 0;
+    for (host.ctx.scene.items.items) |item| {
+        if (std.meta.eql(item.i.uv, ring)) rings += 1;
+    }
+    try t.expectEqual(1, rings);
+
+    // Completing the bold span grows the body from the status line.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, reply ++ "**\"}]}"), "a");
+    var previous: f32 = activity_slot;
+    for (0..24) |_| {
+        try host.advance(16);
+        const height = s.row_heights.get(g.key).?;
+        try t.expect(height >= previous);
+        try t.expect(ChatTestView.visible(host, b.id("trace.stop")));
+        previous = height;
+    }
+    try t.expect(previous > activity_slot);
 }
 
 test "reply completion keeps the footer until the last glyph and eases the list to its final height" {
@@ -6434,7 +6586,13 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
             if (count == 1) {
                 var aspect: f32 = 4.0 / 3.0;
                 if (f.s.images) |*cache| {
-                    if (try cache.get(c, path.*, .thumbnail)) |img| aspect = b.num(img.original_width) / @max(1, b.num(img.original_height));
+                    // Preserve the measured bubble when switching back after
+                    // the thumbnail pixels have been evicted.
+                    if (cache.originalSize(path.*)) |size| {
+                        aspect = b.num(size[0]) / @max(1, b.num(size[1]));
+                    } else if (try cache.get(c, path.*, .thumbnail)) |img| {
+                        aspect = b.num(img.original_width) / @max(1, b.num(img.original_height));
+                    }
                 }
                 const max_w: f32 = 312;
                 const max_h: f32 = 212;
@@ -6450,7 +6608,7 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
                 height = width;
             }
         }
-        tile.* = flow.place(width, height);
+        tile.* = if (media.isVideo(file)) flow.video(files.len == 1) else flow.place(width, height);
         if (used_width) |used| used.* = @max(used.*, tile.right() - r.x);
         if (right_align and i > 0 and tile.y != tiles[i - 1].y) {
             const offset = r.right() - tiles[i - 1].right();
@@ -6467,7 +6625,9 @@ fn attachmentGrid(f: *b.Frame, key: u64, r: b.R, files: []const b.p.Attachment, 
     var clicked: ?usize = null;
     for (files, paths, tiles, 0..) |file, path, tile, i| {
         const id = w.childId(key, i);
-        if (f.s.images != null and media.isImage(file)) {
+        if (media.isVideo(file)) {
+            try media.videoThumbnail(f, id, tile, path, file, true);
+        } else if (f.s.images != null and media.isImage(file)) {
             if (try media.sourceThumbnail(f, id, tile, path, file.name, true)) clicked = images.items.len;
             try images.append(c.temp(), .{ .path = path, .title = file.name, .tile = tile, .key = id, .size = file.sizeBytes, .contain_extreme = true });
         } else {
@@ -6730,7 +6890,7 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
     if (q.files.items.len > 0) {
         var flow = b.image_lightbox.AttachmentLayout{ .area = rect(0, 0, inner_w, 0) };
         for (q.files.items) |file| {
-            _ = flow.next(f.s.images != null and b.image_lightbox.isImage(file));
+            _ = flow.next(f, file);
         }
         att_h = flow.heightUsed();
     }
@@ -6803,10 +6963,9 @@ fn paintQueuedEditCard(f: *b.Frame, run: b.p.Run, r: b.R) !f32 {
         var removal: ?usize = null;
         var flow = b.image_lightbox.AttachmentLayout{ .area = rect(x, y, inner_w, 0) };
         for (q.files.items, 0..) |file, idx| {
-            const is_img = f.s.images != null and b.image_lightbox.isImage(file);
-            const chip = flow.next(is_img);
+            const chip = flow.next(f, file);
             const akey = w.childId(b.keyId(rk, "edit.att"), idx);
-            if (is_img) {
+            if (b.image_lightbox.hasPreview(f, file)) {
                 try b.image_lightbox.attachmentThumbnail(f, akey, chip, file);
                 const close = rect(chip.right() - 15, chip.y - 2, 17, 17);
                 const hit = try c.control(b.keyId(akey, "remove"), close, true);
@@ -7130,7 +7289,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     var text_h: f32 = 0;
     var line_count: usize = 0;
     if (bytes.len > 0) {
-        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        const ref_tokens = if (f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
         var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
         pl.layout.line_height = line_h_dip * c.scale;
         line_count = pl.layout.lines.items.len;
@@ -7173,7 +7332,7 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     else
         18;
 
-    const can_drag = s.queued_runs.items.len >= 2 and !s.queue_edit.isActive() and !s.queue_collapsed;
+    const can_drag = f.s.machines.host == null and s.queued_runs.items.len >= 2 and !s.queue_edit.isActive() and !s.queue_collapsed;
     if (q_idx < QueueDrag.max_slots) {
         s.queue_drag.slot_rects[q_idx] = rect(bubble.x, bubble.y, bubble.w, full_item_h);
         s.queue_drag.slot_count = @max(s.queue_drag.slot_count, q_idx + 1);
@@ -7239,67 +7398,71 @@ fn paintQueuedItem(f: *b.Frame, run: b.p.Run, clock_label: []const u8, r: b.R, q
     const bar_y = bubble.bottom() + 4;
     var rx = r.right() - 4;
 
-    // × Remove from queue
-    const cancel_r = rect(rx - 22, bar_y, 22, bar_h);
-    const cancel_hit = try c.control(b.keyId(rk, "cancel"), cancel_r, true);
-    if (cancel_hit.hovered or (c.focus_visible and cancel_hit.focused)) {
-        try c.box(cancel_r, 6, p.danger_surface);
+    if (f.s.machines.host == null or (f.s.machines.host.?.control and f.s.machines.ready)) {
+        // × Remove from queue
+        const cancel_r = rect(rx - 22, bar_y, 22, bar_h);
+        const cancel_hit = try c.control(b.keyId(rk, "cancel"), cancel_r, true);
+        if (cancel_hit.hovered or (c.focus_visible and cancel_hit.focused)) {
+            try c.box(cancel_r, 6, p.danger_surface);
+        }
+        try c.icon(.x, rect(cancel_r.x + 4.5, cancel_r.y + 4.5, 13, 13), if (cancel_hit.hovered) p.danger else p.text_muted);
+        if (cancel_hit.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, cancel_r, f.s.tr("Remove from queue", "从队列中移除")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (cancel_hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
+        rx = cancel_r.x - 6;
     }
-    try c.icon(.x, rect(cancel_r.x + 4.5, cancel_r.y + 4.5, 13, 13), if (cancel_hit.hovered) p.danger else p.text_muted);
-    if (cancel_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        if (hover_age >= 0.4) try w.tooltip(c, cancel_r, f.s.tr("Remove from queue", "从队列中移除")) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (cancel_hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
-    rx = cancel_r.x - 6;
 
-    // ✎ Inline edit
-    const edit_r = rect(rx - 22, bar_y, 22, bar_h);
-    const edit_hit = try c.control(b.keyId(rk, "edit"), edit_r, true);
-    if (edit_hit.hovered or (c.focus_visible and edit_hit.focused)) {
-        try c.box(edit_r, 6, p.surface_hover);
-    }
-    try c.icon(.pencil, rect(edit_r.x + 4.75, edit_r.y + 4.75, 12.5, 12.5), if (edit_hit.hovered) p.text else p.text_muted);
-    if (edit_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        if (hover_age >= 0.4) try w.tooltip(c, edit_r, f.s.tr("Edit", "编辑")) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (edit_hit.clicked) {
-        s.queue_drag.reset();
-        try s.queue_edit.startWithOrigin(f.s.allocator, run, full_item_h);
-        c.requestFrame();
-    }
-    rx = edit_r.x - 6;
+    if (f.s.machines.host == null) {
+        // ✎ Inline edit
+        const edit_r = rect(rx - 22, bar_y, 22, bar_h);
+        const edit_hit = try c.control(b.keyId(rk, "edit"), edit_r, true);
+        if (edit_hit.hovered or (c.focus_visible and edit_hit.focused)) {
+            try c.box(edit_r, 6, p.surface_hover);
+        }
+        try c.icon(.pencil, rect(edit_r.x + 4.75, edit_r.y + 4.75, 12.5, 12.5), if (edit_hit.hovered) p.text else p.text_muted);
+        if (edit_hit.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, edit_r, f.s.tr("Edit", "编辑")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (edit_hit.clicked) {
+            s.queue_drag.reset();
+            try s.queue_edit.startWithOrigin(f.s.allocator, run, full_item_h);
+            c.requestFrame();
+        }
+        rx = edit_r.x - 6;
 
-    // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
-    const promotion = queuePromotionFor(f, run);
-    const steering = b.same(promotion.Mode, "steer");
-    const send_lbl = if (steering) f.s.tr("Send now", "立即发送") else f.s.tr("Move to front", "移入队首");
-    const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
-    const send_w = 6 + 12 + 4 + send_tw + 6;
-    const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
-    const send_hit = try c.control(b.keyId(rk, "promote"), send_r, true);
-    if (send_hit.hovered or (c.focus_visible and send_hit.focused)) {
-        try c.box(send_r, 6, p.surface_hover);
+        // ↑ 立即发送 / Send now (promotes to real-time steer when active turn supports steering)
+        const promotion = queuePromotionFor(f, run);
+        const steering = b.same(promotion.Mode, "steer");
+        const send_lbl = if (steering) f.s.tr("Send now", "立即发送") else f.s.tr("Move to front", "移入队首");
+        const send_tw = try b.textWidth(c, send_lbl, 12, .medium);
+        const send_w = 6 + 12 + 4 + send_tw + 6;
+        const send_r = rect(rx - send_w, bar_y, send_w, bar_h);
+        const send_hit = try c.control(b.keyId(rk, "promote"), send_r, true);
+        if (send_hit.hovered or (c.focus_visible and send_hit.focused)) {
+            try c.box(send_r, 6, p.surface_hover);
+        }
+        const send_ink = if (send_hit.hovered) p.text else p.text_muted;
+        try c.icon(.arrow_up, rect(send_r.x + 6, send_r.y + 5, 12, 12), send_ink);
+        try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
+        if (send_hit.hovered) {
+            const hover_age = c.now - c.hover_since;
+            const tip = if (steering)
+                b.composer.steerHint(f, false)
+            else if (queuedSteerBlock(b.composer.activeRunRuntime(f), run)) |reason|
+                reason.hint(f.s)
+            else
+                f.s.tr("Steering is unavailable for this turn. Move to front of queue", "当前回合无法插话，可移至队列最前");
+            if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (send_hit.clicked) {
+            if (steering) recordLaunch(f, bubble, run.Input);
+            try f.emit(.{ .promote_queued_run = promotion });
+        }
+        rx = send_r.x - 10;
     }
-    const send_ink = if (send_hit.hovered) p.text else p.text_muted;
-    try c.icon(.arrow_up, rect(send_r.x + 6, send_r.y + 5, 12, 12), send_ink);
-    try c.labelWeight(rect(send_r.x + 22, send_r.y, send_tw + 2, bar_h), send_lbl, 12, .medium, send_ink, false);
-    if (send_hit.hovered) {
-        const hover_age = c.now - c.hover_since;
-        const tip = if (steering)
-            b.composer.steerHint(f, false)
-        else if (queuedSteerBlock(b.composer.activeRunRuntime(f), run)) |reason|
-            reason.hint(f.s)
-        else
-            f.s.tr("Steering is unavailable for this turn. Move to front of queue", "当前回合无法插话，可移至队列最前");
-        if (hover_age >= 0.4) try w.tooltip(c, send_r, tip) else c.scheduleWake(0.4 - hover_age);
-    }
-    if (send_hit.clicked) {
-        if (steering) recordLaunch(f, bubble, run.Input);
-        try f.emit(.{ .promote_queued_run = promotion });
-    }
-    rx = send_r.x - 10;
 
     // Timestamp (HH:MM)
     if (clock_label.len > 0) {
@@ -7394,9 +7557,10 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     const ink = if (interrupted) p.text_muted else p.danger;
     const labels = [_][]const u8{ f.s.tr("Continue", "继续"), f.s.tr("Retry", "重试"), f.s.tr("Copy diagnostics", "复制诊断") };
     const count: usize = if (interrupted) 2 else 3;
+    const first_action: usize = if (f.s.machines.host != null) 2 else 0;
     var widths: [3]f32 = undefined;
     var actions_w: f32 = 0;
-    for (labels[0..count], widths[0..count]) |label, *width| {
+    for (labels[first_action..count], widths[first_action..count]) |label, *width| {
         width.* = 12 + 5 + try b.textWidth(c, label, 11.5, .medium) + 18;
         actions_w += width.* + 4;
     }
@@ -7415,7 +7579,7 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     var y = r.y + @as(f32, if (wrapped) 30 else 4);
     const ids = [_][]const u8{ "continue", "retry", "diag" };
     const icons = [_]w.IconId{ .corner_down_right, .rotate_cw, .copy };
-    for (0..count) |i| {
+    for (first_action..count) |i| {
         if (x > left + 0.1 and x + widths[i] > right + 0.1) {
             x = left;
             y += 26;
@@ -7689,9 +7853,15 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
     return 14;
 }
 
-const reveal_row_duration: f64 = 0.23;
-const reveal_stagger: f64 = 0.020;
-const reveal_max_rank: usize = 6;
+// Start on the first populated frame. Leave the rows legible even during
+// their stagger delay and let the visible motion span several display frames.
+const reveal_row_duration: f64 = 0.220;
+const reveal_stagger: f64 = 0.014;
+const reveal_max_rank: usize = 4;
+
+fn revealElapsed(now: f64, start: f64) f64 {
+    return @max(0, now - start);
+}
 
 fn revealTotalDuration(first: usize, last: usize) f64 {
     const span: usize = if (last > first) @min(reveal_max_rank, last - first - 1) else 0;
@@ -7862,17 +8032,14 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             }
             const body = rect(r.x, r.y + h, r.w, 0);
             const reveal = if (pstream) |pacer| revealFor(f, pacer.pacer, !rect(r.x, r.y, r.w, @max(r.h, 24)).intersect(c.layer.clip).isEmpty()) else null;
-            const awaiting_prose = pstream != null and pstream.?.shown == 0 and segment.live and f.s.stream_config.wait_figure;
             const has_usage = !revealing and s.markdown.streaming_key != key and s.usage.contains(segment.start);
             const finish = ReplyFinish.sample(f, segment, revealing, has_usage);
             const has_live_footer = segment.activity_footer or finish.outgoing > 0;
             const intro_clip: ?f32 = if (intro != null and s.showingReplyFooter(segment)) intro.?.visible_prose else null;
             const wrap_clip: ?f32 = if (intro_clip == null) ReplyWrap.clipHeight(s, key, c.scale) else null;
-            if (awaiting_prose) {
-                const side = stream.waitFigureSide(f.s.chat_font_size);
-                try stream.paintWaitFigure(c, rect(body.x, body.y, side, side), motionAllowed(f));
-                h += side + 4;
-            } else if (intro_clip) |visible| {
+            // The footer (or the standalone status for a collapsed turn)
+            // already shows the waiting emblem. Empty Markdown takes no room.
+            if (intro_clip) |visible| {
                 const clip = c.layer.clip;
                 c.layer.clip = clip.intersect(rect(clip.x, clip.y, clip.w, @max(0, body.y + visible - clip.y)));
                 defer c.layer.clip = clip;
@@ -8042,7 +8209,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
     if (!folding_turn and row_first_item < c.scene.items.items.len) if (s.reveal_start) |start| {
         if (motionAllowed(f)) {
             const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
-            const dt_rev = @max(@as(f64, 0), c.now - start) + 0.016;
+            const dt_rev = revealElapsed(c.now, start);
             if (dt_rev < total_dur) {
                 const vis_first = s.paint_window_ctx.reveal_first;
                 const vis_last = s.paint_window_ctx.reveal_last;
@@ -8055,12 +8222,15 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 };
                 const delay = @as(f64, @floatFromInt(rank)) * reveal_stagger;
                 const local_t = std.math.clamp((dt_rev - delay) / reveal_row_duration, 0.0, 1.0);
-                const u: f32 = @floatCast(b.core.motion.Easing.sample(.disclosureOpen, local_t));
-                const op = std.math.clamp(u / 0.52, 0.0, 1.0);
-                const sc: f32 = 0.968 + 0.032 * u;
-                const dy = (1.0 - u) * 5.0 * c.scale;
+                const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutQuad, local_t));
+                const op = 0.76 + 0.24 * u;
+                const sc: f32 = 0.978 + 0.022 * u;
+                const dy = (1.0 - u) * 9.0 * c.scale;
                 const px = (r.x + r.w * rowFocalPivotRatio(s, entries, i, total)) * c.scale;
-                const py = (r.y + @min(@max(h, 24), 220) * 0.52) * c.scale;
+                // A long reply may start thousands of pixels above the clip.
+                // Scale around the visible portion so its tail stays in view.
+                const clip = c.layer.clip;
+                const py = (@max(r.y, clip.y) + @min(r.y + h, clip.bottom())) * 0.5 * c.scale;
                 c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, dy, sc, sc, px, py, op);
             }
         }
@@ -8090,6 +8260,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
 }
 
 pub fn installerHeight(f: *const b.Frame) f32 {
+    if (f.s.machines.host != null) return 0;
     for (f.s.runtimes) |rt| if (rt.Available) return 0;
     return 144;
 }
@@ -8241,7 +8412,9 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
         try c.labelWeight(rect(proj_r.x + 29, proj_r.y, @max(0, proj_r.w - 49), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
         try c.icon(.chevron_down, rect(proj_r.right() - 19, proj_r.y + 9.25, 11.5, 11.5), b.ui.theme.withAlpha(p.text, 0.56));
     }
-    if (p_hit.clicked) try f.emit(.open_project_picker);
+    if (f.s.machines.host != null) {
+        try b.remote.projectMenu(f, proj_r, p_hit.clicked);
+    } else if (p_hit.clicked) try f.emit(.open_project_picker);
     y += 38;
 
     if (installerHeight(f) > 0) {
@@ -8677,7 +8850,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         const streaming_tail = s.revision != null and s.revision == f.store.tail_delta_from and entries.len > 0 and
             tools.oneOf(entries[entries.len - 1].Kind, &.{ "assistant", "reasoning", "tool" });
         if (!streaming_tail) try ask_card.indexReplies(&s.ask_replies, f.s.allocator, f.c.temp(), entries, null);
-        var ei = f.store.timeline.len;
+        var ei = if (f.s.machines.host == null) f.store.timeline.len else 0;
         while (ei > 0) {
             ei -= 1;
             const e = f.store.timeline[ei];
@@ -8819,7 +8992,7 @@ fn measureQueuedItemHeight(f: *b.Frame, run: b.p.Run, width: f32) !f32 {
     const line_h_dip: f32 = font_px * 1.5;
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        const ref_tokens = try b.composer.sessionRefTokens(c, bytes);
+        const ref_tokens = if (f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
         var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = font_px }, @max(1, available - 2 * inner_pad) * c.scale, .word);
         defer pl.layout.deinit();
         text_h = b.num(pl.layout.lines.items.len) * line_h_dip;
@@ -9455,7 +9628,7 @@ fn estimateAttachmentGridHeight(files: []const b.p.Attachment, max_w: f32) f32 {
                 th = tw;
             }
         }
-        _ = flow.place(tw, th);
+        _ = if (media.isVideo(file)) flow.video(files.len == 1) else flow.place(tw, th);
     }
     return flow.heightUsed();
 }
@@ -9721,7 +9894,7 @@ fn measureUserBubbleHeight(f: *b.Frame, width: f32, key: u64, entry: b.p.Entry) 
     const available = @max(1, @min(580, width) - 2 * padx);
     var text_h: f32 = 0;
     if (bytes.len > 0) {
-        const ref_tokens = if (f.s.bot_active) &.{} else try b.composer.sessionRefTokens(c, bytes);
+        const ref_tokens = if (f.s.bot_active or f.s.machines.host != null) &.{} else try b.composer.sessionRefTokens(c, bytes);
         if (ref_tokens.len > 0) {
             var pl = try w.layoutProjectedTokens(c, c.temp(), bytes, ref_tokens, .{ .px = f.s.chat_font_size }, @max(1, available - 2 * inner) * c.scale, .word);
             defer pl.layout.deinit();
@@ -10061,6 +10234,11 @@ fn beforePaintList(c: *b.C, r: b.R, list: *b.core.virtual_list.VirtualList, padd
         try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, down, &budget, true, scrolling_up and down == vis_after.first);
         covered += list.rowHeight(down);
     }
+    // A page starting inside a folded turn can be shorter than the window.
+    // Keep the latest message against the composer while the prefix loads.
+    // This is a paint offset only, so it never becomes part of a cached row.
+    if ((f.store.has_older or f.store.history_cache != null) and !s.history_slot and list.following_bottom and !f.s.bot_active)
+        s.paint_offset = @floatCast(@max(0, r.h - list.totalHeight()));
 }
 
 // Pre-measure active streaming tail rows (reasoning + assistant), live unfold
@@ -10216,8 +10394,7 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
                 } else blk: {
                     const doc = try cachedDocument(f, g.key, entry.Text[0..pacer.shown], !g.live and !revealing and pacer.shown == entry.Text.len);
                     const area = rect(0, 0, width, 0);
-                    const awaiting_prose = pacer.shown == 0 and g.live and f.s.stream_config.wait_figure;
-                    const prose = if (awaiting_prose) stream.waitFigureSide(f.s.chat_font_size) + 4 else try measureReply(f, g.key, doc, area);
+                    const prose = try measureReply(f, g.key, doc, area);
                     var extra: f32 = if (!g.omit_avatar) 28 else 0;
                     const footer: f32 = if (g.activity_footer) activity_height else if (!g.live and !revealing) try receiptHeight(f, g, area, false) else 0;
                     if (entry.Attachments) |files| {
@@ -10276,6 +10453,7 @@ fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
     const bar = rect(r.x + 12, r.y + 6, @max(0, r.w - 24), 34);
     try c.border(bar, 10, b.ui.theme.withAlpha(p.warning, 0.10), b.ui.theme.withAlpha(p.warning, 0.28), 1);
     try c.icon(.archive, rect(bar.x + 11, bar.y + 10, 14, 14), p.warning);
+    if (f.s.machines.host != null) return c.labelWeight(bar.inset(.{ .left = 31 }), f.s.tr("Archived session", "已归档会话"), 12.5, .medium, p.text, false);
     const btn_lbl = f.s.tr("Unarchive", "取消归档");
     const btn_w = 24 + try b.textWidth(c, btn_lbl, 12, .medium);
     const btn_r = rect(bar.right() - btn_w - 6, bar.y + 4, btn_w, 26);
@@ -10458,7 +10636,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
             }
         } else if (!has_docked_asks) {
-            if (f.s.bot_active) try b.bot.welcome(f, r) else try welcome(f, r);
+            if (f.s.bot_active) try b.bot.welcome(f, r) else if (f.s.machines.host == null) try welcome(f, r);
         }
         if (!f.s.bot_active and s.navigator.markers.items.len > 0) {
             try b.chat_navigator.paint(f, r);
@@ -10518,6 +10696,9 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 break;
             }
         }
+        // Hand control straight back to scrolling. Re-ranking the reveal
+        // against a moving viewport would make rows jump backwards.
+        if (incoming_scroll or s.navigator.scroll != null) s.reveal_start = null;
         // Suppress row hover highlights & hover-reveal action buttons while actively scrolling
         // (matching native macOS scroll views) so buttons do not strobe at 120 Hz or invalidate scroll-blit.
         const suppress_row_hover = c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming_scroll or s.navigator.scroll != null);
@@ -10693,7 +10874,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         // at full display refresh rate (ProMotion/60Hz+) and settles strictly to 0 FPS.
         if (s.reveal_start) |start| {
             const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
-            const dt_rev = @max(@as(f64, 0), c.now - start) + 0.016;
+            const dt_rev = revealElapsed(c.now, start);
             if (dt_rev < total_dur and motionAllowed(f)) {
                 // Keep stationary chrome frozen while rows settle into focus.
                 c.scene.scroll_base = list_first_item;
@@ -12171,33 +12352,47 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
     try tester.advance(420);
     try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
 
-    // 2. Switch to thread t2 (4 rows): staggered spatial depth reveal must animate at full cadence
-    //    with distinct spatial scales (< 1.0) across rows on early frames.
+    // 2. Time spent waiting for the new snapshot cannot consume the reveal.
     try store.select("p1", "t2");
+    try tester.advance(16);
+    try t.expect(state.timeline.reveal_on_load and state.timeline.reveal_start == null);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
     tester.ctx.instant_transition = false;
     tester.ctx.requestFrame();
-    try tester.advance(16);
+    try tester.advance(350);
     try t.expect(state.timeline.reveal_start != null);
     var min_sx: f32 = 1.0;
-    var max_sx: f32 = 0.0;
     var scaled_items: usize = 0;
+    var visible_glyphs: usize = 0;
     for (tester.ctx.scene.items.items) |it| {
         const sx = it.i.transform0[0];
         if (sx < 0.999) {
+            if (it.i.params[0] == 2) {
+                try t.expect(it.i.params[3] >= 0.75);
+                visible_glyphs += 1;
+            }
             scaled_items += 1;
             min_sx = @min(min_sx, sx);
-            max_sx = @max(max_sx, sx);
         }
     }
-    try t.expect(scaled_items > 0);
-    try t.expect(min_sx >= 0.967 and min_sx < 0.998);
-    // Stagger produces distinct progress across rows (newest row further along than oldest row).
-    try t.expect(max_sx - min_sx > 0.002);
+    try t.expect(scaled_items > 0 and visible_glyphs > 0);
+    try t.expect(min_sx >= 0.97 and min_sx < 0.985);
+    // At 80 ms even the newest row should still be visibly settling.
+    try tester.advance(80);
+    var slowest: f32 = 1;
+    var fastest: f32 = 0;
+    for (tester.ctx.scene.items.items) |it| {
+        const sx = it.i.transform0[0];
+        if (sx >= 1) continue;
+        slowest = @min(slowest, sx);
+        fastest = @max(fastest, sx);
+    }
+    try t.expect(slowest > min_sx and fastest < 0.995);
+    try t.expect(fastest - slowest > 0.003);
 
     // 3. After full cascade settles, reveal_start clears, every item rests at 1:1 scale,
     //    and subsequent idle frames produce .unchanged (strictly 0 FPS at rest).
-    try tester.advance(420);
+    try tester.advance(210);
     try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
     for (tester.ctx.scene.items.items) |it| {
         try t.expectApproxEqAbs(@as(f32, 1.0), it.i.transform0[0], 0.0001);
@@ -12206,11 +12401,20 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
     try tester.advance(16);
     try t.expect(tester.mode == .unchanged);
 
+    // A wheel event during a switch hands the list back to scrolling immediately.
+    try store.select("p1", "t1");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+    try tester.advance(16);
+    try t.expect(state.timeline.reveal_start != null);
+    try tester.wheel(480, 240, -48);
+    try tester.advance(16);
+    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+
     // 4. Under ReduceMotion, switching threads snaps cleanly with zero spatial scale and
     //    no pending reveal timer.
     tester.ctx.scheduler.reduce_motion = true;
-    try store.select("p1", "t1");
-    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+    try store.select("p1", "t2");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
     tester.ctx.instant_transition = false;
     tester.ctx.requestFrame();
     try tester.advance(16);

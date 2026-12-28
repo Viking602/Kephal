@@ -205,6 +205,9 @@ pub fn class(comptime name: [:0]const u8) Obj {
 pub fn get(object: Obj, comptime key: [:0]const u8) Obj {
     return send(Obj, object, key, .{});
 }
+pub fn respondsTo(object: Obj, comptime selector: [:0]const u8) bool {
+    return send(bool, object, "respondsToSelector:", .{sel_registerName(selector.ptr)});
+}
 pub fn string(str: [:0]const u8) Obj {
     return send(Obj, class("NSString"), "stringWithUTF8String:", .{str.ptr});
 }
@@ -325,14 +328,17 @@ pub fn makeTypedLayer(comptime cls_name: [:0]const u8) !Obj {
     return layer;
 }
 
-/// Build an autoreleased `NSArray` of `CAFilter` objects for `CABackdropLayer`
-/// (Gaussian blur + optional saturation + optional brightness adjustment on WindowServer GPU).
-pub fn makeBackdropFilters(blur_pt: f64, saturate: f64, brightness: f64) Obj {
+/// A native lens owns its blur. Only plain backdrops and the compatibility
+/// path need a separate Gaussian filter.
+pub fn makeBackdropFilters(blur_pt: f64, saturate: f64, brightness: f64, lens: Obj) Obj {
     const filter_cls = class("CAFilter") orelse return null;
     var items: [3]Obj = undefined;
     var count: usize = 0;
 
-    if (blur_pt > 0.05) {
+    if (lens != null) {
+        items[count] = lens;
+        count += 1;
+    } else if (blur_pt > 0.05) {
         const blur = send(Obj, filter_cls, "filterWithType:", .{string("gaussianBlur")});
         if (blur != null) {
             send(void, blur, "setValue:forKey:", .{ nsNumberDouble(blur_pt), string("inputRadius") });

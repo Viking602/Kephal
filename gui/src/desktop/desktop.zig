@@ -1210,6 +1210,7 @@ pub const Desktop = struct {
         return d.selectImpl(project, thread, d.prefs.value.ProjectWorkspaces == null);
     }
     fn selectImpl(d: *Desktop, project: Str, thread: Str, adopt_legacy: bool) !void {
+        @import("tailnet.zig").leave(d);
         bots.leave(d);
         if (wb.same(d.store.active_project, project) and wb.same(d.store.active_thread, thread)) {
             if (d.worker) |q| d.navigation_ticket = q.next_ticket;
@@ -1235,12 +1236,6 @@ pub const Desktop = struct {
             q.cancelHistory();
             d.store.submitPendingSelections(q) catch |err| if (err != error.Stopped) return err;
         }
-        d.files_refresh_ticket = 0;
-        d.files_loaded_live = false;
-        d.pane_reload_pending = false;
-        d.pane_reload_retries = 0;
-        d.pane_reload_after_ms = 0;
-        d.pane.files.files_refreshing = false;
         d.changed();
         if (project_changed) {
             try d.pane.browser.leaveProject(d.c, d.pane.sink);
@@ -1510,6 +1505,7 @@ pub const Desktop = struct {
     }
     pub fn switchMode(d: *Desktop, mode: wb.StudioMode) !void {
         if (mode == .models) return d.settingsTab(.model_providers);
+        @import("tailnet.zig").leave(d);
         const mode_changed = d.work.mode != mode;
         bots.leave(d);
         d.work.mode = mode;
@@ -1659,6 +1655,14 @@ pub const Desktop = struct {
         } else if (key.primary() and !key.alt and !d.work.lightbox.open) {
             if (d.bots.view.open and !d.modal.open) return false;
             if (key.repeated) return false;
+            if (d.catalog.tailnet.on_stage) switch (key.code) {
+                'N' => {
+                    try @import("tailnet.zig").newCurrent(d);
+                    return true;
+                },
+                'K', 'J', 0xdc => return true,
+                else => {},
+            };
             // Terminal mode gives a plain Ctrl chord to the shell. App chords need Shift (Cmd on macOS).
             const pty_keys = d.work.surface.chrome().plain_ctrl_to_pty;
             if (pty_keys and !appChord(key)) switch (key.code) {
@@ -1731,7 +1735,7 @@ pub const Desktop = struct {
                 if (try d.shortcut(k)) return;
             },
             .file_drop => |paths| {
-                if (d.work.bot_active or d.bots.view.open) return;
+                if (d.catalog.tailnet.on_stage or d.work.bot_active or d.bots.view.open) return;
                 try actions.attachFilePaths(d, paths, d.work.timeline.queue_edit.isActive());
                 c.requestFrame();
                 return;
@@ -2204,9 +2208,13 @@ pub const Desktop = struct {
         defer d.work.bots = .{};
         d.work.timeline.wanted_details = .empty;
         const work_jobs = try wb.paintOnBackdrop(c, &d.work, &d.store, c.viewport);
+        const remote_jobs: []const settings.SettingsAction = if (d.work.machines.host != null and d.work.machines.thread_id.len != 0)
+            try settings.paintDeliveryPopover(c, &d.modal, d.work.side.machines.delivery_anchor, &d.work.side.machines.delivery_open)
+        else
+            &.{};
         d.work.timeline.read_cards.releaseHidden(c.serial);
         if (d.worker) |queue| {
-            const thread = if (d.store.connected and !d.store.timeline_pending) d.store.active_thread else "";
+            const thread = if (!d.catalog.tailnet.on_stage and d.store.connected and !d.store.timeline_pending) d.store.active_thread else "";
             try d.store.details.sync(d.store.allocator, queue, thread, d.work.timeline.wanted_details.items);
         }
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
@@ -2303,11 +2311,13 @@ pub const Desktop = struct {
         if (r) |renderer| if (renderer.cb == null and d.wave == null) {
             if (d.work.images) |*cache| cache.trimLocal(renderer, c);
             if (c.serial % 60 == 0 or now - d.last_mem_trim_at >= 2.0) {
-                const scroll_idle = c.scene.scroll_blit == null and now - d.last_scroll_blit_at >= 2.5;
+                const interactive_anim = c.animationRate() >= 60;
+                const scroll_idle = !interactive_anim and c.scene.scroll_blit == null and now - d.last_scroll_blit_at >= 2.5;
                 d.pane.browser.trimFrames(false);
                 if (d.work.images) |*cache| cache.trim(renderer, c);
                 // Age by recently rendered frames, including during a live run.
-                // A 1 Hz status update should not pin old full-size masks for minutes.
+                // A 1 Hz status update should not pin old full-size masks for minutes,
+                // while an active 60/120 Hz transition avoids forced cache/pool flushes.
                 renderer.trimIdle(30, scroll_idle);
                 d.work.timeline.markdown.trimStaleFlows(c.serial, if (@import("builtin").os.tag == .macos) 12 else 30);
                 if (@import("builtin").os.tag == .macos and renderer.retainsChatBase() and
@@ -2343,6 +2353,9 @@ pub const Desktop = struct {
                 else => .arrow,
             }) else wnd.setCursor(.arrow);
         }
+        // Remote controls borrow the current grant and snapshot. Consume
+        // them before a sidebar action can change the destination or free it.
+        for (remote_jobs) |job| actions.settingsAction(d, job) catch |err| d.noticeError(err);
         for (work_jobs) |job| actions.workAction(d, job) catch |err| d.noticeError(err);
         if (d.workspace_link) |url| {
             d.workspace_link = null;
@@ -2583,13 +2596,14 @@ test "first terminal transition animates and settles after a delayed paint" {
     d.warmupSettingsUi();
     _ = try d.frame(2000, 1420, 2, 1, false);
     try d.setSurface(.cli);
-    // A delayed first paint must not consume the whole 200 ms transition.
-    for ([_]f64{ 1.350, 1.414, 1.494, 1.574, 1.67, 1.9 }, 0..) |now, i| {
+    // The 240 ms transition starts at the first paint, even when that paint is late.
+    const first_paint = 1.350;
+    for ([_]f64{ first_paint, 1.414, 1.494, 1.574, 1.606, 1.67, 1.9 }, 0..) |now, i| {
         _ = try d.frame(2000, 1420, 2, now, false);
         const stage = (try d.c.memory(wb.id("stage.trans"))).tween.?;
         if (i == 0) {
             try t.expect(stage.value == 0 and d.c.animationRate() > 0);
-        } else if (now < 1.55) {
+        } else if (now < first_paint + 0.240) {
             try t.expect(stage.value > 0 and stage.value < 1 and d.c.animationRate() > 0);
         } else {
             try t.expectEqual(1, stage.value);
@@ -3068,4 +3082,93 @@ test "legacy workspace migrates once and project dock order survives restart wit
         try d.select("c", "c1");
         try t.expect(!d.work.workspace_open and d.pane.panels.items.len == 0);
     }
+}
+
+test "macOS native layer tree switches tabs, modals, and sessions smoothly" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const Snapshot = app.protocol.Snapshot;
+    const Obj = ?*anyopaque;
+    const objc = struct {
+        extern "c" fn objc_getClass(name: [*:0]const u8) Obj;
+        extern "c" fn sel_registerName(name: [*:0]const u8) usize;
+        extern "c" fn objc_msgSend() void;
+        extern "c" fn objc_retain(obj: Obj) Obj;
+        extern "c" fn objc_release(obj: Obj) void;
+        fn makeRoot(scale: f64) Obj {
+            const cls = objc_getClass("CALayer");
+            const get_fn: *const fn (Obj, usize) callconv(.c) Obj = @ptrCast(&objc_msgSend);
+            const layer = objc_retain(get_fn(cls, sel_registerName("layer")));
+            const set_scale: *const fn (Obj, usize, f64) callconv(.c) void = @ptrCast(&objc_msgSend);
+            set_scale(layer, sel_registerName("setContentsScale:"), scale);
+            return layer;
+        }
+    };
+    const root_layer = objc.makeRoot(2.0) orelse return error.SkipZigTest;
+    defer objc.objc_release(root_layer);
+    const renderer = try draw.gpu.Renderer.open(.{ .display = root_layer, .window = root_layer }, 1920, 1200, 2.0);
+    defer renderer.close();
+
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(null);
+    d.system_reduce_motion = false;
+    d.prefs.value.ReduceMotion = false;
+    d.store.connected = true;
+
+    const snap1 =
+        \\{"CutoffSeq":1,"Projects":[{"ID":"p","Name":"Benchmark"}],"Threads":[{"ID":"t1","ProjectID":"p","Title":"Session One"},{"ID":"t2","ProjectID":"p","Title":"Session Two"}],
+        \\"Timeline":[{"Seq":1,"ID":"m1","Kind":"input","Text":"Compare macOS and Linux rendering paths"},
+        \\{"Seq":2,"ID":"m2","Kind":"assistant","Text":"Analyzed the Core Animation retained layer tree and Vulkan fragment shader pipelines across light and dark modes."}]}
+    ;
+    const snap2 =
+        \\{"CutoffSeq":1,"Projects":[{"ID":"p","Name":"Benchmark"}],"Threads":[{"ID":"t1","ProjectID":"p","Title":"Session One"},{"ID":"t2","ProjectID":"p","Title":"Session Two"}],
+        \\"Timeline":[{"Seq":1,"ID":"m3","Kind":"input","Text":"Optimize switching animations and image loading reveal"},
+        \\{"Seq":2,"ID":"m4","Kind":"assistant","Text":"Profiling tab transitions, modal open/dismiss animations, and asynchronous image decode transitions across sessions."},
+        \\{"Seq":3,"ID":"m5","Kind":"input","Text":"Verify zero frame drops at 120 Hz ProMotion"},
+        \\{"Seq":4,"ID":"m6","Kind":"assistant","Text":"Confirmed glyph run batching stays intact during scale and slide reveals, keeping frame times well within the 8.33 ms budget."}]}
+    ;
+
+    try d.store.select("p", "t1");
+    try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, snap1), "t1");
+    var now: f64 = 1.0;
+    _ = try d.frame(1920, 1200, 2.0, now, false);
+
+    // 1. Session switch t1 -> t2 (staggered per-row scale+slide+fade reveal)
+    try d.store.select("p", "t2");
+    try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, snap2), "t2");
+    for (0..12) |_| {
+        now += 1.0 / 120.0;
+        _ = try d.frame(1920, 1200, 2.0, now, false);
+    }
+
+    // 2. Open Settings (sheet slide+fade)
+    d.modal.show(.appearance);
+    for (0..12) |_| {
+        now += 1.0 / 120.0;
+        _ = try d.frame(1920, 1200, 2.0, now, false);
+    }
+
+    // 3. Switch Settings tabs appearance -> projects -> appearance -> projects
+    var max_return_misses: u32 = 0;
+    for ([_]settings.SettingsTab{ .projects, .appearance, .projects }, 0..) |tab, ti| {
+        d.modal.tab = tab;
+        for (0..10) |_| {
+            now += 1.0 / 120.0;
+            _ = try d.frame(1920, 1200, 2.0, now, false);
+            if (ti == 2) max_return_misses = @max(max_return_misses, renderer.text_cache.frame_misses);
+        }
+    }
+    // Returning to an already-visited tab should hit the warm text cache instead of re-rasterizing.
+    try t.expect(max_return_misses <= 8);
+
+    // 4. Dismiss Settings modal (sheet slide-down + fade); must not wipe warm cache mid-dismiss.
+    const cached_before_dismiss = renderer.text_cache.entries.count();
+    d.modal.open = false;
+    for (0..14) |_| {
+        now += 1.0 / 120.0;
+        _ = try d.frame(1920, 1200, 2.0, now, false);
+    }
+    try t.expect(!d.modal.open);
+    try t.expect(renderer.text_cache.entries.count() * 2 >= cached_before_dismiss);
 }

@@ -244,7 +244,9 @@ pub fn rasterizeAppIcon(
         },
     );
     defer a.free(markup);
-    const pixels = try svg.rasterizeRgba(a, markup, size, size, .{ 255, 255, 255, 255 }, dark);
+    // A 256 px Dock icon otherwise holds three 4 MiB supersampled images
+    // at once (canvas, clipped highlight and mask) during the first frame.
+    const pixels = try svg.rasterizeRgbaBanded(a, markup, size, size, .{ 255, 255, 255, 255 }, dark, if (macos_dock) 32 else size);
     errdefer a.free(pixels);
     if (macos_dock) try applySoftMacDockShadow(a, pixels, size, dark);
     return pixels;

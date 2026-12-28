@@ -10,6 +10,7 @@ const Daemon = @import("../core/actor.zig").Daemon;
 const gateway = @import("../core/rpc/tailnet.zig");
 const workspace = @import("../workspace/workspace.zig");
 const Vault = @import("state.zig");
+const Matching = @import("matching.zig");
 const Outbox = @import("outbox.zig");
 const Manager = @This();
 const eq = Vault.eq;
@@ -42,7 +43,8 @@ const Reply = struct {
 
 const Job = struct {
     endpoint: *Endpoint,
-    req: Rpc.Request,
+    req: Rpc.Request = undefined,
+    match_peer: ?net.NetMap.Text = null,
     data: []u8,
 };
 
@@ -52,6 +54,16 @@ const Endpoint = struct {
     rpc: ?*Rpc = null,
     last_error: Str = "",
     joining: bool = false,
+    matching: Matching = .{},
+
+    fn enqueueMatch(ctx: *anyopaque, peer: net.NetMap.Text, bytes: Str) void {
+        const ep: *Endpoint = @ptrCast(@alignCast(ctx));
+        const m = ep.manager;
+        if (m.closed.load(.acquire)) return;
+        const copy = m.a.dupe(u8, bytes) catch return;
+        const job = Job{ .endpoint = ep, .match_peer = peer, .data = copy };
+        if ((m.match_jobs.putUncancelable(m.io, &.{job}, 0) catch 0) == 0) m.a.free(copy);
+    }
 
     fn enqueue(ctx: *anyopaque, req: Rpc.Request, bytes: Str) bool {
         const ep: *Endpoint = @ptrCast(@alignCast(ctx));
@@ -77,14 +89,24 @@ const Endpoint = struct {
         const d = m.vault.data;
         const settings = d.mode(ep.kind);
         if (ep.rpc) |r| r.disconnect();
+        ep.matching.reset();
         ep.last_error = "";
         if (!settings.enabled) return;
         try m.workers();
-        if (ep.rpc == null) ep.rpc = try Rpc.create(m.a, m.io, .{ .ctx = ep, .request = enqueue });
+        const name = try @import("../relay/host.zig").hostNameAlloc(m.a, "");
+        defer m.a.free(name);
+        try ep.matching.start(m.io, d.node_id, if (ep.kind == .lan) name else "");
+        if (ep.rpc == null) ep.rpc = try Rpc.create(m.a, m.io, .{ .ctx = ep, .request = enqueue, .matching = enqueueMatch });
         const r = ep.rpc.?;
         errdefer r.disconnect();
         try r.start(.{
-            .mode = if (ep.kind == .system) .system else .embedded,
+            .mode = switch (ep.kind) {
+                .system => .system,
+                .embedded => .embedded,
+                .lan => .lan,
+            },
+            .service = ep.matching.header,
+            .lab_service_port = if (builtin.is_test) m.lab.service_port else {},
             .port = settings.port,
             .dir = m.vault.dir,
             .hostname = d.hostname,
@@ -104,7 +126,7 @@ const Endpoint = struct {
         };
     }
 
-    fn status(ep: *Endpoint, a: A, login: bool) !wire.Network {
+    fn status(ep: *Endpoint, a: A, login: bool, discover: bool) !wire.Network {
         const cfg = ep.manager.vault.data;
         const mode = cfg.mode(ep.kind);
         var out = wire.Network{
@@ -119,6 +141,7 @@ const Endpoint = struct {
         if (!mode.enabled) return out;
         const r = ep.rpc orelse return out;
         const status_value = (try r.status(a, login)) orelse return out;
+        if (discover) r.discover(status_value, wire.default_port);
         out.state = @tagName(status_value.state);
         out.name = status_value.name;
         out.domain = status_value.domain;
@@ -130,8 +153,9 @@ const Endpoint = struct {
         out.login_url = status_value.login_url;
         out.last_error = status_value.last_error;
         const peers = try a.alloc(wire.Device, status_value.peers.len);
-        for (status_value.peers, 0..) |device, i| peers[i] = .{
+        for (status_value.peers, 0..) |*device, i| peers[i] = .{
             .id = device.id,
+            .node_id = if (device.service) |*h| &h.node else "",
             .name = device.name,
             .ipv4 = device.ipv4,
             .ipv6 = device.ipv6,
@@ -144,7 +168,7 @@ const Endpoint = struct {
     }
 
     fn online(ep: *Endpoint, a: A) !wire.Network {
-        const st = try ep.status(a, false);
+        const st = try ep.status(a, false, false);
         if (!eq(st.state, "online") or !Vault.deviceId(st.local_id)) return error.Offline;
         return st;
     }
@@ -154,10 +178,12 @@ a: A,
 io: Io,
 daemon: *Daemon,
 vault: Vault,
-endpoints: [2]Endpoint = undefined,
+endpoints: [3]Endpoint = undefined,
 mu: Io.Mutex = .init,
 closed: std.atomic.Value(bool) = .init(false),
 storage: [16]Job = undefined,
+match_storage: [8]Job = undefined,
+match_jobs: Io.Queue(Job) = undefined,
 read_storage: [32]Job = undefined,
 read_jobs: Io.Queue(Job) = undefined,
 jobs: Io.Queue(Job) = undefined,
@@ -172,6 +198,7 @@ logging_out: bool = false,
 lab: if (builtin.is_test) struct {
     url: Str = net.Channel.default_origin,
     port: u16 = 0,
+    service_port: u16 = 0,
     lost_ack: bool = false,
     offline: bool = false,
     system: ?*const fn (A) anyerror!net.NetMap = null,
@@ -194,8 +221,9 @@ pub fn init(d: *Daemon) !*Manager {
     errdefer a.destroy(m);
     m.* = .{ .a = a, .io = io, .daemon = d, .vault = try Vault.init(a, io, d.data_dir), .outbox = .{ .daemon = d } };
     m.jobs = .init(&m.storage);
+    m.match_jobs = .init(&m.match_storage);
     m.read_jobs = .init(&m.read_storage);
-    m.endpoints = .{ .{ .manager = m, .kind = .system }, .{ .manager = m, .kind = .embedded } };
+    m.endpoints = .{ .{ .manager = m, .kind = .system }, .{ .manager = m, .kind = .embedded }, .{ .manager = m, .kind = .lan } };
     return m;
 }
 
@@ -209,8 +237,8 @@ pub fn startConfigured(m: *Manager) void {
 fn workers(m: *Manager) !void {
     // Keep two workers available for commands and receipts even when
     // several devices have long polls outstanding.
-    while (m.workers_started < 8) : (m.workers_started += 1) {
-        const jobs = if (m.workers_started < 2) &m.jobs else &m.read_jobs;
+    while (m.workers_started < 9) : (m.workers_started += 1) {
+        const jobs = if (m.workers_started < 2) &m.jobs else if (m.workers_started == 8) &m.match_jobs else &m.read_jobs;
         try m.pool.concurrent(m.io, work, .{ m, jobs });
     }
     while (m.senders < 2) : (m.senders += 1) try m.pool.concurrent(m.io, deliver, .{m});
@@ -219,6 +247,7 @@ fn workers(m: *Manager) !void {
 pub fn deinit(m: *Manager) void {
     m.closed.store(true, .release);
     m.jobs.close(m.io);
+    m.match_jobs.close(m.io);
     m.read_jobs.close(m.io);
     m.mu.lockUncancelable(m.io);
     m.delivery_changed.broadcast(m.io);
@@ -228,7 +257,11 @@ pub fn deinit(m: *Manager) void {
     m.pool.cancel(m.io);
     while (m.jobs.getOneUncancelable(m.io)) |job| m.a.free(job.data) else |_| {}
     while (m.read_jobs.getOneUncancelable(m.io)) |job| m.a.free(job.data) else |_| {}
-    for (&m.endpoints) |*ep| if (ep.rpc) |r| r.destroy();
+    while (m.match_jobs.getOneUncancelable(m.io)) |job| m.a.free(job.data) else |_| {}
+    for (&m.endpoints) |*ep| {
+        ep.matching.reset();
+        if (ep.rpc) |r| r.destroy();
+    }
     m.vault.deinit();
     m.a.destroy(m);
 }
@@ -239,7 +272,9 @@ fn work(m: *Manager, queue: *Io.Queue(Job)) void {
         if (m.closed.load(.acquire)) return;
         var arena = std.heap.ArenaAllocator.init(m.a);
         defer arena.deinit();
-        m.serve(arena.allocator(), job) catch {};
+        if (job.match_peer) |peer| {
+            m.handleMatch(arena.allocator(), job.endpoint, peer.slice(), job.data) catch {};
+        } else m.serve(arena.allocator(), job) catch {};
     } else |_| {}
 }
 
@@ -262,33 +297,57 @@ fn findDevice(network: wire.Network, id: Str) !wire.Device {
 }
 
 fn status(m: *Manager, a: A, login: bool) !Str {
+    return m.statusWith(a, .{ .include_login = login });
+}
+
+fn statusWith(m: *Manager, a: A, params: wire.StatusParams) !Str {
     const d = m.vault.data;
-    const networks = [_]wire.Network{ try m.endpoint(.system).status(a, false), try m.endpoint(.embedded).status(a, login) };
+    var networks: [3]wire.Network = undefined;
+    var matches: std.ArrayList(wire.Match) = .empty;
+    for (&m.endpoints, &networks) |*ep, *network| {
+        network.* = try ep.status(a, ep.kind == .embedded and params.include_login, params.discover);
+        try ep.matching.append(a, ep.kind, m.now(), &matches);
+        if (params.discover) for (&ep.matching.pending) |*slot| {
+            const p = if (slot.*) |*v| v else continue;
+            if (!p.outgoing or p.denied or m.now() - p.last_sent < 2) continue;
+            if (ep.rpc) |r| ep.matching.transmit(a, m.io, r, p, d, m.now()) catch {};
+        };
+    }
     var peers: std.ArrayList(wire.Peer) = .empty;
     for (d.grants) |g| if (!g.expired(m.now())) try peers.append(a, g.peer);
-    return stringify(a, wire.Status{ .node_id = d.node_id, .networks = &networks, .peers = peers.items });
+    return stringify(a, wire.Status{ .node_id = d.node_id, .networks = &networks, .peers = peers.items, .matches = matches.items });
 }
 
 fn config(m: *Manager, a: A, p: wire.Config) !Str {
+    if (p.include_system and (p.mode != .lan or !p.enabled)) return error.InvalidParams;
+    const start_system = p.include_system and !m.vault.data.system.enabled;
+    if (start_system and m.endpoint(.system).joining) return error.Busy;
     const ep = m.endpoint(p.mode);
     if (ep.joining or (p.mode == .embedded and m.logging_out)) return error.Busy;
     var d = m.vault.data;
-    if (p.mode == .system and (p.hostname != null or p.direct != null)) return error.InvalidParams;
+    if (p.mode != .embedded and (p.hostname != null or p.direct != null)) return error.InvalidParams;
     if (p.hostname) |name| {
         if (!net.Control.validHostname(name)) return error.BadHostname;
         d.hostname = name;
     }
     if (p.direct) |direct| d.direct = direct;
-    const mode = if (p.mode == .system) &d.system else &d.embedded;
+    const mode = switch (p.mode) {
+        .system => &d.system,
+        .embedded => &d.embedded,
+        .lan => &d.lan,
+    };
     if (p.port) |port| {
         if (port == 0) return error.BadPort;
         mode.port = port;
     }
     mode.enabled = p.enabled;
+    if (start_system) d.system.enabled = true;
     if (d.node_id.len == 0) d.node_id = try Vault.randomHex(a, m.io, 16);
     try m.vault.save(d);
     ep.refresh();
+    if (start_system) m.endpoint(.system).refresh();
     if (p.enabled) try m.outbox.wakeMode(p.mode);
+    if (start_system) try m.outbox.wakeMode(.system);
     return m.status(a, p.mode == .embedded and p.enabled);
 }
 
@@ -320,7 +379,7 @@ fn logout(m: *Manager, a: A) !Str {
     return m.status(a, false);
 }
 
-fn invite(m: *Manager, a: A, p: wire.InviteParams) !Str {
+fn issue(m: *Manager, a: A, p: wire.InviteParams, bound_node: Str) !Vault.Token {
     if (!p.validScope()) return error.InvalidParams;
     const ep = m.endpoint(p.mode);
     const network = try ep.online(a);
@@ -333,20 +392,163 @@ fn invite(m: *Manager, a: A, p: wire.InviteParams) !Str {
         m.a.free(thread);
     }
     const d = m.vault.data;
-    const token = Vault.Token{ .peer_id = try Vault.randomHex(a, m.io, 16), .key = try Vault.randomHex(a, m.io, 32), .expires = m.now() + ttl, .host = d.node_id, .device = network.local_id, .target = target.id, .port = network.port, .thread_id = p.thread_id, .control = p.control, .approve = p.approve };
+    const token = Vault.Token{ .peer_id = try Vault.randomHex(a, m.io, 16), .key = try Vault.randomHex(a, m.io, 32), .expires = m.now() + ttl, .host = try a.dupe(u8, d.node_id), .device = network.local_id, .target = target.id, .port = network.port, .thread_id = p.thread_id, .control = p.control, .approve = p.approve };
     const grant = Vault.Grant{
         .local_id = network.local_id,
         .key = token.key,
         .port = network.port,
-        .peer = .{ .peer_id = token.peer_id, .mode = p.mode, .device_id = target.id, .name = target.name, .pending = true, .expires = token.expires, .thread_id = p.thread_id, .control = p.control, .approve = p.approve },
+        .peer = .{ .peer_id = token.peer_id, .mode = p.mode, .device_id = target.id, .node_id = bound_node, .name = target.name, .pending = true, .expires = token.expires, .thread_id = p.thread_id, .control = p.control, .approve = p.approve },
     };
     const old = d.byDevice(p.mode, target.id, false, m.now());
     if (old != null and !old.?.peer.pending) return error.AlreadyPaired;
     const data = try d.change(a, if (old) |g| g.peer.peer_id else "", grant, m.now());
-    const code = try token.encode(a);
     try m.vault.save(data);
     try ep.grant(grant);
+    return token;
+}
+
+fn invite(m: *Manager, a: A, p: wire.InviteParams) !Str {
+    const token = try m.issue(a, p, "");
+    const code = try token.encode(a);
     return stringify(a, wire.Invite{ .peer_id = token.peer_id, .code = code, .expires = token.expires });
+}
+
+fn service(st: net.Node.Status, device: Str, node: Str) !net.Node.Device {
+    if (st.state != .online or !Vault.deviceId(device) or !Vault.appId(node)) return error.PeerUnavailable;
+    for (st.peers) |p| {
+        if (!p.usable or !eq(p.id, device)) continue;
+        const h = p.service orelse return error.PeerUnavailable;
+        if (!eq(&h.node, node)) return error.WrongTarget;
+        return p;
+    }
+    return error.PeerUnavailable;
+}
+
+fn match(m: *Manager, a: A, args: wire.MatchParams) !Str {
+    const ep = m.endpoint(args.mode);
+    const r = ep.rpc orelse return error.Offline;
+    const now_s = m.now();
+    const s = &ep.matching;
+    const outgoing = args.action == .request or args.action == .cancel;
+    const existing = s.find(args.device_id, args.node_id, outgoing, now_s);
+    if (args.action == .cancel) {
+        const slot = existing orelse return error.InvitationExpired;
+        const p = &slot.*.?;
+        if (!eq(&p.id, args.request_id)) return error.WrongTarget;
+        if (ep.joining) return error.Busy;
+        // Drop the local request even if the other machine went offline.
+        if (!p.denied) {
+            p.denied = true;
+            s.transmit(a, m.io, r, p, m.vault.data, now_s) catch {};
+        }
+        slot.* = null;
+        return m.status(a, false);
+    }
+    const st = (try r.status(a, false)) orelse return error.Offline;
+    const target = try service(st, args.device_id, args.node_id);
+    if (args.action == .request) {
+        if (args.request_id.len != 0 or ep.joining) return error.Busy;
+        if (m.vault.data.byDevice(args.mode, args.device_id, true, now_s) != null) return error.AlreadyPaired;
+        if (existing) |slot| {
+            if (!slot.*.?.denied) return m.status(a, false);
+            slot.* = null;
+        }
+        const p = try s.add(st, target, try Vault.randomHex(a, m.io, 16), true, now_s);
+        errdefer p.expires = 0;
+        try s.transmit(a, m.io, r, p, m.vault.data, now_s);
+    } else {
+        const slot = existing orelse return error.InvitationExpired;
+        const p = &slot.*.?;
+        if (p.denied or p.allowed != null or !eq(&p.id, args.request_id) or !eq(p.local.slice(), st.local_id) or
+            !std.meta.eql(p.remote, target.service.?)) return error.WrongTarget;
+        if (args.action == .allow) {
+            // The simplified flow never overrides an existing manual invitation.
+            if (m.vault.data.byDevice(args.mode, args.device_id, false, now_s) != null) return error.AlreadyPaired;
+            const token = try m.issue(a, .{ .mode = args.mode, .device_id = target.id, .control = true, .all_threads = true }, args.node_id);
+            p.allowed = token.peer_id[0..32].*;
+        } else p.denied = true;
+        // A repeat of this same request can retrieve a lost decision.
+        try s.transmit(a, m.io, r, p, m.vault.data, now_s);
+    }
+    return m.status(a, false);
+}
+
+/// Only a change in pending access wakes local windows. The journal carries
+/// no host, request, fingerprint or secret.
+fn notifyMatch(m: *Manager) void {
+    const d = m.daemon;
+    const io = Io.Threaded.global_single_threaded.io();
+    d.actor_mu.lockUncancelable(io);
+    defer d.actor_mu.unlock(io);
+    if (d.stopping.load(.acquire)) return;
+    _ = d.store.emitEvent("TailnetMatchChanged", "tailnet", "", "", 0, null) catch return;
+    d.event_cv.broadcast(io);
+}
+
+fn handleMatch(m: *Manager, a: A, ep: *Endpoint, device: Str, packet: Str) !void {
+    m.mu.lockUncancelable(m.io);
+    defer m.mu.unlock(m.io);
+    if (m.closed.load(.acquire)) return;
+    const r = ep.rpc orelse return;
+    const h = net.Discovery.Header.parse(packet) orelse return;
+    const s = &ep.matching;
+    const st = (try r.status(a, false)) orelse return;
+    const peer = try service(st, device, &h.node);
+    if (!eq(&h.public, &peer.service.?.public)) return;
+    const msg = try s.receive(a, h, packet);
+    const now_s = m.now();
+    const existing = s.find(device, msg.from, h.kind() == .response, now_s);
+    if (msg.action == .cancel) {
+        const slot = existing orelse return;
+        const p = &slot.*.?;
+        if (p.denied or p.allowed != null or !eq(&p.id, msg.request) or !std.meta.eql(p.remote, peer.service.?)) return;
+        // Keep a tombstone so a delayed datagram cannot reopen the prompt.
+        p.denied = true;
+        m.notifyMatch();
+        return;
+    }
+    if (msg.action == .request) {
+        if (existing) |slot| {
+            const p = &slot.*.?;
+            if (eq(&p.id, msg.request)) {
+                if (!std.meta.eql(p.remote, peer.service.?)) return;
+                if ((p.denied or p.allowed != null) and p.last_sent < now_s)
+                    try s.transmit(a, m.io, r, p, m.vault.data, now_s);
+                return;
+            }
+            if (!p.denied and std.meta.eql(p.remote, peer.service.?)) return;
+            slot.* = null;
+        }
+        if (m.vault.data.byDevice(ep.kind, device, false, now_s) != null) return;
+        _ = try s.add(st, peer, msg.request, false, now_s);
+        m.notifyMatch();
+        return;
+    }
+    const slot = existing orelse return;
+    const p = &slot.*.?;
+    if (p.denied or !eq(&p.id, msg.request) or !eq(p.local.slice(), st.local_id) or !std.meta.eql(p.remote, peer.service.?)) return;
+    if (msg.action == .deny) {
+        p.denied = true;
+        m.notifyMatch();
+        return;
+    }
+    // Use the ordinary pairing handshake to bind both app identities,
+    // verify the exact permissions and persist the outgoing grant.
+    const token = Vault.Token{
+        .host = msg.from,
+        .device = device,
+        .target = st.local_id,
+        .port = peer.service_port,
+        .peer_id = msg.peer_id,
+        .key = msg.key,
+        .expires = msg.expires,
+        .control = true,
+    };
+    _ = try m.pair(a, .{ .mode = ep.kind, .code = try token.encode(a) });
+    if (slot.*) |after| if (eq(&after.id, msg.request)) {
+        slot.* = null;
+    };
+    m.notifyMatch();
 }
 
 fn revoke(m: *Manager, a: A, p: wire.RevokeParams) !Str {
@@ -356,6 +558,12 @@ fn revoke(m: *Manager, a: A, p: wire.RevokeParams) !Str {
     const remote = try a.dupe(u8, g.peer.device_id);
     const outgoing = g.peer.outgoing;
     try m.vault.save(try d.change(a, p.peer_id, null, m.now()));
+    for (&ep.matching.pending) |*slot| {
+        const pending = slot.* orelse continue;
+        if (pending.allowed) |grant| if (eq(&grant, p.peer_id)) {
+            slot.* = null;
+        };
+    }
     if (ep.rpc) |r| r.revoke(remote, outgoing);
     if (outgoing) try m.outbox.purge(p.peer_id);
     m.delivery_changed.broadcast(m.io);
@@ -475,7 +683,8 @@ fn call(m: *Manager, a: A, p: wire.Call, command_id: Str) !Str {
 
 fn local(m: *Manager, a: A, method: Str, command_id: Str, params: Str) !Str {
     const names = wire.Methods;
-    if (eq(method, names.status)) return m.status(a, (try parse(wire.StatusParams, a, params)).include_login);
+    if (eq(method, names.status)) return m.statusWith(a, try parse(wire.StatusParams, a, params));
+    if (eq(method, names.match)) return m.match(a, try parse(wire.MatchParams, a, params));
     if (eq(method, names.config)) return m.config(a, try parse(wire.Config, a, params));
     if (eq(method, names.login)) return m.config(a, .{ .mode = .embedded, .enabled = true });
     if (eq(method, names.logout)) return m.logout(a);
@@ -519,6 +728,7 @@ fn accept(m: *Manager, a: A, grant: Vault.Grant, q: Envelope) !Str {
     var g = grant;
     if (g.peer.pending) {
         if (g.expired(m.now())) return error.InvitationExpired;
+        if (g.peer.node_id.len != 0 and !eq(g.peer.node_id, q.caller)) return error.WrongTarget;
         g.peer.pending = false;
         g.peer.node_id = q.caller;
         g.peer.expires = 0;

@@ -155,6 +155,27 @@ test "e2e: ctl sends a JSON argument, and JSON from stdin with -" {
     try std.testing.expect(e2e.contains(usage.stderr, "usage: kephal ctl [--data-dir DIR] [--command-id ID] METHOD [JSON]"));
 }
 
+test "e2e: idle restart keeps ownership when the temporary lock was cleaned" {
+    const unix = @import("shared").transport_unix;
+    if (!unix.is_supported) return error.SkipZigTest;
+    const t = std.testing;
+    var env = try @import("e2e.zig").Env.init(t.allocator);
+    defer env.deinit();
+    try env.startDaemon(&.{}, .ignore);
+    const old = env.daemon.?.id.?;
+    const path = try unix.socketPath(env.a, unix.currentUid(), env.data_dir);
+    defer env.a.free(path);
+    const lock = try std.fmt.allocPrint(env.a, "{s}.lock", .{path});
+    defer env.a.free(lock);
+    try std.Io.Dir.cwd().deleteFile(t.io, lock);
+    try t.expect(!unix.instanceLockReleased(env.a, env.data_dir, null));
+
+    var restart = try env.run(&.{ "ctl", "restart" }, null);
+    defer restart.deinit(env.a);
+    try t.expectEqual(@as(?u8, 0), restart.code);
+    try t.expect(args.waitForHandoff(env.a, env.data_dir, 500, old) == .replaced);
+}
+
 test "e2e: ctl restart is refused while a run is active and accepted with --force" {
     const e2e = @import("e2e.zig");
     var env = try e2e.Env.init(std.testing.allocator);

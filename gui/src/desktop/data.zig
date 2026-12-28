@@ -196,7 +196,7 @@ pub const Models = struct {
     storage_maintain_ok: ?bool = null,
     branches: []const p.GitBranchInfo = &.{},
     branch_head: ?p.GitHead = null,
-    branch_scope_start: u64 = 0,
+    worktree_scope_start: u64 = 0,
     branch_ticket: u64 = 0,
     branches_dirty: bool = true,
     branches_loading: bool = false,
@@ -359,6 +359,7 @@ pub fn project(d: *D) void {
     view.sandbox_test_result = m.sandbox_test_result;
     view.sandbox_policy_preview = m.sandbox_policy_preview;
     view.tailnet = m.tailnet.view();
+    d.work.machines = m.tailnet.machines(d.c.now);
     view.relay = m.relay;
     view.provider_status = m.provider_status;
     view.updater = m.updater;
@@ -1077,6 +1078,7 @@ fn projectBrowserTabs(d: *D, tabs: []const shm.BrowserTabRecord) !void {
 }
 
 pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
+    if (!same_workspace) d.catalog.worktree_scope_start = d.scope_start;
     try projectBrowserTabs(d, d.catalog.browser_tabs);
     d.catalog.revealed_handoff = null;
     try checkHiddenHandoff(d);
@@ -1097,9 +1099,8 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
         d.pane.git.issue_more = false;
     }
     d.pane.closeExternalPreview();
-    // HEAD, working-tree change summary, and pending Git operations belong to the worktree, not to the chat.
+    // Directory listings and Git operations remain valid across sibling threads.
     if (!same_workspace) {
-        d.catalog.branch_scope_start = d.scope_start;
         d.catalog.branches = &.{};
         d.catalog.branch_head = null;
         d.catalog.branch_ticket = 0;
@@ -1119,14 +1120,19 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
     }
     d.catalog.pr_detail = null;
     d.catalog.check_logs = &.{};
-    d.files_refresh_ticket = 0;
-    d.files_loaded_live = false;
-    d.pane_reload_pending = false;
-    d.pane_reload_retries = 0;
-    d.pane_reload_after_ms = 0;
-    d.pane.files.resetTree();
+    if (same_workspace) {
+        d.pane.files.clearTreeCtx();
+        d.pane.files.clearPendingDelete();
+    } else {
+        d.files_refresh_ticket = 0;
+        d.files_loaded_live = false;
+        d.pane_reload_pending = false;
+        d.pane_reload_retries = 0;
+        d.pane_reload_after_ms = 0;
+        d.pane.files.resetTree();
+        d.work.mention_files = &.{};
+    }
     d.pane.files.changes = &.{};
-    d.work.mention_files = &.{};
     d.file_request = null;
     d.pane.files.clearPendingOpen();
     if (!same_workspace or (!d.pane.files.dirty() and d.pane.files.save_ticket == null)) {
@@ -1153,8 +1159,7 @@ pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
     d.pane.git.issue_auth_error = "";
     d.pane.git.detail_load = .{};
     try d.studio.board.load(d.a, .{});
-    try loadPane(d);
-    syncFileWatcher(d);
+    try loadPaneImpl(d, same_workspace);
     try loadStudio(d);
 }
 
@@ -1384,6 +1389,10 @@ pub fn syncTerminal(d: *D) !void {
 }
 
 pub fn loadPane(d: *D) !void {
+    return loadPaneImpl(d, false);
+}
+
+fn loadPaneImpl(d: *D, same_workspace: bool) !void {
     try syncTerminal(d);
     // Terminal mode has no workspace pane, so it loads no pane data (git.log, files, browser).
     const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
@@ -1397,12 +1406,19 @@ pub fn loadPane(d: *D) !void {
         syncFileWatcher(d);
         return;
     }
+    const watched = if (d.fs_watcher.active) d.fs_watcher.signature else null;
     syncFileWatcher(d);
     if (d.worker == null) return;
     const target = p.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread };
     if (target.ProjectID.len == 0 and target.ThreadID.len == 0 and d.pane.tab != .browser and d.pane.tab != .terminal) return;
     switch (d.pane.tab) {
-        .files => try refreshFilesTree(d),
+        .files => {
+            // A full refresh also fetches up to 32 expanded directories.
+            // Keep an in-flight listing or a live, continuously watched tree.
+            const current = d.files_loaded_live and !d.pane_reload_pending and
+                d.fs_watcher.active and watched == d.fs_watcher.signature;
+            if (!same_workspace or (d.files_refresh_ticket == 0 and !current)) try refreshFilesTree(d);
+        },
         .changes => {
             try d.rpc("changes", target);
             d.refresh_change_summary = false;
@@ -2022,7 +2038,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
             d.rpc("computer.status", null) catch {};
             d.rpc("computer.check_update", .{ .force = false }) catch {};
             d.rpc("relay.status", null) catch {};
-            if (d.modal.open and d.modal.tab == .relay) @import("tailnet.zig").refresh(d) catch {};
+            @import("tailnet.zig").refresh(d) catch {};
             d.rpc("sandbox.config.get", .{}) catch {};
             d.rpc("dag.run.list", .{ .limit = 20 }) catch {};
             if (d.modal.open and d.modal.tab != .sandbox and d.modal.tab != .relay and d.modal.tab != .about) {
@@ -2232,6 +2248,7 @@ fn threadCreated(d: *D, node: *const Item, bytes: Str, message: ?root.Message) !
             d.new_perm_mode = "";
             d.new_service_tier = "";
             d.new_orchestrator = null;
+            d.work.compose.clearNewSessionOptions(thread.ProjectID);
         }
         var body = msg.params;
         body.ThreadID = thread.ID;
@@ -2611,6 +2628,10 @@ fn consume(d: *D, node: *const Item) !void {
                 if (finished) d.catalog.branches_dirty = true;
                 workspace_dirty = workspace_dirty or finished or same(ev.kind, "FileSaved") or same(ev.kind, "FileDeleted") or same(ev.kind, "TurnChanges");
                 if (same(ev.kind, "RuntimeAuthUpdated")) auth_dirty = true;
+                if (same(ev.kind, "TailnetMatchChanged")) {
+                    d.catalog.tailnet.status_ticket = 0;
+                    @import("tailnet.zig").refresh(d) catch {};
+                }
                 if (d.subagentInspecting() and d.catalog.subagent_timeline_thread.len > 0 and same(ev.thread_id, d.catalog.subagent_timeline_thread)) {
                     d.catalog.subagent_timeline_dirty = true;
                 }
@@ -2752,9 +2773,8 @@ fn consume(d: *D, node: *const Item) !void {
     }
     const branch_query = same(method, "git.branches");
     const git_mutation = same(method, "git.action") or same(method, "git.sync") or same(method, "git.checkout");
-    if (branch_query or git_mutation) {
-        if (node.ticket < m.branch_scope_start) return;
-    }
+    const worktree_request = branch_query or git_mutation or same(method, "files");
+    if (worktree_request and node.ticket < m.worktree_scope_start) return;
     if (branch_query) {
         if (node.ticket < m.branch_ticket) return;
         m.branches_loading = false;
@@ -2781,7 +2801,7 @@ fn consume(d: *D, node: *const Item) !void {
                 d.files_refresh_ticket = 0;
                 d.pane.files.files_refreshing = false;
             }
-            if ((matches_refresh or !d.files_loaded_live) and node.ticket >= d.scope_start and
+            if ((matches_refresh or !d.files_loaded_live) and
                 d.work.workspace_open and d.pane.tab == .files and
                 (isTransientDaemonError(err) or d.starter != null or d.restart_phase != .idle or !d.store.connected))
             {
@@ -2887,7 +2907,7 @@ fn consume(d: *D, node: *const Item) !void {
                 d.pane.files.files_refreshing = false;
             }
             if (same(err.message, "DaemonRestarting")) {
-                if ((matches_refresh or !d.files_loaded_live) and node.ticket >= d.scope_start and
+                if ((matches_refresh or !d.files_loaded_live) and
                     d.work.workspace_open and d.pane.tab == .files)
                 {
                     if (d.pane_reload_retries < 4) {
@@ -3082,7 +3102,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     // These results belong to the daemon, even when startup selects a different thread.
     const global = same(method, "probe") or std.mem.startsWith(u8, method, "providers.") or std.mem.startsWith(u8, method, "cli.") or std.mem.startsWith(u8, method, "updater.") or std.mem.startsWith(u8, method, "computer.") or std.mem.startsWith(u8, method, "runtime.") or std.mem.startsWith(u8, method, "extensions.") or std.mem.startsWith(u8, method, "dag.") or std.mem.startsWith(u8, method, "sandbox.") or std.mem.startsWith(u8, method, "relay.") or std.mem.startsWith(u8, method, "storage.") or std.mem.startsWith(u8, method, "usage.") or attach or same(method, "terminal.stop");
-    if (!global and !branch_query and !git_mutation and node.ticket < d.scope_start) return;
+    if (!global and !worktree_request and node.ticket < d.scope_start) return;
     // These polls only project the response body. A mutation that shares a
     // slot invalidates its comparison bytes when it replaces that slot below.
     const passive: ?Slot = inline for (.{
@@ -3399,7 +3419,6 @@ fn consume(d: *D, node: *const Item) !void {
                 d.files_refresh_ticket = 0;
                 d.pane.files.files_refreshing = false;
             }
-            if (node.ticket < d.scope_start) return;
             const FilesReq = struct { Path: Str = "" };
             const req: FilesReq = parse(FilesReq, a, node.params_json) catch .{};
             const incoming = if (node.decoded == .files)
@@ -4682,6 +4701,65 @@ test "project selection skips closed subagents without deleting their history" {
     try @import("actions.zig").projectSelect(&d, "p");
     try t.expectEqualStrings("parent", d.store.active_thread);
     try t.expectEqual(2, d.store.snapshot.?.value.Threads.?.len);
+}
+
+test "sibling conversations retain the file tree until refresh but another worktree starts empty" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("p", "a");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, t.allocator,
+        \\{"Projects":[{"ID":"p","Path":"/work"}],"Threads":[
+        \\{"ID":"a","ProjectID":"p"},{"ID":"b","ProjectID":"p"},{"ID":"c","ProjectID":"p","Worktree":"/other"}]}
+    ), "a");
+    const files = &d.pane.files;
+    files.nodes = &.{ .{ .Path = "src", .Directory = true }, .{ .Path = "src/main.zig" } };
+    d.work.mention_files = &.{"src/main.zig"};
+    try files.markDirBranchExpanded("src");
+    files.tree_scroll = 96;
+    try files.setTreeCtxTarget("src", true);
+    try files.setPendingDelete("src/main.zig", false);
+    d.files_refresh_ticket = 7;
+    files.files_refreshing = true;
+
+    try d.select("p", "b");
+    try t.expectEqual(7, d.files_refresh_ticket);
+    try t.expect(files.files_refreshing);
+    try t.expectEqual(2, files.nodes.len);
+    try t.expect(files.isDirExpanded("src"));
+    try t.expectEqual(96, files.tree_scroll);
+    try t.expectEqualStrings("src/main.zig", d.work.mention_files[0]);
+    try t.expect(files.tree_ctx_path == null and files.pending_delete_path == null);
+
+    try d.select("p", "c");
+    try t.expect(files.nodes.len == 0 and d.work.mention_files.len == 0);
+    try t.expect(d.files_refresh_ticket == 0 and !files.files_refreshing);
+    try t.expect(!files.isDirExpanded("src"));
+    try t.expectEqual(0, files.tree_scroll);
+}
+
+test "a delayed directory listing follows the worktree, even across conversation tickets" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("p", "a");
+    const ack = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":[{"Path":"main.zig"}]}
+    , "a");
+    defer ack.deinit();
+    const listing = Item{ .allocator = t.allocator, .method = "files", .ticket = 7, .params_json = "{}", .outcome = .{ .rpc = ack } };
+    d.files_refresh_ticket = listing.ticket;
+    d.scope_start = 8;
+    try d.store.select("p", "b");
+    try scopeChanged(&d, true, false);
+    try consume(&d, &listing);
+    try t.expect(d.files_loaded_live and d.files_refresh_ticket == 0);
+    try t.expectEqualStrings("main.zig", d.pane.files.nodes[0].Path);
+    d.scope_start = 9;
+    try d.store.select("p", "c");
+    try scopeChanged(&d, false, false);
+    try consume(&d, &listing);
+    try t.expect(!d.files_loaded_live and d.pane.files.nodes.len == 0);
 }
 
 test "project switch isolates workspace visibility and dock while sibling sessions share them" {

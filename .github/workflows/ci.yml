@@ -323,10 +323,15 @@ jobs:
               const tn = protocol.Tailnet;
               const remote = try protocol.parse(struct {
                   status: tn.Status,
+                  discover: tn.StatusParams,
+                  match: tn.MatchParams,
+                  allow: tn.MatchParams,
                   config: tn.Config,
+                  automatic: tn.Config,
                   invite: tn.InviteParams,
                   invite_all: tn.InviteParams,
                   call: tn.Call,
+                  create: tn.Call,
                   snapshot: tn.Snapshot,
                   sync_base: tn.SyncParams,
                   append: tn.Snapshot,
@@ -338,7 +343,20 @@ jobs:
                   outbox: tn.Outbox,
               }, a, @embedFile("tailnet"));
               defer remote.deinit();
+              try std.testing.expectEqualStrings("thread.create", remote.value.create.method);
+              try std.testing.expectEqualStrings("p", remote.value.create.params.object.get("ProjectID").?.string);
+              try std.testing.expect(remote.value.automatic.mode == .lan and remote.value.automatic.include_system);
+              try std.testing.expectEqualStrings("high", remote.value.snapshot.Threads[0].Effort);
+              try std.testing.expectEqualStrings("agent", remote.value.snapshot.Runs[0].Kind);
               const peer = remote.value.status.peers[0];
+              const lan = remote.value.status.networks[2];
+              const pending = remote.value.status.matches[0];
+              try std.testing.expect(lan.mode == .lan and lan.port == tn.lan_port);
+              try std.testing.expect(remote.value.discover.discover and !remote.value.discover.include_login);
+              try std.testing.expect(remote.value.match.action == .request and remote.value.allow.action == .allow);
+              try std.testing.expectEqualStrings(lan.peers[0].node_id, remote.value.match.node_id);
+              try std.testing.expectEqualStrings(pending.request_id, remote.value.allow.request_id);
+              try std.testing.expect(!pending.outgoing and !pending.denied);
               try std.testing.expect(remote.value.invite.validScope() and !remote.value.invite.all_threads);
               try std.testing.expect(remote.value.invite_all.validScope() and remote.value.invite_all.all_threads);
               try std.testing.expect(!remote.value.invite_all.control and !remote.value.invite_all.approve);

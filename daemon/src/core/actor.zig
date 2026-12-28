@@ -1822,20 +1822,67 @@ pub const Daemon = struct {
 
     const jsonGetStr = @import("shared").fields.string;
 
-    /// A grant to one runtime is not a grant to another. A switch without
-    /// an explicit choice always starts supervised, even on a resumed session.
-    fn permissionChange(runtime: []const u8, switching: bool, requested: ?[]const u8) !?[]const u8 {
-        if (!switching and requested == null) return null;
-        const mode = rt_preview.parseMode(requested orelse "") orelse return error.InvalidPermissionMode;
+    fn permissionRank(mode: []const u8) u8 {
+        if (std.mem.eql(u8, mode, "full-access")) return 3;
+        if (std.mem.eql(u8, mode, "auto")) return 2;
+        if (std.mem.eql(u8, mode, "auto-accept-edits")) return 1;
+        return 0;
+    }
+
+    fn normalizePermissionForRuntime(runtime: []const u8, mode: []const u8) []const u8 {
         const supervised = "approval-required";
         if (mode.len == 0) return supervised;
-        if (!switching) return mode;
         // Codex and Pi treat auto as full access and have no edit-only
         // approval branch. Dim's workspace-write preset is not edit-only.
         const binary = std.mem.eql(u8, runtime, "codex") or std.mem.eql(u8, runtime, "pi");
         if (binary and std.mem.eql(u8, mode, "auto")) return supervised;
         if ((binary or std.mem.eql(u8, runtime, "dim")) and std.mem.eql(u8, mode, "auto-accept-edits")) return supervised;
         return mode;
+    }
+
+    /// Reads the target runtime's configured default permission mode from settings.
+    /// Unset/empty config matches `thread.create` and Settings UI ("full-access").
+    fn configuredPermissionMode(a: Allocator, settings_json: []const u8, runtime: []const u8) []const u8 {
+        if (settings_json.len < 2) return "full-access";
+        var parsed = std.json.parseFromSlice(std.json.Value, a, settings_json, .{}) catch return "approval-required";
+        defer parsed.deinit();
+        const cfg = rt_preview.configFromSettings(parsed.value, runtime);
+        const mode = rt_preview.parseMode(cfg.mode) orelse return "approval-required";
+        return if (mode.len == 0) "full-access" else mode;
+    }
+
+    /// Resolves `PermissionMode` on `thread.config` / `thread.mode`:
+    /// - Same runtime with omitted `PermissionMode` keeps the thread's mode unchanged.
+    /// - Explicit `PermissionMode` is validated and normalized for the target runtime.
+    /// - Switching runtimes without an explicit `PermissionMode` keeps the session's
+    ///   mode synchronized within the target runtime's configured settings ceiling
+    ///   (least privilege, never escalating) and capability set.
+    fn permissionChange(
+        a: Allocator,
+        settings_json: []const u8,
+        runtime: []const u8,
+        switching: bool,
+        current: []const u8,
+        requested: ?[]const u8,
+    ) !?[]const u8 {
+        if (!switching and requested == null) return null;
+        const supervised = "approval-required";
+        if (requested) |raw| {
+            const mode = rt_preview.parseMode(raw) orelse return error.InvalidPermissionMode;
+            if (mode.len == 0) return supervised;
+            if (!switching) return mode;
+            return normalizePermissionForRuntime(runtime, mode);
+        }
+        const target_default = configuredPermissionMode(a, settings_json, runtime);
+        const cur_trimmed = std.mem.trim(u8, current, " \t\r\n");
+        const base = if (cur_trimmed.len == 0)
+            target_default
+        else blk: {
+            const cur_mode = rt_preview.parseMode(cur_trimmed) orelse return supervised;
+            if (cur_mode.len == 0) break :blk target_default;
+            break :blk if (permissionRank(cur_mode) <= permissionRank(target_default)) cur_mode else target_default;
+        };
+        return normalizePermissionForRuntime(runtime, base);
     }
 
     const normalizeEffortLevel = config_store.runtimes.normalizeEffortLevel;
@@ -3702,11 +3749,12 @@ pub const Daemon = struct {
             const prev_model = jsonGetStr(parsed.value.object, "Model");
             const prev_effort = jsonGetStr(parsed.value.object, "Effort");
             const prev_rt = jsonGetStr(parsed.value.object, "Runtime");
+            const prev_perm = jsonGetStr(parsed.value.object, "PermissionMode");
             const requested_rt = std.mem.trim(u8, p.value.Runtime orelse "", " \t\r\n");
             const next_rt = if (requested_rt.len == 0) prev_rt else requested_rt;
             const switching = !std.mem.eql(u8, prev_rt, next_rt);
             if (switching and discover.findSpec(next_rt) == null) return error.InvalidRuntimeId;
-            const permission = try permissionChange(next_rt, switching, p.value.PermissionMode);
+            const permission = try permissionChange(a, self.settings_json, next_rt, switching, prev_perm, p.value.PermissionMode);
             if (switching) {
                 const prev_pid = jsonGetStr(parsed.value.object, "ProviderID");
                 var rs: std.json.ObjectMap = if (parsed.value.object.get("RuntimeSessions")) |v| (if (v == .object) v.object else .empty) else .empty;
@@ -6703,10 +6751,19 @@ test "thread.config and thread.mode scope permission mode to the target runtime"
     };
     for ([_]Case{
         .{ .runtime = "codex", .want = "full-access" }, // model-only
-        .{ .runtime = "claude" },
+        .{ .runtime = "claude", .want = "full-access" }, // preserves full-access across switch
+        .{ .runtime = "agy", .want = "full-access" },
+        .{ .runtime = "pi", .want = "full-access" },
+        .{ .runtime = "dim", .want = "full-access" },
+        .{ .runtime = "opencode", .want = "full-access" },
+        .{ .runtime = "codex", .want = "full-access" }, // restores session-1 and keeps full-access
         .{ .runtime = "claude", .mode = "acceptEdits", .want = "auto-accept-edits" },
-        .{ .runtime = "codex" }, // restores the session, not the old grant
+        .{ .runtime = "agy", .want = "auto-accept-edits" }, // supported by target runtime
+        .{ .runtime = "codex" }, // auto-accept-edits unsupported on codex -> approval-required
+        .{ .runtime = "claude" }, // supervised session never silently escalates
         .{ .runtime = "claude", .mode = " AUTO-REVIEW ", .want = "auto" },
+        .{ .runtime = "dim", .want = "auto" }, // dim supports auto
+        .{ .runtime = "pi" }, // pi does not support auto -> approval-required
         .{ .runtime = "codex", .mode = "auto" },
         .{ .runtime = "agy", .mode = "auto_edit", .want = "auto-accept-edits" },
         .{ .runtime = "pi", .mode = "auto-accept-edits" },
@@ -6731,6 +6788,38 @@ test "thread.config and thread.mode scope permission mode to the target runtime"
         try std.testing.expectEqualStrings(case.runtime, t.value.Runtime);
         try std.testing.expectEqualStrings(case.want, t.value.PermissionMode);
         if (std.mem.eql(u8, case.runtime, "codex")) try std.testing.expectEqualStrings("session-1", t.value.ProviderID);
+    }
+
+    // Per-runtime default permission in settings acts as a ceiling on omitted switches
+    // while explicit PermissionMode choices remain honored.
+    a.free(d.settings_json);
+    d.settings_json = try a.dupe(u8,
+        \\{"settings":{"runtimes":{"codex":{"mode":"full-access"},"opencode":{"mode":"full-access"},"agy":{"mode":"auto"},"claude":{"mode":"approval-required"}}}}
+    );
+    const seed =
+        \\{"ID":"t2","ProjectID":"p1","Runtime":"codex","Model":"m","PermissionMode":"full-access"}
+    ;
+    try d.store.upsertThread("t2", "p1", "/tmp/permission-switch", 2, "hot", "", seed, seed);
+    for ([_]Case{
+        .{ .runtime = "opencode", .want = "full-access" },
+        .{ .runtime = "agy", .want = "auto" },
+        .{ .runtime = "claude", .want = "approval-required" },
+        .{ .runtime = "codex", .want = "approval-required" },
+        .{ .runtime = "codex", .mode = "full-access", .want = "full-access" },
+        .{ .runtime = "claude", .want = "approval-required" },
+        .{ .runtime = "claude", .mode = "full-access", .want = "full-access" },
+    }) |case| {
+        const params = try std.json.Stringify.valueAlloc(a, .{
+            .ThreadID = "t2",
+            .Runtime = case.runtime,
+            .PermissionMode = case.mode,
+        }, .{ .emit_null_optional_fields = false });
+        defer a.free(params);
+        const res = try d.dispatchRpc("thread.config", "", params, false);
+        defer res.deinit(a);
+        const t = try shared.protocol.parse(shared.protocol.Thread, a, res.body);
+        defer t.deinit();
+        try std.testing.expectEqualStrings(case.want, t.value.PermissionMode);
     }
 }
 
@@ -7150,7 +7239,9 @@ test "interactive auth uses the selected Claude and DimAgent profiles" {
     const a = t.allocator;
     const d = try Daemon.init(a, ":memory:", "test", "test", "test");
     defer d.deinit();
-    const exe = @import("test_options").mock_codex_probe;
+    // The auth PTY changes to the user's home before launching the mock.
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(t.io, @import("test_options").mock_codex_probe, a);
+    defer a.free(exe);
     const settings = try std.json.Stringify.valueAlloc(a, .{ .runtimes = .{
         .claude = .{ .executable = exe, .env = &.{.{ .key = "CLAUDE_CONFIG_DIR", .value = "selected claude profile" }} },
         .dim = .{ .executable = exe, .env = &.{.{ .key = "DIMCODE_HOME", .value = "selected dim profile" }} },

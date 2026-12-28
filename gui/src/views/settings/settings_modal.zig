@@ -26,7 +26,7 @@ const subtitles = [14][2]m.Str{
     .{ "New sessions use project settings first, then your global defaults.", "新会话优先使用项目设置，未设置的选项沿用全局默认值。" },
     .{ "Manage cross-agent skills, MCP servers, plugins, and lifecycle hooks with clean startup isolation.", "统一管理各 Agent 的技能、MCP、插件与生命周期钩子，并以纯净启动隔离运行。" },
     .{ "Let connected agents inspect and interact with desktop apps safely.", "让智能体在安全护栏下查看并操作桌面应用。" },
-    .{ "Connect devices over Tailscale, follow remote conversations or set up Relay.", "通过 Tailscale 连接设备、同步远程会话，或配置中继访问。" },
+    .{ "Find computers on your LAN or Tailscale network, manage access or set up Relay.", "在局域网或 Tailscale 中发现机器、管理会话权限，或配置中继访问。" },
     .{ "Choose a terminal host and default shell, and customize the built-in terminal.", "选择 CLI 使用的终端程序和默认 Shell，调整内置终端的外观。" },
     .{ "Connect custom or preset model providers, inspect capabilities in cards, and route to agents by protocol.", "接入任意自定义或预设模型供应商，以卡片直观查看模型能力，并按协议动态分配执行 Agent。" },
     .{ "Restore projects to the sidebar or browse archived sessions by project.", "恢复已归档项目，或按项目查看和恢复会话。" },
@@ -56,18 +56,7 @@ fn tabNavOrder(tab: m.SettingsTab) usize {
     };
 }
 
-pub fn settingsScrimColor(pal: ui.theme.Palette) w.Color {
-    const level = std.math.clamp(pal.glass_level, 0, 1);
-    if (level <= 0.005) {
-        return if (pal.dark) ui.theme.rgba(6, 4, 18, 0.62) else ui.theme.rgba(28, 24, 56, 0.28);
-    }
-    var a: f32 = if (pal.dark) 0.30 else 0.055;
-    if (level > 0.60) {
-        const t = (level - 0.60) / 0.40;
-        a *= 1.0 - 0.25 * t;
-    }
-    return if (pal.dark) ui.theme.rgba(4, 6, 14, a) else ui.theme.rgba(24, 30, 44, a);
-}
+pub const settingsScrimColor = ui.glass.modalScrim;
 
 fn railBase(pal: ui.theme.Palette) w.Color {
     if (pal.sidebar[3] >= 0.78) return pal.sidebar;
@@ -314,7 +303,8 @@ fn body(c: *w.UiContext, r: w.Rect) !void {
     defer c.scene.popClip() catch unreachable;
     const rail_w = std.math.clamp(r.w * 0.18, 212, 256);
     const header = rect(r.x, r.y, if (compact) r.w else rail_w, if (compact) 44 else 50);
-    const tint = ui.theme.withAlpha(railBase(c.palette), ui.theme.glassTint(if (c.palette.dark) 0.46 else 0.48, c.palette.glass_level));
+    const panel = ui.glass.overlayPalette(c.palette);
+    const tint = ui.theme.withAlpha(railBase(panel), ui.theme.glassTint(if (panel.dark) 0.46 else 0.48, panel.glass_level));
     try c.box(if (compact) r.inset(.{ .bottom = r.h - 78 }) else rect(r.x, r.y, rail_w, r.h), 0, tint);
     const brand = rect(header.x + 14, header.y + (header.h - 15) / 2, 30, 15);
     try c.kephalMark(brand);
@@ -501,7 +491,7 @@ fn railMeta(f: *m.Frame, tab: m.SettingsTab) !RailMeta {
             break :blk .{ .text = lbl };
         },
         .relay => blk: {
-            if (d.tailnet.sync_error.len > 0 and d.tailnet.peer_id.len > 0 and f.s.remote_page == 1)
+            if (d.tailnet.sync_error.len > 0 and d.tailnet.peer_id.len > 0)
                 break :blk .{ .text = f.s.local("Offline", "离线"), .tone = .warning };
             for (d.tailnet.status.networks) |network| {
                 if (m.equal(network.state, "online")) break :blk .{ .text = f.s.local("Online", "在线"), .tone = .online };

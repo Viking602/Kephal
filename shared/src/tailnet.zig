@@ -1,10 +1,11 @@
-//! Local Kephal tailnet RPC contract. Secrets exist only on the explicit
-//! invite/pair path. Device IDs are stable Tailscale IDs. A peer ID identifies
+//! Local Kephal remote access contract. Device IDs are stable Tailscale IDs
+//! or LAN application IDs. A peer ID identifies
 //! one pairing, including its transport and both application node IDs.
 const std = @import("std");
 const Str = []const u8;
 
-pub const Mode = enum { system, embedded };
+pub const Mode = enum { system, embedded, lan };
+pub const lan_port = 48173;
 pub const default_port = 48172;
 
 /// Large reads extend only while their own response is progressing. Keep
@@ -24,6 +25,7 @@ pub const Methods = struct {
     pub const config = "tailnet.config";
     pub const login = "tailnet.login";
     pub const logout = "tailnet.logout";
+    pub const match = "tailnet.match";
     pub const invite = "tailnet.invite";
     pub const pair = "tailnet.pair";
     pub const revoke = "tailnet.revoke";
@@ -32,11 +34,31 @@ pub const Methods = struct {
     pub const outbox = "tailnet.outbox";
 };
 
-pub const StatusParams = struct { include_login: bool = false };
+pub const StatusParams = struct { include_login: bool = false, discover: bool = false };
+pub const MatchParams = struct {
+    mode: Mode,
+    device_id: Str,
+    node_id: Str,
+    action: enum { request, allow, deny, cancel } = .request,
+    request_id: Str = "",
+};
+pub const Match = struct {
+    mode: Mode,
+    device_id: Str,
+    node_id: Str,
+    name: Str,
+    request_id: Str,
+    verification: Str,
+    outgoing: bool,
+    expires: i64,
+    denied: bool = false,
+};
 pub const Config = struct {
     mode: Mode,
     enabled: bool,
-    /// Options apply to the selected transport, never the other login.
+    /// First-use discovery enables LAN and system Tailscale in a single save.
+    include_system: bool = false,
+    /// Other options apply only to the selected transport.
     port: ?u16 = null,
     hostname: ?Str = null,
     direct: ?bool = null,
@@ -60,6 +82,8 @@ pub const PairParams = struct { mode: Mode, code: Str };
 pub const RevokeParams = struct { peer_id: Str };
 
 pub const Device = struct {
+    /// Present only after a recent Kephal discovery response.
+    node_id: Str = "",
     id: Str = "",
     name: Str = "",
     ipv4: Str = "",
@@ -105,7 +129,14 @@ pub const Status = struct {
     node_id: Str = "",
     networks: []const Network = &.{},
     peers: []const Peer = &.{},
+    matches: []const Match = &.{},
     last_error: Str = "",
+
+    /// Pairings survive a disabled network, and discovery may have no peers yet.
+    pub fn anyNetworkEnabled(self: Status) bool {
+        for (self.networks) |n| if (n.enabled) return true;
+        return false;
+    }
 };
 pub const Call = struct {
     peer_id: Str,
@@ -167,16 +198,25 @@ pub const Conversation = struct {
     Title: Str = "",
     Runtime: Str = "",
     Model: Str = "",
+    Effort: Str = "",
+    Branch: Str = "",
+    PermissionMode: Str = "",
+    ServiceTier: Str = "",
+    ActiveRunID: Str = "",
+    ActiveState: Str = "",
+    ActiveSince: Str = "",
     Archived: bool = false,
     LastActiveAt: Str = "",
     Epoch: i64 = 0,
 };
-pub const Project = struct { ID: Str = "", Name: Str = "" };
+pub const Project = struct { ID: Str = "", Name: Str = "", Branch: Str = "", Pinned: bool = false, Archived: bool = false };
 pub const Message = struct {
     ID: Str = "",
     ThreadID: Str = "",
     RunID: Str = "",
     Seq: i64 = 0,
+    Runtime: Str = "",
+    ExitCode: ?i64 = null,
     Kind: Str = "",
     Phase: ?Str = null,
     Title: Str = "",
@@ -194,6 +234,8 @@ pub const Run = struct {
     ThreadID: Str = "",
     State: Str = "",
     Runtime: Str = "",
+    Kind: Str = "",
+    StartedAt: Str = "",
     Input: Str = "",
     Ordinal: i64 = 0,
     Epoch: i64 = 0,
@@ -276,6 +318,9 @@ pub const History = struct {
     HasNewer: bool = false,
 };
 pub const HistoryParams = struct { ThreadID: Str, Before: i64 = 0, Limit: i64 = 80 };
+/// Use only a project already registered by the host. Runtime, workspace
+/// and permission defaults are resolved on that machine.
+pub const CreateParams = struct { ProjectID: Str, Text: Str };
 pub const RunParams = struct { ThreadID: Str, Text: Str = "", RunID: Str = "" };
 pub const Decision = struct { ThreadID: Str, ID: Str, Digest: Str, Decision: Str };
 pub const ReceiptParams = struct { CommandID: Str };

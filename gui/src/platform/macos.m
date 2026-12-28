@@ -1,4 +1,6 @@
 #import <Cocoa/Cocoa.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <IOKit/IOKitLib.h>
@@ -44,16 +46,24 @@ typedef struct KephalMacCallbacks {
     void (*on_close_requested)(void *ctx);
     void (*on_wake)(void *ctx);
     bool (*is_caption_point)(void *ctx, float dip_x, float dip_y);
-    bool (*consume_titlebar_repeat)(void *ctx, float dip_x, float dip_y, bool repeated);
+    bool (*titlebar_control_click)(void *ctx, float dip_x, float dip_y, bool repeated);
 } KephalMacCallbacks;
 
 @class KephalNSWindow;
+@class KephalVideoWindow;
 @class KephalContentView;
 @class KephalWindowDelegate;
 @class KephalDisplayLinkTarget;
 
+typedef enum {
+    TitlebarUncaptured,
+    TitlebarControl,
+    TitlebarIgnoreRepeat,
+} TitlebarCapture;
+
 typedef struct KephalMacWindow {
     KephalNSWindow *window;
+    KephalVideoWindow *video_window;
     KephalContentView *view;
     KephalWindowDelegate *delegate;
     CALayer *root_layer;
@@ -72,7 +82,7 @@ typedef struct KephalMacWindow {
     bool in_live_resize;
     bool in_fullscreen_transition;
     bool in_resize_paint;
-    bool consumed_titlebar_down;
+    TitlebarCapture titlebar_capture;
     bool in_pump;
     int8_t bg_dark;
     bool timer_fired;
@@ -120,6 +130,149 @@ typedef struct KephalMacWindow {
 @property (nonatomic, assign) BOOL hasRestoreFrame;
 @property (nonatomic, assign) NSRect restoreFrame;
 @end
+
+// Keep the movie on its native display clock, independent of the workbench's
+// retained layers. There is one player per window and no playback after close.
+@interface KephalVideoWindow : NSWindow
+@property (nonatomic, strong) AVPlayerView *screenView;
+@property (nonatomic, copy) NSString *failureText;
+@end
+
+@implementation KephalVideoWindow
+
+- (void)close {
+    AVPlayer *player = self.screenView.player;
+    [player.currentItem removeObserver:self forKeyPath:@"status"];
+    [player pause];
+    [player replaceCurrentItemWithPlayerItem:nil];
+    self.screenView.player = nil;
+    self.screenView = nil;
+    [super close];
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if (![object isKindOfClass:AVPlayerItem.class] || ![keyPath isEqualToString:@"status"]) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    if (((AVPlayerItem *)object).status != AVPlayerItemStatusFailed) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.screenView.player.currentItem != object) return;
+        NSTextField *label = [NSTextField wrappingLabelWithString:self.failureText];
+        label.textColor = NSColor.whiteColor;
+        label.alignment = NSTextAlignmentCenter;
+        label.frame = NSInsetRect(self.screenView.bounds, 16, 0);
+        [label sizeToFit];
+        label.frameOrigin = NSMakePoint(NSMidX(self.screenView.bounds) - label.frame.size.width / 2,
+                                        NSMidY(self.screenView.bounds) - label.frame.size.height / 2);
+        label.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin;
+        [self.screenView addSubview:label];
+    });
+}
+
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if ((event.modifierFlags & NSEventModifierFlagCommand) &&
+        [event.charactersIgnoringModifiers.lowercaseString isEqualToString:@"w"]) {
+        [self performClose:nil];
+        return YES;
+    }
+    return [super performKeyEquivalent:event];
+}
+
+- (void)sendEvent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown && event.keyCode == 53 && !(self.styleMask & NSWindowStyleMaskFullScreen)) {
+        [self performClose:nil];
+        return;
+    }
+    [super sendEvent:event];
+}
+@end
+
+static AVURLAsset *localVideoAsset(const uint8_t *bytes, size_t len) {
+    NSString *path = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+    if (!path.isAbsolutePath) return nil;
+    return [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path isDirectory:NO]
+                               options:@{AVURLAssetReferenceRestrictionsKey: @(AVAssetReferenceRestrictionForbidAll)}];
+}
+
+// The image cache calls this on its decoder thread only. Decode one scaled,
+// correctly oriented frame without reading the whole movie into memory.
+uint8_t *kephal_macos_video_poster(const uint8_t *bytes, size_t len,
+                                   uint32_t *width, uint32_t *height, double *duration) {
+    @autoreleasepool {
+        AVURLAsset *asset = localVideoAsset(bytes, len);
+        if (!asset) return NULL;
+        AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        generator.appliesPreferredTrackTransform = YES;
+        generator.maximumSize = CGSizeMake(640, 400);
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        __block id frame = nil;
+        [generator generateCGImagesAsynchronouslyForTimes:@[[NSValue valueWithCMTime:kCMTimeZero]]
+            completionHandler:^(CMTime requested, CGImageRef image, CMTime actual,
+                                AVAssetImageGeneratorResult result, NSError *error) {
+                if (image) frame = (__bridge id)image;
+                dispatch_semaphore_signal(ready);
+            }];
+        if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC))) {
+            [generator cancelAllCGImageGeneration];
+            return NULL;
+        }
+        CGImageRef image = (__bridge CGImageRef)frame;
+        if (!image) return NULL;
+        size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+        if (!w || !h || w > 640 || h > 400) return NULL;
+        uint8_t *rgba = calloc(w * h, 4);
+        if (!rgba) return NULL;
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(rgba, w, h, 8, w * 4, space,
+                                                  kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(space);
+        if (!ctx) { free(rgba); return NULL; }
+        CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+        CGContextRelease(ctx);
+        *width = (uint32_t)w;
+        *height = (uint32_t)h;
+        double seconds = CMTimeGetSeconds(asset.duration);
+        *duration = isfinite(seconds) && seconds > 0 ? seconds : 0;
+        return rgba;
+    }
+}
+
+bool kephal_macos_play_video(KephalMacWindow *w, const uint8_t *bytes, size_t len,
+                             const uint8_t *title, size_t titleLen, const uint8_t *failure, size_t failureLen) {
+    @autoreleasepool {
+        if (!w || w->closed || !w->window) return false;
+        AVURLAsset *asset = localVideoAsset(bytes, len);
+        if (!asset) return false;
+        [w->video_window close];
+        NSRect parent = w->window.frame;
+        CGFloat width = fmin(960, fmin(parent.size.width * 0.85, parent.size.height * 1.35));
+        NSRect rect = NSMakeRect(NSMidX(parent) - width / 2, NSMidY(parent) - width * 9 / 32, width, width * 9 / 16);
+        KephalVideoWindow *panel = [[KephalVideoWindow alloc] initWithContentRect:rect
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:NO];
+        panel.releasedWhenClosed = NO;
+        panel.contentMinSize = NSMakeSize(320, 180);
+        panel.title = [[NSString alloc] initWithBytes:title length:titleLen encoding:NSUTF8StringEncoding] ?: asset.URL.lastPathComponent;
+        panel.backgroundColor = NSColor.blackColor;
+        panel.failureText = [[NSString alloc] initWithBytes:failure length:failureLen encoding:NSUTF8StringEncoding];
+        AVPlayerView *view = [[AVPlayerView alloc] initWithFrame:panel.contentView.bounds];
+        view.controlsStyle = AVPlayerViewControlsStyleFloating;
+        view.showsFullScreenToggleButton = YES;
+        view.videoGravity = AVLayerVideoGravityResizeAspect;
+        AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+        view.player = [AVPlayer playerWithPlayerItem:item];
+        panel.screenView = view;
+        panel.contentView = view;
+        w->video_window = panel;
+        [item addObserver:panel forKeyPath:@"status" options:NSKeyValueObservingOptionInitial | NSKeyValueObservingOptionNew context:NULL];
+        [panel makeKeyAndOrderFront:nil];
+        [panel makeFirstResponder:view];
+        [view.player play];
+        return true;
+    }
+}
 
 @implementation KephalNSWindow
 
@@ -727,6 +880,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
 }
 
 - (BOOL)isFlipped { return YES; }
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 
@@ -771,7 +925,8 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     resumeIfUnlockedOnInteraction(w);
     [self.window makeFirstResponder:self];
     NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
-    if (w->cb.is_caption_point && w->cb.is_caption_point(w->cb.ctx, (float)pt.x, (float)pt.y)) {
+    if (w->titlebar_capture == TitlebarUncaptured && w->cb.is_caption_point &&
+        w->cb.is_caption_point(w->cb.ctx, (float)pt.x, (float)pt.y)) {
         if (event.clickCount == 2) {
             [self.window zoom:nil];
             return;
@@ -1193,6 +1348,7 @@ static size_t utf16OffsetToUtf8Bytes(NSString *str, NSUInteger utf16_offset) {
     (void)notification;
     KephalMacWindow *w = self.owner;
     if (w && !w->closed) {
+        w->titlebar_capture = TitlebarUncaptured;
         if (!w->suspended) w->next_display_check_ns = 0;
         positionTrafficLights(w);
         w->cb.on_focus_change(w->cb.ctx, false);
@@ -1707,6 +1863,8 @@ void kephal_macos_window_close(KephalMacWindow *w) {
     if (!w) return;
     @autoreleasepool {
         w->closed = true;
+        [w->video_window close];
+        w->video_window = nil;
         invalidateDisplayLink(w);
         if (g_notify_window == w) g_notify_window = NULL;
         if (w->wake_timer) {
@@ -2023,6 +2181,34 @@ void kephal_macos_window_set_ime_caret(KephalMacWindow *w, int32_t x, int32_t y,
     w->has_ime_caret = true;
 }
 
+// The unified toolbar can start a window drag before mouseDown: reaches
+// the content view. Capture controls at the initial press, including drags
+// outside their bounds. A repeated click must not activate the control twice.
+static bool dispatchTitlebarMouse(KephalMacWindow *w, NSEvent *event) {
+    if (!w->cb.titlebar_control_click || event.window != w->window) return false;
+    switch (event.type) {
+        case NSEventTypeLeftMouseDown: {
+            NSPoint p = [w->view convertPoint:event.locationInWindow fromView:nil];
+            bool repeated = event.clickCount > 1;
+            w->titlebar_capture = TitlebarUncaptured;
+            if (!w->cb.titlebar_control_click(w->cb.ctx, p.x, p.y, repeated)) return false;
+            w->titlebar_capture = repeated ? TitlebarIgnoreRepeat : TitlebarControl;
+            if (!repeated) [w->view mouseDown:event];
+            return true;
+        }
+        case NSEventTypeLeftMouseDragged:
+            if (w->titlebar_capture == TitlebarControl) [w->view mouseDragged:event];
+            return w->titlebar_capture != TitlebarUncaptured;
+        case NSEventTypeLeftMouseUp:
+            if (w->titlebar_capture == TitlebarUncaptured) return false;
+            if (w->titlebar_capture == TitlebarControl) [w->view mouseUp:event];
+            w->titlebar_capture = TitlebarUncaptured;
+            return true;
+        default:
+            return false;
+    }
+}
+
 void kephal_macos_window_pump(KephalMacWindow *w) {
     if (!w || w->closed) return;
     w->in_pump = true;
@@ -2058,22 +2244,7 @@ void kephal_macos_window_pump(KephalMacWindow *w) {
                 }
                 continue;
             }
-            // AppKit can handle double clicks on the transparent unified
-            // toolbar before the content view gets its caption hit test.
-            // A titlebar button already activated on its first click.
-            if (ev.window == w->window && w->cb.consume_titlebar_repeat) {
-                if (ev.type == NSEventTypeLeftMouseDown) {
-                    NSPoint p = [w->view convertPoint:ev.locationInWindow fromView:nil];
-                    w->consumed_titlebar_down = w->cb.consume_titlebar_repeat(w->cb.ctx, p.x, p.y, ev.clickCount > 1);
-                    if (w->consumed_titlebar_down) continue;
-                } else if (w->consumed_titlebar_down && ev.type == NSEventTypeLeftMouseUp) {
-                    w->consumed_titlebar_down = false;
-                    continue;
-                } else if (w->consumed_titlebar_down && ev.type == NSEventTypeLeftMouseDragged) {
-                    continue;
-                }
-            }
-            [NSApp sendEvent:ev];
+            if (!dispatchTitlebarMouse(w, ev)) [NSApp sendEvent:ev];
             if (w->closed || w->close_requested) {
                 w->in_pump = false;
                 return;

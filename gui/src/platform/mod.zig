@@ -258,6 +258,26 @@ pub fn openUrl(a: std.mem.Allocator, url: []const u8) !void {
     };
 }
 
+pub const VideoPoster = struct {
+    pixels: []u8,
+    width: u32,
+    height: u32,
+    duration: f64,
+};
+pub const supports_video_posters = @hasDecl(impl, "videoPoster");
+
+/// Called on the media decoder thread. The caller owns the RGBA buffer.
+pub fn videoPoster(a: std.mem.Allocator, path: []const u8) !VideoPoster {
+    if (supports_video_posters) return impl.videoPoster(a, path);
+    return error.UnsupportedPlatform;
+}
+
+/// Platforms without a built-in player use the desktop's file association.
+pub fn playVideo(window: ?*Window, path: []const u8, title: []const u8, failure: []const u8) !void {
+    if (@hasDecl(impl, "playVideo")) return impl.playVideo(window orelse return error.NoWindow, path, title, failure);
+    return error.UnsupportedPlatform;
+}
+
 pub fn openPath(a: std.mem.Allocator, path: []const u8) !void {
     if (path.len == 0) return error.UnsupportedLink;
     return switch (builtin.os.tag) {

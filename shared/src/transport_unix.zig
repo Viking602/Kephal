@@ -33,18 +33,51 @@ const LOCK_NB: c_int = 4;
 
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 
-/// Closing the socket and releasing the single-instance lock are separate
-/// steps. Probe the existing lock without creating a socket or a lock file.
-pub fn instanceLockReleased(a: Allocator, data_dir: []const u8) bool {
+fn exclusiveLock(lock: [:0]const u8) !Fd {
+    const fd = std.c.open(lock.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, @as(c_uint, 0o600));
+    if (fd < 0) return error.LockOpenFailed;
+    errdefer closeFd(fd);
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) return error.AlreadyRunning;
+    return fd;
+}
+
+/// A tmp cleaner can unlink a live daemon's socket lock without releasing its flock.
+pub fn lockDataDir(a: Allocator, data_dir: []const u8) !Fd {
+    const lock = try std.fmt.allocPrintSentinel(a, "{s}/daemon.lock", .{data_dir}, 0);
+    defer a.free(lock);
+    return exclusiveLock(lock);
+}
+
+fn lockReleased(lock: [:0]const u8) bool {
+    const fd = std.c.open(lock.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c_uint, 0));
+    if (fd < 0) return std.c._errno().* == @backingInt(std.c.E.NOENT);
+    defer closeFd(fd);
+    return flock(fd, LOCK_SH | LOCK_NB) == 0;
+}
+
+fn socketInode(path: []const u8) ?std.Io.File.INode {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const st = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null;
+    return if (st.kind == .unix_domain_socket) st.inode else null;
+}
+
+/// Probe both generations without creating files. A legacy daemon may have
+/// lost its tmp lock and still be about to unlink the socket on exit.
+pub fn instanceLockReleased(a: Allocator, data_dir: []const u8, previous_pid: ?i64) bool {
     if (!is_supported) return true;
+    const durable = std.fmt.allocPrintSentinel(a, "{s}/daemon.lock", .{data_dir}, 0) catch return false;
+    defer a.free(durable);
+    if (!lockReleased(durable)) return false;
     const path = socketPath(a, currentUid(), data_dir) catch return false;
     defer a.free(path);
     const lock = std.fmt.allocPrintSentinel(a, "{s}.lock", .{path}, 0) catch return false;
     defer a.free(lock);
-    const fd = std.c.open(lock.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, @as(c_uint, 0));
-    if (fd < 0) return std.c._errno().* == @backingInt(std.c.E.NOENT);
-    defer _ = std.c.close(fd);
-    return flock(fd, LOCK_SH | LOCK_NB) == 0;
+    if (!lockReleased(lock)) return false;
+    if (previous_pid) |pid| {
+        if (pid > 0 and pid <= std.math.maxInt(std.c.pid_t) and socketInode(path) != null)
+            return std.c.kill(@intCast(pid), @fromBackingInt(0)) != 0 and std.c._errno().* == @backingInt(std.c.E.SRCH);
+    }
+    return true;
 }
 
 /// The daemon spawns runtimes, probes and git. Without close-on-exec each child
@@ -103,6 +136,7 @@ pub const Listener = struct {
     fd: Fd,
     lock_fd: Fd,
     sock_path: []u8,
+    sock_inode: std.Io.File.INode,
 
     pub fn bind(a: Allocator, data_dir: []const u8) !Listener {
         if (!is_supported) return error.UnsupportedPlatform;
@@ -133,22 +167,21 @@ pub const Listener = struct {
         const sock_path = try socketPath(a, uid, data_dir);
         errdefer a.free(sock_path);
 
-        const lock_path = try std.fmt.allocPrint(a, "{s}.lock", .{sock_path});
+        // Older daemons and launchers only know the lock beside the socket.
+        const lock_path = try std.fmt.allocPrintSentinel(a, "{s}.lock", .{sock_path}, 0);
         defer a.free(lock_path);
-        const lock_z = try a.dupeSentinel(u8, lock_path, 0);
-        defer a.free(lock_z);
-
-        const lock_flags: std.c.O = .{ .ACCMODE = .RDWR, .CREAT = true };
-        const lock_fd = std.c.open(lock_z.ptr, lock_flags, @as(c_uint, 0o600));
-        if (lock_fd < 0) return error.LockOpenFailed;
-        errdefer _ = std.c.close(lock_fd);
-        setCloexec(lock_fd);
-
-        if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) return error.AlreadyRunning;
+        const lock_fd = try exclusiveLock(lock_path);
+        errdefer closeFd(lock_fd);
 
         const sock_z = try a.dupeSentinel(u8, sock_path, 0);
         defer a.free(sock_z);
-        _ = std.c.unlink(sock_z.ptr);
+        if (socketInode(sock_path) != null) {
+            if (dial(a, data_dir)) |peer| {
+                closeFd(peer);
+                return error.AlreadyRunning;
+            } else |err| if (err != error.DaemonUnavailable) return err;
+            _ = std.c.unlink(sock_z.ptr);
+        }
 
         const fd = std.c.socket(AF_UNIX, SOCK_STREAM, 0);
         if (fd < 0) return error.SocketCreateFailed;
@@ -157,6 +190,7 @@ pub const Listener = struct {
 
         const sa = try makeSockAddr(sock_path);
         if (std.c.bind(fd, @ptrCast(&sa.addr), sa.len) != 0) return error.SocketBindFailed;
+        const inode = socketInode(sock_path) orelse return error.SocketBindFailed;
         _ = std.c.chmod(sock_z.ptr, 0o600);
         if (std.c.listen(fd, 128) != 0) return error.SocketListenFailed;
 
@@ -165,6 +199,7 @@ pub const Listener = struct {
             .fd = fd,
             .lock_fd = lock_fd,
             .sock_path = sock_path,
+            .sock_inode = inode,
         };
     }
 
@@ -192,10 +227,8 @@ pub const Listener = struct {
 
     pub fn close(self: *Listener) void {
         self.stopAccepting();
-        if (self.allocator.dupeSentinel(u8, self.sock_path, 0)) |z| {
-            defer self.allocator.free(z);
-            _ = std.c.unlink(z.ptr);
-        } else |_| {}
+        if (socketInode(self.sock_path) == self.sock_inode)
+            std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), self.sock_path) catch {};
         if (self.lock_fd >= 0) {
             _ = std.c.close(self.lock_fd);
             self.lock_fd = -1;
@@ -265,11 +298,60 @@ test "restart must wait for the instance lock even after the socket closes" {
     {
         var ln = try Listener.bind(a, dir);
         defer ln.close();
-        closeFd(ln.fd);
-        ln.fd = -1;
-        try std.testing.expect(!instanceLockReleased(a, dir));
+        ln.stopAccepting();
+        try std.testing.expect(!instanceLockReleased(a, dir, null));
     }
-    try std.testing.expect(instanceLockReleased(a, dir));
+    try std.testing.expect(instanceLockReleased(a, dir, null));
+}
+
+test "a removed temporary lock cannot release the daemon's data directory" {
+    if (!is_supported) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    {
+        const owner = try lockDataDir(a, dir);
+        defer closeFd(owner);
+        try t.expect(std.c.fcntl(owner, std.c.F.GETFD) & std.c.FD_CLOEXEC != 0);
+        var ln = try Listener.bind(a, dir);
+        defer ln.close();
+        const lock = try std.fmt.allocPrint(a, "{s}.lock", .{ln.sock_path});
+        defer a.free(lock);
+        try std.Io.Dir.cwd().deleteFile(t.io, lock);
+        ln.stopAccepting();
+        try t.expect(!instanceLockReleased(a, dir, null));
+        try t.expectError(error.AlreadyRunning, lockDataDir(a, dir));
+    }
+    try t.expect(instanceLockReleased(a, dir, null));
+}
+
+test "a legacy listener cannot lose a live socket or remove its successor's socket" {
+    if (!is_supported) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var next: Listener = undefined;
+    {
+        var old = try Listener.bind(a, dir);
+        defer old.close();
+        const lock = try std.fmt.allocPrint(a, "{s}.lock", .{old.sock_path});
+        defer a.free(lock);
+        try std.Io.Dir.cwd().deleteFile(t.io, lock);
+        try t.expectError(error.AlreadyRunning, Listener.bind(a, dir));
+        try std.Io.Dir.cwd().deleteFile(t.io, old.sock_path);
+        next = try Listener.bind(a, dir);
+    }
+    defer next.close();
+    const client = try dial(a, dir);
+    defer closeFd(client);
+    const server = try next.accept();
+    defer closeFd(server);
 }
 
 test "listener, lock and connection fds close on exec so a child never keeps the daemon lock" {

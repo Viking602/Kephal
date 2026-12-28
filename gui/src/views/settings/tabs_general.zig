@@ -58,7 +58,7 @@ fn appearance(p: *Pane) !void {
         p,
         id("glass"),
         s.local("Frosted effect", "磨砂效果"),
-        s.local("Adjust transparency of topbar, sidebar, canvas, floating composer, popovers, and dialogs (0% solid, 60% frosted default, 100% clear Liquid Glass).", "调节顶栏、侧栏、主画布、悬浮输入框与弹窗的磨砂透明度（0% 纯实心，默认 60% 磨砂，100% 完全透明液态玻璃）。"),
+        s.local("Choose solid (0%), frosted (60%, default), or clear glass (100%). Menus and dialogs keep a soft blur for readability.", "0% 为实心，默认 60% 为磨砂，100% 为透明玻璃。菜单和弹窗会保留轻微磨砂，方便阅读。"),
         .glass,
         pref.GlassTransparency orelse 60,
         true,

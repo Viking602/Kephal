@@ -89,6 +89,15 @@ test "tailnet atomic run receipt binds command to payload and survives cancellat
     try seed(d, a, "/tmp");
     var auth = gateway.Access{ .host = "host", .peer_id = "writer", .thread_id = "one", .control = true, .approve = false };
     const body = try json(a, .{ .ThreadID = "one", .Text = "from another device" });
+    const creation = try json(a, wire.CreateParams{ .ProjectID = "p", .Text = "First message" });
+    try t.expectError(error.Forbidden, gateway.dispatch(d, a, auth, "thread.create", "create", creation));
+    var all = auth;
+    all.thread_id = "";
+    all.control = false;
+    try t.expectError(error.Forbidden, gateway.dispatch(d, a, all, "thread.create", "create", creation));
+    all.control = true;
+    try t.expectError(error.InvalidParams, gateway.dispatch(d, a, all, "thread.create", "create", "{\"ProjectID\":\"p\",\"Text\":\"ignored\",\"Path\":\"/\"}"));
+    try t.expectError(error.NotFound, gateway.dispatch(d, a, all, "thread.create", "create", "{\"ProjectID\":\"missing\",\"Text\":\"ignored\"}"));
     const sent = try gateway.dispatch(d, a, auth, "run.send", "cmd-1", body);
     try t.expectEqualStrings(sent, try gateway.dispatch(d, a, auth, "run.send", "cmd-1", body));
     try t.expectError(error.CommandConflict, gateway.dispatch(d, a, auth, "run.send", "cmd-1", "{\"ThreadID\":\"one\",\"Text\":\"changed\"}"));
@@ -192,6 +201,27 @@ fn configure(d: *Daemon, a: A, comptime mode: wire.Mode, host: bool) !void {
     else
         wire.Config{ .mode = mode, .enabled = true, .hostname = if (host) "host" else "viewer", .port = if (host) 48080 else 48100, .direct = false };
     _ = try rpc(d, a, "tailnet.config", cfg);
+}
+
+test "tailnet one discovery switch enables LAN and system together, leaves independent login alone" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const host = try pairedDaemon(try dir.dir.realPathFileAlloc(t.io, ".", a), hostMap);
+    defer host.deinit();
+    const cfg = &host.tailnet_mgr.?.vault.data;
+    try t.expect(!cfg.lan.enabled and !cfg.system.enabled and !cfg.embedded.enabled);
+    try t.expectError(error.InvalidParams, rpc(host, a, "tailnet.config", .{ .mode = "embedded", .enabled = true, .include_system = true }));
+    try t.expectError(error.InvalidParams, rpc(host, a, "tailnet.config", .{ .mode = "lan", .enabled = false, .include_system = true }));
+    const port = try loopPort();
+    _ = try rpc(host, a, "tailnet.config", .{ .mode = "system", .enabled = false, .port = port });
+    _ = try rpc(host, a, "tailnet.config", .{ .mode = "lan", .enabled = true, .include_system = true, .port = try loopPort() });
+    try t.expect(cfg.lan.enabled and cfg.system.enabled and !cfg.embedded.enabled);
+    try t.expectEqual(port, cfg.system.port);
+    _ = try rpc(host, a, "tailnet.config", .{ .mode = "system", .enabled = false });
+    try t.expect(cfg.lan.enabled and !cfg.system.enabled and !cfg.embedded.enabled);
 }
 
 test "tailnet loopback system daemons pair, follow messages, send once, restore receipts and revoke" {
@@ -711,4 +741,128 @@ test "tailnet a stalled peer leaves a sender for a different host and verified r
     try t.expectEqualStrings("m1", resumed.record.item.command_id);
     try t.expect(!resumed.check);
     try t.expect(!try box.reachable("p", 18));
+}
+
+fn waitForMatch(d: *Daemon, a: A, comptime mode: wire.Mode, state: enum { found, waiting, denied, paired, cleared }) !wire.Status {
+    for (0..180) |_| {
+        var temp = std.heap.ArenaAllocator.init(t.allocator);
+        defer temp.deinit();
+        const bytes = try rpc(d, temp.allocator(), "tailnet.status", wire.StatusParams{ .discover = true });
+        const st = try parse(wire.Status, temp.allocator(), bytes);
+        const devices = st.networks[@backingInt(mode)].peers;
+        try t.expect(std.mem.indexOf(u8, bytes, "\"key\"") == null);
+        const ready = switch (state) {
+            .cleared => st.matches.len == 0,
+            .found => devices.len == 1 and devices[0].node_id.len == 32,
+            .waiting => st.matches.len == 1 and !st.matches[0].denied,
+            .denied => st.matches.len == 1 and st.matches[0].denied,
+            .paired => st.peers.len == 1 and st.peers[0].outgoing and !st.peers[0].pending,
+        };
+        if (ready) return parse(wire.Status, a, try a.dupe(u8, bytes));
+        try std.Io.sleep(t.io, .fromMilliseconds(35), .awake);
+    }
+    return error.MatchTimeout;
+}
+
+fn automatic(comptime mode: wire.Mode) !void {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var left = t.tmpDir(.{});
+    defer left.cleanup();
+    var right = t.tmpDir(.{});
+    defer right.cleanup();
+    const dir = try left.dir.realPathFileAlloc(t.io, ".", a);
+    const host = try pairedDaemon(dir, if (mode == .system) hostMap else null);
+    defer host.deinit();
+    const client = try pairedDaemon(try right.dir.realPathFileAlloc(t.io, ".", a), if (mode == .system) viewerMap else null);
+    defer client.deinit();
+    try seed(host, a, dir);
+    const port = try loopPort();
+    const other = try loopPort();
+    host.tailnet_mgr.?.lab.service_port = other;
+    client.tailnet_mgr.?.lab.service_port = port;
+    _ = try rpc(host, a, "tailnet.config", wire.Config{ .mode = mode, .enabled = true, .port = port });
+    _ = try rpc(client, a, "tailnet.config", wire.Config{ .mode = mode, .enabled = true, .port = other });
+    const st = try waitForMatch(client, a, mode, .found);
+    const dev = st.networks[@backingInt(mode)].peers[0];
+    try t.expect(!std.mem.eql(u8, dev.node_id, st.node_id));
+    const request = wire.MatchParams{ .mode = mode, .device_id = dev.id, .node_id = dev.node_id };
+    const outgoing = try parse(wire.Status, a, try rpc(client, a, "tailnet.match", request));
+    const pending = try waitForMatch(host, a, mode, .waiting);
+    try t.expectEqual(0, pending.peers.len);
+    try t.expectEqual(0, outgoing.peers.len);
+    try t.expectEqual(1, outgoing.matches.len);
+    const incoming = pending.matches[0];
+    try t.expect(!incoming.outgoing and outgoing.matches[0].outgoing);
+    try t.expectEqualStrings(incoming.verification, outgoing.matches[0].verification);
+    try t.expectError(error.Unpaired, invoke(client, a, incoming.request_id, "sync", "", .{}));
+    var decision = wire.MatchParams{ .mode = mode, .device_id = incoming.device_id, .node_id = incoming.node_id, .request_id = "wrong", .action = .allow };
+    try t.expectError(error.WrongTarget, rpc(host, a, "tailnet.match", decision));
+    decision.request_id = incoming.request_id;
+    if (mode == .system) {
+        decision.action = .deny;
+        _ = try rpc(host, a, "tailnet.match", decision);
+        const denied = try waitForMatch(client, a, mode, .denied);
+        try t.expectEqual(0, denied.peers.len);
+        const retry = try parse(wire.Status, a, try rpc(client, a, "tailnet.match", request));
+        _ = try waitForMatch(host, a, mode, .waiting);
+        var cancel = request;
+        cancel.action = .cancel;
+        cancel.request_id = retry.matches[0].request_id;
+        _ = try rpc(client, a, "tailnet.match", cancel);
+        _ = try waitForMatch(host, a, mode, .cleared);
+        _ = try rpc(client, a, "tailnet.match", request);
+        const fresh = try waitForMatch(host, a, mode, .waiting);
+        decision.action = .allow;
+        try t.expectError(error.WrongTarget, rpc(host, a, "tailnet.match", decision));
+        decision.request_id = fresh.matches[0].request_id;
+    }
+    _ = try rpc(host, a, "tailnet.match", decision);
+    const paired = try waitForMatch(client, a, mode, .paired);
+    const grant = paired.peers[0];
+    try t.expect(grant.control and !grant.approve and grant.thread_id.len == 0);
+    try t.expectEqualStrings(dev.node_id, grant.node_id);
+    const snap = try parse(wire.Snapshot, a, try invoke(client, a, grant.peer_id, "sync", "", .{}));
+    try t.expectEqual(2, snap.Threads.len);
+    if (mode == .lan) {
+        // Restart discovery with new ephemeral keys. Existing permission
+        // remains tied to the two durable identities and requires no prompt.
+        _ = try rpc(client, a, "tailnet.config", wire.Config{ .mode = mode, .enabled = false });
+        _ = try rpc(client, a, "tailnet.config", wire.Config{ .mode = mode, .enabled = true });
+        const resumed = try waitForMatch(client, a, mode, .found);
+        try t.expectEqual(0, resumed.matches.len);
+        try t.expectEqualStrings(grant.peer_id, resumed.peers[0].peer_id);
+    }
+    const creation = wire.CreateParams{ .ProjectID = "p", .Text = "First message" };
+    const created = try parse(wire.Receipt, a, try invoke(client, a, grant.peer_id, "thread.create", "new-session", creation));
+    try t.expectEqualStrings("accepted", created.state);
+    try t.expect(created.thread_id.len != 0);
+    const again = try parse(wire.Receipt, a, try invoke(client, a, grant.peer_id, "thread.create", "new-session", creation));
+    try t.expectEqualStrings(created.thread_id, again.thread_id);
+    try t.expectError(error.CommandConflict, invoke(client, a, grant.peer_id, "thread.create", "new-session", .{ .ProjectID = "other", .Text = "x" }));
+    const catalog = try parse(wire.Snapshot, a, try invoke(client, a, grant.peer_id, "snapshot", "", .{}));
+    try t.expectEqual(3, catalog.Threads.len);
+    const first = try parse(wire.Snapshot, a, try invoke(client, a, grant.peer_id, "sync", "", .{ .ThreadID = created.thread_id }));
+    try t.expectEqual(1, first.Runs.len);
+    try t.expectEqualStrings(created.run_id, first.Runs[0].ID);
+    const turn = try parse(wire.Receipt, a, try invoke(client, a, grant.peer_id, "run.send", "match-send", .{ .ThreadID = "one", .Text = "remote" }));
+    try t.expectEqualStrings("accepted", turn.state);
+    // The workbench normally sends via the local durable outbox.
+    const send = wire.EnqueueParams{ .peer_id = grant.peer_id, .thread_id = "one", .command_id = "match-outbox", .text = "from sidebar" };
+    _ = try rpc(client, a, "tailnet.enqueue", send);
+    const delivery = try waitForDelivery(client, a, grant.peer_id, send.command_id, .accepted);
+    try t.expect(delivery.run_id.len != 0);
+    const after = try parse(wire.Snapshot, a, try invoke(client, a, grant.peer_id, "sync", "", .{ .ThreadID = "one" }));
+    try t.expectEqual(2, after.Runs.len);
+    _ = try rpc(host, a, "tailnet.revoke", wire.RevokeParams{ .peer_id = grant.peer_id });
+    try t.expectError(error.InvitationExpired, rpc(host, a, "tailnet.match", decision));
+}
+
+test "tailnet LAN discovery requires matching confirmation before opening and controlling the host" {
+    try automatic(.lan);
+}
+
+test "tailnet Tailscale discovery supports denial, cancellation, retry and remote control" {
+    try automatic(.system);
 }

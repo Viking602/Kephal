@@ -140,6 +140,7 @@ const Pending = struct {
 
 const Cached = struct {
     snapshot: std.json.Parsed(t.Snapshot),
+    conversation: root.wb.remote.Conversation,
     synced: f64,
 };
 
@@ -161,15 +162,39 @@ fn retryDelay(peer: Str, failures: u8) f64 {
     return @as(f64, @floatFromInt(base + std.hash.Wyhash.hash(failures, peer) % (base / 6))) / 1000.0;
 }
 
+const Group = root.wb.machines.Group;
+
+const Creation = struct {
+    ticket: u64 = 0,
+    id: [32]u8 = undefined,
+    peer: Label = .{},
+    project: Label = .{},
+    node: Label = .{},
+    text_hash: u64 = 0,
+    follow: bool = true,
+
+    fn matches(self: *const Creation, peer: Str, project: Str) bool {
+        return eq(self.peer.get(), peer) and eq(self.project.get(), project);
+    }
+};
+
 pub const Model = struct {
+    groups: std.ArrayList(Group) = .empty,
+    tree_revision: u64 = 0,
+    status_hash: ?u64 = null,
+    new_project: Label = .{},
+    new_projects: ?std.json.Parsed([]const t.Project) = null,
+    creation: ?Creation = null,
     status: ?std.json.Parsed(t.Status) = null,
+    on_stage: bool = false,
+    requested: ?struct { mode: t.Mode, node: Label, device: Label } = null,
     snapshot: ?std.json.Parsed(t.Snapshot) = null,
+    conversation: root.wb.remote.Conversation = .{},
+    revision: u64 = 0,
     cache: [3]?Cached = @splat(null),
     cached: bool = false,
     last_synced: f64 = 0,
     restored_at: f64 = 0,
-    last_arrival: f64 = 0,
-    arrival_seq: i64 = 0,
     failures: u8 = 0,
     force_snapshot: bool = false,
     outbox: ?std.json.Parsed(t.Outbox) = null,
@@ -198,10 +223,14 @@ pub const Model = struct {
     ticket: u64 = 0,
     action: std.meta.Tag(settings.TailnetAction) = .retry,
     next_status: f64 = 0,
+    first_probe: bool = false,
     next_sync: f64 = 0,
     sync_started: f64 = 0,
 
     pub fn deinit(m: *Model, a: A) void {
+        for (m.groups.items) |*g| g.deinit(a);
+        m.groups.deinit(a);
+        clear(&m.new_projects);
         m.unconfirmed.deinit(a);
         m.purgeCache("");
         clear(&m.outbox);
@@ -209,6 +238,52 @@ pub const Model = struct {
         clear(&m.snapshot);
         clear(&m.invite);
         clear(&m.receipt);
+    }
+
+    fn groupIndex(m: *const Model, peer: Str) ?usize {
+        for (m.groups.items, 0..) |g, i| if (eq(g.peer_id, peer)) return i;
+        return null;
+    }
+
+    fn removeGroup(m: *Model, a: A, i: usize) void {
+        var g = m.groups.orderedRemove(i);
+        g.deinit(a);
+        m.tree_revision +%= 1;
+    }
+
+    fn expand(m: *Model, a: A, host: t.Peer) !void {
+        if (m.groupIndex(host.peer_id) != null) return;
+        if (!host.outgoing or host.pending or host.peer_id.len == 0 or host.node_id.len == 0) return error.Unpaired;
+        const peer = try a.dupe(u8, host.peer_id);
+        errdefer a.free(peer);
+        const node = try a.dupe(u8, host.node_id);
+        errdefer a.free(node);
+        const scope = try a.dupe(u8, host.thread_id);
+        errdefer a.free(scope);
+        try m.groups.append(a, .{ .peer_id = peer, .node_id = node, .scope = scope });
+        m.tree_revision +%= 1;
+    }
+
+    fn updateGroup(m: *Model, a: A, g: *Group, bytes: Str) !void {
+        const result = try parse(t.Snapshot, a, bytes);
+        errdefer result.deinit();
+        const snap = result.value;
+        if (!eq(snap.PeerID, g.peer_id) or !eq(snap.NodeID, g.node_id) or !eq(snap.ThreadID, g.scope) or snap.SameState or snap.Unchanged) return error.WrongTarget;
+        if (g.scope.len > 0) for (snap.Threads) |row| {
+            if (!eq(g.scope, row.ID)) return error.WrongTarget;
+        };
+        if (g.snapshot) |prev| {
+            if (!g.failed and snap.StateID.len != 0 and eq(snap.StateID, prev.value.StateID)) {
+                result.deinit();
+                return;
+            }
+        }
+        const rows = try root.wb.remote.projectCatalog(result.arena.allocator(), g.peer_id, snap.Threads, snap.Projects);
+        clear(&g.snapshot);
+        g.snapshot = result;
+        g.catalog = rows;
+        g.failed = false;
+        m.tree_revision +%= 1;
     }
 
     fn unresolved(m: *const Model) ?usize {
@@ -231,8 +306,11 @@ pub const Model = struct {
 
     fn catalog(m: *const Model) settings.TailnetView.Catalog {
         if (m.snapshot) |snap| return .{ .threads = snap.value.Threads, .projects = snap.value.Projects };
+        if (m.new_projects) |projects| return .{ .projects = projects.value, .threads = &.{} };
         const st = m.status orelse return .{};
-        // Keep the picker usable while a new conversation is downloading.
+        if (m.groupIndex(m.peer_id.get())) |idx| if (m.groups.items[idx].snapshot) |snap|
+            return .{ .threads = snap.value.Threads, .projects = snap.value.Projects };
+        // Keep the project tree usable while a new conversation is downloading.
         // A cached list grants no access to the previous timeline or runs.
         for (m.cache) |slot| {
             const entry = slot orelse continue;
@@ -258,8 +336,6 @@ pub const Model = struct {
             .cached = m.cached,
             .last_synced = m.last_synced,
             .restored_at = m.restored_at,
-            .last_arrival = m.last_arrival,
-            .arrival_seq = m.arrival_seq,
             .sync_started = m.sync_started,
             .retry_at = if (m.failures == 0) 0 else m.next_sync,
             .deliveries = if (m.outbox) |box| box.value.items else &.{},
@@ -285,8 +361,51 @@ pub const Model = struct {
         };
     }
 
+    pub fn machines(m: *const Model, now: f64) root.wb.machines.View {
+        const v = m.view();
+        const host = if (m.on_stage) v.host() else null;
+        const connected = if (host) |h| enabled(v.status, h.mode) else false;
+        const creating = m.new_project.len != 0;
+        const busy = v.busy or v.saving or (creating and m.creation != null and m.creation.?.ticket != 0);
+        const unresolved_command = m.unresolved() != null;
+        const blocked = busy or unresolved_command or !connected;
+        const selected = for (v.catalog.threads) |row| {
+            if (eq(row.ID, v.thread_id)) break !row.Archived;
+        } else v.snapshot == null;
+        const rejected = if (v.receipt) |receipt| eq(receipt.state, "rejected") else false;
+        const failed = for (v.deliveries) |item| {
+            if (item.state == .failed or item.state == .expired or item.state == .unknown) break true;
+        } else false;
+        return .{
+            .status = v.status,
+            .host = host,
+            .groups = m.groups.items,
+            .tree_revision = m.tree_revision,
+            .new_project = m.new_project.get(),
+            .threads = v.catalog.threads,
+            .projects = v.catalog.projects,
+            .thread_id = v.thread_id,
+            .busy = busy,
+            .loading = v.loading,
+            .failure = v.error_name,
+            .offline = v.sync_error.len != 0,
+            .enabled = connected,
+            .conversation = m.conversation,
+            .revision = m.revision,
+            .fetching = !creating and v.snapshot == null,
+            .can_send = if (creating) !blocked and host != null and host.?.control and host.?.thread_id.len == 0 else selected and !blocked and v.canQueue(),
+            .ready = selected and !blocked and v.snapshot != null and !v.cached and v.sync_error.len == 0 and !v.slow(now),
+            .history_loading = v.history_loading,
+            .history_failed = v.history_error.len != 0,
+            .attention = v.error_name.len != 0 or v.outbox_error.len != 0 or rejected or failed or (unresolved_command and !busy),
+            .queued = busy or m.hasPending(),
+        };
+    }
+
     fn clearSelection(m: *Model) void {
         clear(&m.snapshot);
+        m.conversation = .{};
+        m.revision +%= 1;
         clear(&m.outbox);
         m.outbox_hash = null;
         m.outbox_error.len = 0;
@@ -299,13 +418,16 @@ pub const Model = struct {
         m.sync_started = 0;
         m.cached = false;
         m.last_synced = 0;
-        m.last_arrival = 0;
-        m.arrival_seq = 0;
         m.restored_at = 0;
         m.force_snapshot = false;
     }
 
     fn select(m: *Model, peer: Str, thread: Str) void {
+        if (m.creation) |*cmd| cmd.follow = false;
+        if (m.groupIndex(m.peer_id.get())) |idx| m.groups.items[idx].next_refresh = 0;
+        m.new_project.len = 0;
+        clear(&m.new_projects);
+        if (peer.len == 0) m.on_stage = false;
         m.peer_id.set(peer);
         m.thread_id.set(thread);
         const st = if (m.status) |v| v.value else t.Status{};
@@ -323,13 +445,13 @@ pub const Model = struct {
             if (snap.arena.queryCapacity() <= 4 << 20 and reusable(st, snap.value)) {
                 if (eq(snap.value.PeerID, peer) and eq(snap.value.ThreadID, thread)) {
                     if (restore) |copy| copy.snapshot.deinit();
-                    restore = .{ .snapshot = snap, .synced = m.last_synced };
+                    restore = .{ .snapshot = snap, .conversation = m.conversation, .synced = m.last_synced };
                 } else {
                     var at: usize = 0;
                     while (at < m.cache.len - 1 and m.cache[at] != null) at += 1;
                     if (m.cache[at]) |old| old.snapshot.deinit();
                     while (at != 0) : (at -= 1) m.cache[at] = m.cache[at - 1];
-                    m.cache[0] = .{ .snapshot = snap, .synced = m.last_synced };
+                    m.cache[0] = .{ .snapshot = snap, .conversation = m.conversation, .synced = m.last_synced };
                 }
                 m.snapshot = null;
             }
@@ -339,6 +461,7 @@ pub const Model = struct {
         m.failures = 0;
         if (restore) |copy| {
             m.snapshot = copy.snapshot;
+            m.conversation = copy.conversation;
             m.last_synced = copy.synced;
             m.cached = true;
         }
@@ -350,6 +473,18 @@ pub const Model = struct {
         m.status_error.len = 0;
         clear(&m.status);
         m.status = result;
+        const status_hash = settings.id(bytes);
+        if (m.status_hash != status_hash) m.tree_revision +%= 1;
+        m.status_hash = status_hash;
+        var gi = m.groups.items.len;
+        while (gi != 0) {
+            gi -= 1;
+            const g = &m.groups.items[gi];
+            for (result.value.peers) |peer| {
+                if (peer.outgoing and !peer.pending and eq(peer.peer_id, g.peer_id) and eq(peer.node_id, g.node_id) and
+                    eq(peer.thread_id, g.scope) and enabled(result.value, peer.mode)) break;
+            } else m.removeGroup(a, gi);
+        }
         for (&m.cache) |*slot| if (slot.*) |entry| {
             if (!reusable(result.value, entry.snapshot.value)) {
                 entry.snapshot.deinit();
@@ -458,8 +593,11 @@ pub const Model = struct {
         } else &.{};
         snap.Timeline = try merge(result.arena.allocator(), snap.ThreadID, previous, snap.Timeline);
         if (snap.Timeline.len == max_messages) snap.HasOlder = true;
+        const conversation = try root.wb.remote.Conversation.init(result.arena.allocator(), result.value, max_messages);
         clear(&m.snapshot);
         m.snapshot = result;
+        m.conversation = conversation;
+        m.revision +%= 1;
         return true;
     }
 
@@ -503,15 +641,19 @@ pub const Model = struct {
         errdefer result.deinit();
         result.value.Timeline = try merge(result.arena.allocator(), v.ThreadID, v.Entries, result.value.Timeline);
         result.value.HasOlder = v.HasOlder or result.value.Timeline.len == max_messages;
+        const conversation = try root.wb.remote.Conversation.init(result.arena.allocator(), result.value, max_messages);
         clear(&m.snapshot);
         m.snapshot = result;
+        m.conversation = conversation;
+        m.revision +%= 1;
     }
 };
 
 pub fn refresh(d: *D) !void {
     const m = &d.catalog.tailnet;
     if (m.status_ticket != 0) return;
-    m.status_ticket = try d.submit(names.status, t.StatusParams{ .include_login = true });
+    const admin = d.modal.open and d.modal.tab == .relay;
+    m.status_ticket = try d.submit(names.status, t.StatusParams{ .include_login = admin, .discover = d.work.surface == .desktop or m.requested != null });
 }
 
 fn remote(d: *D, method: Str, command_id: Str, params: anytype) !u64 {
@@ -566,8 +708,9 @@ fn saveLocal(d: *D, p: t.RunParams) !void {
 
 fn clearDraft(d: *D, cmd: Pending) !void {
     const hash = cmd.draft_hash orelse return;
-    const draft_key = settings.tailnetDraftKey(cmd.peer.get(), cmd.thread.get());
-    const ed = try d.modal.editor(draft_key, "", true);
+    const draft_key = root.wb.remote.draftKey(cmd.peer.get(), cmd.thread.get());
+    const draft = d.work.compose.drafts.getPtr(draft_key) orelse return;
+    const ed = &draft.editor;
     if (settings.id(ed.text()) == hash) try ed.setText("");
 }
 
@@ -611,6 +754,190 @@ fn checkReceipt(d: *D, idx: usize) !void {
     d.c.requestFrame();
 }
 
+pub fn leave(d: *D) void {
+    const m = &d.catalog.tailnet;
+    m.requested = null;
+    d.work.side.scope_open = false;
+    d.work.side.machines.delivery_open = false;
+    d.work.side.machines.projects_open = false;
+    if (!m.on_stage) return;
+    if (d.worker) |worker| worker.cancelTailnetReads();
+    m.select("", "");
+    d.c.layout.focused = null;
+    d.c.requestFrame();
+}
+
+pub fn machine(d: *D, action: root.wb.machines.Action) !void {
+    const m = &d.catalog.tailnet;
+    switch (action) {
+        .local => leave(d),
+        .operate => |op| {
+            const v = m.machines(d.c.now);
+            const host = v.host orelse return error.WrongTarget;
+            if (!eq(host.peer_id, op.peer) or !eq(op.thread, v.thread_id)) return error.WrongTarget;
+            switch (op.intent) {
+                .start => |msg| {
+                    if (!v.can_send or msg.project.len == 0 or !eq(msg.project, m.new_project.get())) return error.WrongTarget;
+                    try startSession(d, host, msg.project, msg.text);
+                },
+                .send => |msg| {
+                    if (!v.can_send or (msg.run.len != 0 and !v.ready)) return error.WrongTarget;
+                    try act(d, .{ .send = .{ .ThreadID = op.thread, .RunID = msg.run, .Text = msg.text } });
+                },
+                .cancel => |run| {
+                    if (!host.control or !v.ready) return error.WrongTarget;
+                    try act(d, .{ .cancel = .{ .ThreadID = op.thread, .RunID = run } });
+                },
+                .decide => |choice| {
+                    if (!host.approve or !v.ready) return error.WrongTarget;
+                    try act(d, .{ .decide = .{ .ThreadID = op.thread, .ID = choice.ID, .Digest = choice.Digest, .Decision = choice.Decision } });
+                },
+                .older => try act(d, .older),
+                .retry => try act(d, .retry),
+            }
+        },
+        .discover => {
+            m.error_name.len = 0;
+            m.next_status = 0;
+            m.first_probe = true;
+            try refresh(d);
+        },
+        .settings => {
+            d.modal.remote_page = 0;
+            try d.settingsTab(.relay);
+        },
+        .automatic => try act(d, .{ .config = .{ .mode = .lan, .enabled = true, .include_system = true } }),
+        .enable => |mode| try act(d, .{ .config = .{ .mode = mode, .enabled = true } }),
+        .match => |params| try act(d, .{ .match = params }),
+        .new_current => try newCurrent(d),
+        .expand => |peer| {
+            if (m.groupIndex(peer)) |i| {
+                m.removeGroup(d.a, i);
+            } else {
+                const host = try outgoing(m, peer);
+                try m.expand(d.a, host);
+            }
+            d.c.requestFrame();
+            try poll(d);
+        },
+        .create => |target| try newSession(d, target.peer_id, target.project_id),
+        .select => |p| {
+            if (p.thread_id.len == 0) return error.WrongTarget;
+            try act(d, .{ .select = .{ .peer_id = p.peer_id, .thread_id = p.thread_id } });
+        },
+    }
+}
+
+fn outgoing(m: *const Model, peer: Str) !t.Peer {
+    const status = m.status orelse return error.Offline;
+    for (status.value.peers) |host| {
+        if (!host.outgoing or host.pending or !eq(host.peer_id, peer)) continue;
+        if (!enabled(status.value, host.mode)) return error.Offline;
+        return host;
+    }
+    return error.Unpaired;
+}
+
+fn newSession(d: *D, peer: Str, project: Str) !void {
+    const m = &d.catalog.tailnet;
+    const host = try outgoing(m, peer);
+    if (!host.control or host.thread_id.len != 0) return error.Forbidden;
+    if (project.len == 0 or project.len > 240) return error.WrongTarget;
+    const projects = if (eq(m.peer_id.get(), peer) and (m.snapshot != null or m.new_projects != null))
+        m.catalog().projects
+    else if (m.groupIndex(peer)) |i|
+        (m.groups.items[i].snapshot orelse return error.Offline).value.Projects
+    else
+        return error.WrongTarget;
+    for (projects) |row| {
+        if (!row.Archived and eq(row.ID, project)) break;
+    } else return error.WrongTarget;
+    var target = Label{};
+    target.set(project);
+    // Closing the device in the sidebar must not remove the project or
+    // invalidate the editor's project switcher while composing.
+    const encoded = try std.json.Stringify.valueAlloc(d.a, projects, .{});
+    defer d.a.free(encoded);
+    const folders = try parse([]const t.Project, d.a, encoded);
+    errdefer folders.deinit();
+    try m.expand(d.a, host);
+    try show(d, host.peer_id, "");
+    m.new_projects = folders;
+    m.new_project = target;
+    d.c.layout.focused = root.wb.id("composer.editor");
+}
+
+pub fn newCurrent(d: *D) !void {
+    const m = &d.catalog.tailnet;
+    if (m.new_project.len != 0) return;
+    for (m.catalog().threads) |thread| {
+        if (eq(thread.ID, m.thread_id.get())) return newSession(d, m.peer_id.get(), thread.ProjectID);
+    }
+    return error.NoActiveProject;
+}
+
+fn startSession(d: *D, host: t.Peer, project: Str, text: Str) !void {
+    const m = &d.catalog.tailnet;
+    if (!host.control or host.thread_id.len != 0 or m.thread_id.len != 0) return error.Forbidden;
+    if (std.mem.trim(u8, text, " \r\n\t").len == 0) return error.InvalidParams;
+    if (text.len > 256 << 10) return error.TextTooLarge;
+    const hash = settings.id(text);
+    var cmd = Creation{ .text_hash = hash, .peer = m.peer_id, .project = m.new_project };
+    cmd.node.set(host.node_id);
+    var nonce: [16]u8 = undefined;
+    d.io.random(&nonce);
+    cmd.id = std.fmt.bytesToHex(nonce, .lower);
+    // An explicit retry after a lost reply must reuse the original receipt.
+    if (m.creation) |pending| {
+        if (pending.ticket != 0) return error.Busy;
+        if (pending.matches(host.peer_id, project) and eq(pending.node.get(), host.node_id) and pending.text_hash == hash) cmd.id = pending.id;
+    }
+    cmd.ticket = try remote(d, "thread.create", &cmd.id, t.CreateParams{ .ProjectID = project, .Text = text });
+    m.creation = cmd;
+    d.c.requestFrame();
+}
+
+fn show(d: *D, peer: Str, thread: Str) !void {
+    const m = &d.catalog.tailnet;
+    if (d.work.surface != .desktop) try d.setSurface(.desktop);
+    if (d.work.mode != .chat or d.work.bot_active) try d.switchMode(.chat);
+    if (d.worker) |worker| worker.cancelTailnetReads();
+    m.select(peer, thread);
+    m.on_stage = true;
+    m.requested = null;
+    m.error_name.len = 0;
+    d.modal.tailnet_expand_queue = false;
+    d.modal.tailnet_confirm = 0;
+    d.modal.remote_controls = .{};
+    d.work.side.machines.delivery_open = false;
+    d.work.side.machines.projects_open = false;
+    d.modal.open = false;
+    d.modal.menu = null;
+    d.work.side.scope_open = false;
+    root.wb.sidebar.show(&d.work);
+    if (d.work.side.compact and thread.len != 0) d.work.side.expand_in_compact = false;
+    d.c.layout.focused = null;
+    d.c.requestFrame();
+}
+
+fn followRequest(d: *D) !void {
+    const m = &d.catalog.tailnet;
+    const target = m.requested orelse return;
+    const st = m.view().status;
+    for (st.peers) |p| {
+        if (p.outgoing and !p.pending and p.mode == target.mode and eq(p.node_id, target.node.get()) and eq(p.device_id, target.device.get())) {
+            m.requested = null;
+            try m.expand(d.a, p);
+            d.c.requestFrame();
+            return;
+        }
+    }
+    for (st.matches) |p| {
+        if (p.outgoing and !p.denied and p.mode == target.mode and eq(p.node_id, target.node.get()) and eq(p.device_id, target.device.get())) return;
+    }
+    m.requested = null;
+}
+
 pub fn act(d: *D, intent: settings.TailnetAction) !void {
     const m = &d.catalog.tailnet;
     if (intent == .send and intent.send.RunID.len == 0) return saveLocal(d, intent.send);
@@ -630,6 +957,25 @@ pub fn act(d: *D, intent: settings.TailnetAction) !void {
     m.action = std.meta.activeTag(intent);
     defer d.c.requestFrame();
     m.ticket = switch (intent) {
+        .show_machines => {
+            if (d.work.surface != .desktop) try d.setSurface(.desktop);
+            d.modal.open = false;
+            d.modal.menu = null;
+            root.wb.sidebar.show(&d.work);
+            d.work.side.scope_open = false;
+            m.first_probe = true;
+            try refresh(d);
+            return;
+        },
+        .match => |params| blk: {
+            const ticket = try d.submit(names.match, params);
+            if (params.action == .request) {
+                m.requested = .{ .mode = params.mode, .node = .{}, .device = .{} };
+                m.requested.?.node.set(params.node_id);
+                m.requested.?.device.set(params.device_id);
+            } else if (params.action == .cancel) m.requested = null;
+            break :blk ticket;
+        },
         .config => |params| try d.submit(names.config, params),
         .login => try d.submit(names.login, .{}),
         .logout => try d.submit(names.logout, .{}),
@@ -637,19 +983,15 @@ pub fn act(d: *D, intent: settings.TailnetAction) !void {
         .pair => |params| try d.submit(names.pair, params),
         .invite => |params| try d.submit(names.invite, params),
         .select => |p| {
-            const status = m.status orelse return error.Offline;
-            for (status.value.peers) |host| {
-                if (!host.outgoing or host.pending or !eq(host.peer_id, p.peer_id)) continue;
-                if (p.thread_id.len > 240 or (host.thread_id.len != 0 and p.thread_id.len != 0 and !eq(host.thread_id, p.thread_id))) return error.WrongTarget;
-                if (d.worker) |worker| worker.cancelTailnetReads();
-                m.select(host.peer_id, settings.fallback(host.thread_id, p.thread_id));
-                d.modal.tailnet_messages = 24;
-                d.modal.tailnet_expand_queue = false;
-                d.modal.tailnet_confirm = 0;
-                d.modal.remote_page = 1;
+            const host = try outgoing(m, p.peer_id);
+            if (p.thread_id.len > 240 or (host.thread_id.len != 0 and p.thread_id.len != 0 and !eq(host.thread_id, p.thread_id))) return error.WrongTarget;
+            if (p.thread_id.len == 0) {
+                try m.expand(d.a, host);
+                d.modal.open = false;
+                root.wb.sidebar.show(&d.work);
                 return;
             }
-            return error.Unpaired;
+            return show(d, host.peer_id, settings.fallback(host.thread_id, p.thread_id));
         },
         .retry => {
             m.next_sync = 0;
@@ -681,14 +1023,27 @@ fn pendingStatus(m: *Model) bool {
 }
 
 pub fn poll(d: *D) !void {
-    if (!d.modal.open or d.modal.tab != .relay or d.worker == null or !d.c.scheduler.window_visible) return;
+    if (d.worker == null or !d.c.scheduler.window_visible) return;
     const m = &d.catalog.tailnet;
-    const page = d.modal.remote_page orelse 0;
-    if (page == 2) return;
-    if (m.status_ticket == 0 and m.ticket == 0 and pendingStatus(m)) {
+    const picker = d.work.side.scope_open and !d.modal.open;
+    const admin = d.modal.open and d.modal.tab == .relay and d.modal.remote_page != 1;
+    const status = if (m.status) |st| st.value else t.Status{};
+    const searching = (picker or d.work.surface == .desktop) and status.anyNetworkEnabled();
+    if (m.status_ticket == 0 and m.ticket == 0 and (searching or status.matches.len != 0 or (admin and pendingStatus(m)))) {
         if (m.next_status <= d.c.now) try refresh(d) else d.c.scheduleRefresh(m.next_status - d.c.now);
     }
-    if (page != 1) return;
+    if (d.work.surface == .desktop and d.work.side.mode != .hidden) {
+        for (m.groups.items) |*g| {
+            if (g.ticket != 0) continue;
+            if (m.on_stage and m.snapshot != null and !m.cached and eq(m.peer_id.get(), g.peer_id) and g.snapshot != null) continue;
+            if (g.next_refresh > d.c.now) {
+                d.c.scheduleRefresh(g.next_refresh - d.c.now);
+                continue;
+            }
+            g.ticket = try d.submitWithTimeout(names.call, .{ .peer_id = g.peer_id, .method = "snapshot", .params = t.SyncParams{ .ThreadID = g.scope } }, t.read_ipc_ms);
+        }
+    }
+    if (!m.on_stage or m.new_project.len != 0) return;
     const view = m.view();
     const host = view.host() orelse return;
     for (view.status.networks) |network| {
@@ -709,6 +1064,11 @@ pub fn poll(d: *D) !void {
             d.c.scheduleRefresh(m.next_outbox - d.c.now);
         }
     }
+    const timeline = &d.work.timeline;
+    if (m.conversation.has_older and !m.cached and m.history_error.len == 0 and m.sync_error.len == 0 and
+        timeline.thread == root.wb.keyId(root.wb.id("chat.thread"), m.conversation.key) and timeline.list.viewport_h > 0 and
+        timeline.list.scroll_y < 180 and (!timeline.list.following_bottom or timeline.list.maxScroll() == 0))
+        try act(d, .older);
     if (m.sync_ticket != 0) return;
     if (m.next_sync > d.c.now) {
         d.c.scheduleRefresh(m.next_sync - d.c.now);
@@ -740,12 +1100,22 @@ fn response(node: *const Item, failure: *Label) ?Str {
     return rpc.response.value.result.bytes;
 }
 
+fn applyStatus(d: *D, bytes: Str) !void {
+    const m = &d.catalog.tailnet;
+    try m.updateStatus(d.a, bytes);
+    if (!m.status.?.value.anyNetworkEnabled()) {
+        m.requested = null;
+        if (m.on_stage) leave(d);
+    }
+}
+
 fn finish(d: *D, m: *Model, bytes: Str) !void {
     switch (m.action) {
-        .config, .login, .logout, .revoke => {
+        .config, .login, .logout, .revoke, .match => {
             m.status_ticket = 0;
-            try m.updateStatus(d.a, bytes);
-            m.next_status = d.c.now + 0.75;
+            try applyStatus(d, bytes);
+            m.first_probe = m.action == .config;
+            m.next_status = d.c.now + 0.4;
             d.modal.tailnet_confirm = 0;
         },
         .invite => {
@@ -761,11 +1131,11 @@ fn finish(d: *D, m: *Model, bytes: Str) !void {
             const result = try parse(t.Peer, d.a, bytes);
             defer result.deinit();
             try (try d.modal.editor(settings.id("tn.code"), "", false)).setText("");
-            if (d.worker) |worker| worker.cancelTailnetReads();
-            m.select(result.value.peer_id, result.value.thread_id);
+            try m.expand(d.a, result.value);
+            d.modal.open = false;
+            root.wb.sidebar.show(&d.work);
             m.status_ticket = 0;
             try refresh(d);
-            d.modal.remote_page = 1;
         },
         .send, .cancel, .decide, .receipt => {
             if (m.command.local) {
@@ -798,9 +1168,64 @@ fn finish(d: *D, m: *Model, bytes: Str) !void {
     }
 }
 
+fn created(d: *D, node: *const Item) !void {
+    const m = &d.catalog.tailnet;
+    m.creation.?.ticket = 0;
+    const cmd = m.creation.?;
+    const host = try outgoing(m, cmd.peer.get());
+    if (!eq(host.node_id, cmd.node.get()) or host.thread_id.len != 0 or !host.control) return error.WrongTarget;
+    if (m.groupIndex(host.peer_id)) |idx| {
+        const g = &m.groups.items[idx];
+        g.ticket = 0;
+        g.next_refresh = 0;
+    }
+    const bytes = response(node, &m.error_name) orelse return error.DeliveryUnknown;
+    const parsed = try parse(t.Receipt, d.a, bytes);
+    defer parsed.deinit();
+    const result = parsed.value;
+    if (!eq(result.method, "thread.create") or !eq(result.command_id, &cmd.id) or !eq(result.state, "accepted") or
+        result.thread_id.len == 0 or result.thread_id.len > 240 or result.run_id.len == 0) return error.WrongTarget;
+    m.creation = null;
+    const key = root.wb.remote.newDraftKey(cmd.peer.get(), cmd.project.get());
+    if (d.work.compose.drafts.getPtr(key)) |draft| {
+        if (settings.id(draft.editor.text()) == cmd.text_hash) try draft.editor.setText("");
+    }
+    if (!cmd.follow or !m.on_stage or !cmd.matches(m.peer_id.get(), m.new_project.get())) return;
+    try show(d, host.peer_id, result.thread_id);
+    d.c.layout.focused = root.wb.id("composer.editor");
+}
+
 pub fn complete(d: *D, node: *const Item) !void {
     const m = &d.catalog.tailnet;
     if (node.ticket == 0) return;
+    if (m.creation != null and node.ticket == m.creation.?.ticket) {
+        defer d.c.requestFrame();
+        created(d, node) catch {
+            d.noticeKind(.err, d.work.tr("New session not confirmed. Your draft was kept.", "未确认新会话是否创建，已保留草稿。"));
+        };
+        return poll(d);
+    }
+    for (m.groups.items) |*g| {
+        if (node.ticket != g.ticket) continue;
+        g.ticket = 0;
+        const revision = m.tree_revision;
+        const failed = g.failed;
+        var failure = Label{};
+        if (response(node, &failure)) |bytes| {
+            m.updateGroup(d.a, g, bytes) catch |err| failure.set(@errorName(err));
+        }
+        g.failed = failure.len != 0;
+        if (g.failed and (eq(failure.get(), "Unpaired") or eq(failure.get(), "Forbidden") or eq(failure.get(), "WrongTarget"))) {
+            clear(&g.snapshot);
+            g.catalog = .{};
+            m.tree_revision +%= 1;
+            try refresh(d);
+        }
+        if (g.failed != failed) m.tree_revision +%= 1;
+        if (revision != m.tree_revision) d.c.requestFrame();
+        g.next_refresh = d.c.now + @as(f64, if (g.failed) 15 else 8);
+        return poll(d);
+    }
     if (node.ticket == m.save_ticket) {
         m.save_ticket = 0;
         defer d.c.requestFrame();
@@ -862,7 +1287,6 @@ pub fn complete(d: *D, node: *const Item) !void {
             return;
         };
         m.history_error.len = 0;
-        d.modal.tailnet_messages += 32;
         return;
     }
     if (node.ticket == m.sync_ticket) {
@@ -872,9 +1296,6 @@ pub fn complete(d: *D, node: *const Item) !void {
             if (m.syncFailure(d.c.now)) try refresh(d);
             return poll(d);
         };
-        const tail = if (m.snapshot) |snap| snap.value.Timeline else &.{};
-        const last_seq = if (tail.len > 0) tail[tail.len - 1].Seq else 0;
-        const animate = m.snapshot != null;
         const changed = m.applySnapshot(d.a, bytes) catch |err| {
             m.sync_error.set(@errorName(err));
             d.c.requestFrame();
@@ -882,11 +1303,6 @@ pub fn complete(d: *D, node: *const Item) !void {
             return poll(d);
         };
         if (changed or m.sync_error.len != 0 or m.cached or d.c.now - m.sync_started > 6) d.c.requestFrame();
-        const fresh = m.snapshot.?.value.Timeline;
-        if (changed and animate and fresh.len > 0 and fresh[fresh.len - 1].Seq > last_seq) {
-            m.last_arrival = d.c.now;
-            m.arrival_seq = last_seq;
-        }
         if (m.failures != 0) m.restored_at = d.c.now;
         m.last_synced = d.c.now;
         m.cached = false;
@@ -899,14 +1315,23 @@ pub fn complete(d: *D, node: *const Item) !void {
     }
     if (node.ticket == m.status_ticket) {
         m.status_ticket = 0;
-        m.next_status = d.c.now + 2.5;
-        defer d.c.requestFrame();
-        const bytes = response(node, &m.status_error) orelse return;
-        try m.updateStatus(d.a, bytes);
+        m.next_status = d.c.now + @as(f64, if (m.first_probe) 0.45 else if (d.work.side.scope_open or m.requested != null or m.view().status.matches.len > 0) 2.5 else 8);
+        m.first_probe = false;
+        const bytes = response(node, &m.status_error) orelse {
+            d.c.requestFrame();
+            return;
+        };
+        if (m.status_hash != settings.id(bytes) or m.requested != null or m.status_error.len != 0) {
+            try applyStatus(d, bytes);
+            try followRequest(d);
+            d.c.requestFrame();
+        } else if (d.modal.open or d.work.side.scope_open) d.c.requestFrame();
+        return poll(d);
     } else if (node.ticket == m.ticket) {
         m.ticket = 0;
         defer d.c.requestFrame();
         const bytes = response(node, &m.error_name) orelse {
+            if (m.action == .match) m.requested = null;
             if (eq(m.error_name.get(), "Unpaired")) {
                 m.select("", "");
                 m.status_ticket = 0;
@@ -1000,8 +1425,8 @@ test "tailnet command receipts and drafts are keyed by pairing and thread" {
     try std.testing.expectEqualStrings("", model.view().command_id);
     model.select("b", "one");
     try std.testing.expectEqualStrings("456", model.view().command_id);
-    try std.testing.expect(settings.tailnetDraftKey("a", "one") != settings.tailnetDraftKey("b", "one"));
-    try std.testing.expect(settings.tailnetDraftKey("a", "one") != settings.tailnetDraftKey("a", "two"));
+    try std.testing.expect(root.wb.remote.draftKey("a", "one") != root.wb.remote.draftKey("b", "one"));
+    try std.testing.expect(root.wb.remote.draftKey("a", "one") != root.wb.remote.draftKey("a", "two"));
 }
 
 test "tailnet selection is explicit with multiple hosts and after a pairing disappears" {
@@ -1252,4 +1677,279 @@ test "tailnet a late page at capacity cannot evict the newest live message or ro
     try std.testing.expectEqualStrings("latest", view.Timeline[max_messages - 1].Text);
     try std.testing.expect(view.HasOlder);
     try std.testing.expectEqual(9012, view.CutoffSeq);
+}
+
+test "tailnet sidebar opens a remote thread, isolates same-ID drafts and restores local selection" {
+    const check = std.testing;
+    const wb = root.wb;
+    const press = struct {
+        fn click(desktop: *D, id: u64, now: f64) !void {
+            const c = desktop.c;
+            const r = for (c.layout.regions.items) |reg| {
+                if (reg.id == id) break reg.rect;
+            } else return error.ControlMissing;
+            const x = r.x + r.w / 2;
+            const y = r.y + r.h / 2;
+            try check.expectEqual(id, c.layout.hitTest(x, y).?.id);
+            try c.feed(.{ .down = .{ .x = x, .y = y } });
+            _ = try desktop.frame(1280, 800, 1, now, false);
+            try c.feed(.{ .up = .{ .x = x, .y = y } });
+            _ = try desktop.frame(1280, 800, 1, now + 0.01, false);
+            _ = try desktop.frame(1280, 800, 1, now + 0.05, false);
+        }
+    }.click;
+    var d = try D.init(check.allocator, check.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.prefs.value.ReduceMotion = true;
+    try d.store.select("local", "one");
+    try d.store.applySnapshot(try root.app.protocol.parse(root.app.protocol.Snapshot, d.a,
+        \\{"Projects":[{"ID":"local","Name":"Kephal"}],"Threads":[{"ID":"one","ProjectID":"local","Title":"Local"}]}
+    ), "one");
+    const m = &d.catalog.tailnet;
+    try m.updateStatus(d.a,
+        \\{"networks":[{"mode":"lan","enabled":true,"state":"online"}],
+        \\"peers":[{"mode":"lan","peer_id":"a","node_id":"first","name":"Desk","outgoing":true,"control":true},
+        \\         {"mode":"lan","peer_id":"b","node_id":"second","name":"Laptop","outgoing":true,"control":true}]}
+    );
+    _ = try d.frame(1280, 800, 1, 1, false);
+    const local = wb.keyId(wb.id("sidebar.row"), "one");
+    const desk = wb.keyId(wb.keyId(wb.id("machine.row"), "lan"), "a");
+    const laptop = wb.keyId(wb.keyId(wb.id("machine.row"), "lan"), "b");
+    try press(&d, wb.id("machine.local"), 2);
+    try check.expect(d.work.side.machines.local_closed);
+    for (d.c.layout.regions.items) |reg| try check.expect(reg.id != local);
+    try press(&d, desk, 2.2);
+    try press(&d, laptop, 2.4);
+    try check.expect(!m.on_stage and !d.work.side.scope_open and m.groups.items.len == 2);
+    try m.updateGroup(d.a, &m.groups.items[0],
+        \\{"NodeID":"first","PeerID":"a","Projects":[{"ID":"p","Name":"Remote"}],"Threads":[{"ID":"one","ProjectID":"p","Title":"Test"}]}
+    );
+    try m.updateGroup(d.a, &m.groups.items[1],
+        \\{"NodeID":"second","PeerID":"b","Projects":[{"ID":"p","Name":"Remote"}],"Threads":[{"ID":"one","ProjectID":"p","Title":"Other"}]}
+    );
+    _ = try d.frame(1280, 800, 1, 3, false);
+    try press(&d, wb.id("machine.local"), 3.2);
+    try check.expect(!d.work.side.machines.local_closed);
+    const pen = wb.w.childId(wb.keyId(wb.id("side.project"), "remote.project/a/p"), 1);
+    try press(&d, pen, 4);
+    try check.expectEqualStrings("a", d.work.machines.host.?.peer_id);
+    try check.expectEqualStrings("p", m.new_project.get());
+    try check.expectEqual(wb.remote.newDraftKey("a", "p"), d.work.compose.current.?);
+    try check.expect(d.work.machines.can_send);
+    try press(&d, wb.keyId(wb.id("sidebar.row"), "remote/a/one"), 5);
+    try check.expect(m.on_stage and m.new_project.len == 0);
+    try check.expectEqualStrings("one", m.thread_id.get());
+    _ = try m.applySnapshot(d.a,
+        \\{"NodeID":"first","PeerID":"a","ThreadID":"one","Threads":[{"ID":"one","ProjectID":"p","Title":"Test","Runtime":"codex"}],
+        \\"Timeline":[{"ID":"i","Seq":1,"ThreadID":"one","Kind":"input","Text":"hello"},{"ID":"a","Seq":2,"ThreadID":"one","Kind":"assistant","Text":"**Hello**"}]}
+    );
+    _ = try d.frame(1280, 800, 1, 6, false);
+    inline for ([_]Str{ "chat.header", "composer.editor", "composer.dock", "header.session.actions", "new.thread", "side.scope.open", "side.board", "side.dag", "composer.attach", "composer.perm", "model.open" }) |key| {
+        for (d.c.layout.regions.items) |reg| {
+            if (reg.id == wb.id(key)) break;
+        } else return error.ControlMissing;
+    }
+    try check.expectEqual(wb.keyId(wb.id("chat.thread"), m.conversation.key), d.work.timeline.thread);
+    try check.expectEqual(2, m.conversation.entries.len);
+    try check.expect(d.work.timeline.segments.items.len >= 2);
+    try press(&d, wb.id("header.session.actions"), 6.1);
+    try check.expect(d.work.side.machines.delivery_open);
+    const draft = root.wb.remote.draftKey("a", "one");
+    try check.expectEqual(draft, d.work.compose.current.?);
+    try d.work.compose.drafts.getPtr(draft).?.editor.setText("first host only");
+    m.sync_ticket = 92;
+    try d.c.feed(.{ .key = .{ .code = .escape, .mods = .{} } });
+    _ = try d.frame(1280, 800, 1, 6.3, false);
+    _ = try d.frame(1280, 800, 1, 6.55, false);
+    try check.expect(!d.work.side.machines.delivery_open);
+    try press(&d, wb.keyId(wb.id("sidebar.row"), "remote/b/one"), 6.6);
+    try check.expect(m.snapshot == null and m.sync_ticket == 0);
+    try check.expectError(error.WrongTarget, m.applySnapshot(d.a,
+        \\{"NodeID":"first","PeerID":"a","ThreadID":"one"}
+    ));
+    _ = try m.applySnapshot(d.a,
+        \\{"NodeID":"second","PeerID":"b","ThreadID":"one","Threads":[{"ID":"one","Title":"Other"}]}
+    );
+    _ = try d.frame(1280, 800, 1, 7, false);
+    const other = root.wb.remote.draftKey("b", "one");
+    try check.expectEqual(other, d.work.compose.current.?);
+    try check.expectEqualStrings("", d.work.compose.drafts.getPtr(other).?.editor.text());
+    try check.expectEqualStrings("first host only", d.work.compose.drafts.getPtr(draft).?.editor.text());
+    try check.expectError(error.WrongTarget, machine(&d, .{ .operate = .{ .peer = "a", .thread = "one", .intent = .{ .send = .{ .text = "stale" } } } }));
+    try check.expect(!d.work.side.machines.delivery_open);
+    var pending: Pending = .{ .draft_hash = settings.id("old draft") };
+    pending.peer.set("a");
+    pending.thread.set("one");
+    try clearDraft(&d, pending);
+    try check.expectEqualStrings("first host only", d.work.compose.drafts.getPtr(draft).?.editor.text());
+    pending.draft_hash = settings.id("first host only");
+    try clearDraft(&d, pending);
+    try check.expectEqualStrings("", d.work.compose.drafts.getPtr(draft).?.editor.text());
+    try press(&d, laptop, 8);
+    try check.expect(m.on_stage and m.groups.items.len == 1 and eq("b", m.peer_id.get()));
+    try press(&d, local, 8.3);
+    try check.expect(!m.on_stage and d.work.machines.host == null);
+    try check.expectEqualStrings("local", d.store.active_project);
+    try check.expectEqualStrings("one", d.store.active_thread);
+}
+
+test "tailnet disabling the last network restores the local chat without forgetting the peer" {
+    const check = std.testing;
+    var d = try D.init(check.allocator, check.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.prefs.value.ReduceMotion = true;
+    try d.store.select("local", "one");
+    try d.store.applySnapshot(try root.app.protocol.parse(root.app.protocol.Snapshot, d.a,
+        \\{"Projects":[{"ID":"local","Name":"Kephal"}],"Threads":[{"ID":"one","ProjectID":"local","Title":"Local"}]}
+    ), "one");
+    const m = &d.catalog.tailnet;
+    const online =
+        \\{"networks":[{"mode":"lan","enabled":true}],"peers":[{"mode":"lan","peer_id":"a","node_id":"desk","outgoing":true,"control":true}]}
+    ;
+    try applyStatus(&d, online);
+    try machine(&d, .{ .expand = "a" });
+    try machine(&d, .{ .select = .{ .peer_id = "a", .thread_id = "one" } });
+    d.work.side.machines.local_closed = true;
+    _ = try d.frame(1280, 800, 1, 1, false);
+    try check.expect(m.on_stage);
+    m.action = .config;
+    try finish(&d, m,
+        \\{"networks":[{"mode":"lan","enabled":false}],"peers":[{"mode":"lan","peer_id":"a","node_id":"desk","outgoing":true,"control":true}]}
+    );
+    _ = try d.frame(1280, 800, 1, 2, false);
+    try check.expect(!m.on_stage and d.work.machines.host == null);
+    try check.expectEqual(0, m.groups.items.len);
+    try check.expectEqual(1, m.view().status.peers.len);
+    try check.expectEqualStrings("one", d.store.active_thread);
+    try check.expectError(error.Offline, machine(&d, .{ .select = .{ .peer_id = "a", .thread_id = "one" } }));
+    const wb = root.wb;
+    const desk = wb.keyId(wb.keyId(wb.id("machine.row"), "lan"), "a");
+    var local_visible = false;
+    for (d.c.layout.regions.items) |reg| {
+        try check.expect(reg.id != wb.id("machine.local") and reg.id != desk);
+        if (reg.id == wb.keyId(wb.id("sidebar.row"), "one")) local_visible = true;
+    }
+    try check.expect(local_visible);
+    try applyStatus(&d, online);
+    _ = try d.frame(1280, 800, 1, 3, false);
+    try check.expect(!m.on_stage);
+    for (d.c.layout.regions.items) |reg| {
+        if (reg.id == desk) break;
+    } else return error.ControlMissing;
+}
+
+test "tailnet first connection expands only the requested transport without switching conversations" {
+    const check = std.testing;
+    var d = try D.init(check.allocator, check.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    const m = &d.catalog.tailnet;
+    m.requested = .{ .mode = .lan, .node = .{}, .device = .{} };
+    m.requested.?.node.set("desk");
+    m.requested.?.device.set("desk");
+    d.work.side.scope_open = true;
+    try m.updateStatus(d.a,
+        \\{"matches":[{"mode":"lan","device_id":"desk","node_id":"desk","name":"Work","request_id":"id","outgoing":true,"verification":"12345 67890","expires":1000}],
+        \\"peers":[{"mode":"system","peer_id":"wrong-net","node_id":"desk","device_id":"desk","outgoing":true}]}
+    );
+    try followRequest(&d);
+    try check.expect(!m.on_stage and m.requested != null);
+    const paired =
+        \\{"peers":[{"mode":"system","peer_id":"wrong-net","node_id":"desk","device_id":"desk","outgoing":true},
+        \\         {"mode":"lan","peer_id":"correct","node_id":"desk","device_id":"desk","outgoing":true}]}
+    ;
+    try m.updateStatus(d.a, paired);
+    try followRequest(&d);
+    try check.expect(!m.on_stage and m.requested == null);
+    try check.expectEqualStrings("correct", m.groups.items[0].peer_id);
+    leave(&d);
+    try followRequest(&d);
+    try check.expect(!m.on_stage and m.requested == null);
+}
+
+test "tailnet device expansion loads the catalog and leaves the active session unchanged" {
+    const check = std.testing;
+    var d = try D.init(check.allocator, check.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    const m = &d.catalog.tailnet;
+    try m.updateStatus(d.a,
+        \\{"networks":[{"mode":"lan","enabled":true}],"peers":[{"mode":"lan","peer_id":"a","node_id":"desk","outgoing":true,"control":true}]}
+    );
+    try machine(&d, .{ .expand = "a" });
+    m.groups.items[0].ticket = 91;
+    const reply = try root.app.ipc_client.framing.decodeResponse(d.a,
+        \\{"version":1,"request_id":"catalog","result":{"NodeID":"desk","PeerID":"a","Threads":[
+        \\{"ID":"old","LastActiveAt":"2026-09-01T00:00:00Z"},
+        \\{"ID":"new","LastActiveAt":"2026-09-02T00:00:00Z"},
+        \\{"ID":"archived","Archived":true,"LastActiveAt":"2026-09-03T00:00:00Z"}]}}
+    , "catalog");
+    defer reply.deinit();
+    try complete(&d, &.{ .allocator = d.a, .ticket = 91, .method = names.call, .outcome = .{ .rpc = reply } });
+    try check.expect(!m.on_stage and m.thread_id.len == 0);
+    try check.expectEqual(3, m.groups.items[0].catalog.threads.len);
+    try machine(&d, .{ .select = .{ .peer_id = "a", .thread_id = "old" } });
+    _ = try m.applySnapshot(d.a,
+        \\{"NodeID":"desk","PeerID":"a","ThreadID":"old","Threads":[{"ID":"old"}],"Timeline":[{"ID":"m","ThreadID":"old","Seq":8,"Kind":"input","Text":"message"}]}
+    );
+    leave(&d);
+    try machine(&d, .{ .select = .{ .peer_id = "a", .thread_id = "old" } });
+    try check.expectEqualStrings("old", m.thread_id.get());
+    try check.expectEqualStrings("message", m.conversation.entries[0].Text);
+    try check.expect(m.cached and !m.machines(0).ready);
+}
+
+test "tailnet new chats keep the original peer and draft across a fold and a late reply" {
+    const check = std.testing;
+    var d = try D.init(check.allocator, check.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    const m = &d.catalog.tailnet;
+    try m.updateStatus(d.a,
+        \\{"networks":[{"mode":"lan","enabled":true}],"peers":[
+        \\{"mode":"lan","peer_id":"a","node_id":"desk","outgoing":true,"control":true},
+        \\{"mode":"lan","peer_id":"b","node_id":"other","outgoing":true,"control":false},
+        \\{"mode":"lan","peer_id":"c","node_id":"scoped","outgoing":true,"control":true,"thread_id":"one"}]}
+    );
+    try check.expectError(error.Forbidden, newSession(&d, "b", "p"));
+    try check.expectError(error.Forbidden, newSession(&d, "c", "p"));
+    try machine(&d, .{ .expand = "a" });
+    try check.expectError(error.WrongTarget, m.updateGroup(d.a, &m.groups.items[0],
+        \\{"NodeID":"other","PeerID":"a","Projects":[{"ID":"p"}]}
+    ));
+    try m.updateGroup(d.a, &m.groups.items[0],
+        \\{"NodeID":"desk","PeerID":"a","Projects":[{"ID":"p","Name":"Kephal"},{"ID":"old","Archived":true}]}
+    );
+    try check.expectError(error.WrongTarget, newSession(&d, "a", "old"));
+    try newSession(&d, "a", "p");
+    try machine(&d, .{ .expand = "a" });
+    try check.expectEqual(0, m.groups.items.len);
+    _ = try d.frame(1280, 800, 1, 1, false);
+    try check.expectEqualStrings("Kephal", d.work.machines.projects[0].Name);
+    const key = root.wb.remote.newDraftKey("a", "p");
+    try d.work.compose.drafts.getPtr(key).?.editor.setText("first");
+    var cmd = Creation{ .ticket = 31, .id = @splat('a'), .peer = m.peer_id, .project = m.new_project, .text_hash = settings.id("first") };
+    cmd.node.set("desk");
+    m.creation = cmd;
+    const reply = try root.app.ipc_client.framing.decodeResponse(d.a,
+        \\{"version":1,"request_id":"new","result":{"method":"thread.create","command_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","thread_id":"created","run_id":"r","state":"accepted"}}
+    , "new");
+    defer reply.deinit();
+    try complete(&d, &.{ .allocator = d.a, .ticket = 31, .method = names.call, .outcome = .{ .rpc = reply } });
+    try check.expectEqualStrings("created", m.thread_id.get());
+    try check.expectEqualStrings("", d.work.compose.drafts.getPtr(key).?.editor.text());
+    try d.work.compose.drafts.getPtr(key).?.editor.setText("edited while sending");
+    cmd.ticket = 32;
+    m.creation = cmd;
+    try show(&d, "b", "one");
+    try complete(&d, &.{ .allocator = d.a, .ticket = 32, .method = names.call, .outcome = .{ .rpc = reply } });
+    try check.expectEqualStrings("b", m.peer_id.get());
+    try check.expectEqualStrings("one", m.thread_id.get());
+    try check.expectEqualStrings("edited while sending", d.work.compose.drafts.getPtr(key).?.editor.text());
+    try machine(&d, .{ .expand = "a" });
+    try m.updateStatus(d.a, "{}");
+    try check.expectEqual(0, m.groups.items.len);
+    try check.expect(!m.on_stage);
 }

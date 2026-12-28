@@ -10,6 +10,7 @@ const Text = @import("../control/netmap.zig").Text;
 const Node = @import("../node.zig");
 const Engine = @import("../engine.zig");
 const Quic = @import("session.zig");
+const discovery = @import("../discovery.zig");
 const Rpc = @This();
 const Cid = Quic.Cid;
 const Target = Engine.Target;
@@ -29,8 +30,15 @@ pub const Handler = struct {
     /// Queue a copy and return immediately. Never call back into Rpc here.
     /// Return false to close the stream on overload.
     request: *const fn (*anyopaque, Request, Str) bool,
+    /// Separate pre-pairing datagrams, never routed to the RPC handler.
+    matching: ?*const fn (*anyopaque, Text, Str) void = null,
 };
 
+const Service = struct {
+    target: Target,
+    header: discovery.Header,
+    seen: u64,
+};
 const Access = struct {
     local: Text,
     secret: Key,
@@ -189,6 +197,11 @@ a: Allocator,
 io: Io,
 handler: Handler,
 node: ?*Node = null,
+services: [discovery.max_peers]?Service = @splat(null),
+last_probe: ?u64 = null,
+probe_cursor: usize = 0,
+burst: u32 = 0,
+burst_start: u64 = 0,
 mu: Io.Mutex = .init,
 access: [2]std.StringHashMapUnmanaged(Access) = @splat(.empty),
 streams: [max_sessions]?Stream = @splat(null),
@@ -250,6 +263,8 @@ pub fn disconnect(r: *Rpc) void {
     }
     if (r.node) |n| n.stop();
     r.node = null;
+    r.services = @splat(null);
+    r.last_probe = null;
     r.in_mu.lockUncancelable(r.io);
     r.count = 0;
     r.in_mu.unlock(r.io);
@@ -258,7 +273,102 @@ pub fn disconnect(r: *Rpc) void {
 pub fn status(r: *Rpc, arena: Allocator, include_login: bool) !?Node.Status {
     r.mu.lockUncancelable(r.io);
     defer r.mu.unlock(r.io);
-    return if (r.node) |n| try n.status(arena, include_login) else null;
+    const node = r.node orelse return null;
+    const st = try node.status(arena, include_login);
+    if (node.opts.service == null) return st;
+    const now = r.time();
+    for (&r.services) |*slot| {
+        const svc = slot.* orelse continue;
+        if (now -| svc.seen > discovery.lifetime * std.time.ns_per_s or !node.permitted(st.local_id, svc.target, false)) {
+            slot.* = null;
+            continue;
+        }
+        for (st.peers) |*p| if (std.mem.eql(u8, p.id, svc.target.stable_id.slice())) {
+            p.service = svc.header;
+            p.service_port = svc.target.address.port;
+            break;
+        };
+    }
+    return st;
+}
+
+/// On-demand, bounded discovery. The tailnet map supplies the only allowed
+/// destinations. LAN discovery uses a separate, explicitly enabled socket.
+pub fn discover(r: *Rpc, st: Node.Status, port: u16) void {
+    r.mu.lockUncancelable(r.io);
+    defer r.mu.unlock(r.io);
+    const n = r.node orelse return;
+    const h = n.opts.service orelse return;
+    if (st.state != .online) return;
+    const now = r.time();
+    if (r.last_probe) |last| if (now -| last < 2 * std.time.ns_per_s) return;
+    r.last_probe = now;
+    if (st.mode == .lan) return n.announceLan(.query) catch {};
+    const dst = if (@import("builtin").is_test and n.opts.lab_service_port != 0) n.opts.lab_service_port else port;
+    for (0..@min(st.peers.len, 32)) |_| {
+        const device = st.peers[r.probe_cursor % st.peers.len];
+        r.probe_cursor +%= 1;
+        if (!device.usable or device.online == false) continue;
+        const target = n.resolveFor(st.local_id, device.id, dst) catch continue;
+        n.sendFor(st.local_id, target, std.mem.asBytes(&h), false) catch {};
+    }
+}
+
+pub fn sendMatch(r: *Rpc, local: Str, remote: Str, expected: discovery.Header, packet: Str) !void {
+    r.mu.lockUncancelable(r.io);
+    defer r.mu.unlock(r.io);
+    const n = r.node orelse return error.Offline;
+    const h = discovery.Header.parse(packet) orelse return error.InvalidFrameSize;
+    if (h.kind() != .request and h.kind() != .response) return error.InvalidFrameSize;
+    for (r.services) |slot| {
+        const s = slot orelse continue;
+        if (!std.mem.eql(u8, s.target.stable_id.slice(), remote) or !std.meta.eql(s.header, expected)) continue;
+        if (r.time() -| s.seen > discovery.lifetime * std.time.ns_per_s) return error.PeerUnavailable;
+        return n.sendFor(local, s.target, packet, h.kind() == .response);
+    }
+    return error.PeerChanged;
+}
+
+fn servicePacket(r: *Rpc, n: *Node, target: Target, bytes: Str, now: u64) void {
+    const local = n.opts.service orelse return;
+    const h = discovery.Header.parse(bytes) orelse return;
+    if (std.mem.eql(u8, &h.node, &local.node)) return;
+    if (n.opts.mode == .lan and !std.mem.eql(u8, &h.node, target.stable_id.slice())) return;
+    const kind = h.kind();
+    if (!n.permitted("", target, kind == .query or kind == .request)) return;
+    if (now -| r.burst_start >= std.time.ns_per_s) {
+        r.burst_start = now;
+        r.burst = 0;
+    }
+    if (r.burst >= discovery.max_peers) return;
+    r.burst += 1;
+    var empty: ?*?Service = null;
+    for (&r.services) |*slot| {
+        const s = slot.* orelse {
+            if (empty == null) empty = slot;
+            continue;
+        };
+        if (now -| s.seen > discovery.lifetime * std.time.ns_per_s) empty = slot;
+        if (!std.mem.eql(u8, s.target.stable_id.slice(), target.stable_id.slice())) continue;
+        if (kind == .request or kind == .response) {
+            if (!s.target.sameTransport(&target) or !std.mem.eql(u8, &s.header.public, &h.public) or
+                !std.mem.eql(u8, &s.header.node, &h.node) or now -| s.seen > discovery.lifetime * std.time.ns_per_s) return;
+            if (r.handler.matching) |receive| receive(r.handler.ctx, target.stable_id, bytes);
+            return;
+        }
+        empty = slot;
+        break;
+    }
+    if (kind != .query and kind != .here) return;
+    const slot = empty orelse return;
+    var canonical = h;
+    canonical.tag = @backingInt(discovery.Kind.query);
+    slot.* = .{ .target = target, .header = canonical, .seen = now };
+    if (kind == .query) {
+        var answer = local;
+        answer.tag = @backingInt(discovery.Kind.here);
+        n.sendFor("", target, std.mem.asBytes(&answer), true) catch {};
+    }
 }
 
 pub fn grant(r: *Rpc, local: Str, remote: Str, secret: Key, port: u16, outgoing: bool) !void {
@@ -506,6 +616,7 @@ fn inbound(r: *Rpc, p: *Packet, now: u64) void {
     const node = r.node orelse return;
     const remote = p.peer.stable_id.slice();
     const bytes = p.bytes[0..p.len];
+    if (std.mem.startsWith(u8, bytes, discovery.magic)) return r.servicePacket(node, p.peer, bytes, now);
     const head = Quic.header(bytes) catch return;
     var existing: usize = 0;
     const slot = for (&r.streams) |*slot| {

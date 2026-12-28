@@ -339,6 +339,21 @@ pub const Catalog = struct {
             (cp >= 0xfe30 and cp <= 0xfe4f) or
             (cp >= 0xff00 and cp <= 0xffef);
     }
+    // Unicode 17 Emoji_Presentation in the BMP. Only default emoji should
+    // take the color-face shortcut. Text symbols such as ✓ and ♥ still
+    // use the normal symbol fallback when absent from the primary face.
+    fn isBmpEmoji(cp: u21) bool {
+        return switch (cp) {
+            0x231a...0x231b, 0x23e9...0x23ec, 0x23f0, 0x23f3, 0x25fd...0x25fe => true,
+            0x2614...0x2615, 0x2648...0x2653, 0x267f, 0x2693, 0x26a1 => true,
+            0x26aa...0x26ab, 0x26bd...0x26be, 0x26c4...0x26c5, 0x26ce, 0x26d4 => true,
+            0x26ea, 0x26f2...0x26f3, 0x26f5, 0x26fa, 0x26fd => true,
+            0x2705, 0x270a...0x270b, 0x2728, 0x274c, 0x274e => true,
+            0x2753...0x2755, 0x2757, 0x2795...0x2797, 0x27b0, 0x27bf => true,
+            0x2b1b...0x2b1c, 0x2b50, 0x2b55 => true,
+            else => false,
+        };
+    }
     fn pingFangSibling(c: *Catalog, cp: u21, w: Weight, italic: bool, role: Family) ?u16 {
         if (!macos or italic) return null;
         // Once any face from PingFang.ttc has been opened, c.ps_indices already knows
@@ -450,7 +465,7 @@ pub const Catalog = struct {
     }
 
     pub fn fallback(c: *Catalog, cp: u21, w: Weight, italic: bool, family_name: []const u8) ?u16 {
-        const role: Family = if (cp >= 0x1f000 and cp <= 0x1faff)
+        const role: Family = if ((cp >= 0x1f000 and cp <= 0x1faff) or (macos and isBmpEmoji(cp)))
             .emoji
         else if (isCjkCodepoint(cp))
             (if (numeric(w) >= 600) .cjk_bold else .cjk)

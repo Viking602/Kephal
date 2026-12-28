@@ -107,6 +107,9 @@ pub fn classify(kind: Str, title: Str, text: Str) Event {
     if (std.mem.eql(u8, kind, "subagent")) return .delegate;
     if (std.mem.eql(u8, kind, "peer") or std.mem.eql(u8, kind, "handoff")) return .peer;
     if (!std.mem.eql(u8, kind, "tool") and !std.mem.eql(u8, kind, "trace")) return .none;
+    // The operation is already explicit. A command or its output can
+    // mention an agent, but cannot turn a shell step into an agent event.
+    if (std.mem.startsWith(u8, title, "Shell · ")) return .none;
     const op = operation(title, text);
     if (nameIs(op, "subAgentActivity")) return activityEvent(text);
     const collab = std.ascii.startsWithIgnoreCase(op, "collab:");

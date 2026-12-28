@@ -1,6 +1,7 @@
 //! Read-only access to an already running tailscaled. Never starts, logs
 //! in, changes routes, runs "up" or asks for the daemon's private keys.
 const std = @import("std");
+const builtin = @import("builtin");
 const Channel = @import("control/channel.zig");
 const Map = @import("control/netmap.zig");
 const Str = []const u8;
@@ -61,16 +62,30 @@ pub fn parse(a: Allocator, bytes: Str) !Map {
     return map;
 }
 
-const locations: []const Str = switch (@import("builtin").os.tag) {
+const locations: []const Str = switch (builtin.os.tag) {
     .windows => &.{ "C:\\Program Files\\Tailscale\\tailscale.exe", "C:\\Program Files (x86)\\Tailscale\\tailscale.exe" },
     .macos => &.{ "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale", "/usr/bin/tailscale" },
     else => &.{ "/usr/bin/tailscale", "/usr/local/bin/tailscale", "/run/current-system/sw/bin/tailscale", "/snap/bin/tailscale" },
 };
 
+fn probeEnvironment(a: Allocator) !?std.process.Environ.Map {
+    if (builtin.os.tag != .macos) return null;
+    // The app bundle doubles as the CLI. Without a terminal it can launch
+    // the GUI and return a successful exit code with plain text on stdout.
+    const parent: std.process.Environ = .{ .block = .{ .slice = std.mem.span(std.c.environ) } };
+    var env = try parent.createMap(a);
+    errdefer env.deinit();
+    try env.put("TAILSCALE_BE_CLI", "1");
+    return env;
+}
+
 pub fn probe(a: Allocator, io: std.Io) !Map {
+    var env = try probeEnvironment(a);
+    defer if (env) |*e| e.deinit();
     for (locations) |exe| {
         const res = std.process.run(a, io, .{
             .argv = &.{ exe, "status", "--json" },
+            .environ_map = if (env) |*e| e else null,
             .stdout_limit = .limited(16 << 20),
             .stderr_limit = .limited(64 << 10),
             .timeout = .{ .duration = .{ .raw = .fromSeconds(6), .clock = .awake } },
@@ -84,6 +99,16 @@ pub fn probe(a: Allocator, io: std.Io) !Map {
         return parse(a, res.stdout);
     }
     return error.SystemNotInstalled;
+}
+
+test "system status selects CLI mode even when launched from the macOS desktop" {
+    var env = try probeEnvironment(std.testing.allocator);
+    defer if (env) |*e| e.deinit();
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqualStrings("1", env.?.get("TAILSCALE_BE_CLI").?);
+    } else {
+        try std.testing.expect(env == null);
+    }
 }
 
 test "system adapter requires running state and stable identities" {

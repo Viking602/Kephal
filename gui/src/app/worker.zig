@@ -348,7 +348,7 @@ fn isGitHubMethod(method: []const u8) bool {
     return std.mem.startsWith(u8, method, "github.");
 }
 
-const Lane = enum { fg, snapshot, history, detail, query, workspace, bg, title, github, tailnet, tailnet_watch, tailnet_page, tailnet_local, input };
+const Lane = enum { fg, snapshot, history, detail, query, workspace, bg, title, github, tailnet, tailnet_watch, tailnet_page, tailnet_catalog, tailnet_local, input };
 
 fn classifyLane(method: []const u8, params_json: []const u8, streaming: bool) Lane {
     if (streaming) return .fg;
@@ -361,6 +361,7 @@ fn classifyLane(method: []const u8, params_json: []const u8, streaming: bool) La
         if (std.mem.eql(u8, method, "tailnet.call")) {
             if (std.mem.indexOf(u8, params_json, "\"method\":\"sync\"") != null) return .tailnet_watch;
             if (std.mem.indexOf(u8, params_json, "\"method\":\"history\"") != null) return .tailnet_page;
+            if (std.mem.indexOf(u8, params_json, "\"method\":\"snapshot\"") != null) return .tailnet_catalog;
         }
         return .tailnet;
     }
@@ -435,6 +436,7 @@ test "Issue #61: slow network, maintenance, git, and GitHub RPCs stay off Lane.f
     try std.testing.expectEqual(Lane.tailnet_local, classifyLane("tailnet.outbox", "{}", false));
     try std.testing.expectEqual(Lane.tailnet, classifyLane("tailnet.status", "{}", false));
     try std.testing.expectEqual(Lane.tailnet, classifyLane("tailnet.call", "{\"method\":\"run.send\"}", false));
+    try std.testing.expectEqual(Lane.tailnet_catalog, classifyLane("tailnet.call", "{\"method\":\"snapshot\"}", false));
     try std.testing.expectEqual(Lane.tailnet_page, classifyLane("tailnet.call", "{\"method\":\"history\"}", false));
     try std.testing.expectEqual(Lane.tailnet_watch, classifyLane("tailnet.call", "{\"method\":\"sync\"}", false));
     try std.testing.expectEqual(Lane.snapshot, classifyLane("snapshot", "{}", false));
@@ -615,6 +617,7 @@ pub const AsyncWorker = struct {
     tailnet_pending: Queue = .{},
     tailnet_watch: RemoteRead = .{},
     tailnet_page: RemoteRead = .{},
+    tailnet_catalog: RemoteRead = .{},
     tailnet_local_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
@@ -719,6 +722,7 @@ pub const AsyncWorker = struct {
         self.stopping.set(io);
         self.tailnet_watch.interrupt(io);
         self.tailnet_page.interrupt(io);
+        self.tailnet_catalog.interrupt(io);
         self.cancelHistory();
         self.cv.broadcast(io);
     }
@@ -736,6 +740,7 @@ pub const AsyncWorker = struct {
         if (self.tailnet_thread) |thread| thread.join();
         self.tailnet_watch.join();
         self.tailnet_page.join();
+        self.tailnet_catalog.join();
         if (self.tailnet_local_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
@@ -890,13 +895,19 @@ pub const AsyncWorker = struct {
                     self.pending.push(node);
                 }
             },
-            .tailnet_watch, .tailnet_page => {
+            .tailnet_watch, .tailnet_page, .tailnet_catalog => {
                 if (self.bg_thread == null) {
                     self.pending.push(node);
                 } else {
-                    const read = if (route == .tailnet_watch) &self.tailnet_watch else &self.tailnet_page;
+                    const read = switch (route) {
+                        .tailnet_watch => &self.tailnet_watch,
+                        .tailnet_catalog => &self.tailnet_catalog,
+                        else => &self.tailnet_page,
+                    };
                     if (read.thread == null) read.thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, route });
-                    read.interrupt(io);
+                    // Device catalogs coexist. Switching a chat cannot cancel
+                    // an unrelated device or delay sends behind an offline host.
+                    if (route != .tailnet_catalog) read.interrupt(io);
                     read.pending.push(node);
                 }
             },
@@ -1118,6 +1129,7 @@ pub const AsyncWorker = struct {
             .tailnet => &self.tailnet_pending,
             .tailnet_watch => &self.tailnet_watch.pending,
             .tailnet_page => &self.tailnet_page.pending,
+            .tailnet_catalog => &self.tailnet_catalog.pending,
             .tailnet_local => &self.tailnet_local_pending,
             .input => &self.input_pending,
         };
@@ -1134,6 +1146,7 @@ pub const AsyncWorker = struct {
             .tailnet => &self.tailnet_busy,
             .tailnet_watch => &self.tailnet_watch.busy,
             .tailnet_page => &self.tailnet_page.busy,
+            .tailnet_catalog => &self.tailnet_catalog.busy,
             .tailnet_local => &self.tailnet_local_busy,
             .input => &self.input_busy,
         };
@@ -1146,6 +1159,7 @@ pub const AsyncWorker = struct {
             if (node != null) switch (lane) {
                 .tailnet_watch => conn.stop = self.tailnet_watch.begin() orelse self.client.stop,
                 .tailnet_page => conn.stop = self.tailnet_page.begin() orelse self.client.stop,
+                .tailnet_catalog => conn.stop = self.tailnet_catalog.begin() orelse self.client.stop,
                 else => {},
             };
             self.mutex.unlock(io);

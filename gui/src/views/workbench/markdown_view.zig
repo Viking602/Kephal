@@ -1799,11 +1799,28 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
         try c.labelWeight(row.inset(.{ .left = 24 }), label, 12.5, .medium, c.palette.text_muted, false);
     } else if (bmp_tex) |tex| {
         const img_r = rect(body.x, body.y, body.w, bmp_h);
-        const hit = try c.control(b.w.childId(key, b.id("mermaid.img")), img_r, true);
-        try c.scene.image(c.pixels(img_r), 6 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+        const bmp_id = b.w.childId(key, b.id("mermaid.img"));
+        const hit = try c.control(bmp_id, img_r, true);
+        const rev = try b.image_lightbox.stepImageReveal(c, bmp_id, tex);
+        if (rev.animating or rev.opacity < 0.999) {
+            try c.box(img_r, 6, c.palette.surface_raised);
+        }
+        if (rev.scale > 1.0005) {
+            try c.scene.pushClip(c.pixels(img_r), 6 * c.scale);
+            defer c.scene.popClip() catch unreachable;
+            const img_first = c.scene.items.items.len;
+            const img_clip = c.scene.clips.items.len;
+            try c.scene.image(c.pixels(img_r), 0, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+            b.image_lightbox.applyImageReveal(c, img_first, img_clip, img_r, rev, true);
+        } else {
+            const img_first = c.scene.items.items.len;
+            const img_clip = c.scene.clips.items.len;
+            try c.scene.image(c.pixels(img_r), 6 * c.scale, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+            b.image_lightbox.applyImageReveal(c, img_first, img_clip, img_r, rev, false);
+        }
         if (hit.clicked) {
             if (bmp_path) |bp| {
-                f.s.lightbox.openImageFrom(bp, "Mermaid", img_r, 6, b.w.childId(key, b.id("mermaid.img")), 0);
+                f.s.lightbox.openImageFrom(bp, "Mermaid", img_r, 6, bmp_id, 0);
                 f.s.lightbox.setOpenInput(c.focus_visible);
             }
             c.requestFrame();
@@ -2427,6 +2444,8 @@ fn inlineImage(f: *b.Frame, key: u64, doc: *const md.Document, span: md.InlineSp
 // A label with emphasis or inline code can have several spans for one URL.
 // Keep prose selectable in mixed paragraphs and place their previews below.
 fn collectImages(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block) !BlockImages {
+    // Remote paths belong to the host. Never resolve them in the local checkout.
+    if (f.s.machines.host != null) return .{};
     var result: BlockImages = .{};
     var previous: ?md.Text = null;
     const items = block.spans.slice(doc.spans);
@@ -2561,7 +2580,23 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
                 else
                     raw_q;
                 const draw_radius = if (is_inline_svg) @as(f32, 0) else img.radius * c.scale;
-                try c.scene.image(draw_q, draw_radius, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                const rev = try b.image_lightbox.stepImageReveal(c, img.key, tex);
+                if (rev.animating or rev.opacity < 0.999) {
+                    try c.box(box, if (is_inline_svg) 0 else img.radius, c.palette.surface_raised);
+                }
+                if (rev.scale > 1.0005 and !is_inline_svg) {
+                    try c.scene.pushClip(draw_q, draw_radius);
+                    defer c.scene.popClip() catch unreachable;
+                    const img_first = c.scene.items.items.len;
+                    const img_clip = c.scene.clips.items.len;
+                    try c.scene.image(draw_q, 0, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                    b.image_lightbox.applyImageReveal(c, img_first, img_clip, box, rev, true);
+                } else {
+                    const img_first = c.scene.items.items.len;
+                    const img_clip = c.scene.clips.items.len;
+                    try c.scene.image(draw_q, draw_radius, tex.handle, .{ 0, 0, 1, 1 }, tex.handle);
+                    b.image_lightbox.applyImageReveal(c, img_first, img_clip, box, rev, false);
+                }
                 if (img.radius > 6) {
                     try c.border(box, img.radius, @splat(0), c.palette.border_subtle, 1);
                     if (img.link.len == 0 and hit.hovered and box.w >= 34 and box.h >= 34) {
@@ -2572,9 +2607,26 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
                 }
             }
         } else {
-            try c.border(img.box, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
-            try c.icon(if (img.link.len > 0) .external_link else .image, rect(img.box.x + 10, img.box.y + 7.75, 12.5, 12.5), c.palette.icon_muted);
-            try c.labelWeight(rect(img.box.x + 28.5, img.box.y, @max(0, img.box.w - 38.5), 28), img.alt, 12, b.weight(560), c.palette.text, false);
+            const img_slot: b.image_lightbox.ImageSize = if (images.len > 1) .inline_group else .inline_view;
+            const loading = if (f.s.images) |*cache| cache.isInFlight(img.path, img_slot) else false;
+            if (loading) try b.image_lightbox.markImageLoading(c, img.key);
+            if (img.known_size and img.box.h >= 56) {
+                try c.box(img.box, img.radius, c.palette.surface_raised);
+                const side = @min(@as(f32, 24), @min(img.box.w, img.box.h) * 0.45);
+                const show_caption = img.alt.len > 0 and img.box.h >= side + 36 and img.box.w >= 72;
+                const icon_y = img.box.y + (img.box.h - side) * 0.5 - (if (show_caption) @as(f32, 9) else 0);
+                try c.icon(if (img.link.len > 0) .external_link else .image, rect(img.box.x + (img.box.w - side) * 0.5, icon_y, side, side), c.palette.icon_muted);
+                if (show_caption) {
+                    try c.label(rect(img.box.x + 12, icon_y + side + 6, img.box.w - 24, 18), img.alt, 11.5, c.palette.text_muted, true);
+                }
+                if (loading) try b.image_lightbox.paintLoadingSheen(c, img.box, img.radius, true);
+                try c.border(img.box, img.radius, @splat(0), c.palette.border_subtle, 1);
+            } else {
+                try c.border(img.box, 8, if (hit.hovered) c.palette.surface_hover else c.palette.surface, c.palette.border_subtle, 1);
+                if (loading) try b.image_lightbox.paintLoadingSheen(c, img.box, 8, true);
+                try c.icon(if (img.link.len > 0) .external_link else .image, rect(img.box.x + 10, img.box.y + 7.75, 12.5, 12.5), c.palette.icon_muted);
+                try c.labelWeight(rect(img.box.x + 28.5, img.box.y, @max(0, img.box.w - 38.5), 28), img.alt, 12, b.weight(560), c.palette.text, false);
+            }
             if (hit.clicked and img.local and img.link.len == 0) try f.emit(.{ .open_link = img.url });
         }
         if (hit.clicked and img.link.len > 0) try f.emit(.{ .open_link = img.link });
