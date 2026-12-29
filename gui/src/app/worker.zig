@@ -85,10 +85,35 @@ pub fn decodeRawSegments(a: Allocator, bytes: []const u8) !SnapshotV2Delta {
     return out;
 }
 
+pub const PreviewPage = struct {
+    pub const limit = 48;
+    const budget = 1 << 20;
+    timeline: std.json.Parsed(?[]const p.Entry),
+    has_older: bool,
+
+    pub fn decode(a: Allocator, bytes: []const u8) !PreviewPage {
+        if (bytes.len > budget) return error.PreviewTooLarge;
+        // A compact struct root can store strings in the Parsed header.
+        // An optional root guarantees an independently movable timeline arena.
+        const parsed = try shared.timeline_json.parse(?p.History, a, bytes, p.parse_options);
+        errdefer parsed.deinit();
+        const page = parsed.value orelse return error.NoPreview;
+        const rows = page.Entries orelse return error.NoPreview;
+        if (rows.len == 0) return error.NoPreview;
+        if (rows.len > limit or parsed.arena.queryCapacity() > budget) return error.PreviewTooLarge;
+        return .{ .timeline = .{ .arena = parsed.arena, .value = rows }, .has_older = page.HasOlder };
+    }
+
+    pub fn deinit(page: PreviewPage) void {
+        page.timeline.deinit();
+    }
+};
+
 pub const Decoded = union(enum) {
     none,
     snapshot: std.json.Parsed(p.Snapshot),
     snapshot_v2: SnapshotV2Delta,
+    preview: PreviewPage,
     thread_markers: std.json.Parsed(p.ThreadMarkers),
     connect_info: std.json.Parsed(p.ConnectInfo),
     settings: std.json.Parsed(p.SettingsState),
@@ -118,6 +143,7 @@ pub const Completion = struct {
     timeout_ms: u32 = 0,
     streaming: bool = false,
     selection_read: bool = false,
+    preview: bool = false,
     history_floor: i64 = 0,
     history_detail: bool = false,
     /// Periodic recovery signal. A successful ping here requests a snapshot
@@ -883,6 +909,20 @@ pub const AsyncWorker = struct {
             .@"thread.markers" => 5000,
         }, .selection);
     }
+    /// Use the compact WAL reader on the query lane. A speculative read must
+    /// never queue ahead of a click on the snapshot lane or load the prefix.
+    pub fn previewTimeline(self: *AsyncWorker, thread: []const u8) !u64 {
+        const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
+            .ThreadID = thread,
+            .Before = std.math.maxInt(i64),
+            .Limit = PreviewPage.limit,
+            .Compact = true,
+            .Summaries = true,
+        }, .{ .emit_null_optional_fields = false });
+        defer self.allocator.free(params);
+        return self.enqueue("history", "", params, 3000, .preview);
+    }
+
     pub fn loadHistory(self: *AsyncWorker, thread: []const u8, before: i64) !u64 {
         const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
             .ThreadID = thread,
@@ -959,6 +999,7 @@ pub const AsyncWorker = struct {
         normal,
         stream,
         selection,
+        preview,
         whole: i64,
         detail: i64,
     };
@@ -967,7 +1008,7 @@ pub const AsyncWorker = struct {
         const streaming = mode == .stream;
         const a = self.allocator;
         const node = try a.create(Completion);
-        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection };
+        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection, .preview = mode == .preview };
         errdefer node.deinit();
         node.method = try a.dupe(u8, method);
         node.command_id = try a.dupe(u8, command_id);
@@ -1328,7 +1369,13 @@ pub const AsyncWorker = struct {
                 conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms);
             if (!job.streaming and (selection == null or !selection.?.isSet())) {
                 if (call_res) |res| {
-                    job.decoded = preDecode(self.allocator, job.method, res);
+                    if (job.preview) {
+                        if (res.codec == .json and res.response.value.@"error" == null) {
+                            if (PreviewPage.decode(self.allocator, res.response.value.result.bytes)) |page|
+                                job.decoded = .{ .preview = page }
+                            else |_| {}
+                        }
+                    } else job.decoded = preDecode(self.allocator, job.method, res);
                 } else |_| {}
             }
             job.outcome = .{ .rpc = call_res };

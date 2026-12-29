@@ -89,6 +89,24 @@ const CliRow = union(enum) {
 
 const Index = std.AutoHashMapUnmanaged(u64, usize);
 
+/// Borrow no snapshot pointers. Prefer the pointer target, then visible
+/// running sessions, then the remaining rows in display order.
+const PreviewRows = struct {
+    revision: u64 = 0,
+    indices: [b.Store.preview_capacity]usize = undefined,
+    len: usize = 0,
+    priority_end: usize = 0,
+
+    fn add(self: *PreviewRows, index: usize, pointed: bool, running: bool) void {
+        const at = if (pointed) 0 else if (running) self.priority_end else self.len;
+        if (at >= self.indices.len) return;
+        self.len = @min(self.len + 1, self.indices.len);
+        std.mem.copyBackwards(usize, self.indices[at + 1 .. self.len], self.indices[at .. self.len - 1]);
+        self.indices[at] = index;
+        if (running or pointed) self.priority_end = @min(self.priority_end + 1, self.len);
+    }
+};
+
 pub const State = struct {
     machines: b.machines.State = .{},
 
@@ -129,6 +147,7 @@ pub const State = struct {
     companions: b.core.virtual_list.VirtualList,
     companions_closed: bool = false,
     rows: std.ArrayList(RowEntry) = .empty,
+    preview_rows: PreviewRows = .{},
     projects: Index = .empty,
     threads: Index = .empty,
     runs: Index = .empty,
@@ -1374,6 +1393,11 @@ fn paintRowContent(c: *b.C, f: *b.Frame, entry: RowEntry, r: b.R) !void {
                 if (remote.ActiveRunID.len == 0 or dev.group.?.failed) break :blk null;
                 break :blk .{ .ID = remote.ActiveRunID, .ThreadID = t.ID, .State = remote.ActiveState, .StartedAt = remote.ActiveSince };
             } else if (s.runs.get(key)) |run_index| f.store.active_runs[run_index] else null;
+            if (device == null and !selected and !tile.intersect(c.layer.clip).isEmpty() and
+                (!s.suppress_row_hover or s.sel_scrub.active()))
+            {
+                s.preview_rows.add(i, tile.contains(c.pointer) and c.layout.focus_trap == null, run != null);
+            }
             const badge = (s.wait_phases.get(key) orelse WaitPhase.none).badge(f.s);
             const waiting = badge.len != 0;
             const running = !waiting and b.isAnimatingRun(f, run);
@@ -1842,6 +1866,7 @@ fn paintRailFlyout(f: *b.Frame, rail_area: b.R) !void {
             const t = threads[ti];
             const tr_r = rect(pop.x + 6, y, pop.w - 12, 30);
             const hit = try c.control(w.childId(b.id("side.rail.flyout.row"), idx), tr_r, true);
+            if (!b.same(t.ID, f.store.active_thread)) s.preview_rows.add(ti, tr_r.contains(c.pointer), s.runs.contains(hash(t.ID)));
             const rt = @import("model_catalog.zig").canonical(t.Runtime);
             if (rt.len > 0) try c.runtimeBrand(rt, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), null) else try c.icon(.message_square, rect(tr_r.x + 8, tr_r.y + 7, 15, 15), c.palette.icon_muted);
             try c.labelWeight(rect(tr_r.x + 28, tr_r.y, tr_r.w - 36, tr_r.h), b.fallback(t.Title, f.s.tr("New thread", "新会话")), 12.5, .regular, c.palette.text, false);
@@ -2591,6 +2616,7 @@ const terminal_side_w: f32 = 264;
 
 pub fn paint(f: *b.Frame, r: b.R) !f32 {
     const s = &f.s.side;
+    s.preview_rows = .{ .revision = f.store.dirty_sidebar };
     if (f.s.surface.chrome().sidebar_slot == .terminal) return paintTerminalSide(f, r);
     const c = f.c;
     if (c.layout.focus_trap == null) for (c.events.items) |e| {
@@ -3199,6 +3225,16 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     try themeButton(f, rect(util_start_x + @as(f32, if (utility) 34 * 3 else 0), dock_y + 6, 32, 32));
 }
 
+test "sidebar preview budget keeps the pointer target and running rows ahead of idle rows" {
+    var rows = PreviewRows{};
+    for (0..b.Store.preview_capacity + 4) |i| rows.add(i, false, false);
+    rows.add(20, false, true);
+    rows.add(21, true, false);
+    rows.add(22, false, true);
+    try std.testing.expectEqual(b.Store.preview_capacity, rows.len);
+    try std.testing.expectEqualSlices(usize, &.{ 21, 20, 22, 0, 1 }, rows.indices[0..5]);
+}
+
 test "sidebar hover actions stay out of scrolling rows and return at rest" {
     const a = std.testing.allocator;
     const c = try b.C.init(a, null);
@@ -3216,6 +3252,7 @@ test "sidebar hover actions stay out of scrolling rows and return at rest" {
         state.side.suppress_row_hover = scrolling;
         const first = c.layer.regions.items.len;
         try paintRowContent(c, &f, .{ .kind = .{ .thread = 0 } }, rect(0, 0, 300, 42));
+        try std.testing.expectEqual(@as(usize, @intFromBool(!scrolling)), state.side.preview_rows.len);
         for ([_][]const u8{ "archive_btn", "more_btn" }) |action| {
             const id = b.keyId(hash("t"), action);
             const visible = for (c.layer.regions.items[first..]) |reg| {

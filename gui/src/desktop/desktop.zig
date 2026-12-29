@@ -890,6 +890,7 @@ pub const Desktop = struct {
         if (d.worker) |q| {
             const before = d.store.dirty_any;
             _ = try data.drainStore(d, q);
+            d.warmSidebar(q);
             // A shutdown reply may race the startup/recovery launcher. Start
             // exactly once after the previous launcher has been joined.
             if (d.restart_phase == .queued and !d.quit and d.starter == null) {
@@ -1205,6 +1206,12 @@ pub const Desktop = struct {
     }
     pub fn select(d: *Desktop, project: Str, thread: Str) !void {
         return d.selectImpl(project, thread, false);
+    }
+    fn warmSidebar(d: *Desktop, queue: *app.worker.AsyncWorker) void {
+        if (d.quit or !d.c.scheduler.window_visible or d.overlay() or d.work.surface != .desktop or
+            d.work.mode != .chat or d.work.side.list.isActivelyScrolling()) return;
+        const rows = &d.work.side.preview_rows;
+        d.store.warmTimelines(queue, rows.revision, rows.indices[0..rows.len]);
     }
     pub fn selectInitialProject(d: *Desktop, project: Str, thread: Str) !void {
         return d.selectImpl(project, thread, d.prefs.value.ProjectWorkspaces == null);
@@ -2198,6 +2205,7 @@ pub const Desktop = struct {
         if (d.worker) |queue| {
             const thread = if (!d.catalog.tailnet.on_stage and d.store.connected and !d.store.timeline_pending) d.store.active_thread else "";
             try d.store.details.sync(d.store.allocator, queue, thread, d.work.timeline.wanted_details.items);
+            if (work_jobs.len == 0) d.warmSidebar(queue);
         }
         if (d.terminal_is_cli and d.activeCliPtyBlock() == null) data.syncTerminal(d) catch |err| d.notice(@errorName(err));
         if (d.work.mode != .chat) try d.paintSurface(d.work.content_rect, d.work.stage_rect, .studio);
@@ -2389,6 +2397,57 @@ pub const Desktop = struct {
         return mode;
     }
 };
+
+test "first click on a visible running session paints its own messages and queue before the snapshot arrives" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const q = try app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = dir }, null, null);
+    defer q.destroy();
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    d.c.scheduler.window_visible = true;
+    d.store.connected = true;
+    try d.store.select("p", "a");
+    const catalog =
+        \\{"CutoffSeq":12,"Projects":[{"ID":"p","Name":"Local"}],
+        \\"Threads":[{"ID":"a","ProjectID":"p","Title":"A"},{"ID":"b","ProjectID":"p","Title":"B"}],
+        \\"Runs":[{"ThreadID":"b","ID":"next","State":"queued","Input":"Next question"},
+        \\{"ThreadID":"b","ID":"live","State":"running","Runtime":"codex","Epoch":2}],
+    ;
+    const tail =
+        \\[{"ID":"in","RunID":"live","Seq":1,"Kind":"input","Text":"Question"},
+        \\{"ID":"out","RunID":"live","Seq":2,"Kind":"assistant","Text":"Already here","Status":"completed"}]
+    ;
+    try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, t.allocator, catalog ++
+        \\"Timeline":[{"ID":"unrelated","Seq":1,"Kind":"input","Text":"Previous conversation"}]}
+    ), "a");
+    d.store.refresh_snapshot = false;
+    d.store.refresh_nav_markers = false;
+    _ = try d.frame(1280, 800, 1, 1, false);
+    d.warmSidebar(q);
+    q.flushPending();
+    const request = q.take() orelse return error.MissingPreview;
+    q.putBackFront(request);
+    try t.expect(request.preview);
+    request.decoded = .{ .preview = try app.worker.PreviewPage.decode(t.allocator, "{\"Entries\":" ++ tail ++ "}") };
+    _ = try d.store.drainAsyncResults(q);
+    try d.store.select("p", "b");
+    const timeline = &d.work.timeline;
+    _ = try d.frame(1280, 800, 1, 1.016, false);
+    try t.expect(d.store.refresh_snapshot and !d.store.timeline_pending);
+    try t.expect(timeline.loading_since == null and timeline.rows_painted > 0);
+    try t.expectEqualStrings("Already here", d.store.timeline[1].Text);
+    try t.expectEqual(1, timeline.queued_runs.items.len);
+    const painted = timeline.segments.items.len;
+    try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, t.allocator, catalog ++ "\"Timeline\":" ++ tail ++ "}"), "b");
+    _ = try d.frame(1280, 800, 1, 1.24, false);
+    try t.expectEqual(painted, timeline.segments.items.len);
+    try t.expect(timeline.known_seeded and timeline.list.following_bottom and timeline.loading_since == null);
+}
 
 test "theme waves keep the root draw lists alive across frame arena resets" {
     const t = std.testing;

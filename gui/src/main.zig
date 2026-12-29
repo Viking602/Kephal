@@ -324,6 +324,7 @@ const Host = struct {
             }
         }
         var drained_work = false;
+        const waiting_for_timeline = d.store.timeline_pending;
         if (d.awakened or d.store.refresh_snapshot or d.store.refresh_nav_markers or (d.pane_reload_pending and d.store.connected and d.starter == null)) {
             const before = d.store.dirty_any;
             const requested = d.c.requested;
@@ -399,7 +400,9 @@ const Host = struct {
         // vsync period first. Likewise, if the previous frame was a no-op (.unchanged, e.g. a
         // terminal keydown frame that dispatched IPC without changing pixels), paint the
         // returning echo right away without waiting for another vsync interval.
-        const immediate_wake = became_visible or (loop.was_idle and (had_input or drained_work or timer_fired or d.c.requested)) or (loop.last_unchanged and drained_work);
+        const selection_ready = waiting_for_timeline and !d.store.timeline_pending;
+        const immediate_wake = became_visible or selection_ready or
+            (loop.was_idle and (had_input or drained_work or timer_fired or d.c.requested)) or (loop.last_unchanged and drained_work);
         if ((frame_due or immediate_wake) and h.frameRate(d) != 0) {
             if (loop.was_idle) {
                 // Re-anchor the frame clock when waking from 0-FPS idle so newly
@@ -445,12 +448,12 @@ const Host = struct {
                 // frame immediately settles (e.g. one pointer move).
                 loop.trim = .{ .dirty = true };
             }
-            // Selection actions run after paint. Drain any ready reply and
-            // present the selected thread before sleeping for another vsync.
-            if (d.c.requested and (selection != d.store.selection_generation or
-                was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay())))
-            {
-                h.immediate_followup = true;
+            // Selection actions run after paint. Present a ready tail immediately.
+            // On a cold miss let the IPC wake race the next normal frame instead
+            // of forcing an empty chat to the display in this same turn.
+            const surface_changed = was_cli != d.work.surface.usesSessions() or (!had_overlay and d.overlay());
+            if (d.c.requested and (selection != d.store.selection_generation or surface_changed)) {
+                h.immediate_followup = surface_changed or !d.store.timeline_pending or d.store.pending_snapshot == null;
                 loop.allow_followup = true;
             }
             // Keep GPU work on demand so event handling can resume after the
