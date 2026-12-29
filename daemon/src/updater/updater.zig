@@ -382,23 +382,36 @@ fn newerThanNightly(ar: Allocator, base: []const u8, repo: []const u8, current: 
     return installed.len != 0 and std.mem.order(u8, published, installed) == .gt;
 }
 
-/// Keep the usual single request when the first page has a versioned release.
-/// A full page of nightlies or other ineligible releases must not hide it.
+const releases_per_page = 100;
+const releases_path = std.fmt.comptimePrint("/releases?per_page={d}&page=", .{releases_per_page});
+
+/// GitHub returns releases by date. A maintenance release can precede a higher
+/// version on another page, and an entire page can consist of nightlies.
 fn runCheck(a: Allocator, base_url: []const u8, repo: []const u8, ctx: Ctx, include_prerelease: bool, fail: *CheckFailure) !CheckOutcome {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ar = arena.allocator();
     const target = if (repo.len > 0) repo else default_repo;
     const best = blk: {
+        var highest: ?Best = null;
         var page: usize = 1;
         while (true) : (page += 1) {
-            const url = try std.fmt.allocPrint(ar, "{s}/repos/{s}/releases?per_page=20&page={d}", .{ base_url, target, page });
-            const parsed = (try releaseJson(ar, url, fail)) orelse return fail.set("GitHub repository {s} was not found (HTTP 404)", .{target});
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const tmp = scratch.allocator();
+            const url = try std.fmt.allocPrint(tmp, "{s}/repos/{s}" ++ releases_path ++ "{d}", .{ base_url, target, page });
+            const parsed = (try releaseJson(tmp, url, fail)) orelse return fail.set("GitHub repository {s} was not found (HTTP 404)", .{target});
             if (parsed != .array) return fail.set("parse GitHub Releases JSON: expected an array", .{});
-            if (try selectBestRelease(ar, parsed.array.items, include_prerelease)) |found| break :blk found;
-            if (parsed.array.items.len < 20) return .{ .status = "no_releases" };
-            _ = arena.reset(.free_all);
+            if (try selectBestRelease(tmp, parsed.array.items, include_prerelease)) |found| {
+                if (highest == null or isNewer(found.version, highest.?.version)) {
+                    // Keep only the best page alive for asset and checksum selection.
+                    std.mem.swap(std.heap.ArenaAllocator, &arena, &scratch);
+                    highest = found;
+                }
+            }
+            if (parsed.array.items.len < releases_per_page) break;
         }
+        break :blk highest orelse return .{ .status = "no_releases" };
     };
     const rel = best.obj;
 
@@ -1177,6 +1190,7 @@ const FakeRelease = struct {
     port: u16 = 0,
     found: bool = true,
     nightly_page: bool = false,
+    hotfix: []const u8 = "v9.8.1",
     /// A non-zero value makes the release list answer with this HTTP status.
     fail_status: u16 = 0,
     bad_sum: bool = false,
@@ -1210,15 +1224,18 @@ const FakeRelease = struct {
                 \\{"prerelease":true,"published_at":"2026-12-31T00:00:00Z"}
             );
         }
-        const first = std.mem.eql(u8, req.target, releases ++ "?per_page=20&page=1");
-        if (first and self.nightly_page) {
+        const pages = "/repos/" ++ default_repo ++ releases_path;
+        const first = std.mem.eql(u8, req.target, pages ++ "1");
+        const second = std.mem.eql(u8, req.target, pages ++ "2");
+        if (self.nightly_page and (first or second)) {
             const item = struct { tag_name: []const u8 = "nightly-abc1234", prerelease: bool = true }{};
-            const entries: [20]@TypeOf(item) = @splat(item);
+            var entries: [releases_per_page]@TypeOf(item) = @splat(item);
+            if (second) entries[0] = .{ .tag_name = self.hotfix, .prerelease = false };
             const body = std.json.Stringify.valueAlloc(pa, entries, .{}) catch return;
             defer pa.free(body);
             return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json", body);
         }
-        if (first or (self.nightly_page and std.mem.eql(u8, req.target, releases ++ "?per_page=20&page=2"))) {
+        if (first or (self.nightly_page and std.mem.eql(u8, req.target, pages ++ "3"))) {
             if (self.fail_status != 0) return http.LoopbackServer.writeResponse(pa, cfd, self.fail_status, "application/json", "{\"message\":\"boom\"}");
             if (!self.found) return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json", "[]");
             const ext = if (builtin.os.tag == .macos) ".dmg" else ".tar.gz";
@@ -1482,6 +1499,21 @@ test "updater.check looks past nightlies and dates stable upgrades for commit bu
         try t.expectEqualStrings("9.9.9", st.value.check.latest.?.version);
         try t.expectEqualStrings(if (expected) "available" else "up_to_date", st.value.check.status);
     }
+}
+
+test "updater.check keeps a higher version when later pages contain older versions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var env: FakeEnv = .{};
+    try env.start(a, "x");
+    defer env.stop(a);
+    env.fake.nightly_page = true;
+    env.fake.hotfix = "v10.0.1";
+    const body = try rpcAlloc(a, "updater.check", "{}", env.ctx());
+    defer a.free(body);
+    const st = try parseState(a, body);
+    defer st.deinit();
+    try t.expectEqualStrings("10.0.1", st.value.check.latest.?.version);
 }
 
 test "updater.check reads the release list and honours include_prerelease" {
