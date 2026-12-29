@@ -2352,7 +2352,8 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_engine_action => |act| switch (act) {
             .install => try d.rpc("browser.install", .{}),
-            .retry, .restart => try d.rpc("browser.ensure", .{ .force = true }),
+            .retry => if (d.pane.browser.surface_unavailable) @import("browser.zig").retry(d) else try d.rpc("browser.ensure", .{ .force = true }),
+            .restart => try d.rpc("browser.ensure", .{ .force = true }),
         },
         .browser_clear_data => |v| {
             const kind: Str = if (v.cache and v.cookies) "all" else if (v.cookies) "cookies" else "cache";

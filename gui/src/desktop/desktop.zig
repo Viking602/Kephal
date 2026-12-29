@@ -2324,6 +2324,9 @@ pub const Desktop = struct {
         // Texture uploads can start a command buffer during paint. Wait until
         // it has been submitted so a busy live feed still reaches the sweep.
         const mode = try c.finishFrame(present);
+        if (present and d.catalog.browser_reveal != null) {
+            if (r != null and r.?.present_deferred) c.requestFrame() else data.browserFrameSubmitted(d);
+        }
         // Periodically reclaim stale offscreen clip masks, scroll-blit caches,
         // and transient blur/upload buffers without invalidating caller-owned textures.
         if (r) |renderer| if (renderer.cb == null and d.wave == null) {

@@ -227,6 +227,7 @@ pub const State = struct {
     language: ws.Language = .en,
     a: A,
     engine: @FieldType(shm.BrowserState, "engine") = .{},
+    surface_unavailable: bool = false,
     tabs: []const Record = &.{},
     bookmarks: []const shm.BrowserBookmark = &.{},
     history: []const shm.BrowserHistoryEntry = &.{},
@@ -284,6 +285,7 @@ pub const State = struct {
     synced_tab: ?u64 = null,
     synced_url: u64 = 0,
     presented_tab: u64 = 0,
+    revealing_tab: u64 = 0,
     last_size: ?Resize = null,
     focus_find: bool = false,
     focus_address: bool = false,
@@ -345,6 +347,24 @@ pub const State = struct {
                 entry.texture.drop(self.renderer);
                 entry.uploaded_seq = null;
             }
+        }
+    }
+
+    /// A new engine can reuse the old pool and sequence numbers. Discard
+    /// their comparison baselines and in-progress gestures on detach.
+    pub fn detachSurface(self: *State) void {
+        self.reader = null;
+        self.last_size = null;
+        self.captured_buttons = 0;
+        self.composing = false;
+        self.pointer_inside = false;
+        self.last_click = null;
+        self.last_click_count = 0;
+        for (self.caches.items) |*entry| {
+            entry.pool = null;
+            entry.last_pixels_seq = null;
+            entry.pending = null;
+            entry.has_live_cursor = false;
         }
     }
 
@@ -1229,7 +1249,7 @@ pub fn navigateFromLibrary(sink: Sink, tab: u64, url: []const u8) void {
 
 fn engineNeedsBanner(s: *const State) bool {
     const st = s.engine.status;
-    if (s.engine.hung or s.engine.install.@"error".len > 0) return true;
+    if (s.surface_unavailable or s.engine.hung or s.engine.install.@"error".len > 0) return true;
     if (st.len == 0 or
         std.ascii.eqlIgnoreCase(st, "ready") or
         std.ascii.eqlIgnoreCase(st, "installed") or
@@ -1246,7 +1266,7 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
     const st = s.engine.status;
-    const is_err = s.engine.hung or s.engine.install.@"error".len > 0 or std.ascii.eqlIgnoreCase(st, "error") or std.ascii.eqlIgnoreCase(st, "unavailable");
+    const is_err = s.surface_unavailable or s.engine.hung or s.engine.install.@"error".len > 0 or std.ascii.eqlIgnoreCase(st, "error") or std.ascii.eqlIgnoreCase(st, "unavailable");
     const is_downloading = std.ascii.eqlIgnoreCase(st, "downloading") or std.ascii.eqlIgnoreCase(st, "installing") or std.ascii.eqlIgnoreCase(st, "verifying");
     const width = @max(0, @min(356, bar.w - 32));
     const card = rect(bar.x + (bar.w - width) / 2, bar.y + (bar.h - 174) / 2, width, 174);
@@ -1261,7 +1281,9 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     try c.icon(icon, icon_tile.inset(.all(11)), if (is_err) p.danger else p.accent);
     const act_w: f32 = if (is_downloading) 0 else 92;
     const text_w = inner.w;
-    const msg = if (s.engine.install.@"error".len > 0)
+    const msg = if (s.surface_unavailable)
+        tr(lang, "Browser disconnected. Retry to reconnect.", "浏览器连接中断，请重试。")
+    else if (s.engine.install.@"error".len > 0)
         s.engine.install.@"error"
     else if (s.engine.hung)
         tr(lang, "Browser engine is unresponsive.", "浏览器引擎无响应。")
@@ -1600,6 +1622,12 @@ fn drawPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const cursor: core.layout.CursorKind = if (entry.has_live_cursor) entry.live_cursor else parseCursorKind(t.cursor);
     try c.region(page_id, r, true, cursor);
     try c.box(r, 0, c.palette.canvas);
+    if (s.revealing_tab == t.tab_id and t.agent_driven and isNewTabUrl(t.url)) {
+        const center = r.y + r.h * 0.5;
+        try c.icon(.globe, rect(r.x + r.w * 0.5 - 13, center - 29, 26, 26), c.palette.text_muted);
+        try c.label(rect(r.x, center + 6, r.w, 22), tr(s.language, "Opening page…", "正在打开网页…"), 13, c.palette.text_muted, true);
+        return;
+    }
     if (isNewTabUrl(t.url)) {
         try paintNewTabPage(c, r, s, tab, sink);
         return;
@@ -2200,6 +2228,24 @@ test "the new-tab search box supports shortcuts before the engine creates a tab"
     try host.send(c, .{ .key_down = testKey('T', .{ .ctrl = true }) });
     try tester.advance(16);
     try t.expectEqual(1, host.new_tabs);
+}
+
+test "browser reconnect accepts reused frame IDs and forgets held input" {
+    const t = std.testing;
+    var state = try State.init(t.allocator);
+    defer state.deinit();
+    const item = try state.cache(7);
+    item.pool = 1;
+    item.last_pixels_seq = 87;
+    item.pending = .{ .seq = 87, .width = 1, .height = 1 };
+    state.captured_buttons = 1;
+    state.composing = true;
+    state.detachSurface();
+    try t.expect(item.pool == null and item.last_pixels_seq == null and item.pending == null);
+    try t.expect(state.captured_buttons == 0 and !state.composing);
+    state.engine.status = "ready";
+    state.surface_unavailable = true;
+    try t.expect(engineNeedsBanner(&state));
 }
 
 test "browser trim keeps pending pixels and the current texture across tab changes" {
