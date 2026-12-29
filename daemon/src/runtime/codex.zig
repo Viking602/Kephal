@@ -18,8 +18,12 @@ const Tokens = struct {
 
     fn parse(bucket: ?std.json.ObjectMap) Tokens {
         const read = @max(0, getInt(bucket, "cachedInputTokens"));
-        const input = @max(read, getInt(bucket, "inputTokens")) - read;
-        const write = @max(0, getInt(bucket, "cacheCreationInputTokens"));
+        // app-server includes both cache buckets in inputTokens. The legacy
+        // cacheCreationInputTokens counter was reported separately.
+        const included_write = @max(0, getInt(bucket, "cacheWriteInputTokens"));
+        const cached = read +| included_write;
+        const input = @max(cached, getInt(bucket, "inputTokens")) - cached;
+        const write = if (included_write > 0) included_write else @max(0, getInt(bucket, "cacheCreationInputTokens"));
         const output = @max(0, getInt(bucket, "outputTokens"), getInt(bucket, "reasoningOutputTokens"));
         return .{
             .input = input,
@@ -752,6 +756,32 @@ fn getOptI32(m: ?std.json.ObjectMap, k: []const u8) ?i32 {
     const map = m orelse return null;
     const v = map.get(k) orelse return null;
     return if (v == .integer) @intCast(std.math.clamp(v.integer, std.math.minInt(i32), std.math.maxInt(i32))) else null;
+}
+
+test "Codex app-server splits cached reads and writes once across consecutive tool steps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tracker: TurnUsage = .{};
+    const first = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"tokenUsage":{"total":{"totalTokens":1032,"inputTokens":1000,"cachedInputTokens":700,"cacheWriteInputTokens":0,"outputTokens":32,"reasoningOutputTokens":11}}}
+    , .{});
+    try std.testing.expectEqual(300, tracker.sample(first.object).?.input_tokens);
+    const second = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"tokenUsage":{"total":{"totalTokens":2136,"inputTokens":2100,"cachedInputTokens":1650,"cacheWriteInputTokens":10,"outputTokens":36,"reasoningOutputTokens":11},"last":{"totalTokens":1104,"inputTokens":1100,"cachedInputTokens":950,"cacheWriteInputTokens":10,"outputTokens":4}}}
+    , .{});
+    const result = tracker.sample(second.object).?;
+    try std.testing.expectEqual(440, result.input_tokens);
+    try std.testing.expectEqual(1650, result.cache_read_tokens);
+    try std.testing.expectEqual(10, result.cache_write_tokens);
+    try std.testing.expectEqual(36, result.output_tokens);
+    try std.testing.expectEqual(2136, result.total_tokens);
+    try std.testing.expectEqual(1104, result.context_tokens);
+    try std.testing.expect(tracker.sample(second.object) == null);
+    const legacy = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"inputTokens":100,"cachedInputTokens":60,"cacheCreationInputTokens":15}
+    , .{});
+    try std.testing.expectEqual(Tokens{ .input = 40, .read = 60, .write = 15, .total = 115 }, Tokens.parse(legacy.object));
 }
 
 test "Codex native JSON-RPC protocol parses text, reasoning, tool details, usage, and turn completion" {
