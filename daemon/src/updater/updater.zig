@@ -357,27 +357,49 @@ const CheckOutcome = struct {
     release: ?Release = null,
 };
 
-/// Asks "<base_url>/repos/<repo>/releases?per_page=20" (as Go does), picks the
-/// highest non-draft release (prereleases only when include_prerelease is set),
-/// then picks the asset for this platform and resolves its SHA-256 (asset digest,
-/// else a SHA256SUMS asset). A failure returns error.UpdateCheckFailed and fills
-/// "fail" with the reason.
+fn releaseJson(ar: Allocator, url: []const u8, fail: *CheckFailure) !?std.json.Value {
+    const resp = http.fetch(ar, .{ .url = url, .headers = &gh_headers, .timeout_ms = 15_000, .max_body_bytes = 8 << 20 }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return fail.set("failed to reach GitHub Releases: {t}", .{err}),
+    };
+    if (resp.status == 404) return null;
+    if (resp.status == 403 or resp.status == 429) return fail.set("GitHub API rate limit exceeded (HTTP {d})", .{resp.status});
+    if (resp.status < 200 or resp.status >= 300) return fail.set("GitHub Releases returned HTTP {d}", .{resp.status});
+    return std.json.parseFromSliceLeaky(std.json.Value, ar, resp.body, .{}) catch return fail.set("parse GitHub Releases JSON: invalid JSON", .{});
+}
+
+/// A commit ID has no semantic ordering. Only offer a versioned release to
+/// a nightly installation if it was published after that exact nightly.
+fn newerThanNightly(ar: Allocator, base: []const u8, repo: []const u8, current: []const u8, candidate: std.json.ObjectMap, fail: *CheckFailure) !bool {
+    if (current.len < 7 or current.len > 40 or std.mem.indexOfNone(u8, current, "0123456789abcdef") != null) return false;
+    const published = str(candidate, "published_at");
+    if (published.len == 0) return false;
+    const url = try std.fmt.allocPrint(ar, "{s}/repos/{s}/releases/tags/nightly-{s}", .{ base, repo, current });
+    const entry = (try releaseJson(ar, url, fail)) orelse return false;
+    if (entry != .object or flag(entry.object, "draft") or !flag(entry.object, "prerelease")) return false;
+    // GitHub returns both timestamps in the same UTC ISO 8601 format.
+    const installed = str(entry.object, "published_at");
+    return installed.len != 0 and std.mem.order(u8, published, installed) == .gt;
+}
+
+/// Keep the usual single request when the first page has a versioned release.
+/// A full page of nightlies or other ineligible releases must not hide it.
 fn runCheck(a: Allocator, base_url: []const u8, repo: []const u8, ctx: Ctx, include_prerelease: bool, fail: *CheckFailure) !CheckOutcome {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const ar = arena.allocator();
     const target = if (repo.len > 0) repo else default_repo;
-    const url = try std.fmt.allocPrint(ar, "{s}/repos/{s}/releases?per_page=20", .{ base_url, target });
-    const resp = http.fetch(ar, .{ .url = url, .headers = &gh_headers, .timeout_ms = 15_000, .max_body_bytes = 8 << 20 }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return fail.set("failed to reach GitHub Releases: {t}", .{err}),
+    const best = blk: {
+        var page: usize = 1;
+        while (true) : (page += 1) {
+            const url = try std.fmt.allocPrint(ar, "{s}/repos/{s}/releases?per_page=20&page={d}", .{ base_url, target, page });
+            const parsed = (try releaseJson(ar, url, fail)) orelse return fail.set("GitHub repository {s} was not found (HTTP 404)", .{target});
+            if (parsed != .array) return fail.set("parse GitHub Releases JSON: expected an array", .{});
+            if (try selectBestRelease(ar, parsed.array.items, include_prerelease)) |found| break :blk found;
+            if (parsed.array.items.len < 20) return .{ .status = "no_releases" };
+            _ = arena.reset(.free_all);
+        }
     };
-    if (resp.status == 404) return fail.set("GitHub repository {s} was not found (HTTP 404)", .{target});
-    if (resp.status == 403 or resp.status == 429) return fail.set("GitHub API rate limit exceeded (HTTP {d})", .{resp.status});
-    if (resp.status < 200 or resp.status >= 300) return fail.set("GitHub Releases returned HTTP {d}", .{resp.status});
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, ar, resp.body, .{}) catch return fail.set("parse GitHub Releases JSON: invalid JSON", .{});
-    if (parsed != .array) return fail.set("parse GitHub Releases JSON: expected an array", .{});
-    const best = (try selectBestRelease(ar, parsed.array.items, include_prerelease)) orelse return .{ .status = "no_releases" };
     const rel = best.obj;
 
     var list: std.ArrayList(asset.Asset) = .empty;
@@ -409,7 +431,7 @@ fn runCheck(a: Allocator, base_url: []const u8, repo: []const u8, ctx: Ctx, incl
         }
     }
 
-    const newer = isNewer(best.version, ctx.version);
+    const newer = isNewer(best.version, ctx.version) or try newerThanNightly(ar, base_url, target, ctx.version, rel, fail);
     const release = try Release.make(best.version, if (picked) |p| p.name else "", if (picked) |p| p.url else "", if (picked) |p| p.size else 0, sha);
     errdefer release.deinit();
     const latest = try latestJsonAlloc(ar, target, rel, best.version, if (picked) |p| AssetJson{ .item = p, .sha256 = sha } else null);
@@ -1154,6 +1176,7 @@ fn parseState(a: Allocator, body: []const u8) !std.json.Parsed(TestState) {
 const FakeRelease = struct {
     port: u16 = 0,
     found: bool = true,
+    nightly_page: bool = false,
     /// A non-zero value makes the release list answer with this HTTP status.
     fail_status: u16 = 0,
     bad_sum: bool = false,
@@ -1176,7 +1199,26 @@ const FakeRelease = struct {
     fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
         const self: *FakeRelease = @ptrCast(@alignCast(ctx));
         const pa = std.heap.page_allocator;
-        if (std.mem.eql(u8, req.target, "/repos/" ++ default_repo ++ "/releases?per_page=20")) {
+        const releases = "/repos/" ++ default_repo ++ "/releases";
+        if (std.mem.eql(u8, req.target, releases ++ "/tags/nightly-abc1234")) {
+            return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json",
+                \\{"prerelease":true,"published_at":"2026-11-01T00:00:00Z"}
+            );
+        }
+        if (std.mem.eql(u8, req.target, releases ++ "/tags/nightly-1234abc")) {
+            return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json",
+                \\{"prerelease":true,"published_at":"2026-12-31T00:00:00Z"}
+            );
+        }
+        const first = std.mem.eql(u8, req.target, releases ++ "?per_page=20&page=1");
+        if (first and self.nightly_page) {
+            const item = struct { tag_name: []const u8 = "nightly-abc1234", prerelease: bool = true }{};
+            const entries: [20]@TypeOf(item) = @splat(item);
+            const body = std.json.Stringify.valueAlloc(pa, entries, .{}) catch return;
+            defer pa.free(body);
+            return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json", body);
+        }
+        if (first or (self.nightly_page and std.mem.eql(u8, req.target, releases ++ "?per_page=20&page=2"))) {
             if (self.fail_status != 0) return http.LoopbackServer.writeResponse(pa, cfd, self.fail_status, "application/json", "{\"message\":\"boom\"}");
             if (!self.found) return http.LoopbackServer.writeResponse(pa, cfd, 200, "application/json", "[]");
             const ext = if (builtin.os.tag == .macos) ".dmg" else ".tar.gz";
@@ -1421,6 +1463,25 @@ test "updater.download without a published release fails" {
     try t.expect(std.mem.indexOf(u8, body, "\"status\":\"no_releases\"") != null);
     try t.expectError(error.UpdateNoRelease, rpcAlloc(a, "updater.download", "{}", env.ctx()));
     try t.expectError(error.UpdateNotDownloaded, rpcAlloc(a, "updater.apply", "{}", env.ctx()));
+}
+
+test "updater.check looks past nightlies and dates stable upgrades for commit builds" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = t.allocator;
+    var env: FakeEnv = .{};
+    try env.start(a, "x");
+    defer env.stop(a);
+    env.fake.nightly_page = true;
+    for ([_][]const u8{ "0.2.0", "abc1234", "1234abc", "deadbee" }, [_]bool{ true, true, false, false }) |version, expected| {
+        var ctx = env.ctx();
+        ctx.version = version;
+        const body = try rpcAlloc(a, "updater.check", "{}", ctx);
+        defer a.free(body);
+        const st = try parseState(a, body);
+        defer st.deinit();
+        try t.expectEqualStrings("9.9.9", st.value.check.latest.?.version);
+        try t.expectEqualStrings(if (expected) "available" else "up_to_date", st.value.check.status);
+    }
 }
 
 test "updater.check reads the release list and honours include_prerelease" {
