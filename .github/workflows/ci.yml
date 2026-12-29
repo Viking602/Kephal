@@ -24,6 +24,11 @@ jobs:
     name: Detect Changed Modules
     runs-on: ubuntu-latest
     outputs:
+      prefer_vm: >-
+        ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
+          github.triggering_actor == 'Viking602' &&
+          github.ref == 'refs/heads/main' && !inputs.run_macos_memory_benchmark &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
       core: ${{ steps.filter.outputs.core }}
       gui: ${{ steps.filter.outputs.gui }}
       protocol: ${{ steps.filter.outputs.protocol }}
@@ -210,15 +215,29 @@ jobs:
           TEST_GUI: ${{ needs.changes.outputs.gui }}
         run: xvfb-run -a bash .github/scripts/test-windows.sh
 
+  macos-queue:
+    needs: changes
+    if: >-
+      github.run_attempt == 1 && needs.changes.outputs.prefer_vm == 'true' &&
+      (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
+    permissions:
+      actions: read
+    uses: ./.github/workflows/macos-queue.yml
+
   # On PRs, release.yml runs both suites on the runner that builds the DMGs.
   macos-check:
     name: macOS ARM64 tests
     needs: changes
     if: github.event_name != 'pull_request' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
-    runs-on: macos-15
+    # Re-evaluate run_attempt here. A single-job retry reuses the original metadata.
+    runs-on: ${{ fromJSON(github.run_attempt == 1 && needs.changes.outputs.prefer_vm == 'true' && '["self-hosted","macOS","ARM64","virtual-1"]' || '["macos-15"]') }}
+    concurrency: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: ${{ inputs.run_macos_memory_benchmark && '0' || '1' }}
 
       - uses: mlugg/setup-zig@v2

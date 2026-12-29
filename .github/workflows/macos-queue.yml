@@ -1,0 +1,51 @@
+name: macOS queue
+on:
+  workflow_call:
+
+permissions:
+  actions: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      expired: ${{ steps.queue.outputs.expired }}
+    steps:
+      # timeout-minutes on the Mac itself only starts after a runner accepts it.
+      # The jobs API needs no access to repository administration or PR code.
+      - id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          for poll in {1..13}; do
+            state="$(gh api "$path" --jq '
+              .jobs[] | select(.labels | index("virtual-1")) |
+              if .status == "queued" and (.runner_id // 0) == 0 then "waiting" else "claimed" end
+            ')" || state=unknown
+            if [[ "$state" == claimed ]]; then
+              echo "virtual-1 accepted the job or it has already finished."
+              exit 0
+            fi
+            if (( poll < 13 )); then sleep 5; fi
+          done
+          if [[ "$state" == waiting ]]; then
+            echo "expired=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Could not confirm an unassigned VM job."
+            exit 1
+          fi
+
+  expire:
+    needs: watch
+    if: needs.watch.outputs.expired == 'true'
+    # Displace just this unassigned Mac. The default-branch workflow_run
+    # handler retries its job and dependents on macos-15 after this attempt.
+    concurrency:
+      group: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No VM after 60s. Request a hosted Mac through the retry workflow."

@@ -39,6 +39,11 @@ jobs:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
     outputs:
+      prefer_vm: >-
+        ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
+          github.triggering_actor == 'Viking602' &&
+          github.event_name == 'pull_request' && github.event.pull_request.user.id == 27732503 &&
+          github.event.pull_request.head.repo.id == 1464764238 }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       arch_file: ${{ steps.meta.outputs.arch_file }}
@@ -185,13 +190,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  macos-queue:
+    needs: meta
+    if: >-
+      github.run_attempt == 1 && needs.meta.outputs.prefer_vm == 'true' &&
+      needs.meta.outputs.should_build == 'true'
+    permissions:
+      actions: read
+    uses: ./.github/workflows/macos-queue.yml
+
   build-macos:
     name: Build macOS DMGs (ARM64 and Intel)
     needs: meta
     if: needs.meta.outputs.should_build == 'true'
-    runs-on: macos-15
+    # Re-evaluate run_attempt here. A single-job retry reuses the original metadata.
+    runs-on: ${{ fromJSON(github.run_attempt == 1 && needs.meta.outputs.prefer_vm == 'true' && '["self-hosted","macOS","ARM64","virtual-1"]' || '["macos-15"]') }}
+    concurrency: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: mlugg/setup-zig@v2
         with:

@@ -1,4 +1,4 @@
-"""Retry CI only when GitHub could not assign a hosted runner."""
+"""Retry CI only for missed hosted assignments or an expired virtual-1 queue."""
 
 import json
 import os
@@ -18,12 +18,22 @@ def api(path, method="GET"):
     return json.loads(data) if data.strip() else None
 
 
-def missed_runner(job):
+def missed_runner(job, run):
     if job["conclusion"] not in ("cancelled", "failure", "timed_out"):
         return False
     if job["runner_id"] or job["runner_name"] or job["steps"]:
         return False
     annotations = api(f"check-runs/{job['id']}/annotations")
+    if "virtual-1" in job.get("labels", []):
+        # A timeout displaces only the exact job-level concurrency group.
+        # Never resume a user cancellation or a superseded workflow.
+        group = f"macos-vm-{run['id']}-1"
+        return (run["run_attempt"] == 1 and job["conclusion"] == "cancelled"
+                and any(a["annotation_level"] == "failure" and
+                        a["message"] == f"Canceling since a higher priority waiting request for {group} exists"
+                        for a in annotations))
+    if run["conclusion"] == "cancelled":
+        return False
     return any(
         a["annotation_level"] == "failure" and a["message"].startswith(NO_RUNNER)
         for a in annotations
@@ -102,14 +112,14 @@ def still_current(run):
 
 def retry(event):
     attempt = event["run_attempt"]
-    if event["conclusion"] != "failure" or attempt >= MAX_ATTEMPTS:
+    if event["conclusion"] not in ("failure", "cancelled") or attempt >= MAX_ATTEMPTS:
         return "CI did not fail or the retry limit was reached."
 
     path = f"actions/runs/{event['id']}"
     result = api(f"{path}/attempts/{attempt}/jobs?per_page=100")
     jobs = result["jobs"]
     run = api(path)
-    if (run["status"] != "completed" or run["conclusion"] != "failure"
+    if (run["status"] != "completed" or run["conclusion"] != event["conclusion"]
             or run["run_attempt"] != attempt):
         return "This CI attempt is no longer current."
 
@@ -120,7 +130,7 @@ def retry(event):
         # Rerunning the upstream job automatically reruns its dependent check.
         blocked = [j for j in blocked if not (j.get("name") == "Release packages"
                                               and j.get("runner_id") and j["conclusion"] == "failure")]
-    if len(jobs) != result["total_count"] or not blocked or not all(missed_runner(j) for j in blocked):
+    if len(jobs) != result["total_count"] or not blocked or not all(missed_runner(j, run) for j in blocked):
         return "Skipping automatic retry. Every failed job must have missed its runner."
 
     if not still_current(run):

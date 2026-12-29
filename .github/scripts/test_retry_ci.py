@@ -1,4 +1,4 @@
-"""Offline regression tests for GitHub-hosted runner allocation failures."""
+"""Offline regression tests for runner allocation failures."""
 
 import unittest
 from unittest.mock import patch
@@ -57,6 +57,25 @@ class RetryTest(unittest.TestCase):
         self.data["check-runs/11/annotations"] = [self.annotation]
         self.check("actions/runs/7/rerun-failed-jobs")
         self.jobs[-1].update(conclusion="failure", runner_id=123, steps=[{"name": "Test daemon"}])
+        self.check()
+
+    def test_only_an_expired_unclaimed_vm_is_requeued_on_hosted(self):
+        self.run.update(conclusion="cancelled", path=retry_ci.RELEASE, event="pull_request")
+        self.job.update(labels=["self-hosted", "macOS", "ARM64", "virtual-1"])
+        self.jobs.append(dict(name="Release packages", conclusion="failure", runner_id=5))
+        self.annotation["message"] = "Canceling since a higher priority waiting request for macos-vm-7-1 exists"
+        self.check("actions/jobs/10/rerun")
+        self.run["conclusion"] = "failure"
+        self.check("actions/jobs/10/rerun")
+        self.run["run_attempt"] = 2
+        self.check()
+        self.run["run_attempt"] = 1
+        self.job["runner_id"] = 21
+        self.check()
+        self.job["runner_id"] = 0
+        self.annotation["message"] = "Canceling since a higher priority waiting request for macos-vm-77-1 exists"
+        self.check()
+        self.annotation["message"] = "The operation was canceled."
         self.check()
 
     def test_capacity_notice_or_cancellation_alone_does_not_trigger_a_retry(self):
