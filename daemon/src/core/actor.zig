@@ -128,6 +128,9 @@ pub const Daemon = struct {
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
     storage_mu: std.Io.Mutex = .init, // one maintenance pass at a time, always acquired before actor_mu
     event_cv: std.Io.Condition = .init,
+    /// Existing desktop long polls double as a liveness check. A daemon can
+    /// outlive its window and continue serving headless browser tools.
+    last_gui_poll_ms: std.atomic.Value(i64) = .init(-1),
     stopping: std.atomic.Value(bool) = .init(false),
     draining: std.atomic.Value(bool) = .init(false),
     active_runs: std.atomic.Value(i64) = .init(0),
@@ -2280,6 +2283,7 @@ pub const Daemon = struct {
             "updater.status",
             "browser.status",
             "browser.state",
+            "browser.visible",
             "browser.bookmarks",
             "browser.history",
             "browser.downloads",
@@ -3256,6 +3260,10 @@ pub const Daemon = struct {
                     defer p.deinit();
                     after = p.value.After;
                     wait_ms = @max(0, @min(p.value.WaitMillis, 4000));
+                    if (std.mem.eql(u8, p.value.ClientKind, "gui")) {
+                        const clock = std.Io.Threaded.global_single_threaded.io();
+                        self.last_gui_poll_ms.store(@intCast(std.Io.Clock.awake.now(clock).toMilliseconds()), .monotonic);
+                    }
                 } else |_| {}
             }
             const io = std.Io.Threaded.global_single_threaded.io();

@@ -1,5 +1,7 @@
 {
   "status": { "thread_id": "thread-browser", "handoff_only": true },
+  "reveal": { "id": 13, "tab_id": 7 },
+  "visible": { "tab_ids": [7], "watch_thread_id": "thread-browser", "reveal_id": 13 },
   "handoff": {
     "id": "83881d7d8fb24289a0181136194cff07",
     "tab_id": 7,

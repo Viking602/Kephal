@@ -448,6 +448,8 @@ jobs:
 
               const transfer = try protocol.parse(struct {
                   status: protocol.BrowserStatusParams,
+                  reveal: protocol.BrowserReveal,
+                  visible: protocol.BrowserVisibleParams,
                   handoff: protocol.BrowserHandoff,
                   return_control: protocol.BrowserReturnControl,
                   agent_control: protocol.BrowserAgentControl,
@@ -456,6 +458,9 @@ jobs:
               }, a, @embedFile("browser_handoff"));
               defer transfer.deinit();
               try std.testing.expect(transfer.value.status.handoff_only);
+              try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.visible.watch_thread_id.?);
+              try std.testing.expectEqual(transfer.value.reveal.id, transfer.value.visible.reveal_id);
+              try std.testing.expectEqual(transfer.value.reveal.tab_id, transfer.value.visible.tab_ids.?[0]);
               try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.return_control.thread_id);
               try std.testing.expectEqualStrings(transfer.value.handoff.id, transfer.value.return_control.handoff_id);
               try std.testing.expectEqual(7, transfer.value.handoff.tab_id);

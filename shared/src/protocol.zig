@@ -38,6 +38,20 @@ pub const BrowserStatusParams = struct {
     handoff_only: bool = false,
 };
 
+/// The foreground conversation can follow agent tabs even with its pane
+/// closed. A missing watch_thread_id is a legacy visibility-only report.
+pub const BrowserVisibleParams = struct {
+    tab_ids: ?[]const u64 = null,
+    watch_thread_id: ?String = null,
+    reveal_id: u64 = 0,
+};
+
+/// Transient, desktop-only request. Only a frame of this tab can acknowledge it.
+pub const BrowserReveal = struct {
+    id: u64,
+    tab_id: u64,
+};
+
 /// Desktop-only state. The same request appears on every tab in the thread.
 /// tab_id identifies the tab to reveal when the request first arrives.
 pub const BrowserHandoff = struct {
