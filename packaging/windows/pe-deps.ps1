@@ -14,6 +14,18 @@ param(
 )
 
 Set-StrictMode -Version Latest
+$crossWindows = $PSVersionTable.PSEdition -eq 'Core' -and $IsLinux
+
+# Windows PE import names are case insensitive even on a Linux build host.
+function Find-KephalDll([string]$Directory, [string]$Name) {
+    $path = Join-Path $Directory $Name
+    if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+    if ($crossWindows) {
+        foreach ($file in [IO.Directory]::EnumerateFiles($Directory)) {
+            if ([IO.Path]::GetFileName($file) -ieq $Name) { return $file }
+        }
+    }
+}
 
 function Get-PeImportedDlls {
     [CmdletBinding()]
@@ -196,6 +208,10 @@ function Test-WindowsSystemDll {
         return $false
     }
 
+    if ($crossWindows) {
+        $sysPath = Join-Path $env:WINEPREFIX "drive_c/windows/system32/$lower"
+        return Test-Path -LiteralPath $sysPath -PathType Leaf
+    }
     if ($env:SystemRoot) {
         $sysPath = Join-Path (Join-Path $env:SystemRoot 'System32') $DllName
         if (Test-Path -LiteralPath $sysPath -PathType Leaf) {
@@ -254,8 +270,8 @@ function Resolve-KephalPeDependencies {
             $destDll = Join-Path $destFull $dllName
             $sourceDll = $null
             foreach ($dir in $searchDirs) {
-                $candidate = Join-Path $dir $dllName
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $candidate = Find-KephalDll $dir $dllName
+                if ($candidate) {
                     $sourceDll = $candidate
                     break
                 }
@@ -272,7 +288,8 @@ function Resolve-KephalPeDependencies {
                 continue
             }
 
-            if (Test-Path -LiteralPath $destDll -PathType Leaf) {
+            $destDll = Find-KephalDll $destFull $dllName
+            if ($destDll) {
                 $null = $resolvedDlls.Add($dllName)
                 if ($visitedImages.Add($destDll)) {
                     $queue.Enqueue($destDll)
@@ -309,6 +326,15 @@ function Test-WindowsDllLoadsCleanly {
     $bundleFull = (Resolve-Path -LiteralPath $BundleDirectory).Path
     $topDlls = @(Get-ChildItem -LiteralPath $bundleFull -Filter '*.dll' -File | Sort-Object Name)
     if ($topDlls.Count -eq 0) { return }
+
+    if ($crossWindows) {
+        # Wine maps the Linux root to Z:. Keep the same restricted search flags
+        # as the native loader probe below.
+        $paths = @($topDlls | ForEach-Object { 'Z:' + $_.FullName.Replace('/', '\') })
+        & wine $env:KEPHAL_DLL_PROBE @paths
+        if ($LASTEXITCODE -ne 0) { throw "Wine DLL load check failed ($LASTEXITCODE)" }
+        return
+    }
 
     # Run LoadLibraryExW in an isolated child host with PATH stripped to System32
     # so zero DLL handles remain locked in the packaging process afterward.
@@ -421,8 +447,7 @@ function Assert-KephalBundleDlls {
         $imports = Get-PeImportedDlls -Path $target.Path
         foreach ($dllName in $imports) {
             if (-not $target.RequireSystemOnly) {
-                $localDll = Join-Path $target.SearchDir $dllName
-                if (Test-Path -LiteralPath $localDll -PathType Leaf) {
+                if (Find-KephalDll $target.SearchDir $dllName) {
                     continue
                 }
             }

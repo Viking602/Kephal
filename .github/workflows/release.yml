@@ -67,7 +67,7 @@ jobs:
     name: Build Windows Setup Installer (amd64)
     needs: meta
     if: needs.meta.outputs.should_build == 'true'
-    runs-on: windows-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -77,69 +77,21 @@ jobs:
         with:
           version: 0.17.1
 
-      - name: Install MSYS2 FreeType and HarfBuzz
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          # Use the runner image MSYS2 in C:\msys64; the build steps read C:\msys64\mingw64.
-          release: false
-          update: true
-          install: >-
-            mingw-w64-x86_64-freetype
-            mingw-w64-x86_64-harfbuzz
-            mingw-w64-x86_64-binutils
+      - name: Set up Wine for Windows installer verification
+        run: bash .github/scripts/prepare-wine.sh
 
-      - name: Cache Spotify CEF 158 (Windows)
+      - name: Cache pinned Windows dependencies
         uses: actions/cache@v4
         with:
-          path: ~/AppData/Local/kephal/cef-cache
-          key: cef-158.0.8127.89-windows64-v1
+          path: |
+            ~/.cache/kephal/msys2
+            ~/.cache/kephal/cef-cache
+          key: windows64-cef-158.0.8127.89-${{ hashFiles('packaging/windows/msys2.lock') }}
 
-      - name: Build and pack Windows Setup installer
-        shell: pwsh
+      - name: Cross-compile Windows x64 and verify the installer under Wine
         env:
           KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $mingw = 'C:\msys64\mingw64'
-          $env:PATH = "$mingw\bin;$env:PATH"
-          $env:KEPHAL_FREETYPE_PREFIX = $mingw
-          $env:KEPHAL_HARFBUZZ_PREFIX = $mingw
-          if (-not (Test-Path "$mingw\bin\libfreetype.dll") -and (Test-Path "$mingw\bin\libfreetype-6.dll")) {
-            Copy-Item "$mingw\bin\libfreetype-6.dll" "$mingw\bin\libfreetype.dll" -Force
-          }
-          & pwsh -File packaging/windows/package-windows.ps1 -FreeTypePrefix $mingw -HarfBuzzPrefix $mingw
-          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
-
-      - name: Verify Windows installer artifact
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $out = 'dist\Kephal-Setup-windows-amd64.exe'
-          if (-not (Test-Path -LiteralPath $out -PathType Leaf)) { throw "Missing $out" }
-          if ((Get-Item -LiteralPath $out).Length -le 0) { throw "Empty $out" }
-          & pwsh -File packaging/windows/pe-deps.ps1 -VerifyFile $out
-          if ($LASTEXITCODE -ne 0) { throw "Setup stub DLL verification failed" }
-
-          $verifyDir = Join-Path $env:RUNNER_TEMP ('kephal-verify-' + [guid]::NewGuid().ToString('N'))
-          try {
-            $proc = Start-Process -FilePath (Resolve-Path -LiteralPath $out).Path -ArgumentList @('-extract-only', '-dir', $verifyDir) -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw "Installer extraction failed with exit code $($proc.ExitCode)" }
-            foreach ($req in @('kephal.exe', 'kephal-gui.exe', 'ghostty-vt.dll', 'Kephal Browser Engine\kephal-browser-engine.exe', 'Kephal Browser Engine\libcef.dll')) {
-              if (-not (Test-Path -LiteralPath (Join-Path $verifyDir $req) -PathType Leaf)) {
-                throw "Missing required payload file in Windows installer: $req"
-              }
-            }
-            Write-Host "Bundled top-level DLLs:"
-            Get-ChildItem -LiteralPath $verifyDir -Filter '*.dll' -File | Sort-Object Name | ForEach-Object { Write-Host "  - $($_.Name)" }
-            & pwsh -File packaging/windows/pe-deps.ps1 -VerifyDirectory $verifyDir -VerifyLoad
-            if ($LASTEXITCODE -ne 0) { throw "Extracted installer DLL verification failed" }
-          } finally {
-            if (Test-Path -LiteralPath $verifyDir) {
-              Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-          Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List
+        run: xvfb-run -a bash packaging/windows/package-windows-linux.sh
 
       - name: Upload Windows installer artifact
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'

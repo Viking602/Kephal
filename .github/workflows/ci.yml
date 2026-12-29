@@ -81,10 +81,10 @@ jobs:
           NIX="false"
           # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
           # With pipefail that turns a successful match into a skipped job.
-          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/scripts/test-macos\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/scripts/test-macos\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
           if grep -Eq '^(protocol/|shared/|zig-tailnet/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
@@ -102,14 +102,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   core-zig-test:
-    name: Pure-Zig Daemon, Browser Engine & Shared Tests (${{ matrix.os }})
+    name: Pure-Zig Daemon, Browser Engine & Shared Tests (Linux)
     needs: changes
     if: needs.changes.outputs.core == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -146,14 +142,10 @@ jobs:
         run: zig build test --test-timeout 120s --summary all
 
   gui-check:
-    name: Zig GUI Unit Checks (${{ matrix.os }})
+    name: Zig GUI Unit Checks (Linux)
     needs: changes
     if: needs.changes.outputs.gui == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -164,7 +156,6 @@ jobs:
           version: 0.17.1
 
       - name: Syntax check Zig sources (Linux)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -176,7 +167,6 @@ jobs:
 
       # Fast, deterministic CPU-only GUI unit test modules (full release GUI binaries are built in release.yml).
       - name: GUI unit tests (core / rich / app)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -185,24 +175,7 @@ jobs:
           cd gui
           zig build test-core test-rich test-app --test-timeout 120s --summary all
 
-      - name: GUI unit tests (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:KEPHAL_GHOSTTY_VT_LIB = (& pwsh -File scripts/fetch-ghostty-vt.ps1 -Platform 'windows-amd64' | Select-Object -Last 1).Trim()
-          # CPU-only unit tests do not link FreeType or HarfBuzz; skip the Windows GUI build's dynamic-import check.
-          $env:ZUI_FREETYPE = 'unused'
-          Push-Location gui
-          try {
-            zig build test-core test-rich test-app --test-timeout 120s --summary all
-            if ($LASTEXITCODE -ne 0) { throw "Windows GUI unit tests failed" }
-          } finally {
-            Pop-Location
-          }
-
       - name: Check Linux packaging scripts
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -214,6 +187,28 @@ jobs:
           bash -n scripts/build-gui-linux.sh
           bash -n scripts/fetch-ghostty-vt.sh
           desktop-file-validate packaging/linux/kephal.desktop
+
+  windows-check:
+    name: Windows x64 tests (Linux and Wine)
+    needs: changes
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Wine
+        run: bash .github/scripts/prepare-wine.sh
+
+      - name: Cross-compile and run Windows tests
+        timeout-minutes: 25
+        env:
+          TEST_CORE: ${{ needs.changes.outputs.core }}
+          TEST_GUI: ${{ needs.changes.outputs.gui }}
+        run: xvfb-run -a bash .github/scripts/test-windows.sh
 
   # On PRs, release.yml runs both suites on the runner that builds the DMGs.
   macos-check:
