@@ -32,7 +32,9 @@ def missed_vm(job, run):
             steps.keys() - {"Set up job", "Set up runner", admission, "Complete job"}):
         return False
     if job["conclusion"] == "failure":
-        return (run["conclusion"] == "failure" and job["runner_id"] == 21
+        # Re-registering a VM changes its numeric ID. Match the same label
+        # used by runs-on, with proof that a runner reached the deadline step.
+        return (run["conclusion"] == "failure" and bool(job["runner_id"])
                 and steps.get(admission) == "failure")
     if job["conclusion"] != "cancelled":
         return False

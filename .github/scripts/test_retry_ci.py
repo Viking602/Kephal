@@ -91,7 +91,14 @@ class RetryTest(unittest.TestCase):
         self.check()
         self.job["steps"].append(dict(name="Check VM start deadline", conclusion="failure"))
         self.job["steps"].append(dict(name="Run actions/checkout@v4", conclusion="skipped"))
-        self.check("actions/jobs/10/rerun")
+        self.job["runner_id"] = 0
+        self.check()
+        for registration in (21, 12345):
+            self.job["runner_id"] = registration
+            self.check("actions/jobs/10/rerun")
+        self.job["labels"].remove("virtual-1")
+        self.check()
+        self.job["labels"].append("virtual-1")
         self.job["steps"][1]["conclusion"] = "success"
         self.check()
         self.run["conclusion"] = self.job["conclusion"] = "cancelled"
