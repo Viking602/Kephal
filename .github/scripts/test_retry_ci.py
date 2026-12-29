@@ -82,6 +82,17 @@ class RetryTest(unittest.TestCase):
         self.run.update(event="push", head_branch="v1.0.0")
         self.check()
 
+    def test_release_retries_only_an_active_merge_group(self):
+        branch = "gh-readonly-queue/main/pr-88-abc"
+        self.run.update(path=retry_ci.RELEASE, event="merge_group", head_branch=branch)
+        self.jobs.append(dict(name="Release packages", conclusion="failure", runner_id=5))
+        refs = self.data[f"git/matching-refs/heads/{branch}"] = []
+        self.check()
+        refs.append({"ref": f"refs/heads/{branch}", "object": {"sha": "abc"}})
+        self.check("actions/jobs/10/rerun")
+        refs[0]["object"]["sha"] = "new"
+        self.check()
+
     def test_release_gate_does_not_hide_an_unassigned_runner_or_a_real_failure(self):
         self.run.update(path=retry_ci.RELEASE, event="pull_request")
         self.jobs.append(dict(name="Release packages", conclusion="failure", runner_id=5))

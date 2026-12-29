@@ -57,7 +57,7 @@ def still_current(run):
         return False
     if run["path"] == RELEASE:
         # Never re-publish a version tag or a manual release automatically.
-        if run["event"] not in ("pull_request", "schedule"):
+        if run["event"] not in ("pull_request", "merge_group", "schedule"):
             return False
     elif run["path"] != ".github/workflows/ci.yml":
         return False
@@ -65,6 +65,12 @@ def still_current(run):
     if run["event"] == "pull_request":
         pr = open_pr(run)
         if not pr or not belongs_to_pr(run, pr):
+            return False
+    elif run["event"] == "merge_group" and run["head_branch"].startswith("gh-readonly-queue/main/"):
+        # A closed merge group has no queue ref left. Matching refs then returns [].
+        branch = f"heads/{run['head_branch']}"
+        refs = api(f"git/matching-refs/{branch}")
+        if not any(r["ref"] == f"refs/{branch}" and r["object"]["sha"] == run["head_sha"] for r in refs):
             return False
     elif run["event"] in ("push", "schedule") and run["head_branch"] == "main":
         if api("git/ref/heads/main")["object"]["sha"] != run["head_sha"]:
@@ -84,8 +90,8 @@ def still_current(run):
         if pr is not None:
             if not belongs_to_pr(other, pr):
                 continue
-        elif run["event"] == "schedule":
-            if other["event"] != "schedule":
+        elif run["event"] in ("schedule", "merge_group"):
+            if other["event"] != run["event"]:
                 continue
         elif other["event"] not in ("push", "workflow_dispatch"):
             continue
@@ -109,7 +115,7 @@ def retry(event):
 
     # Never bulk-retry if a job is missing, a real test failed or someone cancelled CI.
     blocked = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
-    if run["path"] == RELEASE and run["event"] == "pull_request":
+    if run["path"] == RELEASE and run["event"] in ("pull_request", "merge_group"):
         # The aggregate check also fails when an upstream runner was unavailable.
         # Rerunning the upstream job automatically reruns its dependent check.
         blocked = [j for j in blocked if not (j.get("name") == "Release packages"
