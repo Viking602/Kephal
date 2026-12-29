@@ -145,16 +145,13 @@ fn drawPill(c: *w.UiContext, r: Rect, item: ToastItem, accent: w.Color, icon: w.
     // Authentic Liquid Glass toast surface (`GlassToaster`), frosted at 60% and crystal-clear at 100%.
     if (pal.glass_level > 0.005 and !theme.system_high_contrast) {
         try glass.paintOverlayGlass(c, r, rad, .popover);
-        const wash_scale = 1.0 - theme.glassClearMix(pal.glass_level);
-        const tint_wash = theme.withAlpha(accent, (if (pal.dark) 0.11 + 0.04 * pulse else 0.065 + 0.025 * pulse) * wash_scale);
-        try c.border(r, rad, tint_wash, theme.withAlpha(accent, rim_alpha), 1);
-        try glass.paintControlLens(c, r, rad, 0.52, 0, 0);
+        try c.box(r, rad, theme.withAlpha(accent, if (pal.dark) 0.055 else 0.038));
     } else {
         const q = c.pixels(r);
         var shadow = q;
         shadow[1] += 10 * c.scale;
         try c.scene.shadow(shadow, rad * c.scale, glass.liquidGlassShadow(pal), 14 * c.scale, q, false);
-        const fill = theme.withAlpha(theme.mix(pal.panel_opaque, accent, if (pal.dark) 0.14 + 0.04 * pulse else 0.08 + 0.03 * pulse), 0.96);
+        const fill = theme.withAlpha(theme.mix(pal.panel_opaque, accent, if (pal.dark) 0.14 + 0.04 * pulse else 0.08 + 0.03 * pulse), 1);
         try c.border(r, rad, fill, theme.withAlpha(accent, rim_alpha), 1);
     }
     const badge = rect(r.x + 12, r.y + (r.h - 22) / 2, 22, 22);

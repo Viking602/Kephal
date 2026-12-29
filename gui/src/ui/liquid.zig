@@ -79,7 +79,7 @@ pub const glow_spread: Response = .{ .omega = 5.0, .damping = 1.0 };
 pub const glow_spread_brief: Response = .{ .omega = 16, .damping = 1.0 };
 
 // Button hover/press swell & pull constants (`glass-layer.tsx` & `engine.ts` `PULL`).
-pub const press_scale: f32 = 1.08;
+pub const press_scale: f32 = 1.018;
 pub const hover_scale: f32 = 1.04;
 pub const hover_grow: f32 = 0.08;
 pub const max_grow_px: f32 = 6.0;
@@ -522,6 +522,7 @@ pub fn optics(c: *const C) bool {
 
 pub const Travel = struct {
     horizontal: bool = true,
+    snap: bool = false,
     squeeze: f32 = 0.12,
     keyboard: bool = false,
     held: bool = false,
@@ -545,7 +546,7 @@ pub fn travel(c: *C, id: u64, key: ?u64, target: Rect, o: Travel) !Pose {
     const a = &mem.rect_anim.?;
     const changed = if (key) |k| a.last_key != k else distance(a.to, target) > 0.5;
     const dt = @max(0, c.now - a.start);
-    const snap = c.instant_transition or c.scheduler.reduce_motion or c.paused();
+    const snap = o.snap or c.instant_transition or c.scheduler.reduce_motion or c.paused();
     const settled = std.meta.eql(a.from, a.to) and std.meta.eql(a.velocity, Rect{}) and
         a.rise == 0 and a.rise_v == 0 and a.clear == 0 and a.clear_v == 0 and
         a.flex_x == 0 and a.flex_vx == 0 and a.flex_y == 0 and a.flex_vy == 0;
@@ -693,6 +694,8 @@ pub const Group = struct {
 
 pub const Options = struct {
     vertical: bool = false,
+    /// Page tabs preview while dragging, then land on the committed page immediately.
+    snap_on_change: bool = false,
     bar: bool = false,
     ids: ?[]const u64 = null,
     hits: ?[]ctx.Interaction = null,
@@ -805,7 +808,9 @@ pub fn choose(c: *C, id: u64, tiles: []const Rect, active: usize, o: Options) !G
     var bar_sx: f32 = 1;
     var bar_sy: f32 = 1;
 
-    const want_tab_fx = !c.scheduler.reduce_motion and !c.paused() and
+    const snap = o.snap_on_change and next != active;
+    if (snap or c.instant_transition) c.removeFx(tab_fx_key);
+    const want_tab_fx = !snap and !c.instant_transition and !c.scheduler.reduce_motion and !c.paused() and
         (budding or (o.bar and (pressed != null or dragging)) or c.fxGet(tab_fx_key) != null);
     if (want_tab_fx) {
         const slot = try c.fx(tab_fx_key, .{ .tab = .{} });
@@ -872,7 +877,14 @@ pub fn choose(c: *C, id: u64, tiles: []const Rect, active: usize, o: Options) !G
     }
     goal.x -= bounds.x;
     goal.y -= bounds.y;
-    var lens = try travel(c, child(id, 0x1e45), dest, goal, .{ .horizontal = !o.vertical, .keyboard = c.focus_visible, .held = pressed != null and (dragging or (!budding and dest == pressed.?)), .dragging = dragging, .bar = o.bar });
+    var lens = try travel(c, child(id, 0x1e45), dest, goal, .{
+        .horizontal = !o.vertical,
+        .snap = snap,
+        .keyboard = c.focus_visible,
+        .held = pressed != null and (dragging or (!budding and dest == pressed.?)),
+        .dragging = dragging,
+        .bar = o.bar,
+    });
     lens.bounds.x += bounds.x + pull.x;
     lens.bounds.y += bounds.y + pull.y;
     lens.lens_optics = o.bar or dragging or (pressed != null and !budding);
@@ -910,6 +922,7 @@ pub const ScrubSpec = struct {
     max_scroll: f32 = 0,
     active_index: ?usize = null,
     allow_edge_scroll: bool = true,
+    snap_on_release: bool = false,
     pad_x: f32 = 48,
     pad_y: f32 = 48,
 };
@@ -1113,6 +1126,11 @@ pub fn scrubList(c: *C, id: u64, items: []const ScrubItem, spec: ScrubSpec) !Scr
         }
     }
 
+    // A committed page selection must not inherit a fading hold preview.
+    if (spec.snap_on_release and capture.scrub_id == 0) {
+        if (had_fx) c.removeFx(fx_key);
+        return out;
+    }
     const want_fx = !c.scheduler.reduce_motion and !c.paused() and (budding or c.fxGet(fx_key) != null);
     if (want_fx) {
         const slot = try c.fx(fx_key, .{ .tab = .{} });

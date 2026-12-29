@@ -110,6 +110,18 @@ pub fn currentPid() u32 {
     return @intCast(std.c.getpid());
 }
 
+extern fn kephal_macos_accessibility_flags() u8;
+
+pub fn systemAppearance() @import("kit_appearance").Appearance {
+    const flags = kephal_macos_accessibility_flags();
+    return .{
+        .dark = systemPrefersDark(),
+        .reduce_motion = flags & 1 != 0,
+        .reduce_transparency = flags & 2 != 0,
+        .high_contrast = flags & 4 != 0,
+    };
+}
+
 pub fn systemPrefersDark() bool {
     return kephal_macos_system_dark();
 }

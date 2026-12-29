@@ -1825,6 +1825,7 @@ pub const Scene = struct {
     }
 
     fn renderCached(s: *Scene, a: A, r: *R, c: *Cache, present: bool) !Mode {
+        const native_tree = (comptime @hasDecl(R, "isNativeLayerTree")) and r.isNativeLayerTree();
         var activity: ActivityMove = .{};
         defer activity.restore(s.items.items);
         var control_move: ActivityMove = .{};
@@ -2146,9 +2147,16 @@ pub const Scene = struct {
                 // Separate the cached sample identity from the visible pose.
                 k = if (anchored) hash(deps, k) else deps;
                 regions = hash(regions orelse base, deps);
-                // Keep every animated menu element above the retained base.
-                split = if (anchored and overlay_start == j) j else j + 1;
-                if (split == j) prefix_content = full;
+                // Native lenses sample the layers below them directly. Keep the
+                // whole overlay above the workbench so a moving selection lens
+                // cannot pull the rail and its changing labels into the base.
+                if (native_tree and overlay_start != null) {
+                    split = overlay_start.?;
+                    prefix_content = layer_underlay;
+                } else {
+                    split = if (anchored and overlay_start == j) j else j + 1;
+                    if (split == j) prefix_content = full;
+                }
                 overlay_underlay = if (overlay_start != null) layer_underlay else null;
             }
             full = hash(full, k);
@@ -2750,7 +2758,6 @@ pub const Scene = struct {
         }
 
         if (!layered_submitted) {
-            const native_tree = (comptime @hasDecl(R, "isNativeLayerTree")) and r.isNativeLayerTree();
             const reset_prefix = (comptime @hasDecl(R, "needsPrefixReset")) and r.needsPrefixReset();
             const full_prefix_repair = native_tree or reset_prefix;
             if (comptime @hasDecl(R, "isLayeredActive")) {
@@ -2913,7 +2920,7 @@ pub const Scene = struct {
         try local.clips.appendSlice(a, source.clips);
         stripScrollAncestorClips(local, source.clips, source.row_clip);
         local.translateInt(source.dx, source.dy);
-        return local.compileInternal(r, a, rows, false, damage, null, source);
+        return local.compileInternal(r, a, rows, false, damage, .{ .scroll_items = source });
     }
 
     const PreparedScroll = struct {
@@ -3683,7 +3690,7 @@ pub const Scene = struct {
         try local.clips.appendSlice(a, s.clips.items);
         try local.items.appendSlice(a, sub_items);
         local.translateInt(-rect_box.left, -rect_box.top);
-        return local.compileInternal(r, a, local.items.items, true, null, screen_bk, null);
+        return local.compileInternal(r, a, local.items.items, true, null, .{ .screen_backdrop = screen_bk });
     }
 
     /// Maintain a single-texture ring-buffered offscreen scroll layer (`scroll_handles[0]`)
@@ -4162,10 +4169,17 @@ pub const Scene = struct {
     }
 
     fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !gpu.DrawList {
-        return s.compileInternal(r, a, items, cached, damage, null, null);
+        const native_layers = if (comptime @hasDecl(R, "isNativeLayerTree")) cached and r.isNativeLayerTree() else false;
+        return s.compileInternal(r, a, items, cached, damage, .{ .native_layers = native_layers });
     }
 
-    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, screen_backdrop: ?ScreenBackdrop, scroll_items: ?ScrollItems) !gpu.DrawList {
+    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, options: struct {
+        screen_backdrop: ?ScreenBackdrop = null,
+        scroll_items: ?ScrollItems = null,
+        native_layers: bool = false,
+    }) !gpu.DrawList {
+        const scroll_items = options.scroll_items;
+        const screen_backdrop = options.screen_backdrop;
         // A capture between frames can reuse a scratch canvas ID. Only reuse
         // its mask inside this compilation, while the recorded contents are known.
         for (s.clips.items) |*clip| clip.mask = 0;
@@ -4246,7 +4260,9 @@ pub const Scene = struct {
             const simple_glyph = it.classes != 1 and (i.params[0] == 2 or i.params[0] == 3);
             const scale = i.transform0[0];
             const kind = i.params[0];
-            const scalable = it.classes != 1 and ((kind == 0 and i.params[1] != 1) or
+            // Core Animation can scale the layer itself. Keep its local geometry
+            // stable so glyph runs, shadow paths and card bounds stay reusable.
+            const scalable = !options.native_layers and it.classes != 1 and ((kind == 0 and i.params[1] != 1) or
                 kind == 1 or kind == 2 or kind == 3 or kind == 4);
             if (b.effect_id == 0 and i.transform0[3] != 0 and
                 (scale == 1 or (scale > 0 and scalable)) and i.transform1[1] == scale and
@@ -5303,7 +5319,7 @@ test "translated hairlines move their fill and gradient together while strokes k
     try std.testing.expect(s.items.items[1].i.transform0[3] != 0);
 }
 
-test "session reveal folds uniform scale into bubble gradients, shadows and glyph positions" {
+test "page reveal folds scale for raster targets and preserves native layer geometry" {
     const t = std.testing;
     const r = try R.open(null, 256, 128, 1);
     defer r.close();
@@ -5337,6 +5353,20 @@ test "session reveal folds uniform scale into bubble gradients, shadows and glyp
     try t.expectEqual(glyph.radii, inst[2].radii);
     try t.expectEqual(glyph.inner, inst[2].inner);
     try t.expectEqual(0.875, s.items.items[2].i.transform0[0]);
+
+    const native = try s.compileInternal(r, arena.allocator(), s.items.items, true, null, .{ .native_layers = true });
+    try t.expectEqual(3, native.instance_count);
+    const layers: [*]align(1) const gpu.Instance = @ptrCast(native.instances.?);
+    for (layers[0..3], s.items.items) |layer, source| {
+        try t.expectEqual(source.i.rect, layer.rect);
+        try t.expectEqual(source.i.radii, layer.radii);
+        try t.expectEqual(Vec4{ 0.875, 0, 4, 1 }, layer.transform0);
+        try t.expectEqual(Vec4{ 0, 0.875, 6, 3 }, layer.transform1);
+        try t.expectEqual(0.75, layer.params[3]);
+    }
+    try t.expectEqual(q, layers[0].uv);
+    try t.expectEqual(4, layers[0].params[2]);
+    try t.expectEqual(Vec4{ 8, 12, 128, 52 }, layers[1].grad);
 }
 
 test "fractional translation preserves rounded clips, shadows, dashed outlines and opacity" {

@@ -1,4 +1,6 @@
 pub const selection = @import("selection.zig");
+pub const wallpaper_art = @import("wallpaper_art.zig");
+pub const wallpaper = @import("wallpaper.zig");
 pub const theme = @import("theme.zig");
 pub const text = @import("text.zig");
 pub const scene = @import("scene.zig");
@@ -15,6 +17,8 @@ pub const tester = @import("tester.zig");
 pub const gpu = @import("gpu");
 
 test {
+    _ = wallpaper_art;
+    _ = wallpaper;
     _ = widgets;
     _ = liquid;
     _ = @import("widget_overlays.zig");

@@ -228,6 +228,12 @@ pub fn reclaimBackgroundMemory() void {
     }
 }
 
+pub const Appearance = @import("kit_appearance").Appearance;
+
+pub fn systemAppearance() Appearance {
+    return if (builtin.os.tag == .macos) impl.systemAppearance() else @import("kit_appearance").detect();
+}
+
 pub fn systemPrefersDark() bool {
     return switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.systemPrefersDark(),

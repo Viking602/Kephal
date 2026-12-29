@@ -467,6 +467,9 @@ pub const UiContext = struct {
     preedit_underlines: usize = 0,
     scroll_edge_fade: bool = false,
     wallpaper_visible: bool = false,
+    wallpaper: @import("wallpaper.zig").Frame = .{},
+    protection: [8]@import("wallpaper.zig").Protection = @splat(.{}),
+    modal_dimming: f32 = 0,
     user_data: ?*anyopaque = null,
     clipboard: ?Clipboard = null,
     selection: selection_api.Controller = .{},
@@ -1216,9 +1219,14 @@ pub const UiContext = struct {
                 (@as(u32, @intFromBool(c.focus_visible)) << 10) |
                 (@as(u32, @intFromBool(c.scheduler.window_focused)) << 11) |
                 (@as(u32, @intFromBool(c.wallpaper_visible)) << 12) |
-                (@as(u32, @intFromBool(c.instant_transition)) << 13),
+                (@as(u32, @intFromBool(c.instant_transition)) << 13) |
+                (@as(u32, @intFromBool(theme.system_high_contrast)) << 14),
         };
         h.update(std.mem.asBytes(&header));
+        if (c.wallpaper_visible) {
+            h.update(std.mem.asBytes(&c.wallpaper.revision));
+            h.update(std.mem.asBytes(&c.palette.wallpaper_clarity));
+        }
         return h.final();
     }
     fn regionListContains(regions: []const Region, target: ?u64) bool {
@@ -1442,6 +1450,7 @@ pub const UiContext = struct {
     }
 
     pub fn beginFrame(c: *UiContext, width: u32, height: u32, scale: f32, now: f64) !void {
+        c.modal_dimming = 0;
         if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
         c.cache.tick_fn = if (c.profiler.enabled) &platform.now else null;
         if (c.profiler.enabled) {
@@ -1754,6 +1763,18 @@ pub const UiContext = struct {
     }
     pub fn box(c: *UiContext, r: Rect, radius: f32, ink: Color) !void {
         if (!r.isEmpty()) try c.scene.box(c.pixels(r), radius * c.scale, ink);
+    }
+    /// Keep a one-pixel rule on a single pixel row or column. Wider section
+    /// dividers retain their DIP thickness, including at fractional scales.
+    pub fn divider(c: *UiContext, r: Rect) !void {
+        if (r.isEmpty()) return;
+        var q = c.pixels(r);
+        const axis: usize = if (r.w < r.h) 0 else 1;
+        if (q[axis + 2] <= 1.001) {
+            q[axis] = @round(q[axis]);
+            q[axis + 2] = 1;
+        }
+        try c.scene.box(q, 0, theme.dividerColor(c.palette));
     }
     pub fn border(c: *UiContext, r: Rect, radius: f32, fill: Color, ink: Color, width: f32) !void {
         if (!r.isEmpty()) try c.scene.border(c.pixels(r), radius * c.scale, fill, ink, @splat(width * c.scale), false);

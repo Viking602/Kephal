@@ -215,7 +215,7 @@ fn inputBackground(c: *C, key: u64, r: Rect) !void {
     const pal = c.palette;
     const hover = try c.tween(w.childId(key, 777), if (c.hovered == key) 1 else 0, 0.14, .softEase);
     const focus = try c.tween(w.childId(key, 778), if (c.layout.focused == key) 1 else 0, 0.16, .softEase);
-    const fill = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), @max(hover, focus));
+    const fill = ui.theme.mixSurface(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), @max(hover, focus));
     const edge = ui.theme.mix(ui.theme.mix(controls.rim(pal), pal.border_strong, hover), pal.focus, focus);
     if (focus > 0) try c.box(r.inset(.all(-2)), 10, ui.theme.withAlpha(pal.focus, 0.13 * focus));
     try c.border(r, 8, fill, edge, 1);
@@ -383,7 +383,7 @@ fn avatarPicker(c: *C, r: Rect) !void {
         const tile = rect(grid.x + wb.num(index % 6) * size, grid.y + wb.num(index / 6) * size, size, size).inset(.all(1));
         const hit = try controls.shellButton(c, key, tile);
         const bump = try c.springWith(w.childId(key, 778), 0.20, 0.08, 0.01, if (hit.pressed) -1 else if (hit.hovered or current) 1 else 0);
-        if (current) try c.border(tile, 8, c.palette.accent_surface, c.palette.accent, 1);
+        if (current) try ui.glass.paintGlassRowHighlight(c, tile, 8, 1, 1);
         const icon = std.meta.stringToEnum(w.IconId, @tagName(symbol)).?;
         try c.icon(icon, controls.centered(tile, 18 + 2 * bump, 18 + 2 * bump), if (current) c.palette.accent else c.palette.icon_muted);
         if (hit.clicked) {

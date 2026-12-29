@@ -1557,7 +1557,7 @@ fn updateFindMatches(s: *State, src: *const State, a: Allocator) !void {
 fn findBar(c: *w.UiContext, bar: w.Rect, s: *State) !void {
     const p = c.palette;
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
-    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(w.rect(bar.x, bar.bottom() - 1, bar.w, 1));
     const row = bar.inset(.symmetric(6, 3));
     const bw: f32 = 26;
     const count_w: f32 = 60;
@@ -1610,7 +1610,7 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
     try ui.glass.paintLiquidGlassBevel(c, bar, 0, false);
-    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(w.rect(bar.x, bar.bottom() - 1, bar.w, 1));
 
     const has_multi = s.panes.len > 1 or s.paneCount() > 1;
     const show_extras = bar.w >= 420;
@@ -1716,7 +1716,7 @@ fn header(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
 fn paneBar(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.36, p.glass_level)));
-    try c.box(w.rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(w.rect(bar.x, bar.bottom() - 1, bar.w, 1));
     const tab_w = @min(140, (bar.w - 8) / number(s.panes.len));
     if (tab_w <= 4 or s.panes.len == 0) return;
     const tiles = try c.temp().alloc(w.Rect, s.panes.len);
@@ -1730,7 +1730,7 @@ fn paneBar(c: *w.UiContext, bar: w.Rect, s: *State, sink: Sink) !void {
     var lens = choice.lens;
     lens.track_bounds = null;
     try lens.paintRest(c, lens.bounds, 7, 1);
-    const hov_bg = ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
+    const hov_bg = p.surface_hover;
     for (s.panes, tiles, hits, 0..) |pane, tr_r, hit, i| {
         const active = choice.index == i;
         if (!active and hit.hovered and c.pressed == null) try c.box(tr_r, 7, hov_bg);
@@ -2057,7 +2057,7 @@ fn paneStrip(c: *w.UiContext, tile: Tile, s: *State, active: bool, sink: Sink) !
     const strip = w.rect(tile.rect.x, tile.rect.y, tile.rect.w, @min(pane_strip_h, tile.rect.h));
     if (strip.isEmpty()) return;
     try c.box(strip, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.36, p.glass_level)));
-    try c.box(w.rect(strip.x, strip.bottom() - 1, strip.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(w.rect(strip.x, strip.bottom() - 1, strip.w, 1));
     // Per-pane "Maximize pane" / "Restore panes" toggle (Go "pane-zoom").
     var text_r = strip.inset(.symmetric(8, 0));
     if (strip.w >= 80 and strip.h >= 18) {

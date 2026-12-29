@@ -990,7 +990,7 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
         }
     }
     const sep_inset = pad + row_px;
-    const sep_col = ui.theme.withAlpha(p.text, if (p.dark) 0.14 else 0.11);
+    const sep_col = ui.theme.dividerColor(p);
     y = inner.y;
     for (items, 0..) |it, i| {
         if (i > 0) {
@@ -1035,7 +1035,7 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const h: f32 = 28;
     const tb_bg = if (is_private) ui.theme.mix(c.palette.toolbar, c.palette.accent, 0.055) else c.palette.toolbar;
     try c.box(r, 0, ui.theme.withAlpha(tb_bg, ui.theme.glassTint(0.46, c.palette.glass_level)));
-    try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(c.palette), 0.6));
+    try c.divider(rect(r.x, r.bottom() - 1, r.w, 1));
     if (try iconButton(c, id("back"), rect(left, y, bw, h), .arrow_left, tr(s.language, "Back", "后退"), t.can_go_back, false)) sink.emit(.{ .browser_back = t.tab_id });
     if (try iconButton(c, id("forward"), rect(left + bw, y, bw, h), .arrow_right, tr(s.language, "Forward", "前进"), t.can_go_forward, false)) sink.emit(.{ .browser_forward = t.tab_id });
     if (try iconButton(c, id("refresh"), rect(left + 2 * bw, y, bw, h), if (t.loading) .stop else .refresh, if (t.loading) tr(s.language, "Stop", "停止") else tr(s.language, "Reload", "重新加载"), present, false)) {
@@ -1538,7 +1538,7 @@ fn downloadsStrip(c: *C, bar: Rect, s: *State, tab: Record, downloads: []const s
     const p = c.palette;
     const lang = s.language;
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.54, p.glass_level)));
-    try c.box(rect(bar.x, bar.y, bar.w, 1 / c.scale), 0, p.border_subtle);
+    try c.divider(rect(bar.x, bar.y, bar.w, 1 / c.scale));
     const all_w: f32 = if (bar.w >= 340) 76 else 0;
     const dismiss_r = rect(bar.right() - 28, bar.y + 6, 24, bar.h - 12);
     const all_r = rect(dismiss_r.x - all_w - 6, bar.y + 6, all_w, bar.h - 12);

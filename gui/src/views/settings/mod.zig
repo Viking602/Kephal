@@ -998,7 +998,7 @@ pub const SettingsState = struct {
         const dark = if (equal(mode, "system")) system_dark else equal(mode, "dark");
         var colors = ui.theme.palette(presets.presets[i], dark);
         if (s.prefs.GlassTransparency) |v| colors.glass_level = percent(v);
-        if (s.reduceTransparency()) colors.glass_level = 0;
+        if (s.reduceTransparency() or s.prefs.ReduceTransparency or ui.theme.system_high_contrast) colors.glass_level = 0;
         if (s.prefs.WallpaperBlur) |v| colors.wallpaper_blur = percent(v);
         if (s.prefs.WallpaperTextClarity) |v| colors.wallpaper_clarity = percent(v);
         return colors;
@@ -1015,7 +1015,6 @@ pub const SettingsState = struct {
     pub fn show(s: *SettingsState, tab: SettingsTab) void {
         if (!s.open) {
             s.rail_filter_open = false;
-            s.system_reduce_transparency = w.systemReducesTransparency();
         }
         s.open = true;
         s.tab = tab;

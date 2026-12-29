@@ -473,7 +473,7 @@ const DockIndicator = struct {
             const size = try c.text.measure(text, .{ .px = 10.5 * c.scale, .mono = true, .weight = if (launcher) .medium else .regular }, 0);
             return .{ .text = text, .width = size.width / c.scale + if (launcher) @as(f32, 11) else 0 };
         }
-        if (key.tab == .subagents and s.subagent_running) return .{ .dot = c.palette.run_accent, .width = 5 };
+        if (key.tab == .subagents and s.subagent_running) return .{ .dot = c.palette.marker, .width = 5 };
         if (!launcher and key.tab == .terminal and s.terminal.terminal != null and !s.terminal.exited) return .{ .dot = c.palette.success, .width = 5 };
         if (!launcher and key.tab == .github and !key.issues) {
             const status = blk: {
@@ -570,7 +570,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
         try c.icon(.chevron_right, w.rect(tail - 12.5, row.y + 20.75, 12.5, 12.5), c.palette.text_subtle);
         if (i < 8) {
             const hint = w.rect(tail - 47.5, row.y + 16, 22, 22);
-            try c.border(hint, 6, ui.theme.withAlpha(c.palette.surface, 0.55), ui.theme.withAlpha(ui.glass.liquidGlassBorder(c.palette), 0.75), 1);
+            try c.border(hint, 6, ui.theme.surfaceFor(c.palette, .keycap), c.palette.border, 1 / c.scale);
             try c.labelStyled(hint, "FDPIBHST"[i..][0..1], .{ .px = 10.5, .weight = .medium, .mono = true, .align_x = .center, .color = c.palette.text_muted });
         }
         try c.icon(entry.icon, w.rect(x + 15, row.y + 19, 16, 16), if (hit.hovered) c.palette.accent else if (open) c.palette.text else c.palette.icon_muted);
@@ -695,7 +695,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
     if (!s.launcher_open and panel_count > 0 and !dock_lens.bounds.intersect(clip_rect).isEmpty()) {
         try dock_lens.paintRest(c, dock_lens.bounds, tab_rad, 1);
     }
-    const hov_bg = ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.06 else 0.045);
+    const hov_bg = c.palette.surface_hover;
     for (s.panels.items, measured_tabs, tab_tiles, tab_ids, tab_hits, 0..) |key, layout, tile, id, hit, index| {
         const active = !s.launcher_open and index == dock_choice.index;
         const browser = if (key.tab == .browser) s.browser.record(key.browser_id) else null;
@@ -745,28 +745,7 @@ fn dockTrack(c: *w.UiContext, track: w.Rect, s: *WorkspaceState) !f32 {
 }
 
 fn dockIconButton(c: *w.UiContext, id: u64, r: w.Rect, icon: w.IconId, active: bool, tooltip: []const u8) !w.Interaction {
-    const p = c.palette;
-    const v = try c.control(id, r, true);
-    if (active or v.hovered) {
-        const bg = if (p.glass_level <= 0.005)
-            (if (active) p.accent_surface else p.surface_raised)
-        else blk: {
-            const tint = ui.glass.floatingDockGlassTint(p, active);
-            break :blk ui.theme.withAlpha(tint, ui.theme.glassTint(tint[3], p.glass_level));
-        };
-        const bd = if (c.focus_visible and v.focused) p.focus else ui.glass.floatingDockGlassBorder(p);
-        try c.border(r, 7.5, bg, bd, 1);
-    } else if (c.focus_visible and v.focused) {
-        try c.border(r, 7.5, .{ 0, 0, 0, 0 }, p.focus, 1);
-    }
-    const ink = if (active) p.accent else if (v.hovered) p.text else p.icon_muted;
-    const sz: f32 = 13.5;
-    try c.icon(icon, w.rect(r.x + (r.w - sz) / 2, r.y + (r.h - sz) / 2, sz, sz), ink);
-    if (tooltip.len > 0 and v.hovered) {
-        const elapsed = c.now - c.hover_since;
-        if (elapsed >= 0.5) try w.tooltip(c, r, tooltip) else c.scheduleWake(0.5 - elapsed);
-    }
-    return v;
+    return w.iconButton(c, id, r, icon, .{ .active = active, .tooltip = tooltip, .icon_size = 13.5 });
 }
 
 fn navigation(c: *w.UiContext, r: w.Rect, state: *WorkspaceState, on_glass: bool) !void {
@@ -1073,7 +1052,7 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
     const lang = state.language;
     const hdr = w.rect(r.x, r.y, r.w, 38);
     try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
-    try c.box(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1));
     const title = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ tr(lang, "Handoffs", "移交"), state.tasks.len });
     try c.labelWeight(w.rect(hdr.x + 12, hdr.y, hdr.w - 138, hdr.h), title, 12, w.numericWeight(560), p.text_muted, false);
     const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 118, hdr.y + 6, 108, 26), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });

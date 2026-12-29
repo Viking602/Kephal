@@ -1538,6 +1538,7 @@ pub const Window = struct {
     display_disconnected: bool = false,
     surface_invalidated: bool = false,
     has_focus: bool = false,
+    appearance_changed: bool = false,
     tray: ?*linux_tray.Tray = null,
     pending_tray_show: std.atomic.Value(bool) = .init(false),
     pending_tray_host_lost: std.atomic.Value(bool) = .init(false),
@@ -2118,11 +2119,14 @@ pub const Window = struct {
     fn setFocused(self: *Window, value: bool) void {
         if (self.has_focus == value) return;
         self.has_focus = value;
+        if (value) self.appearance_changed = true;
         self.send(.{ .focus_change = value });
     }
 
-    pub fn takeAppearanceChanged(_: *Window) bool {
-        return false;
+    pub fn takeAppearanceChanged(self: *Window) bool {
+        const changed = self.appearance_changed;
+        self.appearance_changed = false;
+        return changed;
     }
     pub fn hasSurfaceInvalidated(self: *const Window) bool {
         return self.surface_invalidated;
