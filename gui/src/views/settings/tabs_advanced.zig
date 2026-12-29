@@ -12,7 +12,6 @@ const relay_tab = @import("relay_tab.zig");
 const sandbox_projects = @import("sandbox_projects.zig");
 pub const providerId = studio.providerId;
 pub const modelId = studio.modelId;
-pub const startNewProvider = studio.startNewProvider;
 pub const projectButtons = sandbox_projects.projectButtons;
 const matches = @import("settings_modal.zig").matches;
 const Pane = l.Pane;
@@ -226,7 +225,7 @@ fn archiveRow(f: *m.Frame, row: w.Rect, thread: *const Thread) !void {
     const restore = s.local("Unarchive", "取消归档");
     const width_button = try l.buttonWidth(c, restore, .rotate_ccw);
     const restore_r = rect(row.right() - width_button, row.y + 8, width_button, 26);
-    try c.box(rect(row.x, row.y, row.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(row.x, row.y, row.w, 1));
     const brand = rect(row.x + 4, row.y + 13, 16, 16);
     const x = brand.right() + 8;
     const width = @max(0, restore_r.x - 10 - x);

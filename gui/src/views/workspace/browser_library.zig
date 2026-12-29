@@ -435,7 +435,7 @@ fn paintLeftRail(c: *C, rail: Rect, s: *bv.State, tab: Record, downloads: []cons
     const section = s.drawer orelse return;
     const rail_bg = if (p.dark) ui.theme.rgba(255, 255, 255, 0.028) else ui.theme.withAlpha(p.surface, 0.56);
     try c.box(rail, 0, rail_bg);
-    try c.box(rect(rail.right() - 1 / c.scale, rail.y, 1 / c.scale, rail.h), 0, p.border_subtle);
+    try c.divider(rect(rail.right() - 1 / c.scale, rail.y, 1 / c.scale, rail.h));
 
     const inner = rail.inset(.{ .left = 10, .right = 10, .top = 12, .bottom = 12 });
     if (inner.isEmpty()) return;
@@ -570,7 +570,7 @@ fn paintLeftRail(c: *C, rail: Rect, s: *bv.State, tab: Record, downloads: []cons
     const footer_h: f32 = if (cur_section == .history and s.history.len > 0) 76 else if (cur_section == .bookmarks and !bv.isNewTabUrl(tab.snapshot.url)) 76 else 38;
     const filter_max_y = inner.bottom() - footer_h - 8;
     if (fy + 40 < filter_max_y) {
-        try c.box(rect(inner.x + 6, fy, @max(0, inner.w - 12), 1 / c.scale), 0, p.border_subtle);
+        try c.divider(rect(inner.x + 6, fy, @max(0, inner.w - 12), 1 / c.scale));
         fy += 12;
         switch (cur_section) {
             .history => {
@@ -716,7 +716,6 @@ fn paintLeftRail(c: *C, rail: Rect, s: *bv.State, tab: Record, downloads: []cons
 }
 
 fn paintCompactHeader(c: *C, area: Rect, s: *bv.State, tab: Record, downloads: []const shm.BrowserDownload, sink: Sink) !f32 {
-    const p = c.palette;
     const lang = s.language;
     const section = s.drawer orelse return 0;
     const pad: f32 = 10;
@@ -761,7 +760,7 @@ fn paintCompactHeader(c: *C, area: Rect, s: *bv.State, tab: Record, downloads: [
         }
     }
     _ = downloads;
-    try c.box(rect(area.x, area.y + 82, area.w, 1 / c.scale), 0, p.border_subtle);
+    try c.divider(rect(area.x, area.y + 82, area.w, 1 / c.scale));
     return 83;
 }
 
@@ -970,7 +969,7 @@ fn paintHistoryContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, 
                         if (hit.hovered or row_hot) try c.box(row_r.inset(.symmetric(2, 2)), 8, ui.glass.glassHoverBg(p));
                         if (hit.focused and c.focus_visible) try c.border(row_r.inset(.symmetric(2, 2)), 8, @splat(0), p.focus, 1 / c.scale);
                         if (!it.is_last) {
-                            try c.box(rect(row_r.x + 12, row_r.bottom() - 1 / c.scale, @max(0, row_r.w - 24), 1 / c.scale), 0, ui.theme.withAlpha(p.border_subtle, 0.72));
+                            try c.divider(rect(row_r.x + 12, row_r.bottom() - 1 / c.scale, @max(0, row_r.w - 24), 1 / c.scale));
                         }
 
                         var x = row_r.x + 10;
@@ -1003,7 +1002,7 @@ fn paintHistoryContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, 
                                 (std.fmt.bufPrint(&vbuf, "{d}×", .{entry.visits}) catch "");
                             const vw: f32 = 34;
                             const pill = rect(x + text_w - vw, row_r.y + (row_r.h - 19) * 0.5, vw, 19);
-                            try c.box(pill, 9.5, if (show_actions) ui.theme.withAlpha(p.surface, if (p.dark) 0.55 else 0.72) else p.surface_raised);
+                            try c.box(pill, 9.5, if (show_actions) ui.theme.surfaceFor(p, .keycap) else p.surface_raised);
                             try c.labelStyled(pill, vtxt, .{ .px = 10, .weight = .medium, .color = p.text_subtle, .align_x = .center, .tnum = true });
                             text_w = @max(0, text_w - vw - 8);
                         }
@@ -1133,7 +1132,7 @@ fn paintBookmarksContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State
         if (hit.hovered or row_hot) try c.box(row_r.inset(.symmetric(2, 2)), 8, ui.glass.glassHoverBg(p));
         if (hit.focused and c.focus_visible) try c.border(row_r.inset(.symmetric(2, 2)), 8, @splat(0), p.focus, 1 / c.scale);
         if (i + 1 < filtered.items.len) {
-            try c.box(rect(row_r.x + 12, row_r.bottom() - 1 / c.scale, @max(0, row_r.w - 24), 1 / c.scale), 0, ui.theme.withAlpha(p.border_subtle, 0.72));
+            try c.divider(rect(row_r.x + 12, row_r.bottom() - 1 / c.scale, @max(0, row_r.w - 24), 1 / c.scale));
         }
 
         const med = rect(row_r.x + 10, row_r.y + (row_r.h - 30) * 0.5, 30, 30);
@@ -1248,7 +1247,7 @@ fn paintDownloadsContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State
         const stopped = !active and !completed;
 
         const hot = card.contains(c.pointer) and c.layout.focus_trap == null;
-        const bg = if (hot) ui.theme.mix(ui.glass.glassCardFill(p), p.surface_hover, 0.45) else ui.glass.glassCardFill(p);
+        const bg = if (hot) ui.theme.mixSurface(ui.glass.glassCardFill(p), p.surface_hover, 0.45) else ui.glass.glassCardFill(p);
         try c.border(card, 12, bg, ui.glass.glassCardBorder(p), 1 / c.scale);
 
         const med = rect(card.x + 14, card.y + (card.h - 40) * 0.5, 40, 40);
@@ -1445,7 +1444,7 @@ pub fn paintLibrary(c: *C, r: Rect, s: *bv.State, tab: Record, sink: Sink) !void
             return;
         }
         content_top += hdr_h + 10;
-        try c.box(rect(col_x, content_top - 4, col_w, 1 / c.scale), 0, p.border_subtle);
+        try c.divider(rect(col_x, content_top - 4, col_w, 1 / c.scale));
         content_top += 8;
     }
 
@@ -1487,7 +1486,7 @@ pub fn paintDownloadsPopover(c: *C, r: Rect, s: *bv.State, tab: Record, sink: Si
     }
 
     const div_y = inner.y + 32;
-    try c.box(rect(inner.x, div_y, inner.w, 1 / c.scale), 0, p.border_subtle);
+    try c.divider(rect(inner.x, div_y, inner.w, 1 / c.scale));
 
     if (downloads.len == 0) {
         const empty = rect(inner.x, div_y + 8, inner.w, @max(0, inner.bottom() - div_y - 8));

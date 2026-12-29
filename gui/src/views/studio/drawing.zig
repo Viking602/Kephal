@@ -39,9 +39,7 @@ pub const Clip = struct {
 
 pub fn panel(c: *C, r: Rect) !void {
     const p = c.palette;
-    const q = c.pixels(r);
-    try c.scene.shadow(.{ q[0], q[1] + 2 * c.scale, q[2], q[3] }, 12 * c.scale, ui.glass.glassCardShadow(p), 10 * c.scale, q, false);
-    try c.border(r, 12, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
+    try c.border(r, 12, ui.theme.surfaceFor(p, .section), p.border_subtle, 1 / c.scale);
 }
 
 pub fn title(c: *C, r: Rect, icon: w.IconId, name: []const u8) !void {
@@ -178,7 +176,7 @@ pub fn pageSegments(c: *C, key: u64, r: Rect, labels: [2][]const u8, icons: ?[2]
     const next = choice.index;
     try choice.paintTrack(c, r, r.h / 2);
     try choice.lens.paint(c, choice.lens.bounds, choice.lens.bounds.h / 2, 1);
-    const hov_bg = ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.06 else 0.045);
+    const hov_bg = c.palette.surface_hover;
     for (tiles, labels, 0..) |tile, label, i| {
         const active = next == i;
         const btn_id = w.childId(key, i);

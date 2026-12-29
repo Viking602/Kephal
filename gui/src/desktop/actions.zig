@@ -5,6 +5,7 @@ const wb = root.wb;
 const st = root.settings;
 const p = root.app.protocol;
 const data = @import("data.zig");
+const provider_sync = @import("provider_sync.zig");
 const bots = @import("bot.zig");
 const platform = root.ui.platform;
 const Str = root.Str;
@@ -1159,7 +1160,17 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 }
             } else try d.settingsTab(.about);
         },
-        .open_usage_settings => try d.settingsTab(.usage),
+        .open_usage_settings, .open_provider_usage => {
+            d.return_to_quota = true;
+            d.modal.usage_filter = 0;
+            d.modal.usage_target = switch (action) {
+                .open_provider_usage => |target| target,
+                else => null,
+            };
+            d.modal.usage_highlight = null;
+            d.modal.pages[@backingInt(st.SettingsTab.usage)].offset = 0;
+            try d.settingsTab(.usage);
+        },
         .open_dag_run => |v| {
             try d.switchMode(.dag);
             d.studio.dag.run_id = try d.own(v.run_id);
@@ -1351,6 +1362,7 @@ pub fn resumeSettingsSave(d: *D, response: Str) !void {
     d.catalog.cli_save_ticket = null;
     errdefer d.catalog.cli_save_ticket = ticket;
     try saveSettings(d, staged);
+    provider_sync.resumeDeferred(d);
     d.catalog.deferred_settings_save = false;
 }
 fn runtimeForDefault(d: *D, choice: st.ModelChoice) !st.RuntimeDefault {
@@ -1467,6 +1479,13 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     var patch = try jsonValue(a, v);
     if (patch == .object) try stripAgyAgents(a, &patch.object);
     const index = entryIndex(providers.array.items, v.id);
+    // A new provider is the only save that starts discovery. Subsequent
+    // model edits and the catalog write itself must never start another fetch.
+    if (index == null and provider_sync.busy(d, v.id)) return;
+    const adding = if (index == null) try provider_sync.prepare(d, v.id) else null;
+    errdefer if (adding) |job| {
+        job.* = .{ .phase = .save_failed };
+    };
     var entry: std.json.Value = if (index) |i| providers.array.items[i] else .{ .object = .empty };
     const staged = if (same(d.catalog.fetched_provider, v.id)) d.catalog.fetched_json else null;
     if (patch.object.get("models") orelse staged) |models| {
@@ -1494,18 +1513,44 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     }
     if (supportsPatches(d)) {
         try submitPatch(d, "providers.save", patch);
-        d.catalog.clearProviderDraft(v.id);
-        return;
+    } else {
+        try mergeFields(a, &entry, patch);
+        if (entry == .object) try stripAgyAgents(a, &entry.object);
+        if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
+        try snapshot.object.put(a, "model_providers", providers);
+        try saveSettings(d, snapshot);
     }
-    try mergeFields(a, &entry, patch);
-    if (entry == .object) try stripAgyAgents(a, &entry.object);
-    if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
-    try snapshot.object.put(a, "model_providers", providers);
-    try saveSettings(d, snapshot);
+    if (adding) |job| {
+        job.* = .{
+            .phase = .saving,
+            .added = true,
+            .ticket = provider_sync.saveTicket(d),
+            .wizard_defaults = if (d.modal.new_provider != null) d.modal.provider_wizard_defaults else null,
+        };
+    } else provider_sync.cancel(d, v.id);
     d.catalog.clearProviderDraft(v.id);
+    d.c.requestFrame();
+}
+
+/// Apply only the new catalog. Never write a stale form or a different
+/// provider's credentials back when an asynchronous fetch completes.
+pub fn saveProviderModels(d: *D, id: Str, models: std.json.Value) !void {
+    const a = d.c.temp();
+    var snapshot = try editableSettings(d);
+    const providers = try providerList(a, snapshot);
+    const index = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
+    if (supportsPatches(d)) {
+        try submitPatch(d, "providers.save", .{ .id = id, .models = models });
+    } else {
+        try providers.array.items[index].object.put(a, "models", models);
+        try snapshot.object.put(a, "model_providers", providers);
+        try saveSettings(d, snapshot);
+    }
+    d.catalog.clearProviderDraft(id);
 }
 
 pub fn deleteProvider(d: *D, id: Str) !void {
+    provider_sync.cancel(d, id);
     if (supportsPatches(d)) {
         try submitPatch(d, "providers.delete", .{ .id = id });
         d.catalog.clearProviderDraft(id);
@@ -1548,10 +1593,8 @@ pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
     try fetchProviderModelsEx(d, cfg, false);
 }
 
-pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !void {
-    const copy = try d.a.dupe(u8, cfg.id);
-    errdefer d.a.free(copy);
-    d.catalog.fetch_ticket = try d.submit("providers.fetch_models", p.FetchProviderModelsParams{
+pub fn submitProviderFetch(d: *D, cfg: p.ProviderConfig) !u64 {
+    return d.submit("providers.fetch_models", p.FetchProviderModelsParams{
         .provider_id = cfg.id,
         .api = cfg.api,
         .base_url = cfg.base_url,
@@ -1559,20 +1602,22 @@ pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !voi
         .api_key = cfg.api_key,
         .headers = cfg.headers,
     });
+}
+
+pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !void {
+    if (auto_save) return provider_sync.refresh(d, cfg);
+    const copy = try d.a.dupe(u8, cfg.id);
+    errdefer d.a.free(copy);
+    d.catalog.fetch_ticket = try submitProviderFetch(d, cfg);
     if (d.catalog.fetch_id) |old| d.a.free(old);
     d.catalog.fetch_id = copy;
-    d.catalog.fetch_auto_save = auto_save;
 }
 
 pub fn refreshModels(d: *D) !void {
     const sel = d.modal.provider orelse root.settings.model_studio.providerId("codex", true);
     // 1. If a saved custom provider is selected, fetch its fresh upstream models and auto-save.
-    const providers = d.modal.data.settings.model_providers orelse &.{};
-    for (providers) |cfg| {
-        if (root.settings.model_studio.providerId(cfg.id, false) == sel) {
-            try fetchProviderModelsEx(d, cfg, true);
-            return;
-        }
+    if (root.settings.model_studio.selectedProvider(&d.modal.data, sel)) |cfg| {
+        return fetchProviderModelsEx(d, cfg, true);
     }
     // 2. If a built-in runtime is selected, force-probe that runtime directly so it gets the full upstream budget.
     for ([_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" }) |rid| {
@@ -1657,7 +1702,10 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_theme_preset => |v| appearance(d, v, null, null),
         .set_dark_mode => |v| appearance(d, null, v, null),
         .set_glass_transparency => |v| pref.GlassTransparency = v,
-        .set_wallpaper => |s| pref.Wallpaper = try d.own(s),
+        .set_wallpaper => |s| {
+            pref.Wallpaper = try d.own(s);
+            d.wallpaper.invalidate();
+        },
         .choose_wallpaper_file => if (try platform.selectPath(d.a, d.window, .file)) |s| {
             defer d.a.free(s);
             const stored = if (d.config.dir.len > 0)
@@ -2352,7 +2400,8 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_engine_action => |act| switch (act) {
             .install => try d.rpc("browser.install", .{}),
-            .retry, .restart => try d.rpc("browser.ensure", .{ .force = true }),
+            .retry => if (d.pane.browser.surface_unavailable) @import("browser.zig").retry(d) else try d.rpc("browser.ensure", .{ .force = true }),
+            .restart => try d.rpc("browser.ensure", .{ .force = true }),
         },
         .browser_clear_data => |v| {
             const kind: Str = if (v.cache and v.cookies) "all" else if (v.cookies) "cookies" else "cache";

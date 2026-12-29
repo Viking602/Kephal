@@ -396,6 +396,12 @@ pub const BrowserManager = struct {
     /// The tabs that the GUI shows (browser.visible), or null before the
     /// first report: then every tab is visible.
     visible_tabs: ?std.AutoArrayHashMapUnmanaged(u64, void) = null,
+    /// The desktop has one foreground conversation and one active page.
+    /// Only tool workers take reveal_mu, never the actor or engine reader.
+    watch_thread_id: []u8 = &.{},
+    reveal_mu: std.Io.Mutex = .init,
+    next_reveal: u64 = 1,
+    reveal: ?shared.protocol.BrowserReveal = null,
     /// CDP replies from the engine ("cdp_response"), guarded by "mu". "cdp_cv" wakes
     /// the "cdpCallAlloc" waiters.
     cdp_cv: std.Io.Condition = .init,
@@ -474,6 +480,7 @@ pub const BrowserManager = struct {
         for (self.closed_tabs.items) |c| c.deinit(a);
         self.closed_tabs.deinit(a);
         if (self.visible_tabs) |*v| v.deinit(a);
+        a.free(self.watch_thread_id);
         a.free(self.downloads_dir);
         if (self.data_dir.len > 0) a.free(self.data_dir);
         if (self.self_exe.len > 0) a.free(self.self_exe);
@@ -1250,14 +1257,23 @@ pub const BrowserManager = struct {
     /// Go SetVisibleTabs ("browser.visible"): only these tabs send frames to the
     /// GUI. A visible tab becomes active again; an active tab that is not
     /// visible becomes hidden. Hibernated tabs keep their phase.
-    pub fn setVisibleTabs(self: *BrowserManager, tab_ids: []const u64) !void {
+    pub fn setVisibleTabs(self: *BrowserManager, report: shared.protocol.BrowserVisibleParams) !void {
         const a = self.allocator;
         var next: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
         errdefer next.deinit(a);
-        for (tab_ids) |id| try next.put(a, id, {});
+        for (report.tab_ids orelse &.{}) |id| try next.put(a, id, {});
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (report.watch_thread_id) |id| {
+            if (!std.mem.eql(u8, self.watch_thread_id, id)) try replaceOwned(a, &self.watch_thread_id, id);
+        }
+        if (self.reveal) |request| {
+            if (report.reveal_id == request.id and next.contains(request.tab_id)) {
+                self.reveal = null;
+            }
+            self.cdp_cv.broadcast(io);
+        }
         if (self.visible_tabs) |*old| old.deinit(a);
         self.visible_tabs = next;
         for (self.tabs.items) |*t| {
@@ -1651,6 +1667,7 @@ pub const BrowserManager = struct {
             if (t.tab_id == tab_id) {
                 if (agent_epoch) |epoch| try self.checkAgentTabLocked(&t, epoch);
                 var rem = self.tabs.orderedRemove(i);
+                self.cdp_cv.broadcast(io);
                 self.control.closedLocked(a, rem, self.tabs.items);
                 self.rememberClosedTabLocked(rem);
                 const pinned = rem.pinned;
@@ -2360,6 +2377,12 @@ pub const BrowserManager = struct {
         if (has_err) try rb.fieldString(a, &inf, "error", self.last_error);
         try rb.endObject(a);
         try rb.appendRaw(a, "}");
+        if (thread_id == null) if (self.reveal) |request| {
+            const json = try std.json.Stringify.valueAlloc(a, request, .{});
+            defer a.free(json);
+            var top = false;
+            try rb.fieldRaw(a, &top, "reveal", json);
+        };
         if (thread_id) |tid| {
             var top = false;
             try rb.fieldString(a, &top, "ownership", "agent");

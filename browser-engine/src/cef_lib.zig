@@ -619,11 +619,50 @@ pub fn maybeExecuteSubprocess(a: Allocator, io: std.Io, args: []const []const u8
     return executeSubprocess(a, io, args);
 }
 
+// Chromium launches the signature clone cleanup helper without CEF's bundle
+// switches. The outermost bundle is Kephal.app, but the framework and resources
+// belong to the nested browser engine. Preserve explicit paths and all other roles.
+fn cleanupArgs(arena: Allocator, exe: []const u8, args: []const []const u8) ![]const []const u8 {
+    var cleanup = false;
+    for (args) |arg| {
+        if (std.mem.startsWith(u8, arg, "--main-bundle-path=")) return args;
+        if (std.mem.eql(u8, arg, "--type=code-sign-clone-cleanup")) cleanup = true;
+    }
+    if (!cleanup) return args;
+    const index = std.mem.lastIndexOf(u8, exe, ".app/Contents/Frameworks/") orelse return args;
+    const extended = try arena.alloc([]const u8, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = try std.fmt.allocPrint(arena, "--main-bundle-path={s}", .{exe[0 .. index + ".app".len]});
+    return extended;
+}
+
+test "nested macOS cleanup helper uses the engine bundle without overriding CEF switches" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const engine = "/Applications/Kephal.app/Contents/Helpers/Kephal Browser Engine.app";
+    const exe = engine ++ "/Contents/Frameworks/Helper.app/Contents/MacOS/Helper";
+    const args = &.{ exe, "--type=code-sign-clone-cleanup", "--suffix=some-suffix" };
+    const fixed = try cleanupArgs(a, exe, args);
+    try testing.expectEqual(4, fixed.len);
+    try testing.expectEqualStrings("--main-bundle-path=" ++ engine, fixed[3]);
+    try testing.expectEqual(4, (try cleanupArgs(a, exe, fixed)).len);
+    try testing.expectEqual(3, (try cleanupArgs(a, "/tmp/helper", args)).len);
+    try testing.expectEqual(2, (try cleanupArgs(a, exe, &.{ exe, "--type=renderer" })).len);
+}
+
 pub fn executeSubprocess(a: Allocator, io: std.Io, args: []const []const u8) u8 {
     const cef_dir = resolveCefDirAlloc(a, io) catch return 1;
     defer a.free(cef_dir);
     const lib = CefLib.load(a, io, cef_dir) catch return 1;
-    var ma = buildMainArgs(a, args) catch return 1;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const child_args = if (is_macos) blk: {
+        const exe = std.process.executablePathAlloc(io, arena.allocator()) catch break :blk args;
+        break :blk cleanupArgs(arena.allocator(), exe, args) catch return 1;
+    } else args;
+    var ma = buildMainArgs(a, child_args) catch return 1;
     defer ma.deinit(a);
     const code = lib.execute_process(&ma.main_args, globalApp(), null);
     if (code >= 0) return @intCast(@min(code, 255));

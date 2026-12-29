@@ -176,6 +176,7 @@ pub const WorkbenchAction = union(enum) {
     refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
     open_updater,
     open_usage_settings,
+    open_provider_usage: u64,
     open_dag_run: struct { run_id: []const u8 },
     cancel_dag_run: []const u8,
     close_dag_run: []const u8,
@@ -753,18 +754,6 @@ test "generated titles shimmer only for their request, rise in order and park af
     try t.expectEqual(0, c.animationRate());
 }
 
-pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
-    return switch (pal.preset) {
-        .spring_missive => ui.theme.hex(if (pal.dark) 0x171E32 else 0xFCFBF8),
-        .nebula => ui.theme.hex(if (pal.dark) 0x120F28 else 0xFFFFFF),
-        .graphite => pal.surface,
-        .velvet_eclipse => ui.theme.hex(if (pal.dark) 0x120B14 else 0xFAF6F3),
-        .glacier_violet => ui.theme.hex(if (pal.dark) 0x0F1221 else 0xF4F6FC),
-        .wonder_horizon => ui.theme.hex(if (pal.dark) 0x140B1D else 0xFAF4F7),
-        .aurora_slate => ui.theme.hex(if (pal.dark) 0x0B131C else 0xF2F8FA),
-    };
-}
-
 pub const max_column_width: f32 = 780;
 pub fn columnWidth(pane: R) f32 {
     return @min(max_column_width, @max(1, pane.w - 56));
@@ -842,48 +831,16 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
             break;
         }
     }
-    const failed = if (latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID)) |latest|
-        same(latest.State, "failed")
-    else
-        false;
-    const ink = if (f.run != null) p_pal.run_accent else if (needs_reconcile) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.accent_fill;
-    // Thread-switch choreography for header status dot + title (no animation on cold load).
-    const hdr_mem = try c.memory(id("header.thread.switch"));
-    const tid_key: usize = if (f.thread.ID.len > 0) @max(1, @as(usize, @truncate(keyId(id("header.thread.id"), f.thread.ID)))) else 0;
-    var hdr_starting = false;
-    if (tid_key != 0) {
-        if (!hdr_mem.flag) {
-            hdr_mem.flag = true;
-            hdr_mem.index = tid_key;
-            hdr_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-        } else if (hdr_mem.index != tid_key) {
-            hdr_mem.index = tid_key;
-            hdr_starting = true;
-            if (c.scheduler.reduce_motion or c.instant_transition or c.paused()) {
-                hdr_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-            } else {
-                hdr_mem.tween = core.motion.Tween.init(0, 1, 0.24, .disclosureOpen);
-            }
-        }
-    }
-    var hdr_p: f32 = 1.0;
-    if (hdr_mem.tween) |*tw| {
-        const hdr_dt: f64 = if (hdr_starting) @min(c.dt, 1.0 / 60.0) else c.dt;
-        if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(hdr_dt)) c.animate();
-        hdr_p = @floatCast(std.math.clamp(tw.value, 0, 1));
-    }
+    // An active turn takes precedence over older runs in the snapshot.
+    const waiting = if (f.run) |run| sidebar.currentWaitPhase(f, run) != .none else needs_reconcile;
+    const latest = if (f.run == null) latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID) else null;
+    const failed = latest != null and same(latest.?.State, "failed");
+    const ink = if (waiting) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.marker;
     const dot = rect(bar.x + 16, bar.y + (bar.h - 7) / 2, 7, 7);
-    const dot_first = c.scene.items.items.len;
-    const dot_clips = c.scene.clips.items.len;
-    // Static 7x7 status dot with crisp 2px spread c@0.18 halo (MyGo `atelier-island-hdr`).
-    try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
+    // Keep the preset hue stable as a turn starts and ends. A stronger halo signals activity.
+    const halo: f32 = if (f.run != null or waiting or failed) 0.18 else 0.08;
+    try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, halo));
     try c.box(dot, 3.5, ink);
-    if (hdr_p < 0.999) {
-        const dot_u: f32 = @floatCast(core.motion.Easing.sample(.easeOutBack, std.math.clamp(hdr_p / 0.80, 0, 1)));
-        const dot_sc: f32 = 0.54 + 0.46 * dot_u;
-        const dot_op: f32 = std.math.clamp(hdr_p / 0.45, 0, 1);
-        c.scene.applyPoseAndOpacity(dot_first, dot_clips, 0, 0, dot_sc, dot_sc, (dot.x + dot.w * 0.5) * c.scale, (dot.y + dot.h * 0.5) * c.scale, dot_op);
-    }
     var edge = bar.right() - 14;
     const stats_first = c.scene.items.items.len;
     edge = try telemetry.paintSessionPill(f, bar, edge);
@@ -929,7 +886,7 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
             } else try c.tweenInteractive(width_key, target_w, 0.22, .disclosureOpen);
             const width = @max(shown_w, live_w);
             const edge_key = id("header.changes.edge");
-            const raw_edge: f32 = if (hdr_starting or ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
+            const raw_edge: f32 = if (ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
                 (try c.memory(edge_key)).tween = .init(edge, edge, 0, .disclosureOpen);
                 break :blk edge;
             } else try c.tweenInteractive(edge_key, edge, 0.18, .disclosureOpen);
@@ -1052,15 +1009,8 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
     const title_first_item = c.scene.items.items.len;
-    const title_first_clip = c.scene.clips.items.len;
     try c.labelWeight(rect(title_x, bar.y, title_w, bar.h), name, 13, weight(620), c.palette.text, false);
     try applyGeneratedTitleRise(f, id("header.title.rise"), f.thread, title_first_item);
-    if (hdr_p < 0.999 and title_first_item < c.scene.items.items.len) {
-        const sc: f32 = 0.962 + 0.038 * hdr_p;
-        const dy: f32 = (1.0 - hdr_p) * 3.0 * c.scale;
-        const op: f32 = std.math.clamp(hdr_p / 0.56, 0.0, 1.0);
-        c.scene.applyPoseAndOpacity(title_first_item, title_first_clip, 0, dy, sc, sc, title_x * c.scale, (bar.y + bar.h * 0.5) * c.scale, op);
-    }
     if (show_menu and s.machines.host != null) {
         s.session_menu_open = false;
         try remote.delivery(f, rect(title_x + title_w + 2, bar.y + (bar.h - 24) / 2, 24, 24));
@@ -1311,6 +1261,12 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     // editor. A local row click must reach the local dispatcher unchanged.
     var shelf = f;
     if (on_host) try remote.bind(&f, &conversation) else if (!s.bot_active) try s.compose.bind(&f);
+    // Resolve session-bound controls in place, including the sidebar selection,
+    // composer, header metrics and any in-flight stage transition. Keep this
+    // local to the workbench so overlays and subsequent deltas retain motion.
+    const was_instant = c.instant_transition;
+    defer c.instant_transition = was_instant;
+    if (on_host or !s.bot_active) c.instant_transition = was_instant or chat.snapSession(&f);
     if (c.layout.focus_trap == null) for (c.events.items) |event| {
         if (s.machines.host == null and event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
     };
@@ -1354,6 +1310,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     if (!on_host and s.bot_active) {
         try bot.bind(&f, &conversation);
         try s.compose.bind(&f);
+        c.instant_transition = was_instant or chat.snapSession(&f);
     }
     const side_space = if (width > 0) width + 10 else 0;
     var stage = rect(body.x + side_space, body.y, @max(0, body.w - side_space), body.h);
@@ -1702,6 +1659,50 @@ test "ChangesFx animates enter, live diff deltas, exit, caps idle dt, snaps on t
     try t.expect(!s.changes_fx.isAnimating());
     try t.expectApproxEqAbs(@as(f64, 0.0), s.changes_fx.vis.value, 0.001);
     try t.expectEqual(@as(u32, 0), c.animationRate());
+}
+
+test "session header follows the current theme and distinguishes blocking approvals and failures" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    var work = try WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    var store = try Store.init(t.allocator, "session-marker");
+    defer store.deinit();
+    try store.select("p", "t");
+    var f = Frame{ .c = c, .s = &work, .store = &store, .thread = .{ .ID = "t" }, .snap = .{}, .measured_telemetry = .{} };
+    c.user_data = &f;
+    const draw = struct {
+        fn check(frame: *Frame, ink: w.Color, strength: f32) !void {
+            const ctx = frame.c;
+            try ctx.beginFrame(700, 80, 1, ctx.now + 0.1);
+            try header(frame, rect(0, 0, 700, 44), false);
+            const items = ctx.scene.items.items;
+            for (items, 0..) |item, i| {
+                if (item.i.rect[2] != 7 or item.i.rect[3] != 7) continue;
+                try t.expectEqual(ink, item.i.color);
+                try t.expect(i > 0);
+                try t.expectEqual(ui.theme.withAlpha(ink, strength), items[i - 1].i.color);
+                break;
+            } else return error.MissingSessionMarker;
+            _ = try ctx.finishFrame(false);
+        }
+    }.check;
+    for (std.enums.values(ui.theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            c.palette = ui.theme.palette(preset, dark);
+            f.run = null;
+            f.snap = .{};
+            try draw(&f, c.palette.marker, 0.08);
+            f.run = .{ .ID = "r", .ThreadID = "t", .State = "running" };
+            try draw(&f, c.palette.marker, 0.18);
+            f.snap.Approvals = &.{.{ .ThreadID = "t", .RunID = "r", .State = "pending" }};
+            try draw(&f, c.palette.wait_accent, 0.18);
+            f.run = null;
+            f.snap = .{ .Runs = &.{.{ .ThreadID = "t", .ID = "r", .State = "failed" }} };
+            try draw(&f, c.palette.danger, 0.18);
+        }
+    }
 }
 
 test "running chat completion repaints only the changing parts of the workbench" {

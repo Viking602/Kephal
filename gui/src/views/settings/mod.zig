@@ -476,6 +476,28 @@ pub const MarketItem = struct {
     update_available: bool = false,
     compat: ?protocol.PiCompatReport = null,
 };
+/// One entry per provider, independent of the selected card or wizard.
+pub const ProviderSync = struct {
+    pub const Map = std.StringArrayHashMapUnmanaged(ProviderSync);
+    pub const Phase = enum { idle, saving, reading, fetching, updating, ready, save_failed, fetch_failed, empty };
+
+    phase: Phase = .idle,
+    ticket: ?u64 = null,
+    added: bool = false,
+    /// Static preset entries distinguish wizard defaults from hand-added models.
+    wizard_defaults: ?[]const protocol.CustomModelEntry = null,
+    count: usize = 0,
+    completed_at: f64 = 0,
+
+    pub fn saving(self: ProviderSync) bool {
+        return self.phase == .saving or self.phase == .reading;
+    }
+
+    pub fn busy(self: ProviderSync) bool {
+        return self.saving() or self.phase == .fetching or self.phase == .updating;
+    }
+};
+
 pub const SettingsData = struct {
     // Projects are in most-recent-first order. Pinned entries retain that order.
     projects: []const protocol.Project = &.{},
@@ -550,9 +572,16 @@ pub const SettingsData = struct {
     system_reduce_transparency: bool = false,
     custom_wallpapers: []const CustomWallpaper = &.{},
     provider_status: Str = "",
+    provider_syncs: ?*const ProviderSync.Map = null,
     sandbox_status: Str = "",
     sandbox_test_result: ?protocol.SandboxTestResult = null,
     proxy_status: ?protocol.ProxyStatus = null,
+
+    pub fn providerSync(data: *const SettingsData, provider_id: Str) ProviderSync {
+        const syncs = data.provider_syncs orelse return .{};
+        return syncs.get(provider_id) orelse .{};
+    }
+
     /// Refresh borrowed store projections after a store update and before painting.
     pub fn fromStore(store: *const app.AppStore) SettingsData {
         const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
@@ -624,6 +653,7 @@ pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     open: bool = false,
     tab: SettingsTab = .appearance,
+    painted_tab: ?SettingsTab = null,
     prefs: app.prefs.Prefs = .{},
     data: SettingsData = .{},
     palette: OverlayState = .{},
@@ -663,6 +693,8 @@ pub const SettingsState = struct {
     capability_filter: usize = 0,
     provider_config_open: bool = true,
     provider_wizard_step: u8 = 0,
+    provider_wizard_defaults: []const protocol.CustomModelEntry = &.{},
+    reveal_added_provider: bool = false,
     provider_show_key: bool = false,
     provider_headers_open: bool = false,
     provider_header_rows: usize = 0,
@@ -694,6 +726,7 @@ pub const SettingsState = struct {
     new_provider: ?u32 = null,
     next_provider_number: u32 = 1,
     extension_tab: usize = 0,
+    ext_previews: [5]std.ArrayList(@import("extensions_tab.zig").DescriptionPreview) = @splat(.empty),
     ext_agent_filter: usize = 0,
     ext_origin_filter: usize = 0,
     market_category: usize = 0,
@@ -715,6 +748,9 @@ pub const SettingsState = struct {
     ext_hook_event: usize = 0,
     ext_host_open: bool = false,
     usage_filter: usize = 0,
+    usage_target: ?u64 = null,
+    usage_highlight: ?u64 = null,
+    usage_highlight_until: f64 = 0,
     trend_range: usize = 1,
     trend_tokens: bool = false,
     reset_scroll: Scroll = .{},
@@ -808,6 +844,7 @@ pub const SettingsState = struct {
         s.provider_models_draft.deinit(s.allocator);
         if (s.provider_models_arena) |*arena| arena.deinit();
         s.wp_thumb_cache.deinit(s.allocator);
+        for (&s.ext_previews) |*previews| previews.deinit(s.allocator);
         s.archived_expanded.deinit(s.allocator);
         for (s.picker_dir_entries.items) |entry| s.allocator.free(entry.name);
         s.picker_dir_entries.deinit(s.allocator);
@@ -967,7 +1004,7 @@ pub const SettingsState = struct {
         const dark = if (equal(mode, "system")) system_dark else equal(mode, "dark");
         var colors = ui.theme.palette(presets.presets[i], dark);
         if (s.prefs.GlassTransparency) |v| colors.glass_level = percent(v);
-        if (s.reduceTransparency()) colors.glass_level = 0;
+        if (s.reduceTransparency() or s.prefs.ReduceTransparency or ui.theme.system_high_contrast) colors.glass_level = 0;
         if (s.prefs.WallpaperBlur) |v| colors.wallpaper_blur = percent(v);
         if (s.prefs.WallpaperTextClarity) |v| colors.wallpaper_clarity = percent(v);
         return colors;
@@ -984,7 +1021,6 @@ pub const SettingsState = struct {
     pub fn show(s: *SettingsState, tab: SettingsTab) void {
         if (!s.open) {
             s.rail_filter_open = false;
-            s.system_reduce_transparency = w.systemReducesTransparency();
         }
         s.open = true;
         s.tab = tab;
@@ -1064,6 +1100,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("extensions_tab.zig");
     _ = @import("overlays.zig");
     _ = @import("sandbox_projects.zig");
     _ = @import("project_git.zig");

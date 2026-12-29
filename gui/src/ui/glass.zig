@@ -155,7 +155,7 @@ pub fn glassSurfaceBase(p: Palette) Color {
 /// Unified glass tint fill (Go `settingsGlassTint`).
 pub fn glassTintColor(p: Palette, light_alpha: f32, dark_alpha: f32) Color {
     const base_a = if (p.dark) dark_alpha else light_alpha;
-    return alpha(glassSurfaceBase(p), theme.glassTint(base_a, p.glass_level));
+    return alpha(glassSurfaceBase(p), @max(0.75 * base_a, theme.glassTint(base_a, p.glass_level)));
 }
 
 /// Tier-2 optical silk card fill shared across Settings cards (frosted translucent glass).
@@ -180,18 +180,14 @@ pub fn glassControlBg(p: Palette, hovered: bool) Color {
     return if (hovered) glassTintColor(p, 0.84, 0.64) else glassTintColor(p, 0.64, 0.48);
 }
 
-/// Luminous translucent hover highlight for rows, pills, and icon buttons on glass surfaces (Go `settingsGlassHoverBg`).
+/// Rows, pills and menu items share the same neutral interaction colors.
 pub fn glassHoverBg(p: Palette) Color {
-    if (p.glass_level <= 0.005) return p.surface_hover;
-    if (p.dark) return alpha(white, 0.085);
-    return alpha(white, 0.60);
+    return p.surface_hover;
 }
 
 /// Specular hover rim paired with `glassHoverBg` (Go `settingsGlassHoverBorder`).
 pub fn glassHoverBorder(p: Palette) Color {
-    if (p.glass_level <= 0.005) return p.border_subtle;
-    if (p.dark) return alpha(white, 0.15);
-    return theme.mix(p.border, white, 0.52);
+    return if (theme.system_high_contrast) p.selection_edge else fade(p.selection_edge, 0.6);
 }
 
 /// Recessed track fill for glass controls (Go `settingsGlassTrackBg`).
@@ -201,18 +197,16 @@ pub fn glassTrackBg(p: Palette) Color {
 
 /// Active/selected translucent pill fill (Go `settingsGlassActivePillBg`).
 pub fn glassActivePillBg(p: Palette) Color {
-    if (p.dark) {
-        if (p.preset == .graphite) return alpha(white, 0.13);
-        return p.accent_surface;
-    }
-    return alpha(white, theme.glassTint(0.76, p.glass_level));
+    if (p.glass_level <= 0.005 or theme.system_high_contrast)
+        return resolveButtonStyle(p, .accent_subtle, 0, 0).top;
+    return p.surface_selected;
 }
 
 /// Hover/focus highlight colors for Liquid Glass dropdown and context menus (Go `liquidMenuHighlightColors`).
 pub fn liquidMenuHighlightColors(p: Palette) struct { bg: Color, border: Color } {
     return .{
-        .bg = theme.mix(glassHoverBg(p), p.accent, 0.12),
-        .border = theme.mix(glassHoverBorder(p), p.accent, 0.24),
+        .bg = glassHoverBg(p),
+        .border = glassHoverBorder(p),
     };
 }
 
@@ -223,20 +217,10 @@ pub fn paintGlassRowHighlight(c: *C, r: Rect, radius: f32, selected_mix: f32, al
     const p = c.palette;
     const rad = @min(radius, @min(r.w, r.h) * 0.5);
     const sm = std.math.clamp(selected_mix, 0, 1);
-    const bg = theme.mix(glassHoverBg(p), glassActivePillBg(p), sm);
-    const bd = theme.mix(glassHoverBorder(p), alpha(p.accent, 0.32), sm);
-    if (p.glass_level > 0.005) {
-        const sh: Color = if (sm >= 0.5)
-            (if (!p.dark) alpha(p.primary_fill, 0.10) else clear)
-        else if (p.dark)
-            ink(0, 0.24)
-        else
-            fade(p.shadow, 0.18);
-        if (sh[3] > 0.001) {
-            try shadow(c, r, rad, 1, if (sm >= 0.5) 5 else 6, fade(sh, op));
-        }
-    }
-    try c.border(r, rad, fade(bg, op), fade(bd, op), 1);
+    const bg = theme.mixSurface(glassHoverBg(p), glassActivePillBg(p), sm);
+    const bd = theme.mix(glassHoverBorder(p), p.selection_edge, sm);
+    if (sm <= 0.005 and !theme.system_high_contrast) return c.box(r, rad, fade(bg, op));
+    try c.border(r, rad, fade(bg, op), fade(bd, op), 1 / c.scale);
 }
 
 /// Paint the active row highlight for Liquid Glass dropdown and context menus.
@@ -250,13 +234,12 @@ pub fn paintLiquidMenuHighlight(c: *C, r: Rect, radius: f32, danger_mix: f32, al
     const rad = @min(radius, @min(r.w, r.h) * 0.5);
     const dm = std.math.clamp(danger_mix, 0, 1);
     if (theme.system_high_contrast) {
-        const bg = theme.mix(p.surface_hover, p.danger_surface, dm);
+        const bg = theme.mixSurface(p.surface_hover, p.danger_surface, dm);
         const bd = theme.mix(p.border_strong, p.danger, dm);
         return c.border(r, rad, fade(bg, op), fade(bd, op), 1);
     }
-    const neutral = if (p.dark) alpha(white, 0.125) else ink(0x000000, 0.085);
     const danger_fill = alpha(p.danger, if (p.dark) 0.18 else 0.105);
-    const bg = theme.mix(neutral, danger_fill, dm);
+    const bg = theme.mixSurface(p.surface_hover, danger_fill, dm);
     try c.box(r, rad, fade(bg, op));
 }
 
@@ -389,35 +372,12 @@ fn pointerAim(c: *const C, r: Rect, active_mix: f32, fallback_lean: f32) struct 
     return .{ .dir = .{ lx / len, ly / len }, .mix = mix_val };
 }
 
-fn buttonDropShadow(c: *C, r: Rect, rad: f32, hover_mix: f32, press: f32, subtle: bool) !void {
-    const p = c.palette;
-    const hm = std.math.clamp(hover_mix, 0, 1);
-    const pc = std.math.clamp(press, 0, 1);
-    const h_k = std.math.clamp(r.h / 32.0, 0.72, 1.25);
-    if (subtle) {
-        if (r.h <= 22.5) return;
-        const small_k: f32 = if (r.h <= 26.5) 0.62 else 1.0;
-        if (p.dark) {
-            try shadow(c, r, rad, (1.1 + 0.45 * hm) * h_k, (3.6 + 1.2 * hm) * h_k, ink(0, (0.14 + 0.04 * hm) * small_k));
-        } else {
-            try shadow(c, r, rad, (0.9 + 0.45 * hm) * h_k, (3.0 + 1.4 * hm) * h_k, ink(0, (0.036 + 0.016 * hm) * small_k));
-        }
-        return;
-    }
-    if (p.dark) {
-        try shadow(c, r, rad, 0.6 * h_k, 1.6 * h_k, ink(0, 0.16 * (1 - 0.25 * pc)));
-        try shadow(c, r, rad, (1.6 + 0.7 * hm - 0.5 * pc) * h_k, (5.2 + 2.0 * hm - 1.2 * pc) * h_k, ink(0, 0.24 + 0.06 * hm));
-    } else {
-        // Restrained two-layer architectural grounding shadow (tight contact + subtle lift).
-        try shadow(c, r, rad, 0.75 * h_k, 1.8 * h_k, ink(0, (0.048 + 0.014 * hm) * (1 - 0.30 * pc)));
-        try shadow(c, r, rad, (1.8 + 0.9 * hm - 0.6 * pc) * h_k, (5.2 + 2.2 * hm - 1.4 * pc) * h_k, ink(0, 0.038 + 0.018 * hm));
-    }
+fn buttonDropShadow(c: *C, r: Rect, rad: f32, hm: f32, pc: f32, strength: f32) !void {
+    const size = std.math.clamp(r.h / 32, 0.72, 1.25);
+    const opacity: f32 = if (c.palette.dark) 0.23 else 0.09;
+    try shadow(c, r, rad, (1.4 + 0.4 * hm - 0.8 * pc) * size, (4.2 + hm - 1.6 * pc) * size, ink(0, strength * opacity * (1 + 0.15 * hm - 0.40 * pc)));
 }
 
-/// Atelier thin optical glass trigger for Select / Dropdown controls:
-/// full Liquid Glass capsule (`R = H / 2`) matching buttons, inputs, and soft
-/// header pills, with airy translucency, pointer-aimed hairline glint, and
-/// restrained grounding shadow.
 pub fn paintSelectPill(
     c: *C,
     r: Rect,
@@ -433,17 +393,10 @@ pub fn paintSelectPill(
     try paintLiquidButtonEx(c, r, r.h * 0.5, .subtle, hovered or open, open, focused, disabled, hover_mix, lean, pressure, light);
 }
 
-pub const ButtonTone = enum { glass, accent, danger, subtle, accent_subtle };
+pub const ButtonTone = enum { glass, accent, danger, subtle, accent_subtle, stop };
 
-/// Global Atelier Thin Optical Glass button surface calibrated to Kephal's `design.md`:
-/// - `.glass`: clean luminous white-to-warm-paper top-lit surface with theme-matched 1px
-///   hairline and crisp top specular catchlight in light mode; sleek neutral obsidian
-///   glass with crisp white top edge in dark mode (zero heavy grey 3D inner rings).
-/// - `.accent`: top-lit theme primary gradient with dark-tinted 1px precision edge,
-///   crisp 1px white top catchlight, and refined press GLOW/LIGHT.
-/// - `.danger`: rich high-contrast ruby crimson top-lit glass across all 7 themes × Light/Dark.
-/// - `.subtle`: airy translucent glass receding calmly behind primary & secondary actions.
-/// Single GPU `Instance` per button across D3D11/Vulkan/Core Animation, strictly 0 FPS at rest.
+/// One analytical face for every desktop backend. The accent role marks the
+/// primary action, and accent_subtle marks a selected control.
 pub fn paintLiquidButton(
     c: *C,
     r: Rect,
@@ -528,84 +481,81 @@ pub fn paintSoftCapsule(
     light: @import("liquid.zig").LightSample,
 ) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
-    const rad = r.h * 0.5;
-    const focus_on = focused and c.focus_visible;
-    const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
-    if (solid) {
-        const bg = if (active) p.accent_surface else if (hovered or pressed) p.surface_hover else p.surface_raised;
-        const rim = if (focus_on) p.focus else if (active) alpha(p.accent, 0.36) else if (hovered or pressed) p.border_strong else p.border_subtle;
-        try c.border(r, rad, bg, rim, if (focus_on) 1.5 else 1 / c.scale);
-        return;
-    }
-    const g = p.glass_level;
-    const rest_bg = if (p.dark)
-        alpha(white, theme.glassTint(0.075, g))
-    else
-        alpha(theme.mix(white, hex(0xeff2f6), 0.28), theme.glassTint(0.58, g));
-    const rest_rim = if (focus_on)
-        p.focus
-    else if (p.dark)
-        alpha(white, 0.14)
-    else
-        ink(0x0f172a, 0.085);
-    const vis: f32 = if (disabled)
-        (if (active) @as(f32, 0.42) else 0)
-    else if (active or pressed or focus_on)
-        1.0
-    else if (hovered)
-        @max(std.math.clamp(hover_mix, 0, 1), 0.12)
-    else
-        std.math.clamp(hover_mix, 0, 1);
-    if (vis < 0.995) {
-        try c.border(r, rad, rest_bg, rest_rim, if (focus_on) 1.5 else 1 / c.scale);
-        if (!p.dark and r.w > 4 and r.h > 4) {
-            try c.border(r.inset(.all(0.75)), @max(0, rad - 0.75), clear, alpha(white, 0.65), 1 / c.scale);
-        }
-    }
-    if (vis > 0.005) {
-        const first = c.scene.items.items.len;
-        const first_clip = c.scene.clips.items.len;
-        try paintLiquidButtonEx(
-            c,
-            r,
-            rad,
-            if (active) .accent_subtle else .subtle,
-            hovered or active,
-            pressed,
-            focused,
-            disabled,
-            @max(hover_mix, if (active) @as(f32, 1) else 0),
-            lean,
-            pressure,
-            light,
-        );
-        if (vis < 0.995) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, vis);
-    }
+    // Interpolate a single face through the entire hover/focus transition.
+    try paintLiquidButtonEx(c, r, r.h / 2, if (active) .accent_subtle else .subtle, hovered or active, pressed, focused, disabled, if (active) 1 else hover_mix, lean, pressure, light);
 }
 
-/// Independent high-opacity curve for foreground saturated jewel CTA buttons
-/// (`.accent`, `.danger`) carrying pure-white labels. Unlike background panes
-/// (`theme.glassTint`, which drops to 25% above 60% transparency), foreground
-/// primary/danger CTAs hold 90–98% (light) / 88–98% (dark) body opacity across
-/// the full 0–100% GlassTransparency range so white text stays crisp and never
-/// washes out on bright cards.
-pub fn saturatedButtonAlpha(level: f32, dark: bool, hover_mix: f32) f32 {
-    const l = std.math.clamp(level, 0, 1);
-    const hm = std.math.clamp(hover_mix, 0, 1);
-    const min_a: f32 = if (dark) 0.88 else 0.90;
-    return @min(1.0, std.math.lerp(@as(f32, 0.98), min_a, l) + 0.04 * hm);
+/// Foreground and material form one contrast pair. Theme pigment belongs to
+/// the surface behind the control, not to the button or its focus indicator.
+pub fn buttonInk(p: Palette, tone: ButtonTone, disabled: bool) Color {
+    const neutral = if (p.dark) hex(0xf6f6f7) else hex(0x232427);
+    if (disabled) return alpha(neutral, if (theme.system_high_contrast) 0.68 else 0.42);
+    return switch (tone) {
+        .danger, .stop => if (p.dark) hex(0xffa4a7) else hex(0xb52434),
+        .glass, .accent, .subtle, .accent_subtle => neutral,
+    };
 }
 
-fn accentBase(p: Palette) Color {
-    return if (p.dark) p.send_grad[0] else theme.mix(p.send_grad[0], hex(0x090d14), 0.08);
+/// Leave a gap so the ring is visible even when it matches the primary fill.
+pub fn buttonFocus(c: *C, r: Rect, radius: f32) !void {
+    const width: f32 = if (theme.system_high_contrast) 2 else 1.5;
+    const outset = 2 + width;
+    try c.border(r.outset(.all(outset)), radius + outset, clear, buttonInk(c.palette, .glass, false), width);
 }
 
-fn dangerBase(p: Palette) Color {
-    return if (p.dark)
-        theme.mix(p.danger, hex(0xd41945), 0.72)
+const ButtonStyle = struct {
+    top: Color,
+    bottom: Color,
+    edge: Color,
+    rim: f32,
+};
+
+fn idleButtonFill(p: Palette) Color {
+    if (p.glass_level <= 0.005 or theme.system_high_contrast)
+        return if (p.dark) hex(0x303034) else hex(0xe8e8ea);
+    return if (p.dark) ink(0xffffff, 0.08) else ink(0x17181a, 0.06);
+}
+
+/// All roles share a clear film. Opacity and edge highlights establish the
+/// hierarchy on all three backends, including over custom wallpapers.
+fn resolveButtonStyle(p: Palette, tone: ButtonTone, hm: f32, pc: f32) ButtonStyle {
+    const level = buttonGlassLevel(p);
+    const primary = tone == .accent;
+    const selected = tone == .accent_subtle;
+    const base: f32 = switch (tone) {
+        .accent => if (p.dark) 0.245 else 0.72,
+        .accent_subtle => if (p.dark) 0.16 else 0.60,
+        .glass, .danger, .stop => if (p.dark) 0.104 else 0.49,
+        .subtle => if (p.dark) 0.072 else 0.29,
+    };
+    const highlight: f32 = if (p.dark) 0.055 else 0.14;
+    const tint = (base + highlight * hm - 0.05 * pc) * (1 - 0.25 * theme.glassClearMix(p.glass_level));
+    const edge_base: f32 = if (selected or (primary and p.dark)) 0.30 else if (p.dark) 0.16 else 0.15;
+    const edge = if (p.dark) white else hex(0x14171a);
+    // Fade the opaque fallback to a transparent white film in premultiplied
+    // space. A straight fade to opaque white would wash out dark-mode labels.
+    const solid_base = switch (tone) {
+        .accent => if (p.dark) hex(0x555559) else white,
+        .accent_subtle => if (p.dark) hex(0x46464a) else hex(0xdedee1),
+        else => if (p.dark) hex(0x303034) else hex(0xf8f8f9),
+    };
+    const solid = if (p.dark)
+        theme.mix(solid_base, hex(0x66666a), 0.25 * hm - 0.15 * pc)
     else
-        theme.mix(p.danger, hex(0xe11d48), 0.25);
+        theme.mix(solid_base, hex(0xc0c0c4), 0.16 * hm + 0.20 * pc);
+    const opacity = std.math.lerp(@as(f32, 1), tint, level);
+    const weight = tint * level / opacity;
+    return .{
+        .top = alpha(theme.mix(solid, white, weight), opacity),
+        .bottom = theme.mix(solid, if (p.dark) hex(0xb3b4b6) else hex(0xf3f4f5), weight),
+        .edge = alpha(edge, if (theme.system_high_contrast) 1 else edge_base + 0.10 * hm),
+        .rim = (if (primary) @as(f32, 0.32) else 0.17) + 0.11 * hm,
+    };
+}
+
+fn buttonGlassLevel(p: Palette) f32 {
+    if (p.glass_level <= 0.005 or theme.system_high_contrast) return 0;
+    return @min(1, p.glass_level / 0.60);
 }
 
 pub fn paintLiquidButtonEx(
@@ -622,314 +572,80 @@ pub fn paintLiquidButtonEx(
     pressure: f32,
     light: @import("liquid.zig").LightSample,
 ) !void {
+    return buttonFace(c, r, radius, tone, .{ .hovered = hovered, .pressed = pressed, .focused = focused }, disabled, hover_mix, lean, pressure, light, 1);
+}
+
+/// Send and approval controls interpolate one face between idle and ready. The click target and
+/// focus state are independent of the in-flight transition.
+pub fn paintPrimaryTransition(c: *C, r: Rect, hit: ui.Interaction, charge: f32, press: @import("widgets.zig").ButtonPress) !Color {
+    const ready = std.math.clamp(charge, 0, 1);
+    try buttonFace(c, r, r.h / 2, .accent, hit, false, press.hover, press.lean(c, r), press.amount, press.light, ready);
+    const p = c.palette;
+    return theme.mix(buttonInk(p, .accent, true), buttonInk(p, .accent, false), ready);
+}
+
+fn buttonFace(c: *C, r: Rect, radius: f32, tone: ButtonTone, hit: ui.Interaction, disabled: bool, hover_mix: f32, lean: f32, pressure: f32, light: @import("liquid.zig").LightSample, charge: f32) !void {
     if (r.isEmpty()) return;
     const p = c.palette;
+    const hovered = hit.hovered;
+    const pressed = hit.pressed;
     const rad = @min(radius, @min(r.w, r.h) * 0.5);
-    const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
-    const alpha_mul: f32 = if (disabled) 0.42 else 1.0;
-
-    if (solid) {
-        const accent_solid = accentBase(p);
-        const danger_solid = dangerBase(p);
-        const bg: Color = switch (tone) {
-            .accent => if (disabled) alpha(accent_solid, alpha_mul) else if (pressed) theme.mix(accent_solid, hex(0x090d14), 0.10) else accent_solid,
-            .danger => if (disabled) alpha(danger_solid, alpha_mul) else if (pressed) theme.mix(danger_solid, hex(0x4c0519), 0.12) else danger_solid,
-            .glass => if (disabled) alpha(p.surface, p.surface[3] * alpha_mul) else if (pressed) p.surface_pressed else if (hovered) p.surface_hover else p.surface_raised,
-            .subtle => if (disabled) alpha(p.surface, p.surface[3] * alpha_mul) else if (pressed) p.surface_pressed else if (hovered) p.surface_hover else glassControlBg(p, false),
-            .accent_subtle => if (disabled) alpha(p.accent_surface, p.accent_surface[3] * alpha_mul) else if (pressed) theme.mix(p.accent_surface, p.accent_fill, 0.18) else if (hovered) theme.mix(p.accent_surface, p.accent_fill, 0.10) else p.accent_surface,
-        };
-        const edge: Color = if (focused and c.focus_visible)
-            p.focus
-        else switch (tone) {
-            .accent, .danger => clear,
-            .accent_subtle => alpha(p.accent, (if (hovered or pressed) @as(f32, 0.52) else 0.34) * alpha_mul),
-            .glass, .subtle => if (hovered or pressed) p.border_strong else p.border,
-        };
-        try c.border(r, rad, bg, edge, if (focused and c.focus_visible) 1.5 else 1 / c.scale);
-        return;
+    if (hit.focused and c.focus_visible and !disabled) try buttonFocus(c, r, rad);
+    if (disabled or charge <= 0.001) {
+        const edge = alpha(buttonInk(p, .glass, false), if (theme.system_high_contrast) 0.56 else 0.05);
+        return c.border(r, rad, idleButtonFill(p), edge, 1 / c.scale);
     }
-
-    const level = @min(1, p.glass_level / 0.6);
-    const q = c.pixels(r);
-    const hm = if (disabled) @as(f32, 0) else std.math.clamp(hover_mix, 0, 1);
-    const pc = if (disabled) @as(f32, 0) else std.math.clamp(pressure, 0, 1);
-    const active_mix = @max(hm, pc);
-    const aim = pointerAim(c, r, active_mix, lean);
-    const surface_rgb = buttonSurfaceRgb(p);
-    const focus_on = focused and c.focus_visible;
-
-    // Press-point local coordinates relative to button center (in physical px).
-    const cx_dip = r.x + r.w * 0.5;
-    const cy_dip = r.y + r.h * 0.5;
-    const press_local: [2]f32 = if (!disabled and light.active())
-        .{ (light.glow_x - cx_dip) * c.scale, (light.glow_y - cy_dip) * c.scale }
-    else
-        .{ 0, 0 };
-    const glow_rad_px = if (!disabled and light.glow_radius > 1) light.glow_radius * c.scale else @max(1, r.h * c.scale);
-    const glow_amt = if (!disabled) light.glow_power * level else 0;
-    const light_rad_px = if (!disabled and light.light_radius > 1) light.light_radius * c.scale else @max(1, @max(r.w, r.h) * 0.48 * c.scale);
-    const light_a = if (!disabled) std.math.clamp(light.light_alpha * level, 0, 0.14) else 0;
-    const light_press_ground = theme.mix(p.panel_opaque, hex(0x0f172a), 0.10);
-
-    switch (tone) {
-        .accent => {
-            if (!disabled) try buttonDropShadow(c, r, rad, hm, pc, false);
-            const base = p.send_grad[0];
-            const c_top_base = if (p.dark)
-                theme.mix(base, p.send_grad[1], 0.22)
-            else
-                theme.mix(base, hex(0x090d14), 0.08);
-            const edge_col = theme.mix(base, hex(0x060910), 0.42);
-            const c_top_hover = theme.mix(c_top_base, white, 0.055 * hm * (1 - pc));
-            const c_top = theme.mix(c_top_hover, edge_col, 0.11 * pc);
-            const c_bot = theme.mix(theme.mix(base, hex(0x070d16), 0.22), edge_col, 0.08 * pc);
-            const body_a = saturatedButtonAlpha(p.glass_level, p.dark, hm) * alpha_mul;
-            const bd = if (focus_on) p.focus else alpha(edge_col, (if (p.dark) @as(f32, 0.48) else 0.42) * alpha_mul);
-            try c.scene.liquidButton(q, rad * c.scale, .{
-                .color = alpha(c_top, body_a),
-                .color2_rgb = .{ c_bot[0], c_bot[1], c_bot[2] },
-                .rim_strength = if (disabled) 0.18 * level else (0.52 + 0.16 * hm) * level,
-                .border = bd,
-                .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                .surface_rgb = surface_rgb,
-                .light_mix = aim.mix,
-                .light_dir = aim.dir,
-                .scale = c.scale,
-                .press = pc,
-                .clear_hybrid = false,
-                .dark = p.dark,
-                .inner_strength = if (disabled) 0.04 * level else 0.12 * level,
-                .caustic_strength = if (disabled) 0 else 0.08 * level,
-                .press_local = press_local,
-                .glow_radius_px = glow_rad_px,
-                .glow_amount = glow_amt * 0.30,
-                .light_radius_px = light_rad_px,
-                .light_alpha = light_a * 0.42,
-            });
-        },
-        .danger => {
-            if (!disabled) try buttonDropShadow(c, r, rad, hm, pc, false);
-            // Dark palettes tune `p.danger` as a pastel text red; anchor button fills to
-            // rich jewel crimson so white labels keep high contrast and architectural depth.
-            const base = dangerBase(p);
-            const edge_col = theme.mix(base, hex(0x4c0519), 0.42);
-            const c_top_hover = theme.mix(base, white, 0.04 + 0.05 * hm * (1 - pc));
-            const c_top = theme.mix(c_top_hover, edge_col, 0.12 * pc);
-            const c_bot = theme.mix(theme.mix(base, hex(0x7f1030), 0.24), edge_col, 0.08 * pc);
-            const body_a = saturatedButtonAlpha(p.glass_level, p.dark, hm) * alpha_mul;
-            const bd = if (focus_on) p.focus else alpha(edge_col, (if (p.dark) @as(f32, 0.48) else 0.42) * alpha_mul);
-            try c.scene.liquidButton(q, rad * c.scale, .{
-                .color = alpha(c_top, body_a),
-                .color2_rgb = .{ c_bot[0], c_bot[1], c_bot[2] },
-                .rim_strength = if (disabled) 0.18 * level else (0.52 + 0.16 * hm) * level,
-                .border = bd,
-                .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                .surface_rgb = surface_rgb,
-                .light_mix = aim.mix,
-                .light_dir = aim.dir,
-                .scale = c.scale,
-                .press = pc,
-                .clear_hybrid = false,
-                .dark = p.dark,
-                .inner_strength = if (disabled) 0.04 * level else 0.12 * level,
-                .caustic_strength = if (disabled) 0 else 0.08 * level,
-                .press_local = press_local,
-                .glow_radius_px = glow_rad_px,
-                .glow_amount = glow_amt * 0.28,
-                .light_radius_px = light_rad_px,
-                .light_alpha = light_a * 0.40,
-            });
-        },
-        .glass => {
-            if (!disabled) try buttonDropShadow(c, r, rad, hm, pc, false);
-            if (p.dark) {
-                // Smoky frosted translucent dark crystal glass with luminous top & bottom rim optics.
-                const top_col = darkGlassBody(p, 0.115 + 0.032 * hm);
-                const bot_col = darkGlassBody(p, 0.055 + 0.024 * hm);
-                const dark_surf = darkGlassBody(p, 0.0);
-                const body_a = theme.glassTint(0.42 + 0.14 * hm, p.glass_level) * alpha_mul;
-                const bd = if (focus_on) p.focus else alpha(white, (0.16 + 0.07 * hm) * alpha_mul);
-                try c.scene.liquidButton(q, rad * c.scale, .{
-                    .color = alpha(top_col, body_a),
-                    .color2_rgb = .{ bot_col[0], bot_col[1], bot_col[2] },
-                    .rim_strength = if (disabled) 0.16 * level else (0.48 + 0.18 * hm) * level,
-                    .border = bd,
-                    .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                    .surface_rgb = .{ dark_surf[0], dark_surf[1], dark_surf[2] },
-                    .light_mix = aim.mix,
-                    .light_dir = aim.dir,
-                    .scale = c.scale,
-                    .press = pc,
-                    .clear_hybrid = false,
-                    .dark = true,
-                    .inner_strength = if (disabled) 0.02 * level else 0.06 * level,
-                    .caustic_strength = if (disabled) 0 else 0.10 * level,
-                    .press_local = press_local,
-                    .glow_radius_px = glow_rad_px,
-                    .glow_amount = glow_amt * 0.46,
-                    .light_radius_px = light_rad_px,
-                    .light_alpha = light_a * 0.65,
-                });
-            } else {
-                // Frosted translucent luminous Atelier glass: subtle press depression avoids flat white blowout.
-                const top_col = theme.mix(theme.mix(white, p.surface, 0.05 * (1 - hm)), light_press_ground, 0.42 * pc);
-                const bot_col = theme.mix(theme.mix(white, p.surface, 0.28 - 0.14 * hm), light_press_ground, 0.48 * pc);
-                const body_a = theme.glassTint(0.62 + 0.14 * hm, p.glass_level) * alpha_mul;
-                const rest_bd = theme.mix(p.border, p.border_strong, 0.35 + 0.65 * hm);
-                const bd = if (focus_on) p.focus else alpha(rest_bd, @min(1.0, rest_bd[3] * (1.15 + 0.15 * hm)) * alpha_mul);
-                try c.scene.liquidButton(q, rad * c.scale, .{
-                    .color = alpha(top_col, body_a),
-                    .color2_rgb = .{ bot_col[0], bot_col[1], bot_col[2] },
-                    .rim_strength = if (disabled) 0.26 * level else (0.92 + 0.08 * hm) * level,
-                    .border = bd,
-                    .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                    .surface_rgb = surface_rgb,
-                    .light_mix = aim.mix,
-                    .light_dir = aim.dir,
-                    .scale = c.scale,
-                    .press = pc,
-                    .clear_hybrid = false,
-                    .dark = false,
-                    .inner_strength = if (disabled) 0.014 * level else 0.030 * level,
-                    .caustic_strength = if (disabled) 0 else 0.15 * level,
-                    .press_local = press_local,
-                    .glow_radius_px = glow_rad_px,
-                    .glow_amount = glow_amt * 0.18,
-                    .light_radius_px = light_rad_px,
-                    .light_alpha = light_a * 0.45,
-                });
-            }
-        },
-        .subtle => {
-            // Airy frosted translucent Atelier Liquid Glass surface for toolbar, sidebar, ghost & icon actions.
-            if (!disabled) try buttonDropShadow(c, r, rad, hm, pc, true);
-            if (p.dark) {
-                const top_col = darkGlassBody(p, 0.095 + 0.035 * hm);
-                const bot_col = darkGlassBody(p, 0.045 + 0.024 * hm);
-                const dark_surf = darkGlassBody(p, 0.0);
-                const body_a = theme.glassTint(0.28 + 0.14 * hm, p.glass_level) * alpha_mul;
-                const bd = if (focus_on) p.focus else alpha(white, (0.13 + 0.07 * hm) * alpha_mul);
-                try c.scene.liquidButton(q, rad * c.scale, .{
-                    .color = alpha(top_col, body_a),
-                    .color2_rgb = .{ bot_col[0], bot_col[1], bot_col[2] },
-                    .rim_strength = if (disabled) 0.14 * level else (0.42 + 0.18 * hm) * level,
-                    .border = bd,
-                    .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                    .surface_rgb = .{ dark_surf[0], dark_surf[1], dark_surf[2] },
-                    .light_mix = aim.mix,
-                    .light_dir = aim.dir,
-                    .scale = c.scale,
-                    .press = pc,
-                    .clear_hybrid = true,
-                    .dark = true,
-                    .inner_strength = 0,
-                    .caustic_strength = if (disabled) 0 else 0.09 * level,
-                    .press_local = press_local,
-                    .glow_radius_px = glow_rad_px,
-                    .glow_amount = glow_amt * 0.42,
-                    .light_radius_px = light_rad_px,
-                    .light_alpha = light_a * 0.60,
-                });
-            } else {
-                const top_col = theme.mix(theme.mix(white, theme.settingsSheetBase(p), 0.05 * (1 - hm)), light_press_ground, 0.38 * pc);
-                const bot_col = theme.mix(theme.mix(white, theme.settingsSheetBase(p), 0.24 - 0.12 * hm), light_press_ground, 0.44 * pc);
-                const body_a = theme.glassTint(0.48 + 0.18 * hm, p.glass_level) * alpha_mul;
-                const rest_bd = theme.mix(p.border, p.border_strong, 0.20 + 0.65 * hm);
-                const bd = if (focus_on) p.focus else alpha(rest_bd, @min(1.0, rest_bd[3] * (1.02 + 0.22 * hm)) * alpha_mul);
-                try c.scene.liquidButton(q, rad * c.scale, .{
-                    .color = alpha(top_col, body_a),
-                    .color2_rgb = .{ bot_col[0], bot_col[1], bot_col[2] },
-                    .rim_strength = if (disabled) 0.22 * level else (0.86 + 0.14 * hm) * level,
-                    .border = bd,
-                    .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                    .surface_rgb = surface_rgb,
-                    .light_mix = aim.mix,
-                    .light_dir = aim.dir,
-                    .scale = c.scale,
-                    .press = pc,
-                    .clear_hybrid = true,
-                    .dark = false,
-                    .inner_strength = 0,
-                    .caustic_strength = if (disabled) 0 else 0.14 * level,
-                    .press_local = press_local,
-                    .glow_radius_px = glow_rad_px,
-                    .glow_amount = glow_amt * 0.18,
-                    .light_radius_px = light_rad_px,
-                    .light_alpha = light_a * 0.42,
-                });
-            }
-        },
-        .accent_subtle => {
-            // Frosted tinted Atelier Liquid Glass for active toggles, open panels, and accent pills.
-            if (!disabled) try buttonDropShadow(c, r, rad, hm, pc, true);
-            if (p.dark) {
-                const top_col = theme.mix(darkGlassBody(p, 0.10), p.accent_fill, 0.26 + 0.06 * hm);
-                const bot_col = theme.mix(darkGlassBody(p, 0.05), p.accent_fill, 0.16 + 0.05 * hm);
-                const dark_surf = darkGlassBody(p, 0.0);
-                const body_a = theme.glassTint(0.40 + 0.14 * hm, p.glass_level) * alpha_mul;
-                const bd = if (focus_on) p.focus else alpha(p.accent, (0.44 + 0.16 * hm) * alpha_mul);
-                try c.scene.liquidButton(q, rad * c.scale, .{
-                    .color = alpha(top_col, body_a),
-                    .color2_rgb = .{ bot_col[0], bot_col[1], bot_col[2] },
-                    .rim_strength = if (disabled) 0.16 * level else (0.46 + 0.18 * hm) * level,
-                    .border = bd,
-                    .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                    .surface_rgb = .{ dark_surf[0], dark_surf[1], dark_surf[2] },
-                    .light_mix = aim.mix,
-                    .light_dir = aim.dir,
-                    .scale = c.scale,
-                    .press = pc,
-                    .clear_hybrid = true,
-                    .dark = true,
-                    .inner_strength = 0,
-                    .caustic_strength = if (disabled) 0 else 0.09 * level,
-                    .press_local = press_local,
-                    .glow_radius_px = glow_rad_px,
-                    .glow_amount = glow_amt * 0.40,
-                    .light_radius_px = light_rad_px,
-                    .light_alpha = light_a * 0.55,
-                });
-            } else {
-                const top_col = theme.mix(theme.mix(white, p.accent_fill, 0.10 + 0.04 * hm), p.accent_fill, 0.07 * pc);
-                const bot_col = theme.mix(theme.mix(white, p.accent_fill, 0.20 + 0.05 * hm), p.accent_fill, 0.07 * pc);
-                const body_a = theme.glassTint(0.50 + 0.16 * hm, p.glass_level) * alpha_mul;
-                const bd = if (focus_on) p.focus else alpha(p.accent, (0.36 + 0.16 * hm) * alpha_mul);
-                try c.scene.liquidButton(q, rad * c.scale, .{
-                    .color = alpha(top_col, body_a),
-                    .color2_rgb = .{ bot_col[0], bot_col[1], bot_col[2] },
-                    .rim_strength = if (disabled) 0.18 * level else (0.76 + 0.16 * hm) * level,
-                    .border = bd,
-                    .border_width_px = if (focus_on) 1.5 * c.scale else 1.0,
-                    .surface_rgb = surface_rgb,
-                    .light_mix = aim.mix,
-                    .light_dir = aim.dir,
-                    .scale = c.scale,
-                    .press = pc,
-                    .clear_hybrid = true,
-                    .dark = false,
-                    .inner_strength = 0,
-                    .caustic_strength = if (disabled) 0 else 0.12 * level,
-                    .press_local = press_local,
-                    .glow_radius_px = glow_rad_px,
-                    .glow_amount = glow_amt * 0.22,
-                    .light_radius_px = light_rad_px,
-                    .light_alpha = light_a * 0.40,
-                });
-            }
-        },
+    const level = buttonGlassLevel(p);
+    const hm: f32 = if (level == 0 and hovered) 1 else std.math.clamp(hover_mix, 0, 1);
+    const pc = std.math.clamp(if (pressed) @max(pressure, 0.18) else pressure, 0, 1);
+    var style = resolveButtonStyle(p, tone, hm, pc);
+    if (charge < 1) {
+        const idle = idleButtonFill(p);
+        // Mix the premultiplied endpoints to avoid a pale flash on dark
+        // wallpaper when the accent first appears.
+        const opacity = std.math.lerp(idle[3], style.top[3], charge);
+        const weight = charge * style.top[3] / @max(0.001, opacity);
+        style.top = alpha(theme.mix(idle, style.top, weight), opacity);
+        style.bottom = theme.mix(idle, style.bottom, weight);
+        style.edge = fade(style.edge, charge);
+        style.rim *= charge;
     }
+    if (level == 0) return c.border(r, rad, style.top, style.edge, 1 / c.scale);
+    if (tone == .accent) try buttonDropShadow(c, r, rad, hm, pc, charge);
+    const aim = pointerAim(c, r, @max(hm, pc), lean);
+    const lit = light.active() and !c.scheduler.reduce_motion;
+    const center = ui.Point{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
+    const local: [2]f32 = if (lit) .{ (light.glow_x - center.x) * c.scale, (light.glow_y - center.y) * c.scale } else .{ 0, 0 };
+    try c.scene.liquidButton(c.pixels(r), rad * c.scale, .{
+        .color = style.top,
+        .color2_rgb = style.bottom[0..3].*,
+        .rim_strength = style.rim * level,
+        .border = style.edge,
+        .border_width_px = 1,
+        .light_mix = aim.mix,
+        .light_dir = aim.dir,
+        .scale = c.scale,
+        .press = pc,
+        .inner_strength = if (tone == .accent) 0.055 * level else 0,
+        .caustic_strength = 0.045 * level,
+        .press_local = local,
+        .glow_radius_px = @max(1, if (lit) light.glow_radius * c.scale else r.h * c.scale),
+        .glow_amount = if (lit) light.glow_power * level * 0.18 else 0,
+        .light_radius_px = @max(1, if (lit) light.light_radius * c.scale else r.w * c.scale),
+        .light_alpha = if (lit) @min(0.042, light.light_alpha * level * 0.28) else 0,
+    });
 }
 
 /// Sculpted pill-capsule Liquid Glass search bar surface (`Search · 捏出清除`),
 /// matching the circular pinch-off `×` droplet in `w.searchClearAt`.
 pub fn paintSearchPill(c: *C, r: Rect, hovered: bool, focused: bool) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
+    const p = overlayPalette(c.palette);
     const rad = r.h * 0.5;
     if (p.glass_level <= 0.005 or theme.system_high_contrast) {
         const bg = if (focused) p.surface_raised else p.surface;
         const edge = if (focused) p.focus else if (hovered) p.border_strong else p.border;
-        try c.border(r, rad, bg, edge, if (focused) 1.25 else 1 / c.scale);
+        try c.border(r, rad, bg, edge, if (focused) 1.5 else 1 / c.scale);
         return;
     }
     const level = @min(1, p.glass_level / 0.6);
@@ -937,17 +653,16 @@ pub fn paintSearchPill(c: *C, r: Rect, hovered: bool, focused: bool) !void {
     const q = c.pixels(r);
     const aim = pointerAim(c, r, if (hovered) 0.85 else 0, 0);
     const surface_rgb = buttonSurfaceRgb(p);
-    try buttonDropShadow(c, r, rad, hm, if (focused) 0.20 else 0, true);
     if (p.dark) {
         const body = darkGlassBody(p, if (focused) 0.092 else 0.064);
         const dark_surf = darkGlassBody(p, 0.0);
-        const bd = if (focused) alpha(p.accent, 0.72) else alpha(white, if (hovered) 0.17 else 0.12);
+        const bd = if (focused) p.focus else alpha(white, if (hovered) 0.17 else 0.12);
         try c.scene.liquidButton(q, rad * c.scale, .{
             .color = alpha(body, theme.glassTint(if (focused) 0.48 else 0.34, p.glass_level)),
             .color2_rgb = .{ body[0], body[1], body[2] },
-            .rim_strength = (0.38 + 0.16 * hm) * level,
+            .rim_strength = (0.20 + 0.10 * hm) * level,
             .border = bd,
-            .border_width_px = if (focused) 1.25 * c.scale else 1.0,
+            .border_width_px = if (focused) 1.5 * c.scale else 1.0,
             .surface_rgb = .{ dark_surf[0], dark_surf[1], dark_surf[2] },
             .light_mix = aim.mix,
             .light_dir = aim.dir,
@@ -960,13 +675,13 @@ pub fn paintSearchPill(c: *C, r: Rect, hovered: bool, focused: bool) !void {
     } else {
         const body = theme.mix(white, theme.settingsSheetBase(p), if (focused) 0.04 else 0.14);
         const rest_bd = if (hovered) p.border_strong else p.border;
-        const bd = if (focused) alpha(p.accent, 0.68) else alpha(rest_bd, rest_bd[3] * 0.78);
+        const bd = if (focused) p.focus else alpha(rest_bd, rest_bd[3] * 0.78);
         try c.scene.liquidButton(q, rad * c.scale, .{
             .color = alpha(body, theme.glassTint(if (focused) 0.68 else 0.52, p.glass_level)),
             .color2_rgb = .{ body[0], body[1], body[2] },
-            .rim_strength = (0.64 + 0.18 * hm) * level,
+            .rim_strength = (0.30 + 0.10 * hm) * level,
             .border = bd,
-            .border_width_px = if (focused) 1.25 * c.scale else 1.0,
+            .border_width_px = if (focused) 1.5 * c.scale else 1.0,
             .surface_rgb = surface_rgb,
             .light_mix = aim.mix,
             .light_dir = aim.dir,
@@ -1068,7 +783,7 @@ pub fn liquidGlassBorder(p: Palette) Color {
 }
 
 pub fn liquidGlassShadow(p: Palette) Color {
-    return if (p.dark) ink(0, 0.58) else ink(0x121826, 0.14);
+    return if (p.dark) ink(0, 0.34) else ink(0x121826, 0.14);
 }
 
 /// Overlapping text needs a diffuse background even with a clear workbench.
@@ -1099,7 +814,7 @@ pub fn modalScrim(p: Palette) Color {
         return if (p.dark) ink(0x060412, 0.62) else ink(0x1c1838, 0.28);
     const clear_mix = theme.glassClearMix(p.glass_level);
     return if (p.dark)
-        ink(0x04060e, 0.46 + 0.16 * clear_mix)
+        ink(0x04060e, 0.34 + 0.10 * clear_mix)
     else
         ink(0x121826, 0.22 + 0.12 * clear_mix);
 }
@@ -1110,7 +825,7 @@ pub fn overlayShadow(c: *C, r: Rect, radius: f32, y: f32, blur: f32) !void {
     // The wide shadow can fall outside a nearly full-window sheet. A short
     // contact shadow keeps the top edge and the two sides visible as well.
     const lift = theme.glassClearMix(p.glass_level);
-    try shadow(c, r, radius, 3, 14, if (p.dark) ink(0, 0.26 + 0.08 * lift) else ink(0x101625, 0.11 + 0.06 * lift));
+    try shadow(c, r, radius, 3, 14, if (p.dark) ink(0, 0.19 + 0.05 * lift) else ink(0x101625, 0.11 + 0.06 * lift));
 }
 
 fn shadow(c: *C, r: Rect, radius: f32, y: f32, blur: f32, color: Color) !void {
@@ -1141,29 +856,28 @@ fn islandTint(p: Palette, kind: IslandKind) IslandTint {
     return .{ .rgb = colors[@backingInt(kind)], .opacity = opacities[@backingInt(kind)] };
 }
 
-fn islandBorder(p: Palette, kind: IslandKind) Color {
-    const level = std.math.clamp(p.glass_level, 0, 1);
-    if (level <= 0.005) return p.border;
-    const base_alpha: f32 = if (p.dark)
-        (if (kind == .toolbar) 0.13 else 0.12)
-    else switch (p.preset) {
-        .graphite => switch (kind) {
-            .toolbar => 0.66,
-            .sidebar => 0.62,
-            .stage => 0.68,
-            .right_island => 0.66,
-        },
-        else => switch (kind) {
-            .toolbar => 0.72,
-            .sidebar => 0.68,
-            .stage => 0.74,
-            .right_island => 0.72,
-        },
-    };
-    const rim = alpha(white, base_alpha);
-    if (level < 0.6) return theme.mix(p.border, rim, level / 0.6);
-    const boost: f32 = if (p.dark) 0.04 else 0.06;
-    return alpha(rim, @min(0.94, base_alpha + boost * (level - 0.6) / 0.4));
+pub fn islandFill(p: Palette, kind: IslandKind, protection: f32) Color {
+    const tint = islandTint(p, kind);
+    if (p.glass_level <= 0.005 or theme.system_high_contrast) return alpha(tint.rgb, 1);
+    const opacity = if (p.glass_level <= 0.60) theme.glassTint(tint.opacity, p.glass_level) else std.math.lerp(tint.opacity, if (p.dark) @as(f32, 0.24) else 0.18, theme.glassClearMix(p.glass_level));
+    return alpha(tint.rgb, @max(protection, opacity));
+}
+
+/// Draw from the same filtered texture at window coordinates, with no
+/// dependency on the current framebuffer and no per-island blur passes.
+pub fn staticPanel(c: *C, r: Rect, radius: f32, kind: IslandKind, frame: @import("wallpaper.zig").Frame) !void {
+    const p = c.palette;
+    const solid = p.glass_level <= 0.005 or theme.system_high_contrast;
+    const img = r.intersect(frame.bounds);
+    if (!solid and frame.panel != 0 and !img.isEmpty()) {
+        const partial = !std.meta.eql(img, r);
+        if (partial) try c.scene.pushClip(c.pixels(r), radius * c.scale);
+        defer if (partial) c.scene.popClip() catch {};
+        try c.scene.image(c.pixels(img), if (partial) 0 else radius * c.scale, frame.panel, @import("wallpaper.zig").uv(frame.bounds, img), frame.revision);
+    }
+    const slot = @as(usize, @backingInt(kind)) + @as(usize, if (std.meta.eql(frame.bounds, c.wallpaper.bounds)) 0 else 4);
+    const protection = if (solid) 0 else c.protection[slot].resolve(frame, r, islandTint(p, kind).rgb, p);
+    try c.box(r, radius, islandFill(p, kind, protection));
 }
 
 pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
@@ -1184,34 +898,12 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
     };
     const sh_y: f32 = if (toolbar) 2 else if (right_is) 6 else 4;
     const sh_blur: f32 = if (toolbar) 10 else if (right_is) 22 else 18;
-    try shadow(c, r, radius, sh_y, sh_blur, lift);
+    if (!theme.system_high_contrast) try shadow(c, r, radius, sh_y, sh_blur, fade(lift, if (p.dark) 0.62 else 0.85));
+    if (p.glass_level <= 0.005 or theme.system_high_contrast) {
+        return c.border(r, radius, alpha(tint.rgb, 1), if (theme.system_high_contrast) p.border_strong else p.border, 1 / c.scale);
+    }
+    try staticPanel(c, r, radius, kind, if (c.wallpaper_visible) c.wallpaper else .{});
     const s = Surface{ .c = c, .r = r, .radius = radius };
-    if (p.glass_level <= 0.005) {
-        const solid = if (stage and p.preset == .nebula and !p.dark) hex(0xf7f5fd) else alpha(tint.rgb, 1);
-        try c.border(r, radius, solid, p.border, 1);
-        if (stage and p.preset == .spring_missive) {
-            if (p.dark) {
-                try s.wash(0.94, 0.94, 0.44, 360, &.{ stop(0, ink(0x6f7ee8, 0.13)), stop(0.45, ink(0xe48ba4, 0.075)), stop(0.74, ink(0x6f7ee8, 0)) });
-                try s.glow(0.08, 0.04, 0.38, 300, ink(0x29b2a1, 0.11), 0.68);
-            } else {
-                try s.wash(0.94, 0.94, 0.48, 420, &.{ stop(0, ink(0x7484ec, 0.095)), stop(0.44, ink(0xe78fa8, 0.06)), stop(0.74, ink(0x7484ec, 0)) });
-                try s.glow(0.08, 0.04, 0.42, 340, ink(0x52dec9, 0.09), 0.70);
-            }
-        }
-        return;
-    }
-    const fill = alpha(tint.rgb, theme.glassTint(tint.opacity, p.glass_level));
-    const live_lens = c.wallpaper_visible and fill[3] < 1;
-    if (live_lens) {
-        const q = c.pixels(r);
-        var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, 0.48, clear);
-        const raw_blur = theme.glassBlur(8, p.glass_level) * c.scale;
-        lens.blur = if (raw_blur <= 0.35 * c.scale) 0 else if (p.glass_level <= 0.75) @max(@as(f32, 8.0), raw_blur) else raw_blur;
-        shapeLens(&lens, radius, c.scale, 1.60);
-        try c.scene.backdropGlassLens(q, radius * c.scale, lens);
-    } else if (fill[3] > 0.001) {
-        try c.box(r, radius, fill);
-    }
     if (stage) {
         switch (p.preset) {
             .spring_missive => if (p.dark) {
@@ -1318,32 +1010,22 @@ pub fn paintIslandGlass(c: *C, r: Rect, radius: f32, kind: IslandKind) !void {
             },
         }
     }
-    if (live_lens and !theme.system_high_contrast) return;
-    try c.border(r, radius, clear, islandBorder(p, kind), 1);
-    if (p.glass_level > 0.005 and !theme.system_high_contrast and r.w > 24 and r.h > 24) {
-        // Molded inner diagonal studio Fresnel cushion rim matching Liquid Glass geometry (0 blur passes).
-        const cushion = r.inset(.all(0.5));
-        const cq = c.pixels(cushion);
-        const crad = @max(1, radius - 0.5) * c.scale;
-        const lvl = @min(1, p.glass_level / 0.6);
-        const key = alpha(white, lvl * (if (p.dark) @as(f32, 0.26) else 0.86));
-        const bounce = alpha(white, lvl * (if (p.dark) @as(f32, 0.16) else 0.64));
-        const soft = alpha(white, lvl * (if (p.dark) @as(f32, 0.11) else 0.48));
-        const contour = alpha(white, lvl * (if (p.dark) @as(f32, 0.075) else 0.36));
-        try c.scene.conicBorder(cq, crad, @max(1, c.scale * 1.05), -2.356, &.{
-            stop(0, key),      stop(0.16, soft), stop(0.28, contour), stop(0.40, soft),
-            stop(0.5, bounce), stop(0.66, soft), stop(0.78, contour), stop(0.90, soft),
-            stop(1, key),
-        });
-    }
-    try paintLiquidGlassBevel(c, r, radius, toolbar);
+    const key = alpha(white, if (p.dark) 0.21 else 0.85);
+    const soft = alpha(white, if (p.dark) 0.086 else 0.48);
+    const bounce = alpha(white, if (p.dark) 0.125 else 0.68);
+    const contour = if (p.dark) alpha(white, 0.044) else alpha(p.text, 0.083);
+    try c.scene.conicBorder(c.pixels(r), radius * c.scale, 1, -2.356, &.{
+        stop(0, key),      stop(0.16, soft), stop(0.28, contour), stop(0.40, soft),
+        stop(0.5, bounce), stop(0.66, soft), stop(0.78, contour), stop(0.90, soft),
+        stop(1, key),
+    });
 }
 
 /// Chat and Bot share one retained lens. Only its sampled content changes
 /// during scroll. Keep all header paint, including the divider, inside r.
 pub fn paintIslandHeaderGlass(c: *C, r: Rect, live_glass: bool) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
+    const p = overlayPalette(c.palette);
     if (theme.system_high_contrast or p.glass_level <= 0.005) {
         try c.box(r, 0, alpha(islandTint(p, .stage).rgb, 1));
     } else if (live_glass) {
@@ -1363,9 +1045,8 @@ pub fn paintIslandHeaderGlass(c: *C, r: Rect, live_glass: bool) !void {
             try c.box(ui.rect(r.x, r.bottom() - 2, r.w, 1), 0, lip_glint);
         }
     }
-    const divider = if (theme.system_high_contrast) p.border_strong else p.border_subtle;
     const h = @min(r.h, 1);
-    try c.box(ui.rect(r.x, r.bottom() - h, r.w, h), 0, divider);
+    try c.box(ui.rect(r.x, r.bottom() - h, r.w, h), 0, theme.dividerColor(p));
 }
 
 pub fn floatingDockGlassTint(p: Palette, elevated: bool) Color {
@@ -1393,7 +1074,7 @@ pub fn floatingDockGlassBorder(p: Palette) Color {
     }, 0.062);
 }
 pub fn floatingDockGlassShadow(p: Palette) Color {
-    if (p.dark) return ink(0, 0.46);
+    if (p.dark) return ink(0, 0.28);
     return ink(switch (p.preset) {
         .spring_missive => 0x142c2c,
         .nebula => 0x1e164a,
@@ -1423,7 +1104,7 @@ pub fn paintFloatingLiquidPill(
     light: @import("liquid.zig").LightSample,
 ) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
+    const p = overlayPalette(c.palette);
     const rad = @min(radius, @min(r.w, r.h) * 0.5);
     const hm = std.math.clamp(if (hovered) @max(hover_mix, 0.01) else hover_mix, 0, 1);
     const pc = std.math.clamp(if (pressed) @max(pressure, 0.15) else pressure, 0, 1);
@@ -1435,9 +1116,9 @@ pub fn paintFloatingLiquidPill(
     try shadow(c, r, rad, 1.8 + 0.6 * hm, 5.5 + 1.5 * hm, if (p.dark) ink(0, 0.22) else ink(0, 0.055));
 
     if (p.glass_level <= 0.005 or theme.system_high_contrast) {
-        const bg = if (hovered) p.surface_hover else p.panel_opaque;
-        const edge = if (focus_on) p.focus else if (theme.system_high_contrast) p.border_strong else p.border;
-        return c.border(r, rad, alpha(bg, 1), edge, if (focus_on) 1.5 else 1);
+        const style = resolveButtonStyle(p, .glass, hm, pc);
+        if (focus_on) try buttonFocus(c, r, rad);
+        return c.border(r, rad, style.top, style.edge, 1 / c.scale);
     }
 
     const q = c.pixels(r);
@@ -1449,12 +1130,16 @@ pub fn paintFloatingLiquidPill(
     shapeLens(&lens, rad, c.scale, 1.75);
     try c.scene.backdropGlassLens(q, rad * c.scale, lens);
 
-    if (focus_on) try c.border(r, rad, clear, p.focus, 1.5);
+    if (focus_on) try buttonFocus(c, r, rad);
     try paintControlLight(c, r, rad, @max(hm, pc), lean, light);
 }
+fn composerBlur(level: f32) f32 {
+    return if (level <= 0.60) theme.glassBlur(7.5, level) else 7.5 - 0.75 * theme.glassClearMix(level);
+}
+
 pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, material: enum { frosted, liquid, composer }) !void {
     if (r.isEmpty()) return;
-    const p = c.palette;
+    const p = overlayPalette(c.palette);
     const tint = floatingDockGlassTint(p, elevated);
     const shade = floatingDockGlassShadow(p);
     try shadow(c, r, radius, 8, 28, shade);
@@ -1469,10 +1154,12 @@ pub fn paintFloatingSurface(c: *C, r: Rect, radius: f32, elevated: bool, materia
         var lens = theme.regularGlass(p, @min(q[2], q[3]), c.scale, fill, if (liquid) 0.68 else 0.56, clear);
         // Preserve white highlights on pale canvases instead of tinting them gray.
         if (material == .composer and !p.dark) lens.tone[1] = 1;
-        // Keep text behind the dock soft without losing the shapes of passing messages.
-        // At the default frost a 2x display reaches the quarter-resolution blur tier.
-        // The dock itself still becomes clear at 100% transparency.
-        lens.blur = theme.glassBlur(if (liquid) (if (elevated) 5.5 else 4.75) else @max(@as(f32, 5.25), std.math.clamp(@min(r.w, r.h) * 0.10, 5.25, 14)), p.glass_level) * c.scale;
+        // Map the original preference once. A focused editor changes tint,
+        // never the sample footprint or the amount of diffusion.
+        lens.blur = c.scale * (if (material == .composer)
+            composerBlur(c.palette.glass_level)
+        else
+            theme.glassBlur(if (liquid) (if (elevated) 5.5 else 4.75) else std.math.clamp(@min(r.w, r.h) * 0.10, 5.25, 14), p.glass_level));
         shapeLens(&lens, radius, c.scale, if (liquid) 1.65 else 1.72);
         try c.scene.backdropGlassLens(q, radius * c.scale, lens);
         // Define the edge on an empty canvas without refracting the contact shadow.
@@ -1648,25 +1335,15 @@ pub fn paintTabRestPill(c: *C, r: Rect, radius: f32, opacity: f32) !void {
     if (r.w <= 2 or r.h <= 2 or op <= 0.01) return;
     const rad = @min(radius, @min(r.w, r.h) * 0.5);
     const p = c.palette;
-    if (p.glass_level <= 0.005 or theme.system_high_contrast) {
-        const bg = if (p.dark) alpha(white, 0.16 * op) else ink(0x161c26, 0.10 * op);
-        const rim = if (theme.system_high_contrast) fade(p.border_strong, op) else clear;
-        return c.border(r, rad, bg, rim, 1);
-    }
-    if (p.dark) {
-        try linear(c, r, rad, 180, &.{
-            stop(0, alpha(white, 0.145 * op)),
-            stop(1, alpha(white, 0.090 * op)),
-        });
-        try c.border(r, rad, clear, alpha(white, 0.115 * op), 1 / c.scale);
-    } else {
-        const tint_rgb = theme.mix(hex(0x0f172a), p.text, 0.25);
-        try linear(c, r, rad, 180, &.{
-            stop(0, alpha(tint_rgb, 0.082 * op)),
-            stop(1, alpha(tint_rgb, 0.112 * op)),
-        });
-        try c.border(r, rad, clear, alpha(white, 0.45 * op), 1 / c.scale);
-    }
+    if (p.glass_level <= 0.005 or theme.system_high_contrast)
+        return paintGlassRowHighlight(c, r, rad, 1, op);
+    const tint = p.surface_selected;
+    const slope: f32 = if (p.dark) 0.025 else -0.015;
+    try linear(c, r, rad, 180, &.{
+        stop(0, alpha(tint, (tint[3] + slope) * op)),
+        stop(1, alpha(tint, (tint[3] - slope) * op)),
+    });
+    try c.border(r, rad, clear, fade(p.selection_edge, op), 1 / c.scale);
 }
 
 /// Cutout floating drop shadow cast beneath a lifted crystal Liquid Glass traveling lens
@@ -1769,72 +1446,22 @@ pub fn paintLiquidActivePillLean(c: *C, r: Rect, radius: f32, alpha_value: f32, 
     return paintLiquidActivePillMotion(c, r, radius, alpha_value, @abs(lean), lean, lean);
 }
 
-/// Dinggao-inspired Liquid Glass active pill for navigation lists, sidebars, settings rails,
-/// and segmented controls:
-/// - At rest: molded translucent crystal cushion + dual-direction white/caustic Fresnel rim.
-/// - In motion (`motion > 0.01`): blooms a soft diffused radial ambient aura, opens optical
-///   crystal translucency, sweeps a diagonal specular glass sheen across its surface
-///   (`apple-glass-calendar-lens`), and rotates the white/cyan-accent Fresnel rim — unmistakable
-///   Liquid Glass optics while keeping icons and text 100% razor-sharp!
+/// Navigation keeps its lifted edge and travelling reflection. The resting
+/// face is shared with horizontal choices, including the solid fallback.
 pub fn paintLiquidActivePillMotion(c: *C, r: Rect, radius: f32, alpha_value: f32, motion: f32, lean: f32, sheen: f32) !void {
     const op = std.math.clamp(alpha_value, 0, 1);
     if (r.w <= 4 or r.h <= 4 or op <= 0.01) return;
     const rad = @min(radius, @min(r.w, r.h) / 2);
     const p = c.palette;
-    if (p.glass_level <= 0.005 or theme.system_high_contrast) {
-        const selected = p.sidebar_row_selected;
-        const bg = if (p.dark) alpha(theme.mix(p.panel_opaque, selected, selected[3]), 1) else if (p.preset == .graphite) hex(0xeaedf1) else white;
-        const rim = if (p.dark) p.border_strong else switch (p.preset) {
-            .spring_missive => ink(0x25a999, 0.34),
-            .nebula => ink(0x7c3aed, 0.30),
-            .graphite => hex(0xb8bdc6),
-            .velvet_eclipse => ink(0x9a2e4b, 0.32),
-            .glacier_violet => ink(0x7c6eb8, 0.32),
-            .wonder_horizon => ink(0xc64a9e, 0.30),
-            .aurora_slate => ink(0x2b8b84, 0.32),
-        };
-        return c.border(r, rad, fade(bg, op), fade(rim, op), 1);
-    }
+    if (p.glass_level <= 0.005 or theme.system_high_contrast)
+        return paintTabRestPill(c, r, rad, op);
     const m = std.math.clamp(motion, 0, 1);
-    const caust = dinggaoCaustic(p);
-    // 1. Soft diffused radial ambient aura (subtle at rest, glowing cleanly during liquid glide).
-    if (m > 0.015) {
-        try paintLiquidAura(c, r, rad, m * 0.90 * op, caust);
-    }
-
-    const colors: [4]Color = switch (p.preset) {
-        .spring_missive => if (p.dark) .{ ink(0x38b2a4, 0.22 * op), ink(0x4ac2b2, 0.11 * op), ink(0xcbb27d, 0.15 * op), ink(0xdaf6f0, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xe2f7f3, 0.62 * op), ink(0xfdfbf4, 0.84 * op), alpha(white, 0.94 * op) },
-        .nebula => if (p.dark) .{ ink(0x8b5cf6, 0.25 * op), ink(0x38bdf8, 0.13 * op), ink(0xba9cff, 0.18 * op), ink(0xe8e2ff, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xeee8ff, 0.60 * op), ink(0xe7f8ff, 0.80 * op), alpha(white, 0.94 * op) },
-        .graphite => if (p.dark) .{ alpha(white, 0.14 * op), ink(0xcee0e0, 0.09 * op), ink(0xf4f8fc, 0.15 * op), alpha(white, 0.24 * op) } else .{ alpha(white, 0.90 * op), ink(0xf3f7fb, 0.80 * op), alpha(white, 0.96 * op), ink(0x161a22, 0.08 * op) },
-        .velvet_eclipse => if (p.dark) .{ ink(0xcfa06a, 0.23 * op), ink(0x9a2e4b, 0.17 * op), ink(0x5c3670, 0.16 * op), ink(0xf2dcc2, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xf9e8ec, 0.62 * op), ink(0xfbf1e6, 0.82 * op), alpha(white, 0.94 * op) },
-        .glacier_violet => if (p.dark) .{ ink(0x7c6eb8, 0.25 * op), ink(0x3b5d96, 0.16 * op), ink(0xdde4f4, 0.15 * op), ink(0xdde4f4, 0.28 * op) } else .{ alpha(white, 0.78 * op), ink(0xece9fb, 0.62 * op), ink(0xe6f1fd, 0.82 * op), alpha(white, 0.94 * op) },
-        .wonder_horizon => if (p.dark) .{ ink(0xc64a9e, 0.24 * op), ink(0xd7b7a6, 0.15 * op), ink(0x4f6a7e, 0.16 * op), ink(0xf4dceb, 0.26 * op) } else .{ alpha(white, 0.78 * op), ink(0xf8e7f3, 0.62 * op), ink(0xf7ede7, 0.82 * op), alpha(white, 0.94 * op) },
-        .aurora_slate => if (p.dark) .{ ink(0x2b8b84, 0.25 * op), ink(0xbbe9f4, 0.14 * op), ink(0x243d78, 0.18 * op), ink(0xc9f0f8, 0.27 * op) } else .{ alpha(white, 0.78 * op), ink(0xe2f6f5, 0.62 * op), ink(0xe5f2fd, 0.82 * op), alpha(white, 0.94 * op) },
-    };
-    // 2. Floating liquid shadow (expands gently during transit, tinted subtly by caustic).
     const lift_scale = std.math.clamp(r.h / 40, 0.55, 1) * (1 + 0.35 * m);
-    if (p.dark) {
-        try shadow(c, r, rad, 3 * lift_scale, 9.5 * lift_scale, ink(0, (0.32 + 0.12 * m) * op));
-        try c.box(r, rad, alpha(white, (0.04 + 0.03 * m) * op));
-        try linear(c, r, rad, 118 + lean * 12, &.{
-            stop(0, fade(colors[0], 1 - 0.18 * m)),
-            stop(0.56, fade(colors[1], 1 - 0.30 * m)),
-            stop(1, fade(theme.mix(colors[2], caust, 0.28 * m), 1)),
-        });
-    } else {
-        const sh_col = alpha(theme.mix(hex(0x162436), caust, 0.34), (0.105 + 0.055 * m) * op);
-        try shadow(c, r, rad, 3 * lift_scale, 9.5 * lift_scale, sh_col);
-        try shadow(c, r, rad, 1, 2.5, ink(0x121822, (0.045 + 0.02 * m) * op));
-        // While gliding, center becomes airier and crystal-clear while bottom-right catches caustic light.
-        try linear(c, r, rad, 118 + lean * 12, &.{
-            stop(0, fade(colors[0], 1 - 0.16 * m)),
-            stop(0.54, fade(colors[1], 1 - 0.34 * m)),
-            stop(1, fade(theme.mix(colors[2], caust, 0.22 * m), 1 - 0.10 * m)),
-        });
-    }
-
-    // 3. Molded liquid glass inner depth + travelling diagonal specular sheen while gliding.
+    const shade: f32 = if (p.dark) 0.22 else 0.07;
+    try shadow(c, r, rad, 3 * lift_scale, 9.5 * lift_scale, ink(0, (shade + 0.06 * m) * op));
+    try paintTabRestPill(c, r, rad, op * (1 - 0.30 * m));
     if (m > 0.015) {
+        try paintLiquidAura(c, r, rad, m * 0.90 * op, white);
         const q = c.pixels(r);
         const sweep_u = std.math.clamp(0.5 + sheen * 0.42, 0.08, 0.92);
         const sx = q[0] + q[2] * sweep_u;
@@ -1846,20 +1473,43 @@ pub fn paintLiquidActivePillMotion(c: *C, r: Rect, radius: f32, alpha_value: f32
             stop(0.45, alpha(white, sheen_a * 0.36)),
             stop(1, clear),
         });
-        // Lower-right liquid caustic bloom inside the curved rim (`fresnelB` glow).
-        const caust_a = m * op * (if (p.dark) @as(f32, 0.24) else 0.22);
-        const cr = @max(q[2] * 0.38, q[3] * 1.25);
-        try c.scene.gradient(q, rad * c.scale, true, .{ q[0] + q[2] * (0.72 + 0.12 * lean), q[1] + q[3] + cr * 0.15, cr, 0 }, &.{
-            stop(0, alpha(caust, caust_a)),
-            stop(0.55, alpha(caust, caust_a * 0.35)),
-            stop(1, clear),
-        });
+        try paintControlLens(c, r, rad, op * m, lean, 0.18 + 0.55 * m);
     }
+}
 
-    // 4. Crisp outer optical contour + Dinggao dual-direction white/caustic Fresnel rim.
-    const rim_col = if (m > 0.015) theme.mix(colors[3], alpha(white, if (p.dark) 0.48 else 0.98), m * 0.65) else colors[3];
-    try c.border(r, rad, clear, rim_col, 1 / c.scale);
-    try paintControlLens(c, r, rad, op * (0.85 + 0.15 * m), lean, 0.18 + 0.55 * m);
+test "menu, tab and sidebar selection layers stay neutral in all themes" {
+    const t = std.testing;
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    for ([_]bool{ false, true }) |high| {
+        theme.system_high_contrast = high;
+        for ([_]bool{ false, true }) |dark| {
+            const ref = theme.palette(.graphite, dark);
+            for (std.enums.values(theme.Preset)) |preset| {
+                var p = theme.palette(preset, dark);
+                try t.expectEqual(ref.surface_hover, liquidMenuHighlightColors(p).bg);
+                try t.expectEqual(p.surface_hover, p.sidebar_row_hover);
+                try t.expectEqual(ref.surface_selected, p.sidebar_row_selected);
+                try t.expectEqual(ref.surface_pressed, p.surface_pressed);
+                try t.expectEqual(ref.selection_edge, p.selection_edge);
+                try t.expect(p.surface_hover[3] < p.surface_selected[3] and p.surface_selected[3] < p.surface_pressed[3]);
+                const fill = glassActivePillBg(p);
+                if (high) try t.expectEqual(1, fill[3]) else try t.expectEqual(p.surface_selected, fill);
+                try t.expect(theme.contrastRatio(p.text, theme.mix(p.panel_opaque, fill, fill[3])) >= 4.5);
+                p.glass_level = 0;
+                try t.expectEqual(1, glassActivePillBg(p)[3]);
+            }
+        }
+    }
+}
+
+test "a translucent hover fades without a dark flash over white glass" {
+    const start = alpha(white, 0.60);
+    const end = theme.palette(.spring_missive, false).surface_hover;
+    const mid = theme.mixSurface(start, end, 0.5);
+    const rendered = theme.mix(white, mid, mid[3]);
+    const expected = theme.mix(white, end, end[3] * 0.5);
+    for (0..3) |i| try std.testing.expectApproxEqAbs(expected[i], rendered[i], 0.00001);
 }
 
 test "all theme variants keep control optics local and suppress them on solid surfaces" {
@@ -1905,7 +1555,7 @@ test "liquid buttons emit single SDF shader item with neutral shadows and solid 
     defer theme.system_high_contrast = prior;
     var frame: f64 = 1;
     for ([_]bool{ false, true }) |dark| {
-        for ([_]ButtonTone{ .glass, .accent, .danger, .subtle, .accent_subtle }) |tone| {
+        for ([_]ButtonTone{ .glass, .accent, .danger, .subtle, .accent_subtle, .stop }) |tone| {
             frame += 1;
             theme.system_high_contrast = false;
             c.palette = theme.palette(.spring_missive, dark);
@@ -1937,44 +1587,136 @@ test "liquid buttons emit single SDF shader item with neutral shadows and solid 
     _ = try c.finishFrame(false);
 }
 
-test "saturated primary and danger buttons stay opaque across full 0..100% transparency" {
+test "button roles keep the same material and ink on all themes at every transparency level" {
     const t = std.testing;
-    const c = try C.init(t.allocator, null);
-    defer c.deinit();
-    var frame: f64 = 1;
-    for (std.enums.values(theme.Preset)) |preset| {
-        for ([_]bool{ false, true }) |dark| {
-            for ([_]f32{ 0.4, 0.6, 0.8, 1.0 }) |gl| {
-                for ([_]ButtonTone{ .accent, .danger }) |tone| {
-                    frame += 1;
-                    c.palette = theme.palette(preset, dark);
-                    c.palette.glass_level = gl;
-                    try c.beginFrame(320, 120, 2, frame);
-                    try paintLiquidButtonEx(c, ui.rect(16, 16, 120, 32), 9, tone, false, false, false, false, 0, 0, 0, .{});
-                    var found = false;
-                    for (c.scene.items.items) |it| {
-                        if (it.i.params[0] == 7) {
-                            found = true;
-                            // Saturated jewel glass never washes out even at 100% transparency.
-                            const floor: f32 = if (dark) 0.875 else 0.895;
-                            try t.expect(it.i.color[3] >= floor);
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    for ([_]bool{ false, true }) |dark| {
+        var reference = theme.palette(.graphite, dark);
+        const primary_ink = buttonInk(reference, .accent, false);
+        try t.expectEqual(if (dark) hex(0xf6f6f7) else hex(0x232427), primary_ink);
+        try t.expectEqual(buttonInk(reference, .glass, false), primary_ink);
+        for ([_]bool{ false, true }) |hc| {
+            theme.system_high_contrast = hc;
+            for (std.enums.values(theme.Preset)) |preset| {
+                var p = theme.palette(preset, dark);
+                for ([_]f32{ 0, 0.01, 0.25, 0.6, 0.8, 1 }) |level| {
+                    reference.glass_level = level;
+                    p.glass_level = level;
+                    for (std.enums.values(ButtonTone)) |tone| {
+                        const label = buttonInk(p, tone, false);
+                        try t.expectEqual(buttonInk(reference, tone, false), label);
+                        try t.expectEqual(buttonInk(reference, .glass, true), buttonInk(p, tone, true));
+                        for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |motion| {
+                            const style = resolveButtonStyle(p, tone, motion[0], motion[1]);
+                            try t.expectEqualDeep(resolveButtonStyle(reference, tone, motion[0], motion[1]), style);
+                            if (hc or level == 0) try t.expectEqual(@as(f32, 1), style.top[3]);
+                            if (tone == .danger or tone == .stop)
+                                try t.expectEqualDeep(resolveButtonStyle(p, .glass, motion[0], motion[1]), style);
+                            for ([_]Color{ style.top, style.bottom }) |endpoint| {
+                                for ([_]Color{ p.canvas, p.panel_opaque }) |bg|
+                                    try t.expect(theme.contrastRatio(label, theme.mix(bg, endpoint, style.top[3])) >= 4.5);
+                            }
                         }
                     }
-                    try t.expect(found);
-                    _ = try c.finishFrame(false);
                 }
             }
         }
     }
-    // Disabled state still dims cleanly.
-    c.palette = theme.palette(.spring_missive, false);
-    c.palette.glass_level = 0.80;
-    try c.beginFrame(320, 120, 2, frame + 1);
-    try paintLiquidButtonEx(c, ui.rect(16, 16, 120, 32), 9, .accent, false, false, false, true, 0, 0, 0, .{});
-    for (c.scene.items.items) |it| {
-        if (it.i.params[0] == 7) try t.expect(it.i.color[3] < 0.45);
+}
+
+test "transparent primary actions keep their hierarchy and follow the glass slider" {
+    const t = std.testing;
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    for ([_]bool{ false, true }) |dark| {
+        var p = theme.palette(.nebula, dark);
+        const primary = resolveButtonStyle(p, .accent, 0, 0);
+        const secondary = resolveButtonStyle(p, .glass, 0, 0);
+        const subtle = resolveButtonStyle(p, .subtle, 0, 0);
+        try t.expectEqual(alpha(white, if (dark) 0.245 else 0.72), primary.top);
+        try t.expectEqual(alpha(white, if (dark) 0.104 else 0.49), secondary.top);
+        try t.expectEqual(alpha(white, if (dark) 0.072 else 0.29), subtle.top);
+        try t.expect(primary.rim > secondary.rim);
+        for ([_]f32{ 0.25, 0.6, 0.8, 1 }) |level| {
+            p.glass_level = level;
+            for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 } }) |motion| {
+                var last: f32 = 1;
+                for ([_]ButtonTone{ .accent, .accent_subtle, .glass, .subtle }) |tone| {
+                    const opacity = resolveButtonStyle(p, tone, motion[0], motion[1]).top[3];
+                    try t.expect(opacity > 0 and opacity < last);
+                    last = opacity;
+                }
+            }
+        }
+        try t.expect(resolveButtonStyle(p, .accent, 0, 0).top[3] < primary.top[3]);
     }
-    _ = try c.finishFrame(false);
+}
+
+test "transparent primary actions remain legible over protected black and white wallpaper" {
+    const t = std.testing;
+    const wallpaper = @import("wallpaper.zig");
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    const area = ui.rect(0, 0, 240, 100);
+    var grid: wallpaper.Grid = .{};
+    grid.scan(&.{ 0, 0, 0, 255, 255, 255, 255, 255 }, 2, 1);
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            var p = theme.palette(preset, dark);
+            const frame: wallpaper.Frame = .{ .grid = &grid, .bounds = area, .reference_ink = p.text_subtle };
+            const label = buttonInk(p, .accent, false);
+            for ([_]f32{ 0, 0.25, 0.6, 0.8, 1 }) |level| {
+                p.glass_level = level;
+                for (std.enums.values(IslandKind)) |kind| {
+                    const protection = frame.minOpacity(area, islandTint(p, kind).rgb, p);
+                    const panel = islandFill(p, kind, protection);
+                    const bg = theme.mix(if (dark) white else hex(0), panel, panel[3]);
+                    for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 1, 1 }, .{ 0, 1 } }) |motion| {
+                        const style = resolveButtonStyle(p, .accent, motion[0], motion[1]);
+                        for ([_]Color{ style.top, style.bottom }) |endpoint|
+                            try t.expect(theme.contrastRatio(label, theme.mix(bg, endpoint, style.top[3])) >= 4.5);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "only the primary face casts a shadow and disabled controls share a quiet fallback" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    var frame: f64 = 0;
+    for ([_]bool{ false, true }) |hc| {
+        theme.system_high_contrast = hc;
+        c.palette = theme.palette(.nebula, true);
+        for (std.enums.values(ButtonTone)) |tone| {
+            for ([_]bool{ false, true }) |disabled| {
+                frame += 1;
+                try c.beginFrame(320, 120, 2, frame);
+                c.focus_visible = true;
+                try paintLiquidButtonEx(c, ui.rect(16, 16, 120, 32), 16, tone, true, true, true, disabled, 1, 0, 1, .{});
+                const items = c.scene.items.items;
+                const shadowed = !hc and tone == .accent and !disabled;
+                try t.expectEqual(@as(usize, if (disabled) 1 else if (shadowed) 3 else 2), items.len);
+                if (shadowed) try t.expectEqual(@as(f32, 1), items[1].i.params[0]);
+                const face = items[items.len - 1].i;
+                if (disabled) {
+                    try t.expectEqual(idleButtonFill(c.palette), face.color);
+                } else {
+                    try t.expect(items[0].i.rect[2] > face.rect[2]);
+                    try t.expectEqual(buttonInk(c.palette, .glass, false), items[0].i.border);
+                }
+                try t.expectEqual(!hc and !disabled, face.params[0] == 7);
+                _ = try c.finishFrame(false);
+            }
+        }
+    }
 }
 
 test "paintFloatingLiquidPill emits real frosted backdropGlassLens and falls back cleanly on solid" {
@@ -2054,7 +1796,7 @@ test "pressed buttons keep headroom-safe press optics without overexposure acros
     try t.expect(sample_dark.light_alpha <= 0.14);
     try t.expect(sample_dark.glow_alpha <= 0.14);
 
-    // Saturated primary & danger buttons deepen slightly under press and keep tight glow/light bounds.
+    // Both button roles keep tight glow/light bounds under pressure.
     var frame: f64 = 1;
     for (std.enums.values(theme.Preset)) |preset| {
         for ([_]bool{ false, true }) |dark| {
@@ -2217,8 +1959,8 @@ test "conversation headers keep the lens and divider inside the bar across theme
                     try t.expectEqual(@as(u64, 1), items[0].effect);
                     try t.expect(items[0].i.border[2] > 0.5 and items[0].i.inner[1] > 0);
                     if (mode.level == 1) {
-                        try t.expectEqual(@as(f32, 0), items[0].blur);
-                        try t.expectEqual(@as(f32, 0), items[0].i.color[3]);
+                        try t.expectApproxEqAbs(9 * c.scale, items[0].blur, 0.0001);
+                        try t.expect(items[0].i.color[3] >= 0.329);
                     } else {
                         try t.expect(items[0].blur >= 8 * c.scale);
                         try t.expect(items[0].i.color[3] > 0 and items[0].i.color[3] < 1);
@@ -2270,7 +2012,7 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
                 try t.expect(it.i.inner[0] > 0 and it.i.inner[1] > it.i.inner[0]);
             }
         }
-        try t.expectEqual(@as(usize, 9), lens_count);
+        try t.expectEqual(@as(usize, 8), lens_count);
         _ = try c.finishFrame(false);
 
         // 2. Non-wallpaper L1 static island MUST emit zero backdrop passes (AGENTS.md invariant).
@@ -2301,7 +2043,7 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
             _ = try c.finishFrame(false);
         }
 
-        // 4. Only overlapping panels keep a diffuse reading surface at 100%.
+        // 4. All surfaces covering text retain a diffuse reading surface at 100%.
         frame += 1;
         theme.system_high_contrast = false;
         c.palette = theme.palette(.spring_missive, dark);
@@ -2329,20 +2071,18 @@ test "all frosted surfaces emit Liquid Glass backdropGlassLens with crystal dome
         try paintIslandHeaderGlass(c, ui.rect(20, 410, 400, 44), true);
         try paintIslandGlass(c, ui.rect(20, 470, 300, 100), 14, .stage);
 
-        var clear_lenses: usize = 0;
+        var reading_lenses: usize = 0;
         for (c.scene.items.items[overlay_end..]) |it| {
             try t.expect(it.effect != 2);
             if (it.effect == 1) {
-                clear_lenses += 1;
-                try t.expectEqual(@as(f32, 0), it.blur);
-                try t.expectEqual(@as(f32, 0), it.i.color[3]);
-                try t.expectEqual([4]f32{ 0, 1, 1, 1 }, it.i.color2);
+                reading_lenses += 1;
+                try t.expect(it.blur > 0 and it.i.color[3] > 0);
                 try t.expect(it.i.border[2] > 0.5);
                 try t.expect(it.i.border[3] > 0.15);
                 try t.expect(it.i.inner[0] > 0 and it.i.inner[1] > it.i.inner[0]);
             }
         }
-        try t.expectEqual(@as(usize, 6), clear_lenses);
+        try t.expectEqual(@as(usize, 5), reading_lenses);
         _ = try c.finishFrame(false);
     }
 }
@@ -2379,6 +2119,71 @@ test "sheets keep a dark scrim, contact shadow and diffuse text separation at ma
                 try t.expectEqual(level, c.palette.glass_level);
                 _ = try c.finishFrame(false);
             }
+        }
+    }
+}
+
+test "theme pigments and static islands preserve contrast across appearance settings" {
+    const t = std.testing;
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            var p = theme.palette(preset, dark);
+            try t.expect(theme.contrastRatio(p.primary_fg, p.primary_fill) >= 4.5);
+            for (0..21) |step| {
+                p.glass_level = @as(f32, @floatFromInt(step)) / 20;
+                for (std.enums.values(IslandKind)) |kind| {
+                    try t.expect(islandFill(p, kind, 0)[3] >= (if (dark) @as(f32, 0.23) else 0.17));
+                }
+            }
+        }
+    }
+    try t.expectEqual(@as(f32, 0), composerBlur(0));
+    try t.expectApproxEqAbs(@as(f32, 7.5), composerBlur(0.6), 0.001);
+    try t.expectApproxEqAbs(@as(f32, 6.75), composerBlur(1), 0.001);
+}
+
+test "quiet capsules never stack edges or shadows and wallpaper islands never sample the scene" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    for (0..5) |i| {
+        c.palette = theme.palette(.spring_missive, i % 2 == 0);
+        c.wallpaper_visible = true;
+        try c.beginFrame(400, 250, 1, @floatFromInt(i + 1));
+        try paintSoftCapsule(c, ui.rect(8, 8, 120, 28), true, false, false, false, false, @as(f32, @floatFromInt(i)) / 4, 0, 0, .{});
+        try t.expectEqual(@as(usize, 1), c.scene.items.items.len);
+        try t.expect(c.scene.items.items[0].i.params[0] == 7);
+        for (std.enums.values(IslandKind)) |k| try paintIslandGlass(c, ui.rect(10, 44, 350, 186), 14, k);
+        for (c.scene.items.items) |it| try t.expectEqual(@as(u64, 0), it.effect);
+        _ = try c.finishFrame(false);
+    }
+}
+
+test "Send reversal emits one face and at most one short shadow without sampling the backdrop" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    var frame: f64 = 0;
+    for ([_]bool{ false, true }) |dark| {
+        c.palette = theme.palette(.velvet_eclipse, dark);
+        for ([_]f32{ 0, 0.25, 0.5, 0.75, 1, 0.5, 0.25, 0 }) |charge| {
+            frame += 1;
+            try c.beginFrame(180, 120, 1, frame);
+            const arrow = try paintPrimaryTransition(c, ui.rect(10, 10, 30, 30), .{}, charge, .{});
+            const idle = buttonInk(c.palette, .accent, true);
+            const active = buttonInk(c.palette, .accent, false);
+            try t.expectEqual(active[0..3].*, arrow[0..3].*);
+            try t.expectApproxEqAbs(std.math.lerp(idle[3], active[3], charge), arrow[3], 1.0 / 255.0);
+            var faces: usize = 0;
+            var shadows: usize = 0;
+            for (c.scene.items.items) |it| {
+                try t.expectEqual(@as(u64, 0), it.effect);
+                if (it.i.params[0] == 1) shadows += 1 else faces += 1;
+            }
+            try t.expectEqual(@as(usize, 1), faces);
+            try t.expect(shadows <= 1);
+            if (charge == 0) try t.expectEqual(@as(usize, 0), shadows);
+            _ = try c.finishFrame(false);
         }
     }
 }

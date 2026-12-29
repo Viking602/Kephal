@@ -14,6 +14,8 @@ pub const OpenCodeRoute = opencode_route.Route;
 pub const openCodeRouteAlloc = opencode_route.routeAlloc;
 pub const migrateSettingsOpenCodeAgentsAlloc = opencode_route.migrateSettingsOpenCodeAgentsAlloc;
 const Allocator = std.mem.Allocator;
+const BridgeUsage = @import("bridge_usage.zig").Usage;
+const ToolNames = @import("bridge_tools.zig").Names;
 
 pub const proxy_token_header = "X-Kephal-Proxy-Token";
 pub const default_codex_oauth_upstream = "https://chatgpt.com/backend-api";
@@ -234,94 +236,196 @@ pub fn builtinPresetsJson() []const u8 {
     return assets.providers_json;
 }
 
-/// Translates an OpenAI Responses API request payload (`input`, `instructions`, `model`, `stream`)
-/// into a standard Chat Completions API payload (`messages`, `model`, `stream`) for DeepSeek,
-/// OpenRouter, SiliconFlow, xAI, Ollama, etc.
-pub fn translateResponsesToChatRequestAlloc(a: Allocator, responses_body: []const u8) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, responses_body, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidResponsesBody;
-    const obj = parsed.value.object;
+const ChatCall = struct {
+    id: []const u8,
+    type: []const u8 = "function",
+    function: struct { name: []const u8, arguments: []const u8 },
+};
 
-    var rb: shared.json_raw.RawBuilder = .{};
-    errdefer rb.deinit(a);
-    var first = true;
-    try rb.beginObject(a);
-    if (obj.get("model")) |m| {
-        if (m == .string) try rb.fieldString(a, &first, "model", m.string);
-    }
-    const stream = if (obj.get("stream")) |s| (s == .bool and s.bool) else false;
-    try rb.fieldBool(a, &first, "stream", stream);
+const ChatMessage = struct {
+    role: []const u8,
+    content: ?std.json.Value = null,
+    reasoning_content: ?[]const u8 = null,
+    tool_calls: ?[]const ChatCall = null,
+    tool_call_id: ?[]const u8 = null,
+};
 
-    try rb.fieldKey(a, &first, "messages");
-    try rb.beginArray(a);
-    var mf = true;
-    if (obj.get("instructions")) |ins| {
-        if (ins == .string and ins.string.len > 0) {
-            if (!mf) try rb.appendByte(a, ',') else mf = false;
-            var sf = true;
-            try rb.beginObject(a);
-            try rb.fieldString(a, &sf, "role", "system");
-            try rb.fieldString(a, &sf, "content", ins.string);
-            try rb.endObject(a);
+const ChatTool = struct {
+    type: []const u8 = "function",
+    function: struct {
+        name: []const u8,
+        description: ?[]const u8 = null,
+        parameters: ?std.json.Value = null,
+    },
+};
+
+/// Codex sends typed content parts, including for plain text. Keep text-only
+/// messages as strings for Chat providers that don't support multimodal input.
+fn chatContent(ar: Allocator, content: std.json.Value, allow_images: bool) !?std.json.Value {
+    if (content == .string) return content;
+    if (content != .array) return null;
+    var texts: std.ArrayList([]const u8) = .empty;
+    var parts = std.json.Array.init(ar);
+    for (content.array.items) |part| {
+        if (part != .object) continue;
+        const kind = shared.fields.string(part.object, "type");
+        if (allow_images and std.mem.eql(u8, kind, "input_image")) {
+            const url = part.object.get("image_url") orelse continue;
+            var image: std.json.Value = .{ .object = .empty };
+            try image.object.put(ar, "type", .{ .string = "image_url" });
+            var ref: std.json.Value = .{ .object = .empty };
+            if (url == .string) {
+                try ref.object.put(ar, "url", url);
+            } else if (url == .object) {
+                ref = url;
+            } else continue;
+            try image.object.put(ar, "image_url", ref);
+            try parts.append(image);
+        } else if (kind.len == 0 or std.mem.eql(u8, kind, "input_text") or std.mem.eql(u8, kind, "output_text") or std.mem.eql(u8, kind, "text")) {
+            const text = shared.fields.string(part.object, "text");
+            if (text.len == 0) continue;
+            try texts.append(ar, text);
+            try parts.append(part);
         }
     }
-    if (obj.get("input")) |inp| {
-        switch (inp) {
-            .string => |txt| {
-                if (!mf) try rb.appendByte(a, ',') else mf = false;
-                var uf = true;
-                try rb.beginObject(a);
-                try rb.fieldString(a, &uf, "role", "user");
-                try rb.fieldString(a, &uf, "content", txt);
-                try rb.endObject(a);
-            },
-            .array => |arr| {
-                for (arr.items) |item| {
-                    if (item != .object) continue;
-                    const role = if (item.object.get("role")) |r| (if (r == .string) r.string else "user") else "user";
-                    const content = if (item.object.get("content")) |c| (if (c == .string) c.string else "") else "";
-                    if (!mf) try rb.appendByte(a, ',') else mf = false;
-                    var uf = true;
-                    try rb.beginObject(a);
-                    try rb.fieldString(a, &uf, "role", role);
-                    try rb.fieldString(a, &uf, "content", content);
-                    try rb.endObject(a);
-                }
-            },
-            else => {},
-        }
+    if (parts.items.len == 0) return null;
+    if (parts.items.len == texts.items.len) return .{ .string = if (texts.items.len == 1) texts.items[0] else try std.mem.join(ar, "\n", texts.items) };
+    for (parts.items) |*part| {
+        if (part.object.get("text") != null) try part.object.put(ar, "type", .{ .string = "text" });
     }
-    try rb.endArray(a);
-    try rb.endObject(a);
-    return rb.buf.toOwnedSlice(a);
+    return .{ .array = parts };
 }
 
-/// Translates a Chat Completions SSE `data: {...}` chunk into a Responses API SSE event.
-pub fn translateChatSseLineToResponsesAlloc(a: Allocator, sse_json: []const u8) !?[]u8 {
-    if (std.mem.eql(u8, sse_json, "[DONE]")) {
-        return try a.dupe(u8, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"kephal-proxy\"}}\n\n");
-    }
-    const parsed = std.json.parseFromSlice(std.json.Value, a, sse_json, .{}) catch return null;
+fn chatToolChoice(ar: Allocator, value: ?std.json.Value) !?std.json.Value {
+    const choice = value orelse return null;
+    if (choice == .string) return choice;
+    if (choice != .object or !std.mem.eql(u8, shared.fields.string(choice.object, "type"), "function")) return null;
+    if (choice.object.get("function") != null) return choice;
+    const name = choice.object.get("name") orelse return null;
+    var func: std.json.Value = .{ .object = .empty };
+    try func.object.put(ar, "name", name);
+    var result: std.json.Value = .{ .object = .empty };
+    try result.object.put(ar, "type", .{ .string = "function" });
+    try result.object.put(ar, "function", func);
+    return result;
+}
+
+// DeepSeek expects the preceding assistant's reasoning_content alongside
+// its tool calls. Generic Chat endpoints may reject this extension.
+fn replayChatReasoning(obj: std.json.ObjectMap) bool {
+    return std.ascii.findIgnoreCase(shared.fields.string(obj, "model"), "deepseek") != null;
+}
+
+/// Convert Responses messages and completed tool exchanges into Chat history.
+/// All borrowed fields and temporary lists live in the parsed request's arena.
+pub fn translateResponsesToChatRequestAlloc(a: Allocator, responses_body: []const u8) ![]u8 {
+    var names = ToolNames.init(a);
+    defer names.deinit();
+    return translateResponsesRequest(a, responses_body, .chat, &names);
+}
+
+fn translateResponsesRequest(a: Allocator, body: []const u8, target: enum { chat, anthropic }, names: *ToolNames) ![]u8 {
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const choices = parsed.value.object.get("choices") orelse return null;
-    if (choices != .array or choices.array.items.len == 0) return null;
-    const c0 = choices.array.items[0];
-    if (c0 != .object) return null;
-    const delta = c0.object.get("delta") orelse return null;
-    if (delta != .object) return null;
-    if (delta.object.get("content")) |txt| {
-        if (txt == .string and txt.string.len > 0) {
-            var rb: shared.json_raw.RawBuilder = .{};
-            errdefer rb.deinit(a);
-            try rb.appendRaw(a, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":");
-            try rb.appendQuoted(a, txt.string);
-            try rb.appendRaw(a, "}\n\n");
-            return try rb.buf.toOwnedSlice(a);
+    if (parsed.value != .object) return error.InvalidResponsesBody;
+    const ar = parsed.arena.allocator();
+    try names.flatten(ar, &parsed.value.object);
+    const obj = parsed.value.object;
+    if (target == .anthropic) return anthropicRequestAlloc(a, obj);
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    const instructions = shared.fields.string(obj, "instructions");
+    if (instructions.len != 0) try messages.append(ar, .{ .role = "system", .content = .{ .string = instructions } });
+    if (obj.get("input")) |input| switch (input) {
+        .string => try messages.append(ar, .{ .role = "user", .content = input }),
+        .array => |arr| {
+            const replay = replayChatReasoning(obj);
+            var reasoning_parts: std.ArrayList([]const u8) = .empty;
+            var attach_to_assistant = false;
+            var calls: std.ArrayList(ChatCall) = .empty;
+            for (arr.items) |item| {
+                if (item != .object) continue;
+                const o = item.object;
+                const kind = shared.fields.string(o, "type");
+                const call_id = shared.fields.string(o, "call_id");
+                if (std.mem.eql(u8, kind, "function_call")) {
+                    const name = shared.fields.string(o, "name");
+                    if (name.len == 0 or call_id.len == 0) continue;
+                    if (calls.items.len == 0 and !attach_to_assistant) {
+                        try messages.append(ar, .{
+                            .role = "assistant",
+                            .reasoning_content = if (reasoning_parts.items.len > 0) try std.mem.join(ar, "\n", reasoning_parts.items) else null,
+                        });
+                        reasoning_parts.clearRetainingCapacity();
+                    }
+                    try calls.append(ar, .{ .id = call_id, .function = .{ .name = name, .arguments = shared.fields.string(o, "arguments") } });
+                    continue;
+                }
+                if (calls.items.len > 0) messages.items[messages.items.len - 1].tool_calls = try calls.toOwnedSlice(ar);
+                attach_to_assistant = false;
+                if (replay and std.mem.eql(u8, kind, "reasoning")) {
+                    const summary = o.get("summary") orelse continue;
+                    if (summary == .array) for (summary.array.items) |part| {
+                        if (part != .object) continue;
+                        const text = shared.fields.string(part.object, "text");
+                        if (text.len > 0) try reasoning_parts.append(ar, text);
+                    };
+                    continue;
+                }
+                defer reasoning_parts.clearRetainingCapacity();
+                if (std.mem.eql(u8, kind, "function_call_output")) {
+                    if (call_id.len == 0) continue;
+                    const output = o.get("output") orelse continue;
+                    try messages.append(ar, .{ .role = "tool", .tool_call_id = call_id, .content = try chatContent(ar, output, false) orelse .{ .string = "" } });
+                    continue;
+                }
+                if (kind.len != 0 and !std.mem.eql(u8, kind, "message")) continue;
+                const raw_role = shared.fields.string(o, "role");
+                const role = if (std.mem.eql(u8, raw_role, "developer")) "system" else if (raw_role.len == 0) "user" else raw_role;
+                const content = try chatContent(ar, o.get("content") orelse continue, std.mem.eql(u8, role, "user")) orelse continue;
+                const assistant = std.mem.eql(u8, role, "assistant");
+                const phase = messagePhase(o);
+                attach_to_assistant = assistant and (phase == .commentary or (replay and phase == null));
+                try messages.append(ar, .{
+                    .role = role,
+                    .content = content,
+                    .reasoning_content = if (assistant and reasoning_parts.items.len > 0) try std.mem.join(ar, "\n", reasoning_parts.items) else null,
+                });
+            }
+            if (calls.items.len > 0) messages.items[messages.items.len - 1].tool_calls = calls.items;
+        },
+        else => {},
+    };
+
+    var tools: std.ArrayList(ChatTool) = .empty;
+    if (obj.get("tools")) |list| if (list == .array) {
+        for (list.array.items) |tool| {
+            if (tool != .object or !std.mem.eql(u8, shared.fields.string(tool.object, "type"), "function")) continue;
+            const f = tool.object.get("function") orelse tool;
+            if (f != .object) continue;
+            const name = shared.fields.string(f.object, "name");
+            if (name.len == 0) continue;
+            const desc = shared.fields.string(f.object, "description");
+            try tools.append(ar, .{ .function = .{ .name = name, .description = if (desc.len != 0) desc else null, .parameters = f.object.get("parameters") } });
         }
-    }
-    return null;
+    };
+    const choice = if (tools.items.len == 0) null else try chatToolChoice(ar, obj.get("tool_choice"));
+    const stream = shared.fields.optionalBool(obj, "stream") orelse false;
+    const reasoning = obj.get("reasoning");
+    const effort = if (reasoning != null and reasoning.? == .object) reasoning.?.object.get("effort") else null;
+    return std.json.Stringify.valueAlloc(a, .{
+        .model = obj.get("model"),
+        .stream = stream,
+        .stream_options = if (stream) .{ .include_usage = true } else null,
+        .prompt_cache_key = obj.get("prompt_cache_key"),
+        .temperature = obj.get("temperature"),
+        .top_p = obj.get("top_p"),
+        .reasoning_effort = effort orelse obj.get("reasoning_effort"),
+        .parallel_tool_calls = if (tools.items.len > 0) obj.get("parallel_tool_calls") else null,
+        .messages = messages.items,
+        .tools = if (tools.items.len != 0) tools.items else null,
+        .tool_choice = choice,
+        .max_tokens = obj.get("max_output_tokens") orelse obj.get("max_tokens"),
+    }, .{ .emit_null_optional_fields = false });
 }
 
 pub const ProviderConfig = struct {
@@ -674,7 +778,7 @@ pub const ProviderProxy = struct {
             }
             appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayTranslatedStream(ChatToAnthropicSse, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
+                relayTranslatedStream(ChatToAnthropicSse{ .a = a }, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
@@ -717,7 +821,9 @@ pub const ProviderProxy = struct {
                 break :blk std.fmt.allocPrint(a, "{s}/v1/messages", .{trimmed}) catch return;
             };
             defer a.free(up_url);
-            const translated = translateResponsesToAnthropicRequestAlloc(a, req.body) catch {
+            var names = ToolNames.init(a);
+            defer names.deinit();
+            const translated = translateResponsesRequest(a, req.body, .anthropic, &names) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid responses payload\"}");
                 return;
             };
@@ -731,7 +837,7 @@ pub const ProviderProxy = struct {
             }
             appendBridgeHeaders(a, &req_hdrs, req, prov.headers, target_info.path_session) catch return;
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayTranslatedStream(AnthropicToResponsesSse, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
+                relayTranslatedStream(ResponsesSse{ .a = a, .source = .anthropic, .names = &names }, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
             const resp = http.fetch(a, .{
@@ -747,7 +853,7 @@ pub const ProviderProxy = struct {
             };
             defer resp.deinit(a);
             const resp_body = if (resp.status >= 200 and resp.status < 300)
-                (translateAnthropicResponseToResponsesAlloc(a, resp.body) catch resp.body)
+                (fromAnthropicResponse(a, resp.body, &names) catch resp.body)
             else
                 resp.body;
             defer if (resp_body.ptr != resp.body.ptr) a.free(resp_body);
@@ -766,7 +872,9 @@ pub const ProviderProxy = struct {
             defer prov.deinit(a);
             const up_url = std.fmt.allocPrint(a, "{s}/chat/completions", .{std.mem.trimEnd(u8, prov.base_url, "/")}) catch return;
             defer a.free(up_url);
-            const translated = translateResponsesToChatRequestAlloc(a, req.body) catch {
+            var names = ToolNames.init(a);
+            defer names.deinit();
+            const translated = translateResponsesRequest(a, req.body, .chat, &names) catch {
                 http.LoopbackServer.writeResponse(a, cfd, 400, "application/json", "{\"error\":\"invalid responses payload\"}");
                 return;
             };
@@ -783,10 +891,10 @@ pub const ProviderProxy = struct {
             // Codex asks for a stream; answer with Responses API events as
             // upstream chunks arrive.
             if (std.mem.indexOf(u8, translated, "\"stream\":true") != null) {
-                relayTranslatedStream(ChatToResponsesSse, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
+                relayTranslatedStream(ResponsesSse{ .a = a, .source = .chat, .names = &names }, a, cfd, up_url, req_hdrs.items, translated, &self.stopping);
                 return;
             }
-            const resp = http.fetch(a, .{
+            const resp = fetchBufferedChat(a, .{
                 .method = "POST",
                 .url = up_url,
                 .headers = req_hdrs.items,
@@ -798,7 +906,16 @@ pub const ProviderProxy = struct {
                 return;
             };
             defer resp.deinit(a);
-            http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp.body);
+            if (resp.status != 200) {
+                http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", resp.body);
+                return;
+            }
+            const body = fromChatResponse(a, resp.body, &names) catch {
+                http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"invalid upstream Chat response\"}");
+                return;
+            };
+            defer a.free(body);
+            http.LoopbackServer.writeResponse(a, cfd, resp.status, "application/json", body);
             return;
         }
         http.LoopbackServer.writeResponse(a, cfd, 404, "application/json", "{\"error\":\"not found\"}");
@@ -816,27 +933,42 @@ const client_read_timeout_ms: u32 = 30_000;
 /// Upper bound for a buffered upstream error body.
 const max_error_body: usize = 1 << 20;
 
-const ChatToResponsesSse = struct {
-    a: Allocator,
-    done: bool = false,
-
-    fn feedLine(self: *@This(), raw: []const u8, out: *std.ArrayList(u8)) !void {
-        const l = std.mem.trim(u8, raw, " \r");
-        if (!std.mem.startsWith(u8, l, "data:")) return;
-        const data = std.mem.trim(u8, l["data:".len..], " \t");
-        if (std.mem.eql(u8, data, "[DONE]")) self.done = true;
-        const event = try translateChatSseLineToResponsesAlloc(self.a, data) orelse return;
-        std.debug.assert(out.capacity == 0);
-        out.* = .fromOwnedSlice(event);
+// Some compatible endpoints reject optional Chat fields. Retry once, only
+// after explicit validation failure and before sending any downstream data.
+fn compatibleChatBody(a: Allocator, body: []const u8, status: u16, reason: []const u8) !?[]u8 {
+    if (status != 400 and status != 422) return null;
+    for ([_][]const u8{ "unsupported", "not supported", "does not support", "unknown", "unrecognized", "not permitted", "extra_forbidden", "unexpected", "not allowed" }) |marker| {
+        if (std.ascii.findIgnoreCase(reason, marker) != null) break;
+    } else return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    var removed = false;
+    for ([_][]const u8{ "stream_options", "prompt_cache_key", "reasoning_effort", "parallel_tool_calls" }) |key| {
+        if (std.ascii.findIgnoreCase(reason, key) == null and
+            !(std.mem.eql(u8, key, "stream_options") and std.ascii.findIgnoreCase(reason, "include_usage") != null)) continue;
+        if (parsed.value.object.orderedRemove(key)) removed = true;
     }
+    if (!removed) return null;
+    return try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+}
 
-    fn finish(self: *@This(), out: *std.ArrayList(u8)) !void {
-        try self.feedLine("data: [DONE]", out);
+fn fetchBufferedChat(a: Allocator, opts: http.RequestOptions) !http.Response {
+    const resp = try http.fetch(a, opts);
+    const body = compatibleChatBody(a, opts.body, resp.status, resp.body) catch return resp;
+    if (body) |reduced| {
+        defer a.free(reduced);
+        resp.deinit(a);
+        var retry = opts;
+        retry.body = reduced;
+        return http.fetch(a, retry);
     }
-};
+    return resp;
+}
 
-/// Stream translated events immediately, keeping only the unfinished input line.
-fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+/// Send translated events as they arrive. Only unfinished lines stay in the transport buffer.
+fn relayTranslatedStream(translation: anytype, a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+    const Translation = @TypeOf(translation);
     const Relay = struct {
         a: Allocator,
         cfd: std.c.fd_t,
@@ -848,7 +980,7 @@ fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd
         err_body: std.ArrayList(u8) = .empty,
 
         fn deinit(self: *@This()) void {
-            if (@hasDecl(Translation, "deinit")) self.sse.deinit();
+            self.sse.deinit();
             self.pending.deinit(self.a);
             self.err_body.deinit(self.a);
         }
@@ -876,7 +1008,7 @@ fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd
         fn start(self: *@This()) void {
             self.started = true;
             self.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n");
-            if (@hasDecl(Translation, "initialEvent")) {
+            if (Translation == ChatToAnthropicSse) {
                 const event = Translation.initialEvent();
                 self.write(&event);
             }
@@ -916,27 +1048,36 @@ fn relayTranslatedStream(comptime Translation: type, a: Allocator, cfd: std.c.fd
             };
         }
     };
-    var r: Relay = .{ .a = a, .cfd = cfd, .sse = .{ .a = a } };
+    var r: Relay = .{ .a = a, .cfd = cfd, .sse = translation };
     defer r.deinit();
-    const status = http.fetchStream(a, .{
-        .method = "POST",
-        .url = url,
-        .headers = headers,
-        .body = body,
-        .timeout_ms = stream_timeout_ms,
-        .idle_timeout_ms = upstream_idle_timeout_ms,
-        .cancel = cancel,
-    }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
-        if (!r.started) {
-            http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+    var fallback: ?[]u8 = null;
+    defer if (fallback) |reduced| a.free(reduced);
+    while (true) {
+        const status = http.fetchStream(a, .{
+            .method = "POST",
+            .url = url,
+            .headers = headers,
+            .body = fallback orelse body,
+            .timeout_ms = stream_timeout_ms,
+            .idle_timeout_ms = upstream_idle_timeout_ms,
+            .cancel = cancel,
+        }, .{ .ctx = &r, .on_chunk = Relay.onChunk, .on_status = Relay.onStatus }) catch {
+            if (!r.started) {
+                http.LoopbackServer.writeResponse(a, cfd, 502, "application/json", "{\"error\":\"upstream unavailable\"}");
+            } else if (r.status == 200) {
+                // Do not guess a final answer for a transport failure.
+                r.finish();
+            }
             return;
+        };
+        if (status == 200) break;
+        if (!r.started and fallback == null and (Translation == ChatToAnthropicSse or translation.source == .chat)) {
+            fallback = compatibleChatBody(a, body, status, r.err_body.items) catch null;
+            if (fallback != null) {
+                r.err_body.clearRetainingCapacity();
+                continue;
+            }
         }
-        // Headers are already on the wire. Discard the partial line and
-        // send the protocol's closing events even after an upstream failure.
-        if (r.status == 200) r.finish();
-        return;
-    };
-    if (status != 200) {
         http.LoopbackServer.writeResponse(a, cfd, status, "application/json", r.err_body.items);
         return;
     }
@@ -1012,11 +1153,22 @@ fn relayRawPassthroughStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, hea
 /// (`tool_use`), `function_call_output` (`tool_result`), text, and input images while
 /// coalescing consecutive same-role turns into single Anthropic messages.
 pub fn translateResponsesToAnthropicRequestAlloc(a: Allocator, responses_body: []const u8) ![]u8 {
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, responses_body, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidResponsesBody;
-    const obj = parsed.value.object;
+    var names = ToolNames.init(a);
+    defer names.deinit();
+    return translateResponsesRequest(a, responses_body, .anthropic, &names);
+}
 
+fn copyRequestFields(a: Allocator, rb: *shared.json_raw.RawBuilder, first: *bool, obj: std.json.ObjectMap, keys: []const []const u8) !void {
+    for (keys) |key| {
+        const v = obj.get(key) orelse continue;
+        if (v == .null) continue;
+        const raw = try std.json.Stringify.valueAlloc(a, v, .{});
+        defer a.free(raw);
+        try rb.fieldRaw(a, first, key, raw);
+    }
+}
+
+fn anthropicRequestAlloc(a: Allocator, obj: std.json.ObjectMap) ![]u8 {
     var sys_buf: std.ArrayList(u8) = .empty;
     defer sys_buf.deinit(a);
     if (obj.get("instructions")) |ins| if (ins == .string and ins.string.len > 0) {
@@ -1052,6 +1204,7 @@ pub fn translateResponsesToAnthropicRequestAlloc(a: Allocator, responses_body: [
     try rb.fieldInt(a, &first, "max_tokens", max_out);
     const stream = if (obj.get("stream")) |s| (s == .bool and s.bool) else false;
     try rb.fieldBool(a, &first, "stream", stream);
+    try copyRequestFields(a, &rb, &first, obj, &.{ "temperature", "top_p", "cache_control" });
     if (sys_buf.items.len > 0) {
         try rb.fieldString(a, &first, "system", sys_buf.items);
     }
@@ -1313,136 +1466,117 @@ pub fn translateResponsesToAnthropicRequestAlloc(a: Allocator, responses_body: [
     return rb.buf.toOwnedSlice(a);
 }
 
-/// Translates a non-streaming Anthropic `/v1/messages` JSON response into an OpenAI Responses
-/// API JSON payload (preserving assistant text messages, `tool_use` -> `function_call`, and usage).
+// Some compatible endpoints ignore stream=true and send one JSON response.
+fn streamPayload(raw: []const u8, accept_json: bool) ?[]const u8 {
+    const line = std.mem.trim(u8, raw, " \t\r");
+    if (std.mem.startsWith(u8, line, "data:")) return std.mem.trimStart(u8, line[5..], " \t");
+    if (accept_json and std.mem.startsWith(u8, line, "{")) return line;
+    return null;
+}
+
+fn chatText(obj: std.json.ObjectMap) []const u8 {
+    const text = shared.fields.string(obj, "content");
+    return if (text.len > 0) text else shared.fields.string(obj, "refusal");
+}
+
+fn chatReasoning(obj: std.json.ObjectMap) []const u8 {
+    for ([_][]const u8{ "reasoning_content", "reasoning", "reasoning_text" }) |key| {
+        const text = shared.fields.string(obj, key);
+        if (text.len > 0) return text;
+    }
+    return "";
+}
+
+fn appendEvent(a: Allocator, out: *std.ArrayList(u8), payload: anytype) !void {
+    const json = try std.json.Stringify.valueAlloc(a, payload, .{});
+    defer a.free(json);
+    try out.appendSlice(a, "event: ");
+    try out.appendSlice(a, payload.type);
+    try out.appendSlice(a, "\ndata: ");
+    try out.appendSlice(a, json);
+    try out.appendSlice(a, "\n\n");
+}
+
+fn messagePhase(obj: std.json.ObjectMap) ?shared.protocol.AssistantPhase {
+    return std.meta.stringToEnum(shared.protocol.AssistantPhase, shared.fields.string(obj, "phase"));
+}
+
+/// Buffered replies share the same item serialization and usage accounting as SSE.
 pub fn translateAnthropicResponseToResponsesAlloc(a: Allocator, anth_body: []const u8) ![]u8 {
+    return fromAnthropicResponse(a, anth_body, null);
+}
+
+fn fromAnthropicResponse(a: Allocator, anth_body: []const u8, names: ?*const ToolNames) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, anth_body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidAnthropicBody;
     const obj = parsed.value.object;
-
-    const resp_id = if (obj.get("id")) |v| (if (v == .string and v.string.len > 0) v.string else "resp_kephal") else "resp_kephal";
-    const model = if (obj.get("model")) |v| (if (v == .string) v.string else "") else "";
-    const stop_reason = if (obj.get("stop_reason")) |v| (if (v == .string) v.string else "") else "";
-    const incomplete_reason: ?[]const u8 = if (std.mem.eql(u8, stop_reason, "max_tokens"))
-        "max_output_tokens"
-    else if (std.mem.eql(u8, stop_reason, "refusal"))
-        "content_filter"
-    else
-        null;
-    const resp_status: []const u8 = if (incomplete_reason != null) "incomplete" else "completed";
-    var in_tok: i64 = 0;
-    var out_tok: i64 = 0;
-    if (obj.get("usage")) |uv| if (uv == .object) {
-        if (uv.object.get("input_tokens")) |v| if (v == .integer) {
-            in_tok = v.integer;
-        };
-        if (uv.object.get("output_tokens")) |v| if (v == .integer) {
-            out_tok = v.integer;
-        };
-    };
-
-    var rb: shared.json_raw.RawBuilder = .{};
-    errdefer rb.deinit(a);
-    var first = true;
-    try rb.beginObject(a);
-    try rb.fieldString(a, &first, "id", resp_id);
-    try rb.fieldString(a, &first, "object", "response");
-    try rb.fieldString(a, &first, "status", resp_status);
-    if (incomplete_reason) |ir| {
-        try rb.fieldKey(a, &first, "incomplete_details");
-        var idf = true;
-        try rb.beginObject(a);
-        try rb.fieldString(a, &idf, "reason", ir);
-        try rb.endObject(a);
-    }
-    if (model.len > 0) try rb.fieldString(a, &first, "model", model);
-
-    var full_text: std.ArrayList(u8) = .empty;
-    defer full_text.deinit(a);
-    try rb.fieldKey(a, &first, "output");
-    try rb.beginArray(a);
-    var of = true;
-    var out_idx: usize = 0;
-    if (obj.get("content")) |cv| if (cv == .array) {
-        for (cv.array.items, 0..) |blk, bi| {
-            if (blk != .object) continue;
-            const is_last_blk = bi + 1 == cv.array.items.len;
-            const item_status: []const u8 = if (incomplete_reason != null and is_last_blk) "incomplete" else "completed";
-            const btype = if (blk.object.get("type")) |v| (if (v == .string) v.string else "") else "";
-            if (std.mem.eql(u8, btype, "text")) {
-                const txt = if (blk.object.get("text")) |v| (if (v == .string) v.string else "") else "";
-                try full_text.appendSlice(a, txt);
-                if (!of) try rb.appendByte(a, ',') else of = false;
-                var id_buf: [32]u8 = undefined;
-                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
-                out_idx += 1;
-                var mf = true;
-                try rb.beginObject(a);
-                try rb.fieldString(a, &mf, "id", item_id);
-                try rb.fieldString(a, &mf, "type", "message");
-                try rb.fieldString(a, &mf, "status", item_status);
-                try rb.fieldString(a, &mf, "role", "assistant");
-                try rb.fieldKey(a, &mf, "content");
-                try rb.beginArray(a);
-                var pf = true;
-                try rb.beginObject(a);
-                try rb.fieldString(a, &pf, "type", "output_text");
-                try rb.fieldString(a, &pf, "text", txt);
-                try rb.fieldRaw(a, &pf, "annotations", "[]");
-                try rb.endObject(a);
-                try rb.endArray(a);
-                try rb.endObject(a);
-            } else if (std.mem.eql(u8, btype, "tool_use")) {
-                const fname = if (blk.object.get("name")) |v| (if (v == .string) v.string else "") else "";
-                if (fname.len == 0) continue;
-                var fallback_cid: [48]u8 = undefined;
-                const cid = if (blk.object.get("id")) |v|
-                    (if (v == .string and v.string.len > 0) v.string else try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx}))
-                else
-                    try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx});
-                const args_str = if (blk.object.get("input")) |iv|
-                    try std.json.Stringify.valueAlloc(a, iv, .{})
-                else
-                    try a.dupe(u8, "{}");
-                defer a.free(args_str);
-                if (!of) try rb.appendByte(a, ',') else of = false;
-                var id_buf: [32]u8 = undefined;
-                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{out_idx});
-                out_idx += 1;
-                var ff = true;
-                try rb.beginObject(a);
-                try rb.fieldString(a, &ff, "id", item_id);
-                try rb.fieldString(a, &ff, "type", "function_call");
-                try rb.fieldString(a, &ff, "status", item_status);
-                try rb.fieldString(a, &ff, "call_id", cid);
-                try rb.fieldString(a, &ff, "name", fname);
-                try rb.fieldString(a, &ff, "arguments", args_str);
-                try rb.endObject(a);
-            }
+    var sse: ResponsesSse = .{ .a = a, .names = names };
+    defer sse.deinit();
+    try sse.identity(obj);
+    try sse.stop_reason.appendSlice(a, shared.fields.string(obj, "stop_reason"));
+    sse.usage.observe(obj, .anthropic);
+    if (obj.get("content")) |content| if (content == .array) {
+        for (content.array.items, 0..) |part, index| {
+            if (part != .object) continue;
+            const o = part.object;
+            const kind = shared.fields.string(o, "type");
+            if (std.mem.eql(u8, kind, "text")) {
+                const blk = try sse.newBlock(.text, @intCast(index));
+                blk.phase = messagePhase(o);
+                try blk.buf.appendSlice(a, shared.fields.string(o, "text"));
+            } else if (std.mem.eql(u8, kind, "thinking")) {
+                const text = shared.fields.string(o, "thinking");
+                if (text.len > 0) {
+                    const blk = try sse.newBlock(.reasoning, @intCast(index));
+                    try blk.buf.appendSlice(a, text);
+                }
+            } else if (std.mem.eql(u8, kind, "tool_use")) {
+                const name = shared.fields.string(o, "name");
+                if (name.len == 0) continue;
+                const blk = try sse.newTool(@intCast(index), shared.fields.string(o, "id"), name);
+                if (o.get("input")) |v| {
+                    const args = try std.json.Stringify.valueAlloc(a, v, .{});
+                    defer a.free(args);
+                    try blk.buf.appendSlice(a, args);
+                }
+            } else continue;
+            if (sse.incompleteReason() != null and index + 1 == content.array.items.len and sse.blocks.items.len > 0)
+                sse.blocks.items[sse.blocks.items.len - 1].item_incomplete = true;
         }
     };
-    try rb.endArray(a);
-    try rb.fieldString(a, &first, "output_text", full_text.items);
-    try rb.fieldKey(a, &first, "usage");
-    var uf = true;
-    try rb.beginObject(a);
-    try rb.fieldInt(a, &uf, "input_tokens", in_tok);
-    try rb.fieldInt(a, &uf, "output_tokens", out_tok);
-    try rb.fieldInt(a, &uf, "total_tokens", in_tok + out_tok);
-    try rb.endObject(a);
-    try rb.endObject(a);
-    return rb.buf.toOwnedSlice(a);
+    return sse.bufferedResponse();
 }
 
-/// Stateful translator from Anthropic Messages SSE events into OpenAI Responses SSE events,
-/// forwarding both assistant text deltas and `tool_use` -> `function_call` streams.
-const AnthropicToResponsesSse = struct {
-    const BlockKind = enum { text, tool_use };
+fn translateChatResponseToResponsesAlloc(a: Allocator, chat_body: []const u8) ![]u8 {
+    return fromChatResponse(a, chat_body, null);
+}
+
+fn fromChatResponse(a: Allocator, chat_body: []const u8, names: ?*const ToolNames) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, chat_body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidChatBody;
+    var sse: ResponsesSse = .{ .a = a, .source = .chat, .names = names };
+    defer sse.deinit();
+    var events: std.ArrayList(u8) = .empty;
+    defer events.deinit(a);
+    try sse.feedChat(parsed.value.object, &events);
+    if (!sse.done) try sse.finishChat(&events);
+    if (sse.done) return error.InvalidChatBody;
+    if (sse.incompleteReason() != null and sse.blocks.items.len > 0)
+        sse.blocks.items[sse.blocks.items.len - 1].item_incomplete = true;
+    return sse.bufferedResponse();
+}
+
+/// Emit the same Responses item lifecycle for Chat Completions and Anthropic Messages.
+const ResponsesSse = struct {
+    const BlockKind = enum { text, tool_use, reasoning };
     const Block = struct {
         anth_index: i64,
         output_index: usize,
         kind: BlockKind,
+        id: [36]u8,
+        phase: ?shared.protocol.AssistantPhase = null,
         closed: bool = false,
         item_incomplete: bool = false,
         call_id: std.ArrayList(u8) = .empty,
@@ -1457,18 +1591,24 @@ const AnthropicToResponsesSse = struct {
     };
 
     a: Allocator,
+    source: enum { anthropic, chat } = .anthropic,
+    names: ?*const ToolNames = null,
+    tool_slots: std.ArrayList(ChatToolSlot) = .empty,
     resp_id: std.ArrayList(u8) = .empty,
     model: std.ArrayList(u8) = .empty,
     stop_reason: std.ArrayList(u8) = .empty,
-    input_tokens: i64 = 0,
-    output_tokens: i64 = 0,
+    usage: BridgeUsage = .{},
+    chat_phase: ?shared.protocol.AssistantPhase = null,
+    terminal_seen: bool = false,
     created_sent: bool = false,
     done: bool = false,
     last_started_is_tracked: bool = false,
     pending_close_index: ?usize = null,
     blocks: std.ArrayList(Block) = .empty,
 
-    fn deinit(self: *AnthropicToResponsesSse) void {
+    fn deinit(self: *ResponsesSse) void {
+        for (self.tool_slots.items) |*slot| slot.deinit(self.a);
+        self.tool_slots.deinit(self.a);
         self.resp_id.deinit(self.a);
         self.model.deinit(self.a);
         self.stop_reason.deinit(self.a);
@@ -1476,13 +1616,13 @@ const AnthropicToResponsesSse = struct {
         self.blocks.deinit(self.a);
     }
 
-    fn incompleteReason(self: *const AnthropicToResponsesSse) ?[]const u8 {
-        if (std.mem.eql(u8, self.stop_reason.items, "max_tokens")) return "max_output_tokens";
-        if (std.mem.eql(u8, self.stop_reason.items, "refusal")) return "content_filter";
+    fn incompleteReason(self: *const ResponsesSse) ?[]const u8 {
+        if (std.mem.eql(u8, self.stop_reason.items, "max_tokens") or std.mem.eql(u8, self.stop_reason.items, "length")) return "max_output_tokens";
+        if (std.mem.eql(u8, self.stop_reason.items, "refusal") or std.mem.eql(u8, self.stop_reason.items, "content_filter")) return "content_filter";
         return null;
     }
 
-    fn isBlockTruncatedTool(self: *const AnthropicToResponsesSse, blk: *const Block) bool {
+    fn isBlockTruncatedTool(self: *const ResponsesSse, blk: *const Block) bool {
         if (blk.kind != .tool_use or blk.buf.items.len == 0) return false;
         if (std.json.parseFromSlice(std.json.Value, self.a, blk.buf.items, .{})) |p| {
             p.deinit();
@@ -1490,12 +1630,75 @@ const AnthropicToResponsesSse = struct {
         } else |_| return true;
     }
 
-    fn effectiveRespId(self: *const AnthropicToResponsesSse) []const u8 {
-        return if (self.resp_id.items.len > 0) self.resp_id.items else "resp_kephal";
+    fn identity(self: *ResponsesSse, obj: std.json.ObjectMap) !void {
+        try self.resp_id.appendSlice(self.a, shared.fields.string(obj, "id"));
+        try self.model.appendSlice(self.a, shared.fields.string(obj, "model"));
     }
 
-    fn ensureCreated(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8)) !void {
+    fn writeToolName(self: *const ResponsesSse, rb: *shared.json_raw.RawBuilder, first: *bool, name: []const u8) !void {
+        if (self.names) |names| if (names.lookup(name)) |original| {
+            try rb.fieldString(self.a, first, "name", original.name);
+            try rb.fieldString(self.a, first, "namespace", original.namespace);
+            try rb.fieldRaw(self.a, first, "encrypted_function_args", "[]");
+            return;
+        };
+        try rb.fieldString(self.a, first, "name", name);
+    }
+
+    // An output index restarts at zero for every HTTP response. Codex and
+    // Kephal key items by ID across all tool rounds in the same turn.
+    fn newBlock(self: *ResponsesSse, kind: BlockKind, index: i64) !*Block {
+        const output_index = self.blocks.items.len;
+        const id = switch (kind) {
+            .text => nextWireId("msg_"),
+            .tool_use => nextWireId("fc_k"),
+            .reasoning => nextWireId("rs_k"),
+        };
+        try self.blocks.append(self.a, .{ .anth_index = index, .output_index = output_index, .kind = kind, .id = id });
+        self.last_started_is_tracked = true;
+        return &self.blocks.items[output_index];
+    }
+
+    fn newTool(self: *ResponsesSse, index: i64, call_id: []const u8, name: []const u8) !*Block {
+        const blk = try self.newBlock(.tool_use, index);
+        try blk.call_id.appendSlice(self.a, if (call_id.len == 0) &nextWireId("call_") else call_id);
+        try blk.name.appendSlice(self.a, name);
+        return blk;
+    }
+
+    fn markLastText(self: *ResponsesSse, phase: shared.protocol.AssistantPhase) void {
+        var i = self.blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const blk = &self.blocks.items[i];
+            if (blk.kind == .reasoning) continue;
+            if (blk.kind == .text and blk.phase == null) blk.phase = phase;
+            return;
+        }
+    }
+
+    fn bufferedResponse(self: *ResponsesSse) ![]u8 {
+        if (self.resp_id.items.len == 0) try self.resp_id.appendSlice(self.a, &nextWireId("resp_"));
+        var has_later_item = false;
+        var i = self.blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const blk = &self.blocks.items[i];
+            if (blk.kind == .reasoning) continue;
+            if (blk.kind == .text and blk.phase == null) {
+                if (has_later_item) blk.phase = .commentary else if (self.incompleteReason() == null) blk.phase = .final_answer;
+            }
+            has_later_item = true;
+        }
+        var rb: shared.json_raw.RawBuilder = .{};
+        errdefer rb.deinit(self.a);
+        try self.writeResponse(&rb, true);
+        return rb.buf.toOwnedSlice(self.a);
+    }
+
+    fn ensureCreated(self: *ResponsesSse, out: *std.ArrayList(u8)) !void {
         if (self.created_sent) return;
+        if (self.resp_id.items.len == 0) try self.resp_id.appendSlice(self.a, &nextWireId("resp_"));
         self.created_sent = true;
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(self.a);
@@ -1506,7 +1709,7 @@ const AnthropicToResponsesSse = struct {
         try rb.fieldKey(self.a, &f, "response");
         var rf = true;
         try rb.beginObject(self.a);
-        try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
+        try rb.fieldString(self.a, &rf, "id", self.resp_id.items);
         try rb.fieldString(self.a, &rf, "object", "response");
         try rb.fieldString(self.a, &rf, "status", "in_progress");
         if (self.model.items.len > 0) try rb.fieldString(self.a, &rf, "model", self.model.items);
@@ -1517,24 +1720,24 @@ const AnthropicToResponsesSse = struct {
         try out.appendSlice(self.a, rb.bytes());
     }
 
-    fn findBlock(self: *AnthropicToResponsesSse, anth_index: i64) ?*Block {
+    fn findBlock(self: *ResponsesSse, anth_index: i64) ?*Block {
         for (self.blocks.items) |*blk| {
             if (blk.anth_index == anth_index) return blk;
         }
         return null;
     }
 
-    fn appendItemJson(self: *AnthropicToResponsesSse, rb: *shared.json_raw.RawBuilder, blk: *const Block, status_str: []const u8) !void {
-        var id_buf: [32]u8 = undefined;
+    fn appendItemJson(self: *ResponsesSse, rb: *shared.json_raw.RawBuilder, blk: *const Block, status_str: []const u8) !void {
         switch (blk.kind) {
             .text => {
-                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                const item_id = &blk.id;
                 var mf = true;
                 try rb.beginObject(self.a);
                 try rb.fieldString(self.a, &mf, "id", item_id);
                 try rb.fieldString(self.a, &mf, "type", "message");
                 try rb.fieldString(self.a, &mf, "status", status_str);
                 try rb.fieldString(self.a, &mf, "role", "assistant");
+                if (blk.phase) |phase| try rb.fieldString(self.a, &mf, "phase", @tagName(phase));
                 try rb.fieldKey(self.a, &mf, "content");
                 try rb.beginArray(self.a);
                 var pf = true;
@@ -1546,8 +1749,18 @@ const AnthropicToResponsesSse = struct {
                 try rb.endArray(self.a);
                 try rb.endObject(self.a);
             },
+            .reasoning => {
+                const item = try std.json.Stringify.valueAlloc(self.a, .{
+                    .id = @as([]const u8, &blk.id),
+                    .type = "reasoning",
+                    .status = status_str,
+                    .summary = .{.{ .type = "summary_text", .text = blk.buf.items }},
+                }, .{});
+                defer self.a.free(item);
+                try rb.appendRaw(self.a, item);
+            },
             .tool_use => {
-                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                const item_id = &blk.id;
                 const args = if (blk.buf.items.len > 0) blk.buf.items else "{}";
                 var ff = true;
                 try rb.beginObject(self.a);
@@ -1555,21 +1768,20 @@ const AnthropicToResponsesSse = struct {
                 try rb.fieldString(self.a, &ff, "type", "function_call");
                 try rb.fieldString(self.a, &ff, "status", status_str);
                 try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
-                try rb.fieldString(self.a, &ff, "name", blk.name.items);
+                try self.writeToolName(rb, &ff, blk.name.items);
                 try rb.fieldString(self.a, &ff, "arguments", args);
                 try rb.endObject(self.a);
             },
         }
     }
 
-    fn closeBlock(self: *AnthropicToResponsesSse, blk: *Block, out: *std.ArrayList(u8), force_incomplete: bool) !void {
+    fn closeBlock(self: *ResponsesSse, blk: *Block, out: *std.ArrayList(u8), force_incomplete: bool) !void {
         if (blk.closed) return;
         blk.closed = true;
         blk.item_incomplete = force_incomplete or self.isBlockTruncatedTool(blk);
-        var id_buf: [32]u8 = undefined;
         switch (blk.kind) {
             .text => {
-                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
+                const item_id = &blk.id;
                 {
                     var rb: shared.json_raw.RawBuilder = .{};
                     defer rb.deinit(self.a);
@@ -1607,8 +1819,24 @@ const AnthropicToResponsesSse = struct {
                     try out.appendSlice(self.a, rb.bytes());
                 }
             },
+            .reasoning => {
+                try appendEvent(self.a, out, .{
+                    .type = "response.reasoning_summary_text.done",
+                    .item_id = @as([]const u8, &blk.id),
+                    .output_index = blk.output_index,
+                    .summary_index = 0,
+                    .text = blk.buf.items,
+                });
+                try appendEvent(self.a, out, .{
+                    .type = "response.reasoning_summary_part.done",
+                    .item_id = @as([]const u8, &blk.id),
+                    .output_index = blk.output_index,
+                    .summary_index = 0,
+                    .part = .{ .type = "summary_text", .text = blk.buf.items },
+                });
+            },
             .tool_use => {
-                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
+                const item_id = &blk.id;
                 const args = if (blk.buf.items.len > 0) blk.buf.items else "{}";
                 var rb: shared.json_raw.RawBuilder = .{};
                 defer rb.deinit(self.a);
@@ -1619,7 +1847,7 @@ const AnthropicToResponsesSse = struct {
                 try rb.fieldString(self.a, &f, "item_id", item_id);
                 try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
                 try rb.fieldString(self.a, &f, "call_id", blk.call_id.items);
-                try rb.fieldString(self.a, &f, "name", blk.name.items);
+                try self.writeToolName(&rb, &f, blk.name.items);
                 try rb.fieldString(self.a, &f, "arguments", args);
                 try rb.endObject(self.a);
                 try rb.appendRaw(self.a, "\n\n");
@@ -1641,7 +1869,7 @@ const AnthropicToResponsesSse = struct {
         try out.appendSlice(self.a, rb.bytes());
     }
 
-    fn flushPendingClose(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8), force_incomplete: bool) !void {
+    fn flushPendingClose(self: *ResponsesSse, out: *std.ArrayList(u8), force_incomplete: bool) !void {
         if (self.pending_close_index) |pi| {
             self.pending_close_index = null;
             if (pi < self.blocks.items.len) {
@@ -1650,14 +1878,232 @@ const AnthropicToResponsesSse = struct {
         }
     }
 
-    fn feedLine(self: *AnthropicToResponsesSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
+    /// Unlike Anthropic, Chat has no explicit content block boundaries. Start a
+    /// message on its first visible delta, then close it before any tool items.
+    fn feedChat(self: *ResponsesSse, obj: std.json.ObjectMap, out: *std.ArrayList(u8)) !void {
+        if (!self.created_sent) {
+            try self.identity(obj);
+            try self.ensureCreated(out);
+        }
+        if (obj.get("error")) |e| if (e != .null) {
+            return self.failResponse(out, "provider_error", "Chat provider reported an error while streaming the reply.");
+        };
+        // A final usage packet can have an empty choices array.
+        self.usage.observe(obj, .chat);
+        const choices = obj.get("choices") orelse return;
+        if (choices != .array or choices.array.items.len == 0 or choices.array.items[0] != .object) return;
+        const choice = choices.array.items[0].object;
+        const reason = shared.fields.string(choice, "finish_reason");
+        if (reason.len != 0) {
+            self.stop_reason.clearRetainingCapacity();
+            try self.stop_reason.appendSlice(self.a, reason);
+        }
+        const delta = choice.get("delta") orelse choice.get("message") orelse return;
+        if (delta != .object) return;
+        const phase = messagePhase(delta.object) orelse messagePhase(choice);
+        if (phase != null) self.chat_phase = phase;
+        const reasoning = chatReasoning(delta.object);
+        if (reasoning.len > 0) try self.reasoningDelta(-1, reasoning, out);
+        const text = chatText(delta.object);
+        if (text.len > 0) {
+            if (self.findBlock(-1)) |blk| try self.closeBlock(blk, out, false);
+            if (self.findBlock(0) == null) try self.beginText(0, self.chat_phase, out);
+            try self.textDelta(self.findBlock(0).?, text, out);
+        }
+        if (self.chat_phase) |known| {
+            if (self.findBlock(0)) |blk| blk.phase = known;
+        }
+        if (delta.object.get("tool_calls")) |calls| if (calls == .array) {
+            for (calls.array.items, 0..) |call, i| {
+                if (call == .object) try addChatToolCall(self.a, &self.tool_slots, call.object, @intCast(i));
+            }
+        };
+    }
+
+    fn failResponse(self: *ResponsesSse, out: *std.ArrayList(u8), code: []const u8, message: []const u8) !void {
+        self.done = true;
+        try self.ensureCreated(out);
+        const event = try std.json.Stringify.valueAlloc(self.a, .{
+            .type = "response.failed",
+            .response = .{
+                .id = self.resp_id.items,
+                .object = "response",
+                .status = "failed",
+                .@"error" = .{ .code = code, .message = message },
+            },
+        }, .{});
+        defer self.a.free(event);
+        try out.appendSlice(self.a, "event: response.failed\ndata: ");
+        try out.appendSlice(self.a, event);
+        try out.appendSlice(self.a, "\n\n");
+    }
+
+    fn finishChat(self: *ResponsesSse, out: *std.ArrayList(u8)) !void {
+        const truncated = self.incompleteReason() != null;
+        const text = if (self.findBlock(0)) |blk| blk.buf.items else "";
+        if (!truncated and self.tool_slots.items.len == 0 and std.mem.trim(u8, text, " \t\r\n").len == 0) {
+            return self.failResponse(out, "empty_response", "Chat provider returned no assistant text or tool calls.");
+        }
+        // Parallel Chat calls can interleave across packets. Codex consumes one
+        // active output item at a time, so publish each complete call in order.
+        if (self.tool_slots.items.len == 0) return;
+        self.markLastText(.commentary);
+        for (self.blocks.items) |*blk| try self.closeBlock(blk, out, false);
+        for (self.tool_slots.items) |call| {
+            if (call.name.items.len == 0) return self.failResponse(out, "invalid_tool_call", "Chat provider returned a tool call with no name.");
+            try self.beginTool(call.slot, call.id.items, call.name.items, out);
+            const blk = &self.blocks.items[self.blocks.items.len - 1];
+            if (call.args.items.len > 0) try self.toolDelta(blk, call.args.items, out);
+            try self.closeBlock(blk, out, truncated);
+        }
+    }
+
+    fn reasoningDelta(self: *ResponsesSse, index: i64, text: []const u8, out: *std.ArrayList(u8)) !void {
+        if (text.len == 0) return;
+        const blk = self.findBlock(index) orelse blk: {
+            const item = try self.newBlock(.reasoning, index);
+            const id: []const u8 = &item.id;
+            try appendEvent(self.a, out, .{
+                .type = "response.output_item.added",
+                .output_index = item.output_index,
+                .item = .{ .id = id, .type = "reasoning", .status = "in_progress", .summary = [0]std.json.Value{} },
+            });
+            try appendEvent(self.a, out, .{
+                .type = "response.reasoning_summary_part.added",
+                .output_index = item.output_index,
+                .item_id = id,
+                .summary_index = 0,
+                .part = .{ .type = "summary_text", .text = "" },
+            });
+            break :blk item;
+        };
+        if (blk.kind != .reasoning or blk.closed) return;
+        try blk.buf.appendSlice(self.a, text);
+        try appendEvent(self.a, out, .{
+            .type = "response.reasoning_summary_text.delta",
+            .output_index = blk.output_index,
+            .item_id = @as([]const u8, &blk.id),
+            .summary_index = 0,
+            .delta = text,
+        });
+    }
+
+    fn beginText(self: *ResponsesSse, anth_idx: i64, phase: ?shared.protocol.AssistantPhase, out: *std.ArrayList(u8)) !void {
+        const blk = try self.newBlock(.text, anth_idx);
+        blk.phase = phase;
+        const out_idx = blk.output_index;
+        const item_id = &blk.id;
+        {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(self.a);
+            try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
+            var f = true;
+            try rb.beginObject(self.a);
+            try rb.fieldString(self.a, &f, "type", "response.output_item.added");
+            try rb.fieldInt(self.a, &f, "output_index", out_idx);
+            try rb.fieldKey(self.a, &f, "item");
+            var mf = true;
+            try rb.beginObject(self.a);
+            try rb.fieldString(self.a, &mf, "id", item_id);
+            try rb.fieldString(self.a, &mf, "type", "message");
+            try rb.fieldString(self.a, &mf, "status", "in_progress");
+            try rb.fieldString(self.a, &mf, "role", "assistant");
+            if (phase) |known| try rb.fieldString(self.a, &mf, "phase", @tagName(known));
+            try rb.fieldRaw(self.a, &mf, "content", "[]");
+            try rb.endObject(self.a);
+            try rb.endObject(self.a);
+            try rb.appendRaw(self.a, "\n\n");
+            try out.appendSlice(self.a, rb.bytes());
+        }
+        {
+            var rb: shared.json_raw.RawBuilder = .{};
+            defer rb.deinit(self.a);
+            try rb.appendRaw(self.a, "event: response.content_part.added\ndata: ");
+            var f = true;
+            try rb.beginObject(self.a);
+            try rb.fieldString(self.a, &f, "type", "response.content_part.added");
+            try rb.fieldString(self.a, &f, "item_id", item_id);
+            try rb.fieldInt(self.a, &f, "output_index", out_idx);
+            try rb.fieldInt(self.a, &f, "content_index", 0);
+            try rb.fieldRaw(self.a, &f, "part", "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
+            try rb.endObject(self.a);
+            try rb.appendRaw(self.a, "\n\n");
+            try out.appendSlice(self.a, rb.bytes());
+        }
+    }
+
+    fn beginTool(self: *ResponsesSse, anth_idx: i64, call_id: []const u8, fname: []const u8, out: *std.ArrayList(u8)) !void {
+        const blk = try self.newTool(anth_idx, call_id, fname);
+        const out_idx = blk.output_index;
+        const item_id = &blk.id;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.output_item.added");
+        try rb.fieldInt(self.a, &f, "output_index", out_idx);
+        try rb.fieldKey(self.a, &f, "item");
+        var ff = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &ff, "id", item_id);
+        try rb.fieldString(self.a, &ff, "type", "function_call");
+        try rb.fieldString(self.a, &ff, "status", "in_progress");
+        try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
+        try self.writeToolName(&rb, &ff, blk.name.items);
+        try rb.fieldString(self.a, &ff, "arguments", "");
+        try rb.endObject(self.a);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn textDelta(self: *ResponsesSse, blk: *Block, text: []const u8, out: *std.ArrayList(u8)) !void {
+        try blk.buf.appendSlice(self.a, text);
+        const item_id = &blk.id;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
+        try rb.fieldString(self.a, &f, "item_id", item_id);
+        try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+        try rb.fieldInt(self.a, &f, "content_index", 0);
+        try rb.fieldString(self.a, &f, "delta", text);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn toolDelta(self: *ResponsesSse, blk: *Block, args: []const u8, out: *std.ArrayList(u8)) !void {
+        try blk.buf.appendSlice(self.a, args);
+        const item_id = &blk.id;
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(self.a);
+        try rb.appendRaw(self.a, "event: response.function_call_arguments.delta\ndata: ");
+        var f = true;
+        try rb.beginObject(self.a);
+        try rb.fieldString(self.a, &f, "type", "response.function_call_arguments.delta");
+        try rb.fieldString(self.a, &f, "item_id", item_id);
+        try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
+        try rb.fieldString(self.a, &f, "delta", args);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+
+    fn feedLine(self: *ResponsesSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
         if (self.done) return;
-        const l = std.mem.trim(u8, raw, " \r");
-        if (!std.mem.startsWith(u8, l, "data:")) return;
-        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        const data = streamPayload(raw, self.source == .chat) orelse return;
+        if (self.source == .chat and std.mem.eql(u8, data, "[DONE]")) {
+            self.terminal_seen = true;
+            return self.finish(out);
+        }
         const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
+        if (self.source == .chat) return self.feedChat(parsed.value.object, out);
         const typ = if (parsed.value.object.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
 
         if (std.mem.eql(u8, typ, "message_start")) {
@@ -1670,14 +2116,7 @@ const AnthropicToResponsesSse = struct {
                     self.model.clearRetainingCapacity();
                     try self.model.appendSlice(self.a, v.string);
                 };
-                if (mv.object.get("usage")) |uv| if (uv == .object) {
-                    if (uv.object.get("input_tokens")) |v| if (v == .integer) {
-                        self.input_tokens = v.integer;
-                    };
-                    if (uv.object.get("output_tokens")) |v| if (v == .integer) {
-                        self.output_tokens = v.integer;
-                    };
-                };
+                self.usage.observe(mv.object, .anthropic);
             };
             try self.ensureCreated(out);
             return;
@@ -1685,108 +2124,31 @@ const AnthropicToResponsesSse = struct {
 
         if (std.mem.eql(u8, typ, "content_block_start")) {
             try self.ensureCreated(out);
-            // Any earlier stopped block finished cleanly before a subsequent block began.
-            try self.flushPendingClose(out, false);
+            // An assistant message preceding another message or tool is progress.
             const anth_idx: i64 = if (parsed.value.object.get("index")) |iv| (if (iv == .integer) iv.integer else @intCast(self.blocks.items.len)) else @intCast(self.blocks.items.len);
             const cbv = parsed.value.object.get("content_block") orelse return;
             if (cbv != .object) return;
             const ctype = if (cbv.object.get("type")) |v| (if (v == .string) v.string else "") else "";
-            const out_idx = self.blocks.items.len;
-            var id_buf: [32]u8 = undefined;
+            if (std.mem.eql(u8, ctype, "text") or std.mem.eql(u8, ctype, "tool_use")) self.markLastText(.commentary);
+            try self.flushPendingClose(out, false);
             if (std.mem.eql(u8, ctype, "text")) {
-                self.last_started_is_tracked = true;
-                try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
-                const blk = &self.blocks.items[out_idx];
-                const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{out_idx});
-                {
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.a);
-                    try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
-                    var f = true;
-                    try rb.beginObject(self.a);
-                    try rb.fieldString(self.a, &f, "type", "response.output_item.added");
-                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
-                    try rb.fieldKey(self.a, &f, "item");
-                    var mf = true;
-                    try rb.beginObject(self.a);
-                    try rb.fieldString(self.a, &mf, "id", item_id);
-                    try rb.fieldString(self.a, &mf, "type", "message");
-                    try rb.fieldString(self.a, &mf, "status", "in_progress");
-                    try rb.fieldString(self.a, &mf, "role", "assistant");
-                    try rb.fieldRaw(self.a, &mf, "content", "[]");
-                    try rb.endObject(self.a);
-                    try rb.endObject(self.a);
-                    try rb.appendRaw(self.a, "\n\n");
-                    try out.appendSlice(self.a, rb.bytes());
-                }
-                {
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.a);
-                    try rb.appendRaw(self.a, "event: response.content_part.added\ndata: ");
-                    var f = true;
-                    try rb.beginObject(self.a);
-                    try rb.fieldString(self.a, &f, "type", "response.content_part.added");
-                    try rb.fieldString(self.a, &f, "item_id", item_id);
-                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
-                    try rb.fieldInt(self.a, &f, "content_index", 0);
-                    try rb.fieldRaw(self.a, &f, "part", "{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}");
-                    try rb.endObject(self.a);
-                    try rb.appendRaw(self.a, "\n\n");
-                    try out.appendSlice(self.a, rb.bytes());
-                }
-                if (cbv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
-                    try blk.buf.appendSlice(self.a, tv.string);
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.a);
-                    try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
-                    var f = true;
-                    try rb.beginObject(self.a);
-                    try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
-                    try rb.fieldString(self.a, &f, "item_id", item_id);
-                    try rb.fieldInt(self.a, &f, "output_index", out_idx);
-                    try rb.fieldInt(self.a, &f, "content_index", 0);
-                    try rb.fieldString(self.a, &f, "delta", tv.string);
-                    try rb.endObject(self.a);
-                    try rb.appendRaw(self.a, "\n\n");
-                    try out.appendSlice(self.a, rb.bytes());
-                };
+                try self.beginText(anth_idx, messagePhase(cbv.object), out);
+                const text = shared.fields.string(cbv.object, "text");
+                if (text.len != 0) try self.textDelta(&self.blocks.items[self.blocks.items.len - 1], text, out);
             } else if (std.mem.eql(u8, ctype, "tool_use")) {
-                self.last_started_is_tracked = true;
-                try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .tool_use });
-                const blk = &self.blocks.items[out_idx];
-                var fallback_cid: [48]u8 = undefined;
-                const cid = if (cbv.object.get("id")) |v|
-                    (if (v == .string and v.string.len > 0) v.string else try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx}))
-                else
-                    try std.fmt.bufPrint(&fallback_cid, "toolu_kephal_{d}", .{out_idx});
-                const fname = if (cbv.object.get("name")) |v| (if (v == .string) v.string else "") else "";
-                try blk.call_id.appendSlice(self.a, cid);
-                try blk.name.appendSlice(self.a, fname);
-                const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{out_idx});
-                var rb: shared.json_raw.RawBuilder = .{};
-                defer rb.deinit(self.a);
-                try rb.appendRaw(self.a, "event: response.output_item.added\ndata: ");
-                var f = true;
-                try rb.beginObject(self.a);
-                try rb.fieldString(self.a, &f, "type", "response.output_item.added");
-                try rb.fieldInt(self.a, &f, "output_index", out_idx);
-                try rb.fieldKey(self.a, &f, "item");
-                var ff = true;
-                try rb.beginObject(self.a);
-                try rb.fieldString(self.a, &ff, "id", item_id);
-                try rb.fieldString(self.a, &ff, "type", "function_call");
-                try rb.fieldString(self.a, &ff, "status", "in_progress");
-                try rb.fieldString(self.a, &ff, "call_id", blk.call_id.items);
-                try rb.fieldString(self.a, &ff, "name", blk.name.items);
-                try rb.fieldString(self.a, &ff, "arguments", "");
-                try rb.endObject(self.a);
-                try rb.endObject(self.a);
-                try rb.appendRaw(self.a, "\n\n");
-                try out.appendSlice(self.a, rb.bytes());
+                try self.beginTool(anth_idx, shared.fields.string(cbv.object, "id"), shared.fields.string(cbv.object, "name"), out);
+                // Standard start events use {} and stream the arguments later.
+                if (cbv.object.get("input")) |v| if (v == .object and v.object.count() > 0) {
+                    const args = try std.json.Stringify.valueAlloc(self.a, v, .{});
+                    defer self.a.free(args);
+                    try self.toolDelta(&self.blocks.items[self.blocks.items.len - 1], args, out);
+                };
             } else {
-                // Non-translated block (e.g. `thinking`) started after any prior tracked block;
-                // truncation in this block must not retroactively mark an earlier item incomplete.
+                // Redacted/empty blocks have no visible summary and cannot
+                // retroactively truncate the preceding item.
                 self.last_started_is_tracked = false;
+                if (std.mem.eql(u8, ctype, "thinking"))
+                    try self.reasoningDelta(anth_idx, shared.fields.string(cbv.object, "thinking"), out);
             }
             return;
         }
@@ -1797,52 +2159,21 @@ const AnthropicToResponsesSse = struct {
             const dv = parsed.value.object.get("delta") orelse return;
             if (dv != .object) return;
             const dtype = if (dv.object.get("type")) |v| (if (v == .string) v.string else "") else "";
-            if (std.mem.eql(u8, dtype, "text_delta") or dv.object.get("text") != null) {
-                if (dv.object.get("text")) |tv| if (tv == .string and tv.string.len > 0) {
-                    const blk = self.findBlock(anth_idx) orelse blk_new: {
-                        try self.flushPendingClose(out, false);
-                        self.last_started_is_tracked = true;
-                        const out_idx = self.blocks.items.len;
-                        try self.blocks.append(self.a, .{ .anth_index = anth_idx, .output_index = out_idx, .kind = .text });
-                        break :blk_new &self.blocks.items[out_idx];
-                    };
-                    try blk.buf.appendSlice(self.a, tv.string);
-                    var id_buf: [32]u8 = undefined;
-                    const item_id = try std.fmt.bufPrint(&id_buf, "msg_{d}", .{blk.output_index});
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.a);
-                    try rb.appendRaw(self.a, "event: response.output_text.delta\ndata: ");
-                    var f = true;
-                    try rb.beginObject(self.a);
-                    try rb.fieldString(self.a, &f, "type", "response.output_text.delta");
-                    try rb.fieldString(self.a, &f, "item_id", item_id);
-                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
-                    try rb.fieldInt(self.a, &f, "content_index", 0);
-                    try rb.fieldString(self.a, &f, "delta", tv.string);
-                    try rb.endObject(self.a);
-                    try rb.appendRaw(self.a, "\n\n");
-                    try out.appendSlice(self.a, rb.bytes());
+            if (std.mem.eql(u8, dtype, "thinking_delta")) {
+                try self.reasoningDelta(anth_idx, shared.fields.string(dv.object, "thinking"), out);
+            } else if (std.mem.eql(u8, dtype, "text_delta") or dv.object.get("text") != null) {
+                const text = shared.fields.string(dv.object, "text");
+                if (text.len == 0) return;
+                const blk = self.findBlock(anth_idx) orelse blk: {
+                    try self.flushPendingClose(out, false);
+                    try self.beginText(anth_idx, messagePhase(dv.object), out);
+                    break :blk &self.blocks.items[self.blocks.items.len - 1];
                 };
+                if (blk.kind == .text) try self.textDelta(blk, text, out);
             } else if (std.mem.eql(u8, dtype, "input_json_delta") or dv.object.get("partial_json") != null) {
-                if (dv.object.get("partial_json")) |pv| if (pv == .string and pv.string.len > 0) {
-                    const blk = self.findBlock(anth_idx) orelse return;
-                    if (blk.kind != .tool_use) return;
-                    try blk.buf.appendSlice(self.a, pv.string);
-                    var id_buf: [32]u8 = undefined;
-                    const item_id = try std.fmt.bufPrint(&id_buf, "fc_{d}", .{blk.output_index});
-                    var rb: shared.json_raw.RawBuilder = .{};
-                    defer rb.deinit(self.a);
-                    try rb.appendRaw(self.a, "event: response.function_call_arguments.delta\ndata: ");
-                    var f = true;
-                    try rb.beginObject(self.a);
-                    try rb.fieldString(self.a, &f, "type", "response.function_call_arguments.delta");
-                    try rb.fieldString(self.a, &f, "item_id", item_id);
-                    try rb.fieldInt(self.a, &f, "output_index", blk.output_index);
-                    try rb.fieldString(self.a, &f, "delta", pv.string);
-                    try rb.endObject(self.a);
-                    try rb.appendRaw(self.a, "\n\n");
-                    try out.appendSlice(self.a, rb.bytes());
-                };
+                const blk = self.findBlock(anth_idx) orelse return;
+                const args = shared.fields.string(dv.object, "partial_json");
+                if (blk.kind == .tool_use and args.len != 0) try self.toolDelta(blk, args, out);
             }
             return;
         }
@@ -1872,35 +2203,39 @@ const AnthropicToResponsesSse = struct {
                     saw_stop_reason = true;
                 };
             };
-            if (parsed.value.object.get("usage")) |uv| if (uv == .object) {
-                if (uv.object.get("output_tokens")) |v| if (v == .integer) {
-                    self.output_tokens = v.integer;
-                };
-            };
+            self.usage.observe(parsed.value.object, .anthropic);
             if (saw_stop_reason) {
+                if (self.incompleteReason() == null) self.markLastText(.final_answer);
                 try self.flushPendingClose(out, self.incompleteReason() != null and self.last_started_is_tracked);
             }
             return;
         }
 
+        if (std.mem.eql(u8, typ, "error")) return self.failResponse(out, "provider_error", "Messages provider reported an error while streaming the reply.");
         if (std.mem.eql(u8, typ, "message_stop")) {
+            self.terminal_seen = true;
+            self.usage.observe(parsed.value.object, .anthropic);
             try self.finish(out);
             return;
         }
     }
 
-    fn finish(self: *AnthropicToResponsesSse, out: *std.ArrayList(u8)) !void {
+    fn finish(self: *ResponsesSse, out: *std.ArrayList(u8)) !void {
         if (self.done) return;
-        self.done = true;
         try self.ensureCreated(out);
+        if (self.source == .chat) {
+            try self.finishChat(out);
+            if (self.done) return;
+        }
+        self.done = true;
         const inc_reason = self.incompleteReason();
+        if (inc_reason == null and (self.terminal_seen or self.stop_reason.items.len > 0)) self.markLastText(.final_answer);
         try self.flushPendingClose(out, inc_reason != null and self.last_started_is_tracked);
         for (self.blocks.items, 0..) |*blk, idx| {
             const is_last_tracked = self.last_started_is_tracked and idx + 1 == self.blocks.items.len;
             try self.closeBlock(blk, out, inc_reason != null and is_last_tracked);
         }
         const event_name: []const u8 = if (inc_reason != null) "response.incomplete" else "response.completed";
-        const resp_status: []const u8 = if (inc_reason != null) "incomplete" else "completed";
         var rb: shared.json_raw.RawBuilder = .{};
         defer rb.deinit(self.a);
         try rb.appendRaw(self.a, "event: ");
@@ -1910,9 +2245,17 @@ const AnthropicToResponsesSse = struct {
         try rb.beginObject(self.a);
         try rb.fieldString(self.a, &f, "type", event_name);
         try rb.fieldKey(self.a, &f, "response");
+        try self.writeResponse(&rb, false);
+        try rb.endObject(self.a);
+        try rb.appendRaw(self.a, "\n\n");
+        try out.appendSlice(self.a, rb.bytes());
+    }
+    fn writeResponse(self: *ResponsesSse, rb: *shared.json_raw.RawBuilder, buffered: bool) !void {
+        const inc_reason = self.incompleteReason();
+        const resp_status: []const u8 = if (inc_reason != null) "incomplete" else "completed";
         var rf = true;
         try rb.beginObject(self.a);
-        try rb.fieldString(self.a, &rf, "id", self.effectiveRespId());
+        try rb.fieldString(self.a, &rf, "id", self.resp_id.items);
         try rb.fieldString(self.a, &rf, "object", "response");
         try rb.fieldString(self.a, &rf, "status", resp_status);
         if (inc_reason) |ir| {
@@ -1928,20 +2271,21 @@ const AnthropicToResponsesSse = struct {
         for (self.blocks.items, 0..) |*blk, idx| {
             if (idx > 0) try rb.appendByte(self.a, ',');
             const item_status: []const u8 = if (blk.item_incomplete) "incomplete" else "completed";
-            try self.appendItemJson(&rb, blk, item_status);
+            try self.appendItemJson(rb, blk, item_status);
         }
         try rb.endArray(self.a);
-        try rb.fieldKey(self.a, &rf, "usage");
-        var uf = true;
-        try rb.beginObject(self.a);
-        try rb.fieldInt(self.a, &uf, "input_tokens", self.input_tokens);
-        try rb.fieldInt(self.a, &uf, "output_tokens", self.output_tokens);
-        try rb.fieldInt(self.a, &uf, "total_tokens", self.input_tokens + self.output_tokens);
+        const usage_json = try std.json.Stringify.valueAlloc(self.a, self.usage.responses(), .{});
+        defer self.a.free(usage_json);
+        try rb.fieldRaw(self.a, &rf, "usage", usage_json);
+        if (buffered) {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(self.a);
+            for (self.blocks.items) |blk| {
+                if (blk.kind == .text) try text.appendSlice(self.a, blk.buf.items);
+            }
+            try rb.fieldString(self.a, &rf, "output_text", text.items);
+        }
         try rb.endObject(self.a);
-        try rb.endObject(self.a);
-        try rb.endObject(self.a);
-        try rb.appendRaw(self.a, "\n\n");
-        try out.appendSlice(self.a, rb.bytes());
     }
 };
 
@@ -1961,6 +2305,13 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
     if (obj.get("max_tokens")) |mt| if (mt == .integer and mt.integer > 0) try rb.fieldInt(a, &first, "max_tokens", mt.integer);
     const stream = if (obj.get("stream")) |s| (s == .bool and s.bool) else false;
     try rb.fieldBool(a, &first, "stream", stream);
+    if (stream) try rb.fieldRaw(a, &first, "stream_options", "{\"include_usage\":true}");
+    try copyRequestFields(a, &rb, &first, obj, &.{ "temperature", "top_p", "prompt_cache_key" });
+    if (obj.get("stop_sequences")) |stops| if (stops == .array and stops.array.items.len > 0) {
+        const raw = try std.json.Stringify.valueAlloc(a, stops, .{});
+        defer a.free(raw);
+        try rb.fieldRaw(a, &first, "stop", raw);
+    };
 
     if (obj.get("tools")) |tools_v| if (tools_v == .array and tools_v.array.items.len > 0) {
         try rb.fieldKey(a, &first, "tools");
@@ -1992,6 +2343,21 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
         try rb.endArray(a);
     };
 
+    if (obj.get("tool_choice")) |choice| if (choice == .object) {
+        const kind = shared.fields.string(choice.object, "type");
+        const name = shared.fields.string(choice.object, "name");
+        if (std.mem.eql(u8, kind, "tool") and name.len > 0) {
+            const raw = try std.json.Stringify.valueAlloc(a, .{ .type = "function", .function = .{ .name = name } }, .{});
+            defer a.free(raw);
+            try rb.fieldRaw(a, &first, "tool_choice", raw);
+        } else if (std.mem.eql(u8, kind, "any")) {
+            try rb.fieldString(a, &first, "tool_choice", "required");
+        } else if (std.mem.eql(u8, kind, "none") or std.mem.eql(u8, kind, "auto")) {
+            try rb.fieldString(a, &first, "tool_choice", kind);
+        }
+        if (shared.fields.optionalBool(choice.object, "disable_parallel_tool_use")) |disabled|
+            try rb.fieldBool(a, &first, "parallel_tool_calls", !disabled);
+    };
     try rb.fieldKey(a, &first, "messages");
     try rb.beginArray(a);
     var mf = true;
@@ -2036,6 +2402,8 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
             if (std.ascii.eqlIgnoreCase(role, "assistant")) {
                 var content_txt: std.ArrayList(u8) = .empty;
                 defer content_txt.deinit(a);
+                var thinking: std.ArrayList(u8) = .empty;
+                defer thinking.deinit(a);
                 var tool_calls_rb: shared.json_raw.RawBuilder = .{};
                 defer tool_calls_rb.deinit(a);
                 var tc_count: usize = 0;
@@ -2061,6 +2429,8 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
                         try tool_calls_rb.endObject(a);
                         try tool_calls_rb.endObject(a);
                         tc_count += 1;
+                    } else if (std.mem.eql(u8, btype, "thinking") and replayChatReasoning(obj)) {
+                        try thinking.appendSlice(a, shared.fields.string(blk.object, "thinking"));
                     } else if (blk.object.get("text")) |tv| if (tv == .string) {
                         if (content_txt.items.len > 0) try content_txt.append(a, '\n');
                         try content_txt.appendSlice(a, tv.string);
@@ -2070,6 +2440,7 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
                 var sf = true;
                 try rb.beginObject(a);
                 try rb.fieldString(a, &sf, "role", "assistant");
+                if (thinking.items.len > 0) try rb.fieldString(a, &sf, "reasoning_content", thinking.items);
                 if (content_txt.items.len > 0 or tc_count == 0) {
                     try rb.fieldString(a, &sf, "content", content_txt.items);
                 } else {
@@ -2182,30 +2553,53 @@ pub fn translateAnthropicToChatRequestAlloc(a: Allocator, anthropic_body: []cons
     return rb.buf.toOwnedSlice(a);
 }
 
-// Claude uses the message ID as the boundary for per-message token usage.
-// Allocate once per response, including parallel requests on the same proxy.
-var anthropic_message_seq = std.atomic.Value(u64).init(0);
+// Item IDs span multiple HTTP requests and even parallel tool rounds.
+// Claude also uses each message ID as a boundary for token accounting.
+var wire_item_seq = std.atomic.Value(u64).init(0);
 const AnthropicMessageId = [36]u8;
 
-fn nextAnthropicMessageId() AnthropicMessageId {
+fn nextWireId(comptime prefix: []const u8) [prefix.len + 32]u8 {
     const io = std.Io.Threaded.global_single_threaded.io();
     var bytes: [16]u8 = undefined;
     io.randomSecure(bytes[0..8]) catch std.mem.writeInt(i64, bytes[0..8], std.Io.Clock.real.now(io).toMilliseconds(), .big);
-    std.mem.writeInt(u64, bytes[8..], anthropic_message_seq.fetchAdd(1, .monotonic), .big);
-    return "msg_".* ++ std.fmt.bytesToHex(bytes, .lower);
+    std.mem.writeInt(u64, bytes[8..], wire_item_seq.fetchAdd(1, .monotonic), .big);
+    return prefix[0..prefix.len].* ++ std.fmt.bytesToHex(bytes, .lower);
 }
+
+const ChatStop = enum {
+    end_turn,
+    max_tokens,
+    refusal,
+    tool_use,
+
+    fn from(choice: std.json.ObjectMap) ChatStop {
+        const reason = shared.fields.string(choice, "finish_reason");
+        if (std.mem.eql(u8, reason, "length")) return .max_tokens;
+        if (std.mem.eql(u8, reason, "content_filter")) return .refusal;
+        if (std.mem.eql(u8, reason, "tool_calls")) return .tool_use;
+        return .end_turn;
+    }
+
+    fn label(self: ChatStop, has_tools: bool) []const u8 {
+        return if (self == .end_turn and has_tools) "tool_use" else @tagName(self);
+    }
+};
 
 fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, a, chat_body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidChatBody;
+    var usage: BridgeUsage = .{};
+    usage.observe(parsed.value.object, .chat);
+    var stop: ChatStop = .end_turn;
+    var thinking: []const u8 = "";
     var text: []const u8 = "";
     var tool_calls: ?[]const std.json.Value = null;
     if (parsed.value.object.get("choices")) |ch| if (ch == .array and ch.array.items.len > 0 and ch.array.items[0] == .object) {
+        stop = ChatStop.from(ch.array.items[0].object);
         if (ch.array.items[0].object.get("message")) |m| if (m == .object) {
-            if (m.object.get("content")) |c| if (c == .string) {
-                text = c.string;
-            };
+            thinking = chatReasoning(m.object);
+            text = chatText(m.object);
             if (m.object.get("tool_calls")) |tc| if (tc == .array and tc.array.items.len > 0) {
                 tool_calls = tc.array.items;
             };
@@ -2213,13 +2607,19 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
     };
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
-    const message_id = nextAnthropicMessageId();
+    const message_id = nextWireId("msg_");
     try rb.appendRaw(a, "{\"id\":\"");
     try rb.appendRaw(a, &message_id);
     try rb.appendRaw(a, "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[");
     var cf = true;
-    if (text.len > 0 or tool_calls == null) {
+    if (thinking.len > 0) {
+        try rb.appendRaw(a, "{\"type\":\"thinking\",\"thinking\":");
+        try rb.appendQuoted(a, thinking);
+        try rb.appendByte(a, '}');
         cf = false;
+    }
+    if (text.len > 0 or (tool_calls == null and thinking.len == 0)) {
+        if (!cf) try rb.appendByte(a, ',') else cf = false;
         try rb.appendRaw(a, "{\"type\":\"text\",\"text\":");
         try rb.appendQuoted(a, text);
         try rb.appendByte(a, '}');
@@ -2228,7 +2628,8 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
     if (tool_calls) |calls| {
         for (calls) |tc| {
             if (tc != .object) continue;
-            const tid = if (tc.object.get("id")) |v| (if (v == .string) v.string else "toolu_kephal") else "toolu_kephal";
+            const call_id = shared.fields.string(tc.object, "id");
+            const tid = if (call_id.len > 0) call_id else &nextWireId("toolu_");
             const fn_v = tc.object.get("function") orelse continue;
             if (fn_v != .object) continue;
             const fname = if (fn_v.object.get("name")) |v| (if (v == .string) v.string else "") else "";
@@ -2251,8 +2652,14 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
         }
     }
     try rb.appendRaw(a, "],\"stop_reason\":");
-    try rb.appendQuoted(a, if (has_tools) "tool_use" else "end_turn");
-    try rb.appendByte(a, '}');
+    try rb.appendQuoted(a, stop.label(has_tools));
+    var first = false;
+    const model = shared.fields.string(parsed.value.object, "model");
+    if (model.len > 0) try rb.fieldString(a, &first, "model", model);
+    const usage_json = try std.json.Stringify.valueAlloc(a, usage.messages(), .{});
+    defer a.free(usage_json);
+    try rb.fieldRaw(a, &first, "usage", usage_json);
+    try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
 }
 
@@ -2260,34 +2667,52 @@ fn translateChatResponseToAnthropicAlloc(a: Allocator, chat_body: []const u8) ![
 /// Text deltas stream immediately while parallel tool calls are accumulated by OpenAI `index`
 /// so interleaved tool-call argument chunks stay intact and emit as valid sequential Anthropic
 /// `tool_use` content blocks.
+const ChatToolSlot = struct {
+    slot: i64,
+    id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    args: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *ChatToolSlot, a: Allocator) void {
+        self.id.deinit(a);
+        self.name.deinit(a);
+        self.args.deinit(a);
+    }
+};
+
+/// Upstream Chat may interleave fragments from several function calls.
+fn addChatToolCall(a: Allocator, slots: *std.ArrayList(ChatToolSlot), obj: std.json.ObjectMap, fallback: i64) !void {
+    const index = if (obj.get("index")) |v| (if (v == .integer) v.integer else fallback) else fallback;
+    const slot = for (slots.items) |*slot| {
+        if (slot.slot == index) break slot;
+    } else blk: {
+        try slots.append(a, .{ .slot = index });
+        break :blk &slots.items[slots.items.len - 1];
+    };
+    if (slot.id.items.len == 0) try slot.id.appendSlice(a, shared.fields.string(obj, "id"));
+    const func = obj.get("function") orelse return;
+    if (func != .object) return;
+    if (slot.name.items.len == 0) try slot.name.appendSlice(a, shared.fields.string(func.object, "name"));
+    try slot.args.appendSlice(a, shared.fields.string(func.object, "arguments"));
+}
+
 const ChatToAnthropicSse = struct {
     const start_prefix = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"";
     const start_suffix = "\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
 
     fn initialEvent() [start_prefix.len + @sizeOf(AnthropicMessageId) + start_suffix.len]u8 {
-        return start_prefix.* ++ nextAnthropicMessageId() ++ start_suffix.*;
+        return start_prefix.* ++ nextWireId("msg_") ++ start_suffix.*;
     }
-
-    const ToolSlot = struct {
-        slot: i64,
-        id: std.ArrayList(u8) = .empty,
-        name: std.ArrayList(u8) = .empty,
-        args: std.ArrayList(u8) = .empty,
-
-        fn deinit(self: *ToolSlot, a: Allocator) void {
-            self.id.deinit(a);
-            self.name.deinit(a);
-            self.args.deinit(a);
-        }
-    };
 
     a: Allocator,
     text_open: bool = false,
+    thinking_open: bool = false,
+    usage: BridgeUsage = .{},
+    stop: ChatStop = .end_turn,
     text_block_idx: usize = 0,
     next_block_idx: usize = 0,
-    has_tool_use: bool = false,
     done: bool = false,
-    tool_slots: std.ArrayList(ToolSlot) = .empty,
+    tool_slots: std.ArrayList(ChatToolSlot) = .empty,
 
     fn deinit(self: *ChatToAnthropicSse) void {
         for (self.tool_slots.items) |*ts| ts.deinit(self.a);
@@ -2295,7 +2720,8 @@ const ChatToAnthropicSse = struct {
     }
 
     fn closeTextBlock(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
-        if (!self.text_open) return;
+        if (!self.text_open and !self.thinking_open) return;
+        self.thinking_open = false;
         var buf: [128]u8 = undefined;
         const msg = try std.fmt.bufPrint(&buf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{self.text_block_idx});
         try out.appendSlice(self.a, msg);
@@ -2304,6 +2730,7 @@ const ChatToAnthropicSse = struct {
 
     fn ensureTextBlock(self: *ChatToAnthropicSse, out: *std.ArrayList(u8)) !void {
         if (self.text_open) return;
+        try self.closeTextBlock(out);
         self.text_block_idx = self.next_block_idx;
         self.next_block_idx += 1;
         self.text_open = true;
@@ -2312,19 +2739,9 @@ const ChatToAnthropicSse = struct {
         try out.appendSlice(self.a, msg);
     }
 
-    fn getOrCreateSlot(self: *ChatToAnthropicSse, slot: i64) !*ToolSlot {
-        for (self.tool_slots.items) |*ts| {
-            if (ts.slot == slot) return ts;
-        }
-        try self.tool_slots.append(self.a, .{ .slot = slot });
-        return &self.tool_slots.items[self.tool_slots.items.len - 1];
-    }
-
     fn feedLine(self: *ChatToAnthropicSse, raw: []const u8, out: *std.ArrayList(u8)) !void {
         if (self.done) return;
-        const l = std.mem.trim(u8, raw, " \r");
-        if (!std.mem.startsWith(u8, l, "data:")) return;
-        const data = std.mem.trim(u8, l["data:".len..], " \t");
+        const data = streamPayload(raw, true) orelse return;
         if (std.mem.eql(u8, data, "[DONE]")) {
             try self.finish(out);
             return;
@@ -2332,43 +2749,44 @@ const ChatToAnthropicSse = struct {
         const parsed = std.json.parseFromSlice(std.json.Value, self.a, data, .{}) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
+        self.usage.observe(parsed.value.object, .chat);
+        if (parsed.value.object.get("error")) |err| if (err != .null) {
+            self.done = true;
+            return appendEvent(self.a, out, .{ .type = "error", .@"error" = .{ .type = "api_error", .message = "Upstream Chat stream failed." } });
+        };
         const choices = parsed.value.object.get("choices") orelse return;
         if (choices != .array or choices.array.items.len == 0 or choices.array.items[0] != .object) return;
-        const delta = choices.array.items[0].object.get("delta") orelse return;
+        const choice = choices.array.items[0].object;
+        if (shared.fields.string(choice, "finish_reason").len != 0) self.stop = ChatStop.from(choice);
+        const delta = choice.get("delta") orelse choice.get("message") orelse return;
         if (delta != .object) return;
+        const thinking = chatReasoning(delta.object);
+        if (thinking.len > 0) {
+            if (!self.thinking_open) {
+                try self.closeTextBlock(out);
+                self.text_block_idx = self.next_block_idx;
+                self.next_block_idx += 1;
+                self.thinking_open = true;
+                try appendEvent(self.a, out, .{ .type = "content_block_start", .index = self.text_block_idx, .content_block = .{ .type = "thinking", .thinking = "" } });
+            }
+            try appendEvent(self.a, out, .{ .type = "content_block_delta", .index = self.text_block_idx, .delta = .{ .type = "thinking_delta", .thinking = thinking } });
+        }
 
-        if (delta.object.get("content")) |tv| if (tv == .string and tv.string.len > 0) {
+        const text = chatText(delta.object);
+        if (text.len > 0) {
             try self.ensureTextBlock(out);
-            var rb: shared.json_raw.RawBuilder = .{};
-            defer rb.deinit(self.a);
-            try rb.appendRaw(self.a, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
-            var ibuf: [32]u8 = undefined;
-            const idx_s = try std.fmt.bufPrint(&ibuf, "{d}", .{self.text_block_idx});
-            try rb.appendRaw(self.a, idx_s);
-            try rb.appendRaw(self.a, ",\"delta\":{\"type\":\"text_delta\",\"text\":");
-            try rb.appendQuoted(self.a, tv.string);
-            try rb.appendRaw(self.a, "}}\n\n");
-            try out.appendSlice(self.a, rb.bytes());
-        };
+            try appendEvent(self.a, out, .{
+                .type = "content_block_delta",
+                .index = self.text_block_idx,
+                .delta = .{ .type = "text_delta", .text = text },
+            });
+        }
 
         if (delta.object.get("tool_calls")) |tcs| if (tcs == .array) {
-            for (tcs.array.items) |tc| {
+            for (tcs.array.items, 0..) |tc, i| {
                 if (tc != .object) continue;
                 try self.closeTextBlock(out);
-                const slot: i64 = if (tc.object.get("index")) |iv| (if (iv == .integer) iv.integer else 0) else 0;
-                const ts = try self.getOrCreateSlot(slot);
-                self.has_tool_use = true;
-                if (tc.object.get("id")) |v| if (v == .string and v.string.len > 0 and ts.id.items.len == 0) {
-                    try ts.id.appendSlice(self.a, v.string);
-                };
-                if (tc.object.get("function")) |fv| if (fv == .object) {
-                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0 and ts.name.items.len == 0) {
-                        try ts.name.appendSlice(self.a, nv.string);
-                    };
-                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
-                        try ts.args.appendSlice(self.a, av.string);
-                    };
-                };
+                try addChatToolCall(self.a, &self.tool_slots, tc.object, @intCast(i));
             }
         };
     }
@@ -2380,11 +2798,7 @@ const ChatToAnthropicSse = struct {
         for (self.tool_slots.items) |ts| {
             const blk_idx = self.next_block_idx;
             self.next_block_idx += 1;
-            var fallback_id_buf: [48]u8 = undefined;
-            const tid = if (ts.id.items.len > 0)
-                ts.id.items
-            else
-                try std.fmt.bufPrint(&fallback_id_buf, "toolu_kephal_{d}", .{blk_idx});
+            const tid = if (ts.id.items.len > 0) ts.id.items else &nextWireId("toolu_");
             var ibuf: [32]u8 = undefined;
             const idx_s = try std.fmt.bufPrint(&ibuf, "{d}", .{blk_idx});
             {
@@ -2413,10 +2827,12 @@ const ChatToAnthropicSse = struct {
             const stop_msg = try std.fmt.bufPrint(&sbuf, "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{blk_idx});
             try out.appendSlice(self.a, stop_msg);
         }
-        const stop_reason = if (self.has_tool_use) "tool_use" else "end_turn";
-        var buf: [256]u8 = undefined;
-        const msg = try std.fmt.bufPrint(&buf, "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":0}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n", .{stop_reason});
-        try out.appendSlice(self.a, msg);
+        try appendEvent(self.a, out, .{
+            .type = "message_delta",
+            .delta = .{ .stop_reason = self.stop.label(self.tool_slots.items.len > 0) },
+            .usage = self.usage.messages(),
+        });
+        try appendEvent(self.a, out, .{ .type = "message_stop" });
     }
 };
 
@@ -3931,9 +4347,12 @@ test "providers catalog @embedFile, Responses<->Chat translation, and authentica
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"messages\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, chat_req, "\"role\":\"system\"") != null);
 
-    const sse = (try translateChatSseLineToResponsesAlloc(a, "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}")).?;
-    defer a.free(sse);
-    try std.testing.expect(std.mem.indexOf(u8, sse, "response.output_text.delta") != null);
+    var sse: ResponsesSse = .{ .a = a, .source = .chat };
+    defer sse.deinit();
+    var events: std.ArrayList(u8) = .empty;
+    defer events.deinit(a);
+    try sse.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", &events);
+    try std.testing.expect(std.mem.indexOf(u8, events.items, "response.output_text.delta") != null);
 
     const proxy = try ProviderProxy.start(a, "/tmp");
     defer proxy.stop();
@@ -3951,6 +4370,389 @@ test "providers catalog @embedFile, Responses<->Chat translation, and authentica
     const auth = try http.fetch(a, .{ .url = url, .headers = &.{.{ .name = proxy_token_header, .value = &proxy.token }}, .timeout_ms = 5000 });
     defer auth.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), auth.status);
+}
+
+test "Codex Chat bridge keeps typed input, assistant history, images and tool results" {
+    const t = std.testing;
+    const payload =
+        \\{"model":"sample","stream":true,"instructions":"Base","input":[
+        \\ {"type":"message","role":"developer","content":[{"type":"input_text","text":"Guide"}]},
+        \\ {"type":"message","role":"user","content":[{"type":"input_text","text":"问题"},{"type":"input_text","text":"第二行"}]},
+        \\ {"type":"reasoning","summary":[]},
+        \\ {"type":"message","role":"assistant","content":[{"type":"output_text","text":"答复"}]},
+        \\ {"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},
+        \\ {"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"result"}]},
+        \\ {"role":"user","content":[{"type":"input_text","text":"？"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}],
+        \\ "tools":[{"type":"web_search"},{"type":"function","name":"lookup","parameters":{"type":"object"}}],"tool_choice":{"type":"function","name":"lookup"}}
+    ;
+    const body = try translateResponsesToChatRequestAlloc(t.allocator, payload);
+    defer t.allocator.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const msgs = obj.get("messages").?.array.items;
+    try t.expectEqual(7, msgs.len);
+    for ([_][]const u8{ "system", "system", "user", "assistant", "assistant", "tool", "user" }, msgs) |role, msg| {
+        try t.expectEqualStrings(role, shared.fields.string(msg.object, "role"));
+    }
+    for ([_][]const u8{ "Base", "Guide", "问题\n第二行", "答复" }, msgs[0..4]) |text, msg| {
+        try t.expectEqualStrings(text, shared.fields.string(msg.object, "content"));
+    }
+    try t.expectEqualStrings("c1", msgs[4].object.get("tool_calls").?.array.items[0].object.get("id").?.string);
+    try t.expectEqualStrings("c1", shared.fields.string(msgs[5].object, "tool_call_id"));
+    try t.expectEqualStrings("result", shared.fields.string(msgs[5].object, "content"));
+    const parts = msgs[6].object.get("content").?.array.items;
+    try t.expectEqualStrings("text", shared.fields.string(parts[0].object, "type"));
+    try t.expectEqualStrings("？", shared.fields.string(parts[0].object, "text"));
+    try t.expectEqualStrings("data:image/png;base64,AA==", parts[1].object.get("image_url").?.object.get("url").?.string);
+    const tools = obj.get("tools").?.array.items;
+    try t.expectEqual(1, tools.len);
+    try t.expectEqualStrings("lookup", obj.get("tool_choice").?.object.get("function").?.object.get("name").?.string);
+    try t.expectEqualStrings("lookup", tools[0].object.get("function").?.object.get("name").?.string);
+}
+
+fn bridgeTestEvent(arena: Allocator, bytes: []const u8, event: []const u8, index: usize) !std.json.ObjectMap {
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    var seen: usize = 0;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, arena, line[6..], .{})).object;
+        if (!std.mem.eql(u8, shared.fields.string(obj, "type"), event)) continue;
+        if (seen == index) return obj;
+        seen += 1;
+    }
+    return error.MissingBridgeEvent;
+}
+
+fn expectBridgeMessageStatus(bytes: []const u8, status: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const item = (try bridgeTestEvent(a, bytes, "response.output_item.done", 0)).get("item").?.object;
+    const response = (try bridgeTestEvent(a, bytes, "response.incomplete", 0)).get("response").?.object;
+    const final = response.get("output").?.array.items[0].object;
+    try std.testing.expectEqualStrings("message", shared.fields.string(item, "type"));
+    try std.testing.expectEqualStrings(status, shared.fields.string(item, "status"));
+    try std.testing.expectEqualStrings(status, shared.fields.string(final, "status"));
+    try std.testing.expectEqualStrings(shared.fields.string(item, "id"), shared.fields.string(final, "id"));
+    try std.testing.expect(item.get("phase") == null and final.get("phase") == null);
+}
+
+test "Responses tool namespaces round trip across Chat and Messages without splitting ordinary names" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const payload =
+        \\{"model":"m","tools":[
+        \\ {"type":"function","name":"plain__read"},
+        \\ {"type":"namespace","name":"files","tools":[{"type":"function","name":"read","parameters":{"type":"object"}}]},
+        \\ {"type":"namespace","name":"very_long_group_name_that_cannot_fit_the_normal_sixty_four_character_limit","tools":[{"type":"function","name":"read"}]}],
+        \\ "input":[{"type":"function_call","namespace":"files","name":"read","arguments":"{}","call_id":"r"}],
+        \\ "tool_choice":{"type":"function","namespace":"files","name":"read"}}
+    ;
+    var names = ToolNames.init(t.allocator);
+    defer names.deinit();
+    const body = try translateResponsesRequest(a, payload, .chat, &names);
+    const req = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+    const funcs = req.get("tools").?.array.items;
+    try t.expectEqual(3, funcs.len);
+    try t.expect(names.lookup("plain__read") == null);
+    const long = funcs[2].object.get("function").?.object.get("name").?.string;
+    try t.expect(long.len <= 64);
+    try t.expectEqualStrings("read", names.lookup(long).?.name);
+    try t.expectEqualStrings("files__read", req.get("tool_choice").?.object.get("function").?.object.get("name").?.string);
+    const history = req.get("messages").?.array.items[0].object.get("tool_calls").?.array.items[0];
+    try t.expectEqualStrings("files__read", history.object.get("function").?.object.get("name").?.string);
+    var sse: ResponsesSse = .{ .a = a, .source = .chat, .names = &names };
+    var out: std.ArrayList(u8) = .empty;
+    try sse.feedLine(
+        \\data: {"choices":[{"delta":{"tool_calls":[{"id":"r","function":{"name":"files__read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+    , &out);
+    try sse.feedLine("data: [DONE]", &out);
+    const anthropic = try translateResponsesToAnthropicRequestAlloc(a, payload);
+    try t.expect(std.mem.indexOf(u8, anthropic, "\"name\":\"files__read\"") != null);
+    const reply = try fromAnthropicResponse(a,
+        \\{"content":[{"type":"tool_use","id":"r","name":"files__read","input":{}}],"stop_reason":"tool_use"}
+    , &names);
+    const messages = (try std.json.parseFromSliceLeaky(std.json.Value, a, reply, .{})).object;
+    for ([_]std.json.ObjectMap{
+        (try bridgeTestEvent(a, out.items, "response.output_item.added", 0)).get("item").?.object,
+        try bridgeTestEvent(a, out.items, "response.function_call_arguments.done", 0),
+        (try bridgeTestEvent(a, out.items, "response.output_item.done", 0)).get("item").?.object,
+        messages.get("output").?.array.items[0].object,
+    }) |call| {
+        try t.expectEqualStrings("files", shared.fields.string(call, "namespace"));
+        try t.expectEqualStrings("read", shared.fields.string(call, "name"));
+        try t.expectEqual(0, call.get("encrypted_function_args").?.array.items.len);
+    }
+}
+
+test "Chat requests opt into streaming usage and preserve DeepSeek reasoning with its calls" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try translateResponsesToChatRequestAlloc(a,
+        \\{"model":"DeepSeek-v4","stream":true,"prompt_cache_key":"thread","reasoning":{"effort":"high"},"parallel_tool_calls":true,
+        \\ "input":[{"type":"reasoning","summary":[{"type":"summary_text","text":"step"}]},
+        \\ {"role":"assistant","type":"message","phase":"commentary","content":"checking"},
+        \\ {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+        \\ {"type":"function_call_output","call_id":"c","output":"ok"},
+        \\ {"type":"reasoning","summary":[{"type":"summary_text","text":"next"}]},
+        \\ {"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"}],
+        \\ "tools":[{"type":"function","name":"lookup"}]}
+    );
+    const chat = (try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{})).object;
+    try t.expect(chat.get("stream_options").?.object.get("include_usage").?.bool);
+    try t.expectEqualStrings("thread", shared.fields.string(chat, "prompt_cache_key"));
+    try t.expectEqualStrings("high", shared.fields.string(chat, "reasoning_effort"));
+    try t.expect(chat.get("parallel_tool_calls").?.bool);
+    const messages = chat.get("messages").?.array.items;
+    try t.expectEqual(3, messages.len);
+    try t.expectEqualStrings("step", shared.fields.string(messages[0].object, "reasoning_content"));
+    try t.expectEqualStrings("checking", shared.fields.string(messages[0].object, "content"));
+    try t.expectEqualStrings("c", messages[0].object.get("tool_calls").?.array.items[0].object.get("id").?.string);
+    try t.expectEqualStrings("c", shared.fields.string(messages[1].object, "tool_call_id"));
+    try t.expectEqualStrings("next", shared.fields.string(messages[2].object, "reasoning_content"));
+    const plain = try translateResponsesToChatRequestAlloc(a,
+        \\{"model":"other","input":[{"type":"reasoning","summary":[{"text":"step"}]},{"role":"assistant","content":"ok"}]}
+    );
+    try t.expect(std.mem.indexOf(u8, plain, "stream_options") == null and std.mem.indexOf(u8, plain, "step") == null);
+    const from_messages = try translateAnthropicToChatRequestAlloc(a,
+        \\{"model":"deepseek","stream":true,"tool_choice":{"type":"tool","name":"read","disable_parallel_tool_use":true},
+        \\ "tools":[{"name":"read","input_schema":{"type":"object"}}],"stop_sequences":["END"],
+        \\ "messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"step"},{"type":"text","text":"ok"}]}]}
+    );
+    const claude = (try std.json.parseFromSliceLeaky(std.json.Value, a, from_messages, .{})).object;
+    try t.expect(claude.get("stream_options").?.object.get("include_usage").?.bool);
+    try t.expectEqualStrings("step", claude.get("messages").?.array.items[0].object.get("reasoning_content").?.string);
+    try t.expectEqualStrings("END", claude.get("stop").?.array.items[0].string);
+    try t.expect(!claude.get("parallel_tool_calls").?.bool);
+    try t.expectEqualStrings("read", claude.get("tool_choice").?.object.get("function").?.object.get("name").?.string);
+}
+
+test "Chat cache aliases honor nested details, missing totals and separate prompt accounting" {
+    const t = std.testing;
+    for ([_][]const u8{
+        \\{"usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":60,"cache_write_tokens":10},"prompt_cache_hit_tokens":40}}
+        ,
+        \\{"usage":{"prompt_cache_miss_tokens":40,"prompt_cache_hit_tokens":60,"cache_write_tokens":10}}
+        ,
+        \\{"usage":{"prompt_tokens":30,"cache_read_input_tokens":60,"cache_creation_input_tokens":10}}
+        ,
+        \\{"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":60,"cache_write_tokens":10}}}
+        ,
+        \\{"usage":{"prompt_tokens":100,"cache_read_input_tokens":60,"cache_creation_input_tokens":10}}
+        ,
+    }) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
+        defer parsed.deinit();
+        var usage: BridgeUsage = .{};
+        usage.observe(parsed.value.object, .chat);
+        try t.expectEqual(100, usage.responses().input_tokens);
+        try t.expectEqual(30, usage.messages().input_tokens);
+        try t.expectEqual(60, usage.messages().cache_read_input_tokens);
+        try t.expectEqual(10, usage.messages().cache_creation_input_tokens);
+    }
+}
+
+test "Chat stream preserves late cache counters, reasoning, tool progress and distinct answer IDs" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sse: ResponsesSse = .{ .a = t.allocator, .source = .chat };
+    defer sse.deinit();
+    var messages: ChatToAnthropicSse = .{ .a = t.allocator };
+    defer messages.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    var claude: std.ArrayList(u8) = .empty;
+    defer claude.deinit(t.allocator);
+    for ([_][]const u8{
+        \\data: {"choices":[{"delta":{"reasoning_content":"step"}}],"usage":{"prompt_tokens":1000}}
+        ,
+        \\data: {"choices":[{"delta":{"content":"checking"}}],"usage":null}
+        ,
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"run","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+        ,
+        \\data: {"choices":[],"usage":{"prompt_tokens":1000,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":10},"prompt_cache_hit_tokens":700,"completion_tokens":32,"completion_tokens_details":{"reasoning_tokens":11}}}
+        ,
+        \\data: {"usage":{"prompt_tokens":1000,"prompt_cache_hit_tokens":700,"completion_tokens":32}}
+        ,
+        "data: [DONE]",
+    }) |line| {
+        try sse.feedLine(line, &out);
+        try messages.feedLine(line, &claude);
+    }
+    const response = (try bridgeTestEvent(a, out.items, "response.completed", 0)).get("response").?.object;
+    const items = response.get("output").?.array.items;
+    try t.expectEqual(3, items.len);
+    try t.expectEqualStrings("step", items[0].object.get("summary").?.array.items[0].object.get("text").?.string);
+    const progress = (try bridgeTestEvent(a, out.items, "response.output_item.done", 1)).get("item").?.object;
+    try t.expectEqualStrings("commentary", shared.fields.string(progress, "phase"));
+    try t.expectEqualStrings("commentary", shared.fields.string(items[1].object, "phase"));
+    try t.expectEqualStrings("a", shared.fields.string(items[2].object, "call_id"));
+    const u = response.get("usage").?.object;
+    try t.expectEqual(1032, u.get("total_tokens").?.integer);
+    try t.expectEqual(700, u.get("input_tokens_details").?.object.get("cached_tokens").?.integer);
+    try t.expectEqual(10, u.get("input_tokens_details").?.object.get("cache_write_tokens").?.integer);
+    try t.expectEqual(11, u.get("output_tokens_details").?.object.get("reasoning_tokens").?.integer);
+    const delta = try bridgeTestEvent(a, claude.items, "message_delta", 0);
+    try t.expectEqualStrings("tool_use", delta.get("delta").?.object.get("stop_reason").?.string);
+    const usage = delta.get("usage").?.object;
+    try t.expectEqual(290, usage.get("input_tokens").?.integer);
+    try t.expectEqual(700, usage.get("cache_read_input_tokens").?.integer);
+    try t.expectEqual(10, usage.get("cache_creation_input_tokens").?.integer);
+    try t.expectEqual(32, usage.get("output_tokens").?.integer);
+    const answer = try translateChatResponseToResponsesAlloc(a,
+        \\{"choices":[{"message":{"content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"cached_tokens":150,"completion_tokens":3}}
+    );
+    const end = (try std.json.parseFromSliceLeaky(std.json.Value, a, answer, .{})).object;
+    const final = end.get("output").?.array.items[0].object;
+    try t.expectEqualStrings("final_answer", shared.fields.string(final, "phase"));
+    try t.expect(!std.mem.eql(u8, shared.fields.string(final, "id"), shared.fields.string(progress, "id")));
+    try t.expectEqual(150, end.get("usage").?.object.get("input_tokens_details").?.object.get("cached_tokens").?.integer);
+}
+
+test "Messages cache creation and read counters survive split usage and buffered responses" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sse: ResponsesSse = .{ .a = a };
+    var out: std.ArrayList(u8) = .empty;
+    for ([_][]const u8{
+        \\data: {"type":"message_start","message":{"usage":{"input_tokens":15,"cache_read_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":6,"ephemeral_1h_input_tokens":4},"output_tokens":1}}}
+        ,
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}
+        ,
+        \\data: {"type":"content_block_stop","index":0}
+        ,
+        \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}
+        ,
+        \\data: {"type":"message_stop"}
+        ,
+    }) |line| try sse.feedLine(line, &out);
+    const streamed = (try bridgeTestEvent(a, out.items, "response.completed", 0)).get("response").?.object;
+    const buffered = try translateAnthropicResponseToResponsesAlloc(a,
+        \\{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":15,"cache_read_input_tokens":30,"cache_creation_input_tokens":10,"output_tokens":5}}
+    );
+    for ([_]std.json.ObjectMap{ streamed, (try std.json.parseFromSliceLeaky(std.json.Value, a, buffered, .{})).object }) |reply| {
+        const usage = reply.get("usage").?.object;
+        try t.expectEqual(55, usage.get("input_tokens").?.integer);
+        try t.expectEqual(60, usage.get("total_tokens").?.integer);
+        try t.expectEqual(30, usage.get("input_tokens_details").?.object.get("cached_tokens").?.integer);
+        try t.expectEqual(10, usage.get("input_tokens_details").?.object.get("cache_write_tokens").?.integer);
+    }
+    const claude = try translateChatResponseToAnthropicAlloc(a,
+        \\{"choices":[{"message":{"reasoning_content":"step","content":"ok"},"finish_reason":"length"}],"usage":{"prompt_tokens":55,"num_cached_tokens":"30","cache_write_tokens":10,"completion_tokens":5}}
+    );
+    const msg = (try std.json.parseFromSliceLeaky(std.json.Value, a, claude, .{})).object;
+    try t.expectEqualStrings("max_tokens", shared.fields.string(msg, "stop_reason"));
+    try t.expectEqualStrings("thinking", msg.get("content").?.array.items[0].object.get("type").?.string);
+    try t.expectEqual(15, msg.get("usage").?.object.get("input_tokens").?.integer);
+}
+
+test "Codex Chat bridge opens a message before deltas and persists the complete answer once" {
+    const t = std.testing;
+    var sse: ResponsesSse = .{ .a = t.allocator, .source = .chat };
+    defer sse.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    try sse.feedLine(
+        \\data: {"id":"chat-1","model":"sample","choices":[{"delta":{"role":"assistant","content":null}}]}
+    , &out);
+    try sse.feedLine(
+        \\data: {"choices":[{"delta":{"content":"你"}}]}
+    , &out);
+    try t.expect(std.mem.indexOf(u8, out.items, "event: response.output_text.delta") != null);
+    try sse.feedLine(
+        \\data: {"choices":[{"delta":{"content":"好\n\""},"finish_reason":"stop"}]}
+    , &out);
+    try sse.feedLine(
+        \\data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}
+    , &out);
+    try sse.feedLine("data: [DONE]\r", &out);
+    try sse.finish(&out);
+    const order = [_][]const u8{
+        "response.created",           "response.output_item.added", "response.content_part.added",
+        "response.output_text.delta", "response.output_text.delta", "response.output_text.done",
+        "response.content_part.done", "response.output_item.done",  "response.completed",
+    };
+    var item_id: []const u8 = "";
+    defer t.allocator.free(item_id);
+    var i: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, out.items, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: ")) continue;
+        const p = try std.json.parseFromSlice(std.json.Value, t.allocator, line[6..], .{});
+        defer p.deinit();
+        const o = p.value.object;
+        try t.expect(i < order.len);
+        try t.expectEqualStrings(order[i], shared.fields.string(o, "type"));
+        if (i == 1) {
+            const item = o.get("item").?.object;
+            try t.expectEqualStrings("assistant", shared.fields.string(item, "role"));
+            item_id = try t.allocator.dupe(u8, shared.fields.string(item, "id"));
+            try t.expect(item_id.len > 0);
+        }
+        if (i >= 2 and i <= 6) try t.expectEqualStrings(item_id, shared.fields.string(o, "item_id"));
+        if (i == 7 or i == 8) {
+            const item = if (i == 7) o.get("item").? else o.get("response").?.object.get("output").?.array.items[0];
+            try t.expectEqualStrings("你好\n\"", item.object.get("content").?.array.items[0].object.get("text").?.string);
+        }
+        if (i == 8) {
+            const response = o.get("response").?.object;
+            try t.expectEqualStrings("chat-1", shared.fields.string(response, "id"));
+            try t.expectEqual(13, response.get("usage").?.object.get("total_tokens").?.integer);
+        }
+        i += 1;
+    }
+    try t.expectEqual(order.len, i);
+}
+
+test "Codex Chat bridge rejects empty streams and retains explicit incomplete status" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "data: [DONE]",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" \"}}]}",
+        "data: {\"error\":{\"message\":\"unavailable\"}}",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}",
+    }, 0..) |line, i| {
+        var sse: ResponsesSse = .{ .a = t.allocator, .source = .chat };
+        defer sse.deinit();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(t.allocator);
+        try sse.feedLine(line, &out);
+        try sse.finish(&out);
+        try t.expect(sse.done);
+        try t.expectEqual(1, std.mem.count(u8, out.items, if (i == 3) "event: response.incomplete" else "event: response.failed"));
+        try t.expectEqual(0, std.mem.count(u8, out.items, "event: response.completed"));
+    }
+}
+
+test "Codex Chat bridge serializes interleaved function calls without a blank message" {
+    const t = std.testing;
+    var sse: ResponsesSse = .{ .a = t.allocator, .source = .chat };
+    defer sse.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    try sse.feedLine(
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"first","arguments":"{"}},{"index":1,"id":"c2","function":{"name":"second","arguments":"{\"n\":"}}]}}]}
+    , &out);
+    try sse.feedLine(
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"3}"}},{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}
+    , &out);
+    try sse.finish(&out);
+    try t.expectEqual(2, std.mem.count(u8, out.items, "event: response.output_item.added"));
+    try t.expectEqual(2, std.mem.count(u8, out.items, "event: response.output_item.done"));
+    try t.expectEqual(0, std.mem.count(u8, out.items, "response.output_text"));
+    try t.expectEqualStrings("{}", sse.blocks.items[0].buf.items);
+    try t.expectEqualStrings("{\"n\":3}", sse.blocks.items[1].buf.items);
+    try t.expectEqualStrings("c2", sse.blocks.items[1].call_id.items);
+    try t.expectEqual(1, std.mem.count(u8, out.items, "event: response.completed"));
 }
 
 test "provider proxy handles missing and malformed headers and retains credentials during body growth" {
@@ -4016,8 +4818,14 @@ test "provider proxy streams Responses events before upstream finishes" {
     const Upstream = struct {
         released: std.atomic.Value(bool) = .init(false),
         timed_out: std.atomic.Value(bool) = .init(false),
-        fn handle(ctx: *anyopaque, _: http.HttpRequest, cfd: std.c.fd_t) void {
+        requests: std.atomic.Value(usize) = .init(0),
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.requests.fetchAdd(1, .monotonic);
+            if (std.mem.indexOf(u8, req.body, "\"prompt_cache_key\"") != null) {
+                http.LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 422, "application/json", "{\"error\":\"unsupported prompt_cache_key\"}");
+                return;
+            }
             send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
             send(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n");
             var waited: u32 = 0;
@@ -4031,7 +4839,10 @@ test "provider proxy streams Responses events before upstream finishes" {
             // One SSE line split over two writes.
             send(cfd, "data: {\"choices\":[{\"delta\":{\"con");
             std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(20), .awake) catch {};
-            send(cfd, "tent\":\"second\"}}]}\n\ndata: [DONE]\n\n");
+            send(cfd, "tent\":\"second\"},\"finish_reason\":\"stop\"}]}\n\n");
+            if (std.mem.indexOf(u8, req.body, "\"include_usage\":true") != null)
+                send(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"prompt_cache_hit_tokens\":700,\"completion_tokens\":32}}\n\n");
+            send(cfd, "data: [DONE]\n\n");
         }
         fn send(fd: std.c.fd_t, bytes: []const u8) void {
             var off: usize = 0;
@@ -4081,18 +4892,39 @@ test "provider proxy streams Responses events before upstream finishes" {
             .{ .name = proxy_token_header, .value = &proxy.token },
             .{ .name = "Content-Type", .value = "application/json" },
         },
-        .body = "{\"model\":\"m\",\"input\":\"hi\",\"stream\":true}",
+        .body = "{\"model\":\"m\",\"input\":\"hi\",\"stream\":true,\"prompt_cache_key\":\"thread\"}",
         .timeout_ms = 10_000,
     }, .{ .ctx = &client, .on_chunk = Client.onChunk });
     try std.testing.expectEqual(@as(u16, 200), status);
     // The first event reached the client while upstream still held the rest.
     try std.testing.expect(client.first_before_release);
+    try std.testing.expectEqual(2, up.requests.load(.monotonic));
     try std.testing.expect(!up.timed_out.load(.acquire));
     const got = client.got.items;
-    const i_first = std.mem.indexOf(u8, got, "response.output_text.delta\",\"delta\":\"first\"") orelse return error.TestExpectedEqual;
-    const i_second = std.mem.indexOf(u8, got, "response.output_text.delta\",\"delta\":\"second\"") orelse return error.TestExpectedEqual;
+    const i_added = std.mem.indexOf(u8, got, "event: response.output_item.added") orelse return error.TestExpectedEqual;
+    const i_first = std.mem.indexOf(u8, got, "\"delta\":\"first\"") orelse return error.TestExpectedEqual;
+    const i_second = std.mem.indexOf(u8, got, "\"delta\":\"second\"") orelse return error.TestExpectedEqual;
     const i_done = std.mem.indexOf(u8, got, "response.completed") orelse return error.TestExpectedEqual;
-    try std.testing.expect(i_first < i_second and i_second < i_done);
+    const i_saved = std.mem.indexOf(u8, got, "event: response.output_item.done") orelse return error.TestExpectedEqual;
+    try std.testing.expect(i_added < i_first and i_first < i_second and i_second < i_saved and i_saved < i_done);
+    try std.testing.expect(std.mem.indexOf(u8, got[i_saved..i_done], "firstsecond") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[i_saved..i_done], "\"phase\":\"final_answer\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[i_done..], "\"cached_tokens\":700") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got[i_done..], "\"total_tokens\":1032") != null);
+}
+
+test "Chat compatibility retry is limited to explicitly rejected options" {
+    const t = std.testing;
+    const body =
+        \\{"stream":true,"stream_options":{"include_usage":true},"prompt_cache_key":"thread","messages":[]}
+    ;
+    for ([_]u16{ 200, 401, 429, 500, 502 }) |status|
+        try t.expect(try compatibleChatBody(t.allocator, body, status, "unsupported stream_options") == null);
+    try t.expect(try compatibleChatBody(t.allocator, body, 400, "unsupported model") == null);
+    try t.expect(try compatibleChatBody(t.allocator, body, 422, "invalid request") == null);
+    const reduced = (try compatibleChatBody(t.allocator, body, 400, "unknown parameter: include_usage")).?;
+    defer t.allocator.free(reduced);
+    try t.expectEqualStrings("{\"stream\":true,\"prompt_cache_key\":\"thread\",\"messages\":[]}", reduced);
 }
 
 test "provider proxy serves a second request during a long stream and completes a broken stream" {
@@ -4536,7 +5368,7 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
     try std.testing.expect(std.mem.indexOf(u8, resp_out, "\"total_tokens\":20") != null);
 
     // 5. Anthropic SSE -> OpenAI Responses SSE relays text deltas and tool_use function_call streams.
-    var a2r: AnthropicToResponsesSse = .{ .a = a };
+    var a2r: ResponsesSse = .{ .a = a };
     defer a2r.deinit();
     var a2r_out: std.ArrayList(u8) = .empty;
     defer a2r_out.deinit(a);
@@ -4568,7 +5400,7 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
     try std.testing.expect(std.mem.indexOf(u8, trunc_out, "\"status\":\"incomplete\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, trunc_out, "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}") != null);
 
-    var a2r_trunc: AnthropicToResponsesSse = .{ .a = a };
+    var a2r_trunc: ResponsesSse = .{ .a = a };
     defer a2r_trunc.deinit();
     var a2r_trunc_out: std.ArrayList(u8) = .empty;
     defer a2r_trunc_out.deinit(a);
@@ -4587,7 +5419,7 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
 
     // 7. Truncated text block emits `incomplete` on BOTH `output_item.done` and `response.incomplete`,
     //    whereas truncation in a later skipped `thinking` block keeps an earlier finished text item `completed`.
-    var a2r_txt_trunc: AnthropicToResponsesSse = .{ .a = a };
+    var a2r_txt_trunc: ResponsesSse = .{ .a = a };
     defer a2r_txt_trunc.deinit();
     var a2r_txt_out: std.ArrayList(u8) = .empty;
     defer a2r_txt_out.deinit(a);
@@ -4599,9 +5431,9 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
         "data: {\"type\":\"message_stop\"}",
     }) |ln| try a2r_txt_trunc.feedLine(ln, &a2r_txt_out);
-    try std.testing.expect(std.mem.indexOf(u8, a2r_txt_out.items, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"incomplete\"") != null);
+    try expectBridgeMessageStatus(a2r_txt_out.items, "incomplete");
 
-    var a2r_think_trunc: AnthropicToResponsesSse = .{ .a = a };
+    var a2r_think_trunc: ResponsesSse = .{ .a = a };
     defer a2r_think_trunc.deinit();
     var a2r_think_out: std.ArrayList(u8) = .empty;
     defer a2r_think_out.deinit(a);
@@ -4615,11 +5447,11 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
         "data: {\"type\":\"message_stop\"}",
     }) |ln| try a2r_think_trunc.feedLine(ln, &a2r_think_out);
-    try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"completed\"") != null);
+    try expectBridgeMessageStatus(a2r_think_out.items, "completed");
     try std.testing.expect(std.mem.indexOf(u8, a2r_think_out.items, "event: response.incomplete") != null);
 
     // 8. Usage-only message_delta must NOT prematurely close a pending block before a later stop_reason=max_tokens.
-    var a2r_usage_first: AnthropicToResponsesSse = .{ .a = a };
+    var a2r_usage_first: ResponsesSse = .{ .a = a };
     defer a2r_usage_first.deinit();
     var a2r_uf_out: std.ArrayList(u8) = .empty;
     defer a2r_uf_out.deinit(a);
@@ -4631,7 +5463,7 @@ test "provider bridges: Anthropic images, interleaved Chat->Anthropic tools, and
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}",
         "data: {\"type\":\"message_stop\"}",
     }) |ln| try a2r_usage_first.feedLine(ln, &a2r_uf_out);
-    try std.testing.expect(std.mem.indexOf(u8, a2r_uf_out.items, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_0\",\"type\":\"message\",\"status\":\"incomplete\"") != null);
+    try expectBridgeMessageStatus(a2r_uf_out.items, "incomplete");
     try std.testing.expect(std.mem.indexOf(u8, a2r_uf_out.items, "event: response.incomplete") != null);
 }
 

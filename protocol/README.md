@@ -31,6 +31,14 @@ A sync cursor is the tuple `(CursorNodeID, CursorPeerID, CursorThreadID, Cursor)
 
 For a matching cursor, a client that retained the previous `StateID` may send `Reuse.StateID` with `sync`. On a timeline delta, `SameState` permits reuse of `Projects`, `Threads`, `Runs` and `Approvals` after matching that ID. Optional `Reuse.Tail` contains the last message’s `ID`, UTF-8 byte count `Bytes` (at least 1024) and lowercase hexadecimal `SHA256` of its unescaped text. When the host returns `AppendTo`, verify the retained bytes and digest, message ID, thread and sequence, then append the returned `Text` suffix to that message. If the base is missing or inconsistent, discard the delta and request a full snapshot without moving the cursor.
 
+## Visible browser automation
+
+The desktop sends `browser.visible` when the active conversation or visible page changes. Its `tab_ids` list selects the live stream. An optional `watch_thread_id` names the local chat even when the pane is closed. An empty string clears the selection. The daemon uses the existing GUI event polls to expire a disconnected window.
+
+For a watched chat, `browser_open` first opens a distinct blank tab. The thread-scoped `browser.reveal` event asks the desktop to read `browser.state`. The [desktop response](rpc-fixtures/browser_handoff.json) carries a transient `reveal` with an ID and the target tab ID. The desktop reveals the right dock, selects that tab and reports the matching `reveal_id` in `browser.visible` after the page is drawn. Only then does the tool navigate. Subsequent navigation and input request a reveal when their target is hidden. Read-only observations leave the selected tab alone.
+
+The worker waits outside the actor lock for up to four seconds. An unconfirmed reveal returns `BROWSER_NOT_VISIBLE` without sending the pending navigation or input. Control changes and closed tabs invalidate the waiting operation. Background conversations, headless callers and legacy clients continue without the handshake. A reveal never transfers control.
+
 ## Browser handoff
 
 On startup and conversation switches a hidden pane asks for `browser.status` with `handoff_only` and the current `thread_id`. If no handoff is pending for the thread the daemon returns JSON `null` and the client keeps its existing browser state.

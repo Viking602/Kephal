@@ -69,6 +69,6 @@ make test                 # Run shared, daemon, browser-engine, installer, and G
 ## 5. Key Docs
 
 - `README.md` / `README.zh-CN.md` — Features, CLI reference, env vars, build/packaging
-- `design.md` — Authoritative Atelier UI design language & GPU performance invariants (zh-CN)
+- `design.md` — Authoritative Atelier UI design language & GPU performance invariants (English)
 - `protocol/README.md` — IPC framing, transport & golden fixture contract
 - `docs/headless-dag-orchestration.md`, `docs/lifecycle-hooks.md`, `docs/sandboxing.md`, `docs/terminal-panes.md`

@@ -121,7 +121,14 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
     if (root != .object) return null;
     const f = Fields{ .root = root, .usage = root.object.get("usage") orelse .null };
     const read = f.count(&.{ "cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cachedInputTokens", "cached_tokens" });
-    const write = f.count(&.{ "cache_write_tokens", "cacheWriteTokens", "cachedWriteTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens" });
+    const write = f.count(&.{ "cache_write_tokens", "cacheWriteTokens", "cachedWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens" });
+    // Raw app-server inputTokens includes cache traffic. Kephal's own
+    // input_tokens and the legacy cacheReadTokens payload already split it.
+    const input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" });
+    const included = if (std.ascii.eqlIgnoreCase(runtime, "codex") and f.get(&.{"input_tokens"}) == .null and f.get(&.{"inputTokens"}) != .null)
+        f.count(&.{"cachedInputTokens"}) +| f.count(&.{"cacheWriteInputTokens"})
+    else
+        0;
     const known = f.get(&.{ "cache_known", "cacheKnown" });
     const est = f.get(&.{"estimated"});
     const tps = f.get(&.{ "tok_per_sec", "tokens_per_sec", "tokPerSec", "tokensPerSec" });
@@ -139,7 +146,7 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
     const scope = rates.Scope.resolve(runtime, if (tag == .string) tag.string else "", known != .null);
     const m = Usage{
         .total = f.count(&.{ "total_tokens", "totalTokens" }),
-        .input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" }),
+        .input = @max(input, included) - included,
         .output = output,
         .read = read,
         .write = write,
@@ -1232,13 +1239,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const press = try w.ButtonPress.begin(c, b.id("header.telemetry"), hit);
     defer press.apply(c, pill);
     press.trackPointer(c, pill);
-    const pill_ht = try c.tweenInteractive(b.id("header.telemetry.hover"), if (hit.hovered or s.stats_pop_open or (hit.focused and c.focus_visible)) 1.0 else 0.0, 0.13, .disclosureOpen);
-    if (pill_ht > 0.005) {
-        const bg = b.ui.glass.glassHoverBg(p);
-        const bd = if (hit.focused and c.focus_visible) p.focus else b.ui.glass.glassHoverBorder(p);
-        try c.border(pill, pill.h * 0.5, b.ui.theme.withAlpha(bg, bg[3] * pill_ht), b.ui.theme.withAlpha(bd, bd[3] * pill_ht), 1);
-    }
-    if (press.light.active() and b.ui.liquid.optics(c)) try b.ui.glass.paintPressLight(c, pill, pill.h * 0.5, press.light);
+    try b.ui.glass.paintHoverLiquidButton(c, pill, pill.h / 2, if (s.stats_pop_open) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, s.stats_pop_open, press.hover, press.lean(c, pill), press.amount, press.light);
     const mark = rect(pill.x + 7, pill.y + 5, 14, 14);
     const orb_rt = if (f.run) |run| b.fallback(run.Runtime, f.thread_model.runtime) else f.thread_model.runtime;
     if (st.running and b.isAnimatingRun(f, f.run)) try b.thinking_orb.paint(f, mark, orb_rt, true) else try c.icon(.activity, mark, p.icon_muted);
@@ -1255,17 +1256,6 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
 
 fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color) !void {
     const p = c.palette;
-    const t = b.ui.theme;
-    const white = t.hex(0xffffff);
-    const base = if (p.dark) (if (p.surface[3] >= 200.0 / 255.0) p.surface else t.mix(t.withAlpha(p.panel_opaque, 1), white, 0.06)) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
-    const solid = p.glass_level <= 0.005;
-    const border = if (solid) p.border else if (p.dark) t.mix(p.border, t.withAlpha(white, 0.24), 0.34) else t.mix(p.border, t.withAlpha(white, 0.78), 0.38);
-    if (!solid and !p.dark) {
-        var q = c.pixels(r);
-        q[1] += c.scale;
-        try c.scene.shadow(q, 11 * c.scale, t.withAlpha(p.shadow, 0.14), 3 * c.scale, c.pixels(r), false);
-    }
-    try c.border(r, 11, t.withAlpha(base, t.glassTint(if (p.dark) 0.34 else 0.56, p.glass_level)), border, 1);
     var line = try c.text.layoutLines(c.temp(), value, .{ .px = 14.5 * c.scale, .weight = b.weight(660), .tnum = true }, @max(0, r.w - 16) * c.scale, .none, true);
     defer line.deinit();
     try line.emitGlyphs(c.scene, (r.x + r.w / 2) * c.scale - line.metrics.width / 2, (r.y + 9) * c.scale, ink);
@@ -1383,7 +1373,7 @@ const SessionPanel = struct {
             }), .{ .px = 11, .tnum = true, .align_x = .right, .color = p.text_subtle });
         }
         const divider = row.bottom() + 7;
-        try c.box(rect(r.x, divider, r.w, 1), 0, p.border_subtle);
+        try c.divider(rect(r.x, divider, r.w, 1));
         row.y = divider + 8;
         try c.labelWeight(row, s.tr("Current turn", "当前回合"), 12, .medium, p.text, false);
         for (view.rows) |detail| {
@@ -1719,6 +1709,17 @@ test "parseUsage decodes both snake_case and legacy camelCase daemon payloads" {
     try std.testing.expectEqual(@as(i64, 1500), camel.duration);
     try std.testing.expectApproxEqAbs(@as(f32, 14.0), camel.speed, 0.01);
     try std.testing.expectEqualStrings("fast", camel.tier);
+    const raw = (try parseUsage(a, "codex",
+        \\{"usage":{"inputTokens":2100,"cachedInputTokens":1650,"cacheWriteInputTokens":10,"outputTokens":36,"totalTokens":2136}}
+    )).?;
+    const normalized = (try parseUsage(a, "codex",
+        \\{"input_tokens":440,"cache_read_tokens":1650,"cache_write_tokens":10,"output_tokens":36,"total_tokens":2136,"cache_known":true}
+    )).?;
+    try std.testing.expectEqual(440, raw.input);
+    try std.testing.expectEqual(1650, raw.read);
+    try std.testing.expectEqual(10, raw.write);
+    try std.testing.expectEqual(normalized.input, raw.input);
+    try std.testing.expectEqual(normalized.total, raw.input + raw.read + raw.write + raw.output);
 }
 
 test "streaming thinking updates live output and tok/s after context-only or earlier-step usage" {

@@ -752,7 +752,7 @@ pub fn paintRow(f: *b.Frame, tree: *TreeState, item: TreeRow, r: b.R) !void {
         try agents.paintBrand(c, rt, b.live_shimmer.centered(avatar_r, 13.5));
         const dot_r = rect(avatar_r.right() - 5.5, avatar_r.bottom() - 5.5, 5.5, 5.5);
         try c.box(dot_r.inset(.all(-1)), 3.75, p.panel_opaque);
-        try c.box(dot_r, 2.75, st_col);
+        try c.box(dot_r, 2.75, if (is_running) p.marker else st_col);
     }
 
     // Trailing compact live elapsed timer / status badge (`tnum`).

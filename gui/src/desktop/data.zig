@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("desktop.zig");
 const browser = @import("browser.zig");
+const provider_sync = @import("provider_sync.zig");
 const bots = @import("bot.zig");
 const rich = @import("rich");
 const shm = rich.browser_shm;
@@ -109,6 +110,9 @@ pub const Models = struct {
     browser_tabs: []const shm.BrowserTabRecord = &.{},
     project_tabs: std.ArrayList(shm.BrowserTabRecord) = .empty,
     revealed_handoff: ?u64 = null,
+    browser_watch: u64 = 0,
+    browser_reveal: ?p.BrowserReveal = null,
+    last_browser_reveal: u64 = 0,
     /// Memory of the browser.site_data reply in d.pane.browser.site_data.
     site_data_arena: ?std.heap.ArenaAllocator = null,
     arenas: [@typeInfo(Slot).@"enum".field_names.len]?std.heap.ArenaAllocator = @splat(null),
@@ -128,6 +132,7 @@ pub const Models = struct {
     tailnet: @import("tailnet.zig").Model = .{},
     relay: ?p.RelayStatus = null,
     provider_status: Str = "",
+    provider_syncs: root.settings.ProviderSync.Map = .empty,
     settings_json: ?[]u8 = null,
     settings_projection: ?std.json.Parsed(SettingsProjection) = null,
     settings_projection_dirty: bool = true,
@@ -151,7 +156,6 @@ pub const Models = struct {
     deferred_settings_save: bool = false,
     fetch_ticket: ?u64 = null,
     fetch_id: ?[]u8 = null,
-    fetch_auto_save: bool = false,
     fetched_provider: Str = "",
     fetched_models: []const p.CustomModelEntry = &.{},
     fetched_json: ?std.json.Value = null,
@@ -205,6 +209,7 @@ pub const Models = struct {
     check_logs: []const p.GitHubCheckLogResult = &.{},
     reviews: []const p.Review = &.{},
     surface: ?*browser.Surface = null,
+    browser_recovery: browser.Recovery = .{},
     first_snapshot: bool = true,
     pending_terminal: bool = false,
     status_caps: CliCapabilities = .{},
@@ -232,6 +237,8 @@ pub const Models = struct {
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
+        for (m.provider_syncs.keys()) |id| a.free(id);
+        m.provider_syncs.deinit(a);
         if (m.commit_hash) |h| a.free(h);
         if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
         if (m.subagent_native_run.len > 0) a.free(m.subagent_native_run);
@@ -362,6 +369,7 @@ pub fn project(d: *D) void {
     d.work.machines = m.tailnet.machines(d.c.now);
     view.relay = m.relay;
     view.provider_status = m.provider_status;
+    view.provider_syncs = &m.provider_syncs;
     view.updater = m.updater;
     view.computer = m.computer;
     if (m.computer_install) |job| {
@@ -670,18 +678,61 @@ fn projectRuntimeCommands(d: *D) void {
     d.work.runtime_commands_runtime = if (ok) rc.runtime else "";
 }
 
-/// Go syncBrowserVisibility: tells the daemon which browser tab the GUI shows
-/// ("browser.visible"), so the other tabs stop sending frames. No tab is
-/// visible when the browser pane is not shown. Sends only on a change.
+/// Follow just the local conversation. No changes to panels in a different
+/// conversation, terminal, bot view, studio or remote workspace.
+fn browserWatch(d: *const D) Str {
+    if (!d.work.surface.chrome().workspace_pane or d.work.mode != .chat or
+        d.work.bot_active or d.catalog.tailnet.on_stage) return "";
+    return d.store.active_thread;
+}
+
+/// Report foreground changes even with the browser closed. Only the selected
+/// tab should stream frames while a reveal animation is in progress.
 pub fn syncBrowserVisibility(d: *D) void {
-    if (!d.store.connected) return;
+    browser.sync(d);
+    const m = &d.catalog;
+    if (!d.store.connected) {
+        m.browser_watch = 0;
+        m.browser_reveal = null;
+        m.last_browser_reveal = 0;
+        return;
+    }
     const b = &d.pane.browser;
-    const shown = d.work.workspace_open and d.pane.tab == .browser and !d.pane.launcher_open;
-    const visible: u64 = if (shown and b.record(b.active_tab) != null) b.active_tab else 0;
-    if (b.sent_visible_tab == visible) return;
+    b.revealing_tab = if (m.browser_reveal) |reveal| reveal.tab_id else 0;
+    const shown = browser.paneShown(d) and b.drawer == null and !d.overlay();
+    const visible: u64 = if (shown) b.active().snapshot.tab_id else 0;
+    const thread = browserWatch(d);
+    const watch = if (thread.len != 0) std.hash.Wyhash.hash(0, thread) else 0;
+    if (b.sent_visible_tab == visible and m.browser_watch == watch) return;
     const ids: []const u64 = if (visible != 0) &.{visible} else &.{};
-    d.rpc("browser.visible", .{ .tab_ids = ids }) catch return;
+    d.rpc("browser.visible", p.BrowserVisibleParams{ .tab_ids = ids, .watch_thread_id = thread }) catch return;
     b.sent_visible_tab = visible;
+    m.browser_watch = watch;
+}
+
+/// Called only after submitting a frame. Selecting a dock panel alone does
+/// not mean its page has been drawn, particularly during a sidebar slide.
+pub fn browserFrameSubmitted(d: *D) void {
+    const request = d.catalog.browser_reveal orelse return;
+    const b = &d.pane.browser;
+    if (!d.store.connected or !browser.paneShown(d) or d.overlay() or
+        b.drawer != null or !b.viewport_visible or b.viewport.isEmpty() or
+        b.active_tab != request.tab_id or b.presented_tab != request.tab_id or
+        d.work.workspace_rect.isEmpty() or d.catalog.surface == null) return;
+    const tab = b.record(request.tab_id) orelse return;
+    const thread = browserWatch(d);
+    if (thread.len == 0 or !same(thread, tab.thread_id) or tab.handoff != null) return;
+    if (d.c.state.get(root.wb.id("ws.reveal"))) |mem| {
+        if (mem.tween) |tw| if (tw.value < 0.999) return;
+    }
+    d.rpc("browser.visible", p.BrowserVisibleParams{
+        .tab_ids = &.{request.tab_id},
+        .watch_thread_id = thread,
+        .reveal_id = request.id,
+    }) catch return;
+    b.sent_visible_tab = request.tab_id;
+    d.catalog.browser_reveal = null;
+    d.c.requestFrame();
 }
 fn terminalColor(rgba: ?[4]u8) ?root.ui.theme.Color {
     const channels = rgba orelse return null;
@@ -1039,6 +1090,7 @@ fn revealBrowserHandoff(d: *D) !void {
     for (b.tabs) |tab| {
         const request = tab.handoff orelse continue;
         if (!same(tab.thread_id, d.store.active_thread) or tab.snapshot.tab_id != request.tab_id) continue;
+        d.catalog.browser_reveal = null;
         const key = std.hash.Wyhash.hash(request.tab_id, request.id);
         if (d.catalog.revealed_handoff == key) return;
         d.catalog.revealed_handoff = key;
@@ -1054,6 +1106,36 @@ fn revealBrowserHandoff(d: *D) !void {
         return;
     }
     d.catalog.revealed_handoff = null;
+}
+
+fn revealAgentBrowser(d: *D, request: p.BrowserReveal) !void {
+    const m = &d.catalog;
+    if (request.id <= m.last_browser_reveal or request.tab_id == 0) return;
+    const b = &d.pane.browser;
+    const tab = b.record(request.tab_id) orelse return;
+    const thread = browserWatch(d);
+    if (thread.len == 0 or !same(thread, tab.thread_id) or tab.handoff != null) return;
+    const reload = !browser.paneShown(d);
+    const chrome = try d.c.memory(root.wb.id("ws.chrome"));
+    chrome.flag = false;
+    chrome.index = 0;
+    d.pane.close_requested = false;
+    d.pane.expanded = false;
+    d.pane.launcher_open = false;
+    d.work.workspace_bottom = false;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    b.select(d.c, request.tab_id, .{});
+    b.focus_address = false;
+    b.drawer = null;
+    b.site_info_open = false;
+    b.more_menu_open = false;
+    b.downloads_popover_open = false;
+    b.bookmark_popover_open = false;
+    m.last_browser_reveal = request.id;
+    m.browser_reveal = request;
+    d.c.requestFrame();
+    if (reload) try loadPane(d);
 }
 
 fn belongsToProject(d: *const D, owner: Str) bool {
@@ -1078,9 +1160,11 @@ fn projectBrowserTabs(d: *D, tabs: []const shm.BrowserTabRecord) !void {
 }
 
 pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
+    if (project_changed) browser.stop(d);
     if (!same_workspace) d.catalog.worktree_scope_start = d.scope_start;
     try projectBrowserTabs(d, d.catalog.browser_tabs);
     d.catalog.revealed_handoff = null;
+    d.catalog.browser_reveal = null;
     try checkHiddenHandoff(d);
     if (project_changed) {
         // The old project may have been a multi-repository workspace.
@@ -1396,12 +1480,7 @@ fn loadPaneImpl(d: *D, same_workspace: bool) !void {
     try syncTerminal(d);
     // Terminal mode has no workspace pane, so it loads no pane data (git.log, files, browser).
     const pane_shown = d.work.workspace_open and d.work.surface.chrome().workspace_pane;
-    if (!pane_shown or d.pane.tab != .browser) {
-        if (d.catalog.surface) |s| {
-            s.close();
-            d.catalog.surface = null;
-        }
-    }
+    if (!pane_shown or d.pane.tab != .browser) browser.stop(d);
     if (!pane_shown) {
         syncFileWatcher(d);
         return;
@@ -1434,7 +1513,8 @@ fn loadPaneImpl(d: *D, same_workspace: bool) !void {
         .terminal => {},
         .runs, .handoffs, .subagents => {},
         .browser => {
-            try d.rpc("browser.ensure", .{});
+            // browser.open starts CEF for a new page. Restored tabs are
+            // handled after browser.status identifies their owner.
             try browserStatus(d);
             try d.rpc("browser.bookmarks", .{});
             try d.rpc("browser.history", .{});
@@ -1550,14 +1630,7 @@ fn subscribeTerminal(d: *D) !void {
 }
 pub fn drainTerminal(d: *D) !void {
     drainPaneStreams(d);
-    if (d.catalog.surface) |s| s.drain(d) catch |err| {
-        s.close();
-        d.catalog.surface = null;
-        d.notice(@errorName(err));
-        if (d.store.connected and d.work.workspace_open and d.pane.tab == .browser and same(d.pane.browser.engine.status, "ready")) {
-            browserStatus(d) catch {};
-        }
-    };
+    browser.drain(d);
     const q = d.terminal_worker orelse return;
     while (q.take()) |node| {
         defer node.deinit();
@@ -2478,53 +2551,73 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     projectCliLabels(d);
 }
 
-/// Fresh upstream discovery result: upstream metadata is the source of truth so
-/// re-fetching always picks up newly added/updated models and drops removed ones,
-/// while preserving only the user's local `enabled` and `agents` preferences for
-/// models that still exist upstream.
-fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value) !std.json.Value {
+/// Refresh upstream metadata, retaining local toggles, agent restrictions and
+/// extensions. On first discovery, also keep models explicitly entered in the
+/// wizard that the endpoint doesn't advertise. Retired preset rows can drop.
+pub fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value, wizard_defaults: ?[]const p.CustomModelEntry) !std.json.Value {
     if (response != .object) return error.InvalidModels;
     var models = response.object.get("models") orelse .null;
     if (models == .null) models = .{ .array = std.json.Array.init(a) };
     if (models != .array) return error.InvalidModels;
+    if (models.array.items.len == 0) return models;
     const saved = try parse(struct { settings: struct { model_providers: ?[]const struct { id: Str, models: ?[]const std.json.Value = null } = null } }, a, json orelse return models);
     for (saved.settings.model_providers orelse &.{}) |provider| {
         if (!same(id, provider.id)) continue;
-        // Build lookup of previously saved model entries so we preserve user toggles without clobbering fresh upstream metadata.
+        var original: std.StringArrayHashMapUnmanaged(std.json.Value) = .empty;
+        for (provider.models orelse &.{}) |configured| {
+            if (configured != .object) continue;
+            const key = configured.object.get("id") orelse continue;
+            if (key == .string) try original.put(a, key.string, configured);
+        }
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (models.array.items) |*row| {
-            if (row.* != .object) continue;
-            const model_id = row.object.get("id") orelse continue;
-            if (model_id != .string) continue;
-            var matched = false;
-            for (provider.models orelse &.{}) |configured| {
-                if (configured != .object) continue;
-                const key = configured.object.get("id") orelse continue;
-                if (key != .string or !same(model_id.string, key.string)) continue;
-                matched = true;
-                if (configured.object.get("enabled")) |en| if (en == .bool) {
-                    try row.object.put(a, "enabled", en);
-                };
-                if (configured.object.get("agents")) |ag| if (ag == .array and ag.array.items.len > 0) {
+            if (row.* != .object) return error.InvalidModels;
+            const key = row.object.get("id") orelse return error.InvalidModels;
+            if (key != .string or (try seen.getOrPut(a, key.string)).found_existing) return error.InvalidModels;
+            const configured = original.get(key.string) orelse {
+                try row.object.put(a, "enabled", .{ .bool = true });
+                continue;
+            };
+            var fields = configured.object.iterator();
+            while (fields.next()) |kv| {
+                const name = kv.key_ptr.*;
+                const value = kv.value_ptr.*;
+                if (same(name, "agents") and value == .array and value.array.items.len > 0) {
                     var clean = std.json.Array.init(a);
-                    for (ag.array.items) |it| {
+                    for (value.array.items) |it| {
                         if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
                         try clean.append(it);
                     }
-                    if (clean.items.len > 0) {
-                        try row.object.put(a, "agents", .{ .array = clean });
-                    } else {
-                        try row.object.put(a, "enabled", .{ .bool = false });
-                    }
-                };
-                break;
+                    if (clean.items.len > 0) try row.object.put(a, name, .{ .array = clean });
+                } else if (same(name, "enabled") or !row.object.contains(name) and !isModelField(name)) {
+                    try row.object.put(a, name, value);
+                }
             }
-            // Newly discovered upstream models default to enabled.
-            if (!matched) try row.object.put(a, "enabled", .{ .bool = true });
+            if (configured.object.get("agents")) |agents| {
+                if (agents == .array and agents.array.items.len != 0 and !row.object.contains("agents"))
+                    try row.object.put(a, "enabled", .{ .bool = false });
+            }
+        }
+        if (wizard_defaults) |defaults| {
+            for (original.keys(), original.values()) |key, entry| {
+                if (seen.contains(key)) continue;
+                for (defaults) |preset| {
+                    if (same(key, preset.id)) break;
+                } else try models.array.append(entry);
+            }
         }
         break;
     }
     return models;
 }
+
+fn isModelField(name: Str) bool {
+    inline for (@typeInfo(p.CustomModelEntry).@"struct".field_names) |field| {
+        if (same(name, field)) return true;
+    }
+    return false;
+}
+
 pub fn showUpdateHint(d: *D) void {
     d.noticeKind(.info, d.modal.local("Check GitHub Releases for the latest version.", "请前往 GitHub Releases 查看最新版本。"));
 }
@@ -2607,7 +2700,7 @@ fn consume(d: *D, node: *const Item) !void {
             var dag_runs_dirty = false;
             var cli_dirty = false;
             var browser_dirty = false;
-            var browser_handoff = false;
+            var browser_reveal = false;
             var quota_dirty = false;
             var auth_dirty = false;
             var auth_finished = false;
@@ -2619,7 +2712,8 @@ fn consume(d: *D, node: *const Item) !void {
                     ((d.work.bot_active or d.bots.view.open) and bots.affectsState(ev.kind))) bot_dirty = true;
                 quota_dirty = quota_dirty or same(ev.kind, "QuotaUpdated");
                 browser_dirty = browser_dirty or same(ev.kind, "browser.updated") or same(ev.kind, "browser.handoff");
-                browser_handoff = browser_handoff or (same(ev.kind, "browser.handoff") and same(ev.thread_id, d.store.active_thread));
+                browser_reveal = browser_reveal or ((same(ev.kind, "browser.handoff") or same(ev.kind, "browser.reveal")) and
+                    same(ev.thread_id, d.store.active_thread));
                 const dag_run_event = std.ascii.startsWithIgnoreCase(ev.kind, "dagrun");
                 dag_runs_dirty = dag_runs_dirty or dag_run_event;
                 studio_dirty = studio_dirty or (!dag_run_event and std.ascii.startsWithIgnoreCase(ev.kind, "dag")) or std.ascii.startsWithIgnoreCase(ev.kind, "board");
@@ -2685,7 +2779,10 @@ fn consume(d: *D, node: *const Item) !void {
                 try d.rpc("probe", p.ProbeParams{ .CachedOnly = true });
                 try d.rpc("providers.quotas", p.ProviderQuotasParams{ .cached_only = true });
             }
-            if (browser_handoff or (browser_dirty and d.work.workspace_open and d.pane.tab == .browser)) try browserStatus(d);
+            if (browser_reveal) {
+                // Use the foreground lane, ahead of slow Git and file reads.
+                try d.rpc("browser.state", p.BrowserStatusParams{ .thread_id = d.store.active_thread });
+            } else if (browser_dirty and d.work.workspace_open and d.pane.tab == .browser) try browserStatus(d);
             if (workspace_dirty and d.work.workspace_open and d.pane.tab != .terminal and d.pane.tab != .browser) try loadPane(d);
             if (workspace_dirty) d.refresh_change_summary = !(d.work.workspace_open and d.pane.tab == .changes);
             if (cli_dirty) try refreshCli(d);
@@ -2781,6 +2878,13 @@ fn consume(d: *D, node: *const Item) !void {
         d.c.requestFrame();
     }
     if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
+    if (provider_sync.consume(d, node)) return;
+    const surface_ensure = same(method, "browser.ensure") and m.browser_recovery.ticket == node.ticket;
+    if (!surface_ensure and same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") == null) return;
+    if (surface_ensure) {
+        m.browser_recovery.ticket = null;
+        d.c.requestFrame();
+    }
     if (std.mem.startsWith(u8, method, "browser.") and node.ticket < d.scope_start) return;
     if (same(method, "browser.site_data")) return siteDataReply(d, node);
     if (same(method, "cli.spawn")) {
@@ -2789,6 +2893,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     if (same(method, "cli.status")) clearCliStatusPending(&m.cli_status_pending_ticket, node.ticket);
     const result = node.outcome.rpc catch |err| {
+        if (surface_ensure) return browser.failed(d, err);
         if (same(method, "updater.check")) {
             showUpdateHint(d);
             return;
@@ -2865,6 +2970,7 @@ fn consume(d: *D, node: *const Item) !void {
         return err;
     };
     if (result.response.value.@"error") |err| {
+        if (surface_ensure) return browser.failed(d, error.BrowserEngineNotRunning);
         if (d.restart_phase != .idle and (same(method, "probe") or same(method, "providers.quotas")) and same(err.message, "Canceled")) return;
         // An older daemon has no layout or markers method; a gone terminal has no layout.
         if (same(method, "terminal.layout") or same(method, "cli.pty.layout") or same(method, "thread.markers")) return;
@@ -2975,6 +3081,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     const bytes = result.response.value.result.bytes;
+    if (same(method, "browser.visible")) return;
     if (same(method, "browser.status") and same(bytes, "null")) return;
     if ((d.work.bot_active or d.bots.view.open) and (settings_patch or same(method, "probe") or same(method, "providers.oauth.logout") or same(method, "providers.oauth.start"))) try bots.refresh(d);
     if (settings_patch) {
@@ -3141,10 +3248,9 @@ fn consume(d: *D, node: *const Item) !void {
         dag_run_get: Str,
         dag_run_list,
         settings_get,
-        browser_surface_open,
-        save_fetched_provider: Str,
     };
     var post_commit: PostCommit = .none;
+    var reveal: ?p.BrowserReveal = null;
     const slot: Slot = out: {
         if (same(method, "updater.status") or same(method, "updater.check") or same(method, "updater.download") or same(method, "updater.cancel")) {
             const st = try parse(p.AppUpdateState, a, bytes);
@@ -3876,10 +3982,11 @@ fn consume(d: *D, node: *const Item) !void {
             return refreshOpenedCli(d, focus_terminal and same(req.block_id, d.work.active_cli_block));
         }
         if (same(method, "cli.close") or same(method, "cli.focus") or same(method, "cli.relaunch")) return refreshCli(d);
-        if (same(method, "browser.status") or same(method, "browser.ensure") or same(method, "browser.open") or
+        if (same(method, "browser.status") or same(method, "browser.state") or same(method, "browser.ensure") or same(method, "browser.open") or
             same(method, "browser.return_control") or same(method, "browser.take_control") or same(method, "browser.stop_task"))
         {
             const v = try parse(shm.BrowserState, a, bytes);
+            reveal = v.reveal;
             try projectBrowserTabs(d, v.tabs orelse &.{});
             d.pane.browser.engine = v.engine;
             // browser.open returns the state with the newly opened tab appended.
@@ -3888,22 +3995,9 @@ fn consume(d: *D, node: *const Item) !void {
                 const opened = d.pane.browser.tabs[d.pane.browser.tabs.len - 1];
                 d.pane.browser.select(d.c, opened.snapshot.tab_id, .{});
             }
-            const engine_ready = same(v.engine.status, "ready") and v.engine.socket_path.len != 0;
-            const forced_ensure = same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null;
-            if (!engine_ready or forced_ensure) {
-                if (m.surface) |s| {
-                    s.close();
-                    m.surface = null;
-                }
-            } else if (m.surface) |s| {
-                if (!same(s.path, v.engine.socket_path)) {
-                    s.close();
-                    m.surface = null;
-                }
-            }
-            if (d.work.workspace_open and d.pane.tab == .browser and engine_ready and m.surface == null) {
-                post_commit = .browser_surface_open;
-            }
+            if (same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") != null)
+                browser.stop(d);
+            if (surface_ensure and same(v.engine.status, "stopped")) browser.failed(d, error.BrowserEngineNotRunning);
             break :out .browser;
         }
         if (same(method, "browser.bookmarks") or same(method, "browser.set_bookmark")) {
@@ -3981,8 +4075,7 @@ fn consume(d: *D, node: *const Item) !void {
                 }
             } else {
                 if (node.ticket != m.fetch_ticket) return;
-                const auto_save = m.fetch_auto_save;
-                m.fetch_auto_save = false;
+                m.fetch_ticket = null;
                 const v = try parse(p.FetchProviderModelsResult, a, bytes);
                 if (v.@"error".len != 0) {
                     m.provider_status = v.@"error";
@@ -3990,7 +4083,7 @@ fn consume(d: *D, node: *const Item) !void {
                 } else {
                     const fetch_id = m.fetch_id orelse return;
                     const id = try a.dupe(u8, fetch_id);
-                    const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes));
+                    const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes), null);
                     const models = try std.json.parseFromValueLeaky([]const p.CustomModelEntry, a, raw, p.parse_options);
                     const status = if (zh)
                         try std.fmt.allocPrint(a, "已刷新 {d} 个模型", .{models.len})
@@ -4002,7 +4095,6 @@ fn consume(d: *D, node: *const Item) !void {
                     m.fetched_models = models;
                     m.provider_status = status;
                     d.noticeKindIcon(.success, status, .check_circle);
-                    if (auto_save) post_commit = .{ .save_fetched_provider = id };
                     break :out .fetched_models;
                 }
             }
@@ -4035,7 +4127,10 @@ fn consume(d: *D, node: *const Item) !void {
     if (dest.*) |*old| old.deinit();
     dest.* = arena;
     arena = .init(d.a);
-    if (slot == .browser) try revealBrowserHandoff(d);
+    if (slot == .browser) {
+        try revealBrowserHandoff(d);
+        if (reveal) |req| try revealAgentBrowser(d, req);
+    }
     if (github_load) |load| {
         load.status = .ready;
         load.completed = d.c.now;
@@ -4069,21 +4164,6 @@ fn consume(d: *D, node: *const Item) !void {
         .dag_run_get => |run_id| try d.rpc("dag.run.get", .{ .run_id = run_id }),
         .dag_run_list => try loadDagRuns(d),
         .settings_get => try d.rpc("settings.get", null),
-        .browser_surface_open => {
-            if (d.work.workspace_open and d.pane.tab == .browser and same(d.pane.browser.engine.status, "ready") and d.pane.browser.engine.socket_path.len != 0 and m.surface == null) {
-                m.surface = try browser.Surface.open(d, d.pane.browser.engine.socket_path);
-                d.pane.browser.last_size = null;
-            }
-        },
-        .save_fetched_provider => |prov_id| {
-            for (d.modal.data.settings.model_providers orelse &.{}) |existing| {
-                if (!same(existing.id, prov_id)) continue;
-                var updated = existing;
-                updated.models = m.fetched_models;
-                @import("actions.zig").saveProvider(d, updated) catch {};
-                break;
-            }
-        },
     }
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
@@ -4865,6 +4945,269 @@ test "opening the side terminal waits for attach and respects later focus change
     try t.expectEqual(root.workspace.terminal_view.viewport_id, d.c.layout.focused.?);
 }
 
+const ProviderTest = struct {
+    const t = std.testing;
+    const initial =
+        \\{"settings_api":2,"settings":{"model_providers":[]}}
+    ;
+    const snapshot =
+        \\{"settings_api":2,"settings":{"model_providers":[{"id":"new","base_url":"http://localhost/v1","headers":{"X-Test":"present"},"api":"multi","models":[{"id":"kept","enabled":false,"agents":["pi"],"context_window":512},{"id":"obsolete"}]}]}}
+    ;
+    const discovered =
+        \\{"models":[{"id":"kept","context_window":8192},{"id":"latest","name":"Latest","native_endpoints":["/v1/responses"]}]}
+    ;
+    fn reply(d: *D, method: Str, ticket: u64, payload: Str) !void {
+        const raw = try std.fmt.allocPrint(d.c.temp(), "{{\"version\":1,\"request_id\":\"r\",\"result\":{s}}}", .{payload});
+        const res = try root.app.ipc_client.framing.decodeResponse(t.allocator, raw, "r");
+        defer res.deinit();
+        const item = Item{ .allocator = d.a, .ticket = ticket, .method = method, .outcome = .{ .rpc = res } };
+        try d.store.consumeCompletion(&item);
+        try consume(d, &item);
+    }
+    fn take(d: *D, method: Str) !*Item {
+        for (0..400) |_| {
+            if (d.worker.?.take()) |item| {
+                errdefer item.deinit();
+                try t.expectEqualStrings(method, item.method);
+                return item;
+            }
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.MissingProviderRequest;
+    }
+};
+
+test "first provider sync drops retired presets, keeps hand-added models, and preserves extensions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const snapshot =
+        \\{"settings":{"model_providers":[{"id":"new","models":[{"id":"kept","enabled":true,"agents":["agy"],"ext":42},{"id":"hand-added","enabled":false},{"id":"obsolete"}]}]}}
+    ;
+    const models = try discoveredModels(a, snapshot, "new", try parse(std.json.Value, a, ProviderTest.discovered), &.{.{ .id = "obsolete" }});
+    try t.expectEqual(3, models.array.items.len);
+    const kept = models.array.items[0].object;
+    try t.expect(!kept.get("enabled").?.bool);
+    try t.expectEqual(42, kept.get("ext").?.integer);
+    try t.expectEqualStrings("hand-added", models.array.items[2].object.get("id").?.string);
+    try t.expect(!models.array.items[2].object.get("enabled").?.bool);
+}
+
+test "rejected provider creation leaves the wizard retryable without fetching" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.modal.new_provider = 1;
+    try ProviderTest.reply(&d, "settings.get", 0, ProviderTest.initial);
+    try @import("actions.zig").saveProvider(&d, .{ .id = "custom-1" });
+    const req = try ProviderTest.take(&d, "providers.save");
+    defer req.deinit();
+    const res = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"r","error":{"code":"invalid","message":"invalid provider"}}
+    , "r");
+    defer res.deinit();
+    try consume(&d, &.{ .allocator = d.a, .method = req.method, .ticket = req.ticket, .outcome = .{ .rpc = res } });
+    try t.expect(d.catalog.provider_syncs.get("custom-1").?.phase == .save_failed);
+    try t.expectEqual(1, d.modal.new_provider.?);
+    try t.expectEqual(req.ticket + 1, d.worker.?.next_ticket);
+}
+
+test "new provider sync uses the confirmed connection once and waits for model persistence" {
+    const t = std.testing;
+    const h = ProviderTest;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    try h.reply(&d, "settings.get", 0, h.initial);
+    try actions.saveProvider(&d, .{ .id = "new", .enabled = true });
+    try actions.saveProvider(&d, .{ .id = "new", .enabled = true });
+    const save = try h.take(&d, "providers.save");
+    defer save.deinit();
+    const job = d.catalog.provider_syncs.getPtr("new").?;
+    try t.expect(job.phase == .saving);
+    try h.reply(&d, "providers.save", save.ticket, "{\"probe\":true,\"quotas\":true}");
+    try t.expect(d.store.refresh_settings and job.phase == .reading);
+    try t.expectEqual(save.ticket + 1, d.worker.?.next_ticket);
+
+    // Emulate a settings readback with no intervening frame projection.
+    d.modal.provider = root.settings.model_studio.providerId("other", false);
+    const read = try d.submit("settings.get", null);
+    (try h.take(&d, "settings.get")).deinit();
+    try h.reply(&d, "settings.get", read, h.snapshot);
+    const request = try h.take(&d, "providers.fetch_models");
+    defer request.deinit();
+    const cfg = try parse(p.FetchProviderModelsParams, d.c.temp(), request.params_json);
+    try t.expectEqualStrings("new", cfg.provider_id);
+    try t.expectEqualStrings("http://localhost/v1", cfg.base_url);
+    try t.expectEqualStrings("present", cfg.headers.?.map.get("X-Test").?);
+    try t.expect(job.phase == .fetching);
+    try h.reply(&d, "settings.get", read, h.snapshot);
+    try actions.fetchProviderModelsEx(&d, .{ .id = "new" }, true);
+    try t.expectEqual(request.ticket + 1, d.worker.?.next_ticket);
+    try h.reply(&d, "providers.fetch_models", request.ticket, h.discovered);
+    const write_req = try h.take(&d, "providers.save");
+    defer write_req.deinit();
+    const written = try parse(p.ProviderConfig, d.c.temp(), write_req.params_json);
+    try t.expectEqualStrings("new", written.id);
+    try t.expect(std.mem.indexOf(u8, write_req.params_json, "base_url") == null);
+    const models = written.models.?;
+    try t.expectEqual(2, models.len);
+    try t.expectEqual(8192, models[0].context_window);
+    try t.expect(!models[0].enabled and models[1].enabled);
+    try t.expectEqualStrings("pi", models[0].agents.?[0]);
+    try t.expectEqualStrings("latest", models[1].id);
+    try t.expect(job.phase == .updating and !d.toast_active);
+    try h.reply(&d, "providers.save", write_req.ticket, "{}");
+    try t.expect(!d.toast_active);
+    const updated = try std.fmt.allocPrint(d.c.temp(), "{{\"settings_api\":2,\"settings\":{{\"model_providers\":[{s}]}}}}", .{write_req.params_json});
+    try h.reply(&d, "settings.get", write_req.ticket + 1, updated);
+    try t.expect(job.phase == .ready and job.count == 2 and d.toast_active);
+    try t.expectEqual(write_req.ticket + 1, d.worker.?.next_ticket);
+    try t.expectEqual(root.settings.model_studio.providerId("other", false), d.modal.provider.?);
+}
+
+test "provider sync preserves models on empty or failed fetch and ignores canceled replies" {
+    const t = std.testing;
+    const h = ProviderTest;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    try h.reply(&d, "settings.get", 0, h.snapshot);
+    const cfg = d.store.settings.?.value.settings.model_providers.?[0];
+    for ([_]Str{ "{\"models\":[]}", "{\"error\":\"offline\"}", "{\"models\":[{}]}" }) |payload| {
+        try actions.fetchProviderModelsEx(&d, cfg, true);
+        const req = try h.take(&d, "providers.fetch_models");
+        defer req.deinit();
+        try h.reply(&d, "providers.fetch_models", req.ticket, payload);
+        try t.expect(!provider_sync.busy(&d, "new"));
+        try t.expectEqualStrings(h.snapshot, d.catalog.settings_json.?);
+        try t.expectEqual(req.ticket + 1, d.worker.?.next_ticket);
+    }
+    try actions.fetchProviderModelsEx(&d, cfg, true);
+    const req = try h.take(&d, "providers.fetch_models");
+    defer req.deinit();
+    try actions.deleteProvider(&d, "new");
+    (try h.take(&d, "providers.delete")).deinit();
+    const after = d.worker.?.next_ticket;
+    try h.reply(&d, "providers.fetch_models", req.ticket, h.discovered);
+    try t.expectEqual(after, d.worker.?.next_ticket);
+    try t.expect(!d.catalog.provider_syncs.contains("new"));
+}
+
+test "empty browser panes need no engine or frame connection and late failures stay silent" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.store.connected = true;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    const b = &d.pane.browser;
+    b.engine = .{ .status = "ready", .socket_path = "unused" };
+    const before = d.worker.?.next_ticket;
+    browser.sync(&d);
+    try t.expect(d.catalog.surface == null);
+    b.engine.status = "stopped";
+    browser.sync(&d);
+    try t.expectEqual(before, d.worker.?.next_ticket);
+    b.tabs = &.{.{ .snapshot = .{ .tab_id = 1 } }};
+    browser.sync(&d);
+    try t.expect(d.catalog.browser_recovery.ticket != null);
+    browser.sync(&d);
+    try t.expectEqual(before + 1, d.worker.?.next_ticket);
+    d.work.workspace_open = false;
+    browser.sync(&d);
+    browser.failed(&d, error.BrowserDisconnected);
+    try t.expect(d.catalog.browser_recovery.ticket == null and d.catalog.browser_recovery.retry_at == null);
+    try t.expect(!d.toast_active and !b.surface_unavailable);
+}
+
+test "surface EOF discards late input and schedules a fresh browser connection" {
+    const t = std.testing;
+    const stream = root.app.local_stream;
+    var random: [8]u8 = undefined;
+    t.io.random(&random);
+    const path = try std.fmt.allocPrint(t.allocator, if (builtin.os.tag == .windows) "C:\\Temp\\kephal-frame-{s}\\engine.sock" else "/tmp/kephal-frame-{s}.sock", .{std.fmt.bytesToHex(random, .lower)});
+    defer t.allocator.free(path);
+    var server = try stream.Server.bind(t.allocator, path);
+    defer server.close();
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.store.connected = true;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    d.pane.browser.engine = .{ .status = "ready", .socket_path = path, .engine_pid = 101 };
+    d.pane.browser.tabs = &.{.{ .snapshot = .{ .tab_id = 4 } }};
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, d.pane.browser.sent_visible_tab);
+    const surface = d.catalog.surface.?;
+    {
+        var peer = try server.accept();
+        defer peer.close();
+        var reader = stream.LineReader.init(t.allocator, &peer, 8192);
+        defer reader.deinit();
+        try t.expect(std.mem.indexOf(u8, (try reader.nextLine()).?, "\"surface\"") != null);
+    }
+    for (0..200) |_| {
+        surface.mutex.lockUncancelable(t.io);
+        const failure = surface.failed;
+        surface.mutex.unlock(t.io);
+        if (failure != null) break;
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.MissingSurfaceEOF;
+    try surface.send(.{ .type = "late_input" });
+    browser.drain(&d);
+    try t.expect(d.catalog.surface == null and !d.toast_active);
+    try t.expect(d.catalog.browser_recovery.retry_at != null);
+}
+
+test "a disconnected browser retries only ensure with bounded backoff and a manual retry" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    // An empty data dir makes this test worker fail locally without a live daemon.
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.store.connected = true;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    const b = &d.pane.browser;
+    b.tabs = &.{.{ .snapshot = .{ .tab_id = 2 } }};
+    b.engine = .{ .status = "ready", .socket_path = "unused" };
+    d.c.now = 3;
+    browser.failed(&d, error.BrowserDisconnected);
+    const recovery = &d.catalog.browser_recovery;
+    for (0..3) |_| {
+        const due = recovery.retry_at.?;
+        try t.expect(due > d.c.now);
+        browser.sync(&d);
+        try t.expect(recovery.ticket == null and d.catalog.surface == null);
+        d.c.now = due;
+        browser.sync(&d);
+        const ticket = recovery.ticket.?;
+        browser.sync(&d);
+        try t.expectEqual(ticket, recovery.ticket.?);
+        const reply = for (0..200) |_| {
+            if (d.worker.?.take()) |item| break item;
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        } else return error.MissingEnsure;
+        defer reply.deinit();
+        try t.expectEqualStrings("browser.ensure", reply.method);
+        try t.expectEqualStrings("{}", reply.params_json);
+        try consume(&d, reply);
+    }
+    try t.expect(!d.toast_active and b.surface_unavailable and recovery.retry_at == null);
+    browser.sync(&d);
+    try t.expect(recovery.ticket == null and d.catalog.surface == null);
+    try @import("actions.zig").workspaceAction(&d, .{ .browser_engine_action = .retry });
+    browser.sync(&d);
+    try t.expect(!b.surface_unavailable and recovery.ticket != null);
+}
+
 test "browser replies project only sibling tabs and never focus another project's page" {
     const t = std.testing;
     var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
@@ -4904,6 +5247,54 @@ test "browser replies project only sibling tabs and never focus another project'
     try t.expect(d.work.workspace_open and d.pane.tab == .browser);
     try t.expectEqual(12, b.active().snapshot.tab_id);
     try t.expect(b.record(21) == null);
+}
+
+test "agent reveal shows the requested chat tab once, never a sibling or the last tab" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("project", "one");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"project"}],"Threads":[{"ID":"one","ProjectID":"project"},{"ID":"two","ProjectID":"project"}]}
+    ), "one");
+    const b = &d.pane.browser;
+    d.work.workspace_open = false;
+    d.work.workspace_bottom = true;
+    d.pane.tab = .files;
+    d.pane.launcher_open = true;
+    const other = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"a","result":{"reveal":{"id":4,"tab_id":3},"tabs":[{"thread_id":"two","snapshot":{"tab_id":3,"agent_driven":true}}]}}
+    , "a");
+    defer other.deinit();
+    var item = Item{ .allocator = d.a, .ticket = 12, .method = "browser.state", .outcome = .{ .rpc = other } };
+    try consume(&d, &item);
+    try t.expect(!d.work.workspace_open and d.pane.launcher_open and d.pane.tab == .files);
+    const opened = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"b","result":{"reveal":{"id":5,"tab_id":7},"tabs":[
+        \\  {"thread_id":"one","snapshot":{"tab_id":4}},
+        \\  {"thread_id":"one","snapshot":{"tab_id":7,"url":"about:blank","agent_driven":true}},
+        \\  {"thread_id":"two","snapshot":{"tab_id":8}}]}}
+    , "b");
+    defer opened.deinit();
+    item.outcome = .{ .rpc = opened };
+    b.drawer = .history;
+    b.active_tab = 4;
+    try consume(&d, &item);
+    try t.expect(d.work.workspace_open and !d.work.workspace_bottom and !d.pane.launcher_open and d.pane.tab == .browser);
+    try t.expectEqual(7, b.active_tab);
+    try t.expect(b.drawer == null and !b.focus_address);
+    try t.expectEqual(5, d.catalog.browser_reveal.?.id);
+    browserFrameSubmitted(&d);
+    try t.expect(d.catalog.browser_reveal != null);
+    b.select(d.c, 4, .{});
+    d.work.workspace_open = false;
+    item.ticket += 1;
+    try consume(&d, &item);
+    try t.expect(!d.work.workspace_open and b.active_tab == 4);
+    try d.select("project", "two");
+    try t.expect(d.catalog.browser_reveal == null);
+    try consume(&d, &item);
+    try t.expect(!d.work.workspace_open and b.active_tab == 4);
 }
 
 test "browser handoff opens the current thread once and keeps the human's selected tab" {

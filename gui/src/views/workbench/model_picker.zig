@@ -64,19 +64,15 @@ fn filterButton(f: *b.Frame, key: u64, r: b.R, icon: ?w.IconId, label: []const u
         c.requestFrame();
     }
     const selected = s.picker.filter == key;
-    const ht = try c.tween(w.childId(key, 777), if (!selected and v.hovered) 1.0 else 0.0, 0.14, .softEase);
-    if (!selected and ht > 0.005) {
-        const p = c.palette;
-        const hfill = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.07 * ht) else b.ui.theme.withAlpha(b.ui.theme.mix(p.surface_raised, p.surface_hover, 0.30), 0.85 * ht);
-        try c.border(r, 8, hfill, b.ui.theme.withAlpha(p.border_subtle, ht), 1);
-    }
+    const ht = try c.tweenInteractive(w.childId(key, 777), if (!selected and v.hovered) 1.0 else 0.0, 0.14, .softEase);
+    if (!selected and ht > 0.005) try b.ui.glass.paintGlassRowHighlight(c, r, 8, 0, ht);
     if (v.focused and c.focus_visible) try c.border(r, 8, @splat(0), c.palette.focus, 1);
     const side: f32 = if (group != null) 19 else if (icon == .star_filled) 14 else if (icon != null) 15 else 11;
     const mark = rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
     if (group) |g| {
         try groupBadge(c, g, mark, selected);
     } else if (icon) |glyph| {
-        const active_ink = if (glyph == .star_filled) c.palette.warning else c.palette.accent;
+        const active_ink = if (glyph == .star_filled) c.palette.warning else b.ui.glass.buttonInk(c.palette, .subtle, false);
         try c.icon(glyph, mark, if (selected) active_ink else c.palette.icon_muted);
     } else {
         // Four 4.5x4.5 filled squares (2px gap = 11x11) matching the Go/MyGo All-models rail icon.
@@ -99,8 +95,8 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     const c = f.c;
     const s = &f.s.compose;
     // Subtle left rail tint + crisp hairline divider matching the Go/MyGo popover chrome.
-    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 12, b.ui.theme.withAlpha(c.palette.surface, if (c.palette.dark) 0.28 else 0.50));
-    try c.box(rect(r.right() - 1, r.y + 1, 1, @max(0, r.h - 2)), 0, c.palette.border_subtle);
+    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 12, b.ui.theme.surfaceFor(c.palette, .inset));
+    try c.divider(rect(r.right() - 1, r.y + 1, 1, @max(0, r.h - 2)));
     const labels = [_][]const u8{ f.s.tr("All models", "全部模型"), f.s.tr("Recent", "最近使用"), f.s.tr("Favorites", "收藏") };
     const keys = [_]u64{ b.id("rail.all"), b.id("rail.recent"), b.id("rail.favorites") };
     const icons = [_]?w.IconId{ null, .history, .star_filled };
@@ -117,7 +113,7 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     }
     const line = static_rects[2].bottom() + 4;
     if (s.picker.catalog.?.groups.items.len > 0) {
-        try c.box(rect(r.x + 10, line, 22, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(r.x + 10, line, 22, 1));
     }
     const list_r = rect(r.x, line + 4, r.w - 1, @max(0, footer_y - (line + 4)));
     try w.virtualListView(c, b.id("rail.list"), list_r, &s.picker.rail, s.picker.catalog.?.groups.items.len, providerIcon);
@@ -244,14 +240,14 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
         }
     }
 
-    try c.box(rect(r.x + 1, footer_y, @max(0, r.w - 2), 1), 0, c.palette.border_subtle);
+    try c.divider(rect(r.x + 1, footer_y, @max(0, r.w - 2), 1));
     const dash_ink = if (c.palette.dark) b.ui.theme.rgba(255, 255, 255, 0.22) else b.ui.theme.rgba(34, 26, 82, 0.22);
     for (0..4) |i| {
         const offset = 5 + 5 * b.num(i);
         for ([_]f32{ add.y, add.bottom() - 1 }) |y| try c.box(rect(add.x + offset, y, 3, 1), 0.5, dash_ink);
         for ([_]f32{ add.x, add.right() - 1 }) |x| try c.box(rect(x, add.y + offset, 1, 3), 0.5, dash_ink);
     }
-    if ((try w.iconButton(c, b.id("rail.add"), add, .plus, .{ .tooltip = f.s.tr("Add provider", "添加供应商"), .icon_size = 13, .icon_color = c.palette.accent })).clicked) {
+    if ((try w.iconButton(c, b.id("rail.add"), add, .plus, .{ .tooltip = f.s.tr("Add provider", "添加供应商"), .icon_size = 13 })).clicked) {
         s.picker_open = false;
         try f.emit(.{ .switch_studio_mode = .models });
     }
@@ -522,7 +518,7 @@ const ConfigCard = struct {
         const provider = if (card.row.choice.provider.len == 0) models.runtimeName(rt) else card.provider;
         try c.label(rect(tx, inner.y + 15, close.x - tx - 5, 13), provider, 10, p.text_subtle, false);
         if ((try w.iconButton(c, b.keyId(card.key, "close"), close, .x, .{ .icon_size = 11 })).clicked) card.open = false;
-        try c.box(rect(inner.x, inner.y + 33, inner.w, 1), 0, p.border_subtle);
+        try c.divider(rect(inner.x, inner.y + 33, inner.w, 1));
         try c.labelWeight(rect(inner.x, inner.y + 39, inner.w, 15), f.s.tr("Execution agent", "执行智能体"), 10.5, .medium, p.text_subtle, false);
         if (card.chips.len > 1) {
             const count_lbl = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ card.chips.len, f.s.tr("agents", "个可用") });
@@ -549,7 +545,7 @@ const ConfigCard = struct {
                         try b.ui.glass.paintTabRestPill(c, tile, 7, 1);
                     }
                 } else if (chip.hit.hovered and c.pressed == null and !tile.intersect(tray_clip).isEmpty()) {
-                    try c.border(tile, 7, p.surface_hover, b.ui.theme.withAlpha(p.border_subtle, 0.6), 1);
+                    try b.ui.glass.paintGlassRowHighlight(c, tile, 7, 0, 1);
                 }
             }
             if (agent_lens) |l| {
@@ -626,12 +622,13 @@ const ConfigCard = struct {
                 if (active) try composer.chooseEffort(f, level);
             }
             try c.labelWeight(rect(inner.x, y, inner.w, 16), f.s.tr("Thinking level", "思考深度"), 10.5, .medium, p.text_subtle, false);
-            try c.labelStyled(rect(inner.x, y, inner.w, 16), models.effortLabel(f.s, level), .{ .px = 11, .weight = .medium, .align_x = .right, .color = if (b.same(level, "ultra")) p.accent2 else p.accent });
+            const level_ink = if (b.same(level, "persistent")) effort.persistentInk(p) else effort.flowLevelInk(p, b.same(level, "ultra"));
+            try c.labelStyled(rect(inner.x, y, inner.w, 16), models.effortLabel(f.s, level), .{ .px = 11, .weight = .medium, .align_x = .right, .color = level_ink });
             const desc = rect(inner.x, slider.bottom() + 2, inner.w, card.desc_h);
             try effort.drawEffortDescription(c, desc, models.effortDescription(f.s, level));
             line_y = desc.bottom() + 6;
         }
-        try c.box(rect(inner.x, line_y, inner.w, 1), 0, p.border_subtle);
+        try c.divider(rect(inner.x, line_y, inner.w, 1));
         const name = if (active) f.s.tr("Done", "完成") else f.s.tr("Use this config", "使用此配置");
         const width = @min(inner.w, try b.textWidth(c, name, 11, .medium) + @as(f32, if (active) 24 else 40));
         const btn = rect(inner.right() - width, line_y + 7, width, 25);
@@ -660,8 +657,9 @@ const ConfigCard = struct {
                 std.math.clamp(press.amount, 0, 1),
                 press.light,
             );
-            if (!active) try c.icon(.check, rect(btn.x + 11, btn.y + 7, 11, 11), p.primary_fg);
-            try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .medium, if (active) p.text else p.primary_fg, true);
+            const ink = b.ui.glass.buttonInk(p, if (active) .glass else .accent, false);
+            if (!active) try c.icon(.check, rect(btn.x + 11, btn.y + 7, 11, 11), ink);
+            try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .medium, ink, true);
         }
         if (hit.clicked) {
             if (!active) {
@@ -881,10 +879,14 @@ fn countEligibleAgents(f: *b.Frame, row: models.Row) usize {
     return @max(@as(usize, 1), seen.items.len);
 }
 
-fn rowEffortText(f: *b.Frame, row: models.Row, model_only: bool) !Str {
-    if (row.orchestrator != null) return f.s.tr("Dual", "双模");
-    if (model_only) return "";
-    return models.effortLabel(f.s, try composer.rowEffort(f, row));
+fn rowEffortBadge(f: *b.Frame, row: models.Row, model_only: bool) !struct { text: Str, ink: ?w.Color = null } {
+    if (row.orchestrator != null) return .{ .text = f.s.tr("Dual", "双模") };
+    if (model_only) return .{ .text = "" };
+    const level = try composer.rowEffort(f, row);
+    return .{
+        .text = models.effortLabel(f.s, level),
+        .ink = if (b.same(level, "persistent")) effort.persistentInk(f.c.palette) else null,
+    };
 }
 
 fn rowSubtitle(f: *b.Frame, row: models.Row, group_name: Str, show_provider: bool) !Str {
@@ -979,10 +981,11 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
         .custom => |choice| {
             const row = row_r.inset(.symmetric(2, 4));
             const hit = try c.control(b.id("model.custom"), row, true);
-            try c.border(row, 8, b.ui.theme.withAlpha(c.palette.primary_fill, if (hit.hovered) 0.20 else 0.12), b.ui.theme.withAlpha(c.palette.accent, 0.32), 1);
-            try c.icon(.plus, rect(row.x + 9, row.y + (row.h - 13) / 2, 13, 13), c.palette.accent);
+            try b.ui.glass.paintLiquidButton(c, row, row.h / 2, .glass, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+            const button_ink = b.ui.glass.buttonInk(c.palette, .glass, false);
+            try c.icon(.plus, rect(row.x + 9, row.y + (row.h - 13) / 2, 13, 13), button_ink);
             const label = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ f.s.tr("Use custom model", "使用自定义模型"), choice.model });
-            try c.labelWeight(rect(row.x + 28, row.y, @max(0, row.w - 37), row.h), label, 12, b.weight(560), c.palette.accent, false);
+            try c.labelWeight(rect(row.x + 28, row.y, @max(0, row.w - 37), row.h), label, 12, b.weight(560), button_ink, false);
             if (hit.clicked) {
                 try composer.selectRow(f, .{ .choice = choice, .label = choice.model }, null);
                 try s.search.setText("");
@@ -999,14 +1002,15 @@ fn paintItem(c: *b.C, index: usize, r: b.R) !void {
             const concrete_efforts = countConcreteEfforts(row);
             const eligible_agents = countEligibleAgents(f, row);
             const can_config = !read_only and ((!s.picker.model_only and (concrete_efforts > 1 or is_orch)) or eligible_agents > 1);
-            const effort_text = try rowEffortText(f, row, s.picker.model_only);
+            const badge = try rowEffortBadge(f, row, s.picker.model_only);
             const subtitle = try rowSubtitle(f, row, item.group_name, item.show_provider);
             const painted = try w.modelRow(c, key, row_r.inset(.{ .bottom = 2 }), .{
                 .title = row.label,
                 .subtitle = subtitle,
                 .brand_slug = row.brandSlug(),
                 .context_badge = "",
-                .effort = effort_text,
+                .effort = badge.text,
+                .effort_color = badge.ink,
                 .effort_runtime = if (!s.picker.model_only and row.choice.runtime.len > 0) row.choice.runtime else null,
                 .selected = selected,
                 .favorited = s.favorites.contains(key),
@@ -1092,7 +1096,7 @@ fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bo
     );
     const text_x = if (open) r.x + 12 else r.x + 27;
     if (!open) try c.icon(.refresh_cw, rect(r.x + 11, r.y + 8.5, 11, 11), p.text_muted);
-    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 12), r.h), text, 11.5, if (open) .medium else .regular, if (open) p.accent else p.text, true);
+    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 12), r.h), text, 11.5, if (open) .medium else .regular, b.ui.glass.buttonInk(p, .glass, false), true);
     return hit.clicked;
 }
 
@@ -1144,7 +1148,7 @@ fn content(c: *b.C, r: b.R) !void {
     const input = try b.searchField(c, search_id, rect(right_x + 9, r.y + 6, @max(0, right_w - 18), 30), &s.search, f.s.tr("Search model or provider", "搜索模型或供应商"), show_shortcut);
     if (input.changed) s.model_list.scrollTo(0);
     // Crisp 1px search-header bottom divider matching the Go/MyGo model picker.
-    try c.box(rect(right_x, r.y + 42, right_w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(right_x, r.y + 42, right_w, 1));
     const query = std.mem.trim(u8, s.search.text(), " \t\n\r");
     var items: std.ArrayList(Item) = .empty;
     const connected = p.catalog.?.groups.items.len > 0;
@@ -1385,7 +1389,7 @@ test "officialAccount accepts OAuth logins and excludes non-OAuth auth_token, ap
     try std.testing.expect(!officialAccount("claude", .{ .logged_in = true, .auth_method = "none" }));
 }
 
-test "rowEffortText shows Default label for default-only models instead of blank text" {
+test "row effort badge shows Default for default-only models and reserves its tint for persistent" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "effort-text-test");
     defer store.deinit();
@@ -1413,15 +1417,17 @@ test "rowEffortText shows Default label for default-only models instead of blank
     };
 
     work.language = .zh_CN;
-    try std.testing.expectEqualStrings("默认", try rowEffortText(&frame, default_only, false));
-    try std.testing.expectEqualStrings("高", try rowEffortText(&frame, multi_level, false));
-    try std.testing.expectEqualStrings("双模", try rowEffortText(&frame, orch, false));
-    try std.testing.expectEqualStrings("", try rowEffortText(&frame, default_only, true));
+    try std.testing.expectEqualStrings("默认", (try rowEffortBadge(&frame, default_only, false)).text);
+    const high = try rowEffortBadge(&frame, multi_level, false);
+    try std.testing.expectEqualStrings("高", high.text);
+    try std.testing.expect(high.ink == null);
+    try std.testing.expectEqualStrings("双模", (try rowEffortBadge(&frame, orch, false)).text);
+    try std.testing.expectEqualStrings("", (try rowEffortBadge(&frame, default_only, true)).text);
 
     work.language = .en;
-    try std.testing.expectEqualStrings("Default", try rowEffortText(&frame, default_only, false));
-    try std.testing.expectEqualStrings("High", try rowEffortText(&frame, multi_level, false));
-    try std.testing.expectEqualStrings("Dual", try rowEffortText(&frame, orch, false));
+    try std.testing.expectEqualStrings("Default", (try rowEffortBadge(&frame, default_only, false)).text);
+    try std.testing.expectEqualStrings("High", (try rowEffortBadge(&frame, multi_level, false)).text);
+    try std.testing.expectEqualStrings("Dual", (try rowEffortBadge(&frame, orch, false)).text);
 }
 
 test "persistent follows native model capabilities, labels and changes of runtime" {
@@ -1457,6 +1463,7 @@ test "persistent follows native model capabilities, labels and changes of runtim
     }
     try composer.chooseEffort(&frame, "persistent");
     try t.expectEqualStrings("persistent", composer.composerEffort(&frame, astra));
+    try t.expectEqual(effort.persistentInk(frame.c.palette), (try rowEffortBadge(&frame, astra, false)).ink.?);
     const other = catalog.find(.{ .runtime = "codex", .model = "no-efforts" }).?;
     try composer.selectRow(&frame, other, null);
     try t.expectEqualStrings("", frame.actions.items[frame.actions.items.len - 1].select_effort);

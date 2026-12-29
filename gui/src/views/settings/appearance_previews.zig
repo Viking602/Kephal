@@ -26,10 +26,12 @@ fn miniWindow(c: *w.UiContext, r: w.Rect, dark: bool) !void {
     pal.wallpaper_blur = outer.wallpaper_blur;
     pal.wallpaper_clarity = outer.wallpaper_clarity;
     c.palette = pal;
-    try previewBackdrop(m.Frame.get(c).s, c, r);
+    var frame = try previewBackdrop(c, r);
+    frame.reference_ink = pal.text_subtle;
     const sidebar = rect(r.x, r.y, 38, r.h);
-    try c.box(sidebar, 0, alpha(pal.sidebar, 0.78));
-    for (0..2) |i| try c.box(rect(sidebar.x + 6 + l.num(i) * 7, sidebar.y + 7, 4, 4), 2, if (i == 0) pal.accent else pal.text_subtle);
+    try ui.glass.staticPanel(c, sidebar, 0, .sidebar, frame);
+    try ui.glass.staticPanel(c, r.inset(.{ .left = 38 }), 0, .stage, frame);
+    for (0..2) |i| try c.box(rect(sidebar.x + 6 + l.num(i) * 7, sidebar.y + 7, 4, 4), 2, if (i == 0) pal.marker else pal.text_subtle);
     const body = r.inset(.{ .left = 44, .right = 6, .top = 9, .bottom = 6 });
     try c.box(rect(body.right() - 36, body.y, 36, 8), 4, pal.accent_surface);
     for ([_]f32{ 0.72, 0.58, 0.40 }, 0..) |width, i| try c.box(rect(body.x, body.y + 18 + 5 * l.num(i), width * body.w, 2), 1, alpha(pal.text_muted, 0.45));
@@ -110,8 +112,7 @@ pub fn modes(p: *l.Pane) !void {
 
     // Resting frosted selection cushion behind the active card + caption (fades cleanly during lift).
     if (rest_k > 0.01) {
-        try ui.glass.paintTabRestPill(c, lens.bounds, 12, rest_k);
-        try c.border(lens.bounds, 12, @splat(0), alpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.34) * rest_k), 1 / c.scale);
+        try lens.paintRest(c, lens.bounds, 12, 1);
     }
 
     for (mode_list, mode_names, tiles, frames, hits, 0..) |mode, name, tile, frame, input, i| {
@@ -119,14 +120,14 @@ pub fn modes(p: *l.Pane) !void {
         const active = i == selected;
         try paintMode(c, frame, mode);
         if (!active or raised > 0.05) {
-            const edge = if (input.focused and c.focus_visible) pal.focus else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
+            const edge = if (input.focused and c.focus_visible) ui.glass.buttonInk(pal, .glass, false) else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
             try c.border(frame, 8, @splat(0), edge, 1 / c.scale);
         }
         if (active and rest_k > 0.01) {
-            const rim_col = if (input.focused and c.focus_visible) pal.focus else pal.accent;
-            try c.border(frame, 8, @splat(0), alpha(rim_col, rim_col[3] * rest_k), 1.5);
+            const rim_col = ui.glass.buttonInk(pal, .glass, false);
+            try c.border(frame, 8, @splat(0), ui.theme.fade(rim_col, 0.72 * rest_k), 1.5);
         } else if (input.focused and c.focus_visible) {
-            try c.border(frame, 8, @splat(0), pal.focus, 1.5);
+            try c.border(frame, 8, @splat(0), ui.glass.buttonInk(pal, .glass, false), 1.5);
         }
         const weight = if (active) w.numericWeight(600) else w.numericWeight(520);
         try c.labelWeight(rect(tile.x, frame.bottom() + 6, tile.w, 18), name, 12, weight, if (active or input.hovered) pal.text else pal.text_muted, true);
@@ -184,38 +185,32 @@ pub fn themes(p: *l.Pane) !void {
         const first = c.scene.items.items.len;
         const clip = c.scene.clips.items.len;
         const ht = try c.tweenInteractive(w.childId(ids[i], 777), if (input.hovered and i != selected and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-        const bg = ui.theme.mix(l.glassTint(pal, 0.62, 0.42), l.glassTint(pal, 0.86, 0.58), ht);
-        const edge = ui.theme.mix(pal.border, pal.border_strong, ht);
-        try c.border(chip, chip_rad, bg, edge, 1 / c.scale);
+        try ui.glass.paintLiquidButtonEx(c, chip, chip_rad, .subtle, input.hovered, input.pressed, false, false, ht, 0, 0, .{});
         if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
     }
 
     if (rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
         try lens.paintRest(c, lens.bounds, chip_rad, 1);
-        try c.border(lens.bounds, chip_rad, @splat(0), alpha(pal.border_strong, (if (pal.dark) @as(f32, 0.65) else 0.55) * rest_k), 1 / c.scale);
     }
     for (g.presets, tiles, hits, 0..) |preset, chip, input, i| {
         if (chip.intersect(p.view).isEmpty()) continue;
         const active = i == selected;
-        if (input.focused and c.focus_visible) try c.border(chip, chip_rad, @splat(0), pal.focus, 1 / c.scale);
+        if (input.focused and c.focus_visible) try ui.glass.buttonFocus(c, chip, chip_rad);
         const tpal = ui.theme.palette(preset, pal.dark);
         const dot = rect(chip.x + 10, chip.y + (chip.h - 13) * 0.5, 13, 13);
-        try c.box(dot, 6.5, tpal.canvas);
-        try c.box(dot, 6.5, tpal.sidebar);
-        {
-            try c.scene.pushClip(c.pixels(dot.inset(.{ .left = 6.5 })), 0);
-            defer c.scene.popClip() catch unreachable;
-            try c.box(dot, 6.5, hex(switch (preset) {
-                .spring_missive => 0x24b3a2,
-                .nebula => 0x8b5cf6,
-                .graphite => 0x2f2f2f,
-                .velvet_eclipse => 0x9a2e4b,
-                .glacier_violet => 0x7c6eb8,
-                .wonder_horizon => 0xc64a9e,
-                .aurora_slate => 0x2b8b84,
-            }));
+        if (active) {
+            try c.box(dot, 6.5, tpal.marker);
+            try c.icon(.check, dot.inset(.all(1)), if (tpal.dark) tpal.canvas else hex(0xffffff));
+        } else {
+            try c.box(dot, 6.5, tpal.canvas);
+            try c.box(dot, 6.5, tpal.sidebar);
+            {
+                try c.scene.pushClip(c.pixels(dot.inset(.{ .left = 6.5 })), 0);
+                defer c.scene.popClip() catch unreachable;
+                try c.box(dot, 6.5, tpal.marker);
+            }
+            try c.border(dot, 6.5, @splat(0), tpal.border_strong, 1 / c.scale);
         }
-        try c.border(dot, 6.5, @splat(0), tpal.border_strong, 1 / c.scale);
         const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
         try c.labelWeight(chip.inset(.{ .left = 29 }), preset.label(), 12, weight, if (active or input.hovered) pal.text else pal.text_muted, false);
     }
@@ -224,96 +219,36 @@ pub fn themes(p: *l.Pane) !void {
     }
 }
 
-pub const wallpapers = [_]m.Str{ "", "preset:alpine-dusk", "preset:prism-waves", "preset:celestial-bloom" };
+const art = ui.wallpaper_art;
+pub const wallpapers = blk: {
+    var ids: [art.presets.len + 1]m.Str = undefined;
+    ids[0] = "";
+    for (art.presets, 1..) |spec, i| ids[i] = spec.id;
+    break :blk ids;
+};
 
-fn sky(c: *w.UiContext, r: w.Rect, inks: [4]w.Color) !void {
-    const q = c.pixels(r);
-    try c.scene.gradient(q, 6 * c.scale, false, .{ q[0], q[1], q[0] + q[2] * 0.12, q[1] + q[3] }, &.{
-        .{ .at = 0, .color = inks[0] },    .{ .at = 0.42, .color = inks[1] },
-        .{ .at = 0.68, .color = inks[2] }, .{ .at = 1, .color = inks[3] },
-    });
+// Map saved aliases to the same preset the desktop actually displays.
+fn canonical(ref: m.Str) m.Str {
+    const preset = art.matchPreset(ref) orelse return ref;
+    for (art.presets) |spec| if (spec.preset == preset) return spec.id;
+    return ref;
 }
 
 fn scenic(c: *w.UiContext, s: *m.SettingsState, r: w.Rect, index: usize, softness: f32) !void {
-    const q = c.pixels(r);
     if (r.isEmpty()) return;
-    try c.scene.pushClip(q, 6 * c.scale);
-    defer c.scene.popClip() catch unreachable;
-    if (index != 2) {
-        const fade = std.math.clamp(softness, 0, 1);
-        if (fade < 1) try c.scene.glyph(q, try landscape(c, s, index, false), @splat(1), true);
-        if (fade > 0) try c.scene.glyph(q, try landscape(c, s, index, true), .{ 1, 1, 1, fade }, true);
-        return;
-    }
-    try sky(c, r, .{ hex(0x141938), hex(0x3d346d), hex(0x775590), hex(0x2e2452) });
-    const center = .{ q[0] + q[2] * 0.52, q[1] + q[3] * 0.52 };
-    for ([_]f32{ 0.34, 0.58, 0.84 }) |radius| {
-        const glow = alpha(hex(0xe1d8ff), 0.45 - softness * 0.30);
-        try c.scene.gradient(q, 0, true, .{ center[0], center[1], radius * q[3] * 1.2, 0 }, &.{
-            .{ .at = 0.79 - softness * 0.22, .color = @splat(0) }, .{ .at = 0.83, .color = glow }, .{ .at = 0.87 + softness * 0.12, .color = @splat(0) },
-        });
-    }
-    for (0..22) |i| {
-        const x = r.x + r.w * l.num((i * 37 + 7) % 97) / 100;
-        const y = r.y + r.h * l.num((i * 23 + 9) % 95) / 100;
-        const size = r.h * (if (i % 4 == 0) @as(f32, 0.036) else 0.019);
-        try c.box(rect(x, y, size, size), size / 2, alpha(hex(0xfff4e8), 0.85 - softness * 0.75));
-    }
+    const q = c.pixels(r);
+    const fade = std.math.clamp(softness, 0, 1);
+    if (fade < 1) try c.scene.glyph(q, try landscape(c, s, index, false), @splat(1), true);
+    if (fade > 0) try c.scene.glyph(q, try landscape(c, s, index, true), .{ 1, 1, 1, fade }, true);
 }
 
-// Rasterize the two strip-based landscapes once per atlas. A sharp and a soft
-// endpoint bound the cache even during a continuous drag or a window resize.
-const thumb_w = 160;
-const thumb_h = 80;
 fn landscape(c: *w.UiContext, s: *m.SettingsState, index: usize, soft: bool) !ui.scene.Rect {
     bindThumbAtlas(s, c);
-    const key = w.childId(m.id("wallpaper.landscape"), 2 * index + @as(usize, @intFromBool(soft)));
+    const key = w.childId(m.id("wallpaper.landscape"), 4 * index + @as(usize, @intFromBool(soft)) + 2 * @as(usize, @intFromBool(c.palette.dark)));
     if (s.wp_thumb_cache.get(key)) |uv| return uv;
     try s.wp_thumb_cache.ensureUnusedCapacity(s.allocator, 1);
-    const pixels = try c.temp().alloc(u8, thumb_w * thumb_h * 4);
-    const inks: [4]w.Color = if (index == 0)
-        .{ hex(0x19294d), hex(0x747eab), hex(0xf2bd9f), hex(0x6876a4) }
-    else
-        .{ hex(0x192448), hex(0x33486f), hex(0x455e83), hex(0x29496b) };
-    const softness: f32 = @floatFromInt(@intFromBool(soft));
-    const mix = ui.theme.mix;
-    for (0..thumb_w) |x| {
-        const u = (l.num(x) + 0.5) / thumb_w;
-        const heights = [4]f32{
-            0.52 + 0.075 * @sin(u * 5.4 + 0.6) + 0.032 * @sin(u * 11.7 + 1.9) - 0.04 * @cos(u * 2.8),
-            0.62 + 0.065 * @sin(u * 4.6 + 2.2) + 0.038 * @cos(u * 9.8 + 0.4),
-            0.73 + 0.055 * @cos(u * 5.1 + 1.1) + 0.028 * @sin(u * 13.2 + 2.7),
-            0.84 + 0.045 * @sin(u * 3.9 + 3.0) + 0.020 * @cos(u * 10.5 + 0.9),
-        };
-        const crests = [3]f32{ 0.25 + 0.14 * @sin(u * 4.2 + 0.5), 0.50 + 0.17 * @sin(u * 3.4 + 1.9), 0.76 + 0.13 * @cos(u * 3.9 + 0.8) };
-        for (0..thumb_h) |y| {
-            const v = (l.num(y) + 0.5) / thumb_h;
-            const t = (v + 0.48 * u) / 1.0576;
-            var color = if (t < 0.42) mix(inks[0], inks[1], t / 0.42) else if (t < 0.68) mix(inks[1], inks[2], (t - 0.42) / 0.26) else mix(inks[2], inks[3], (t - 0.68) / 0.32);
-            if (index == 0) {
-                const dx = (u - 0.72) * 2;
-                const dy = v - 0.34;
-                const r = @sqrt(dx * dx + dy * dy) * 2;
-                const edge = 0.20 + 0.25 * softness;
-                const glow = if (r < edge) 1 - 0.58 * std.math.clamp((r - 0.12) / (edge - 0.12), 0, 1) else 0.42 * (1 - r) / (1 - edge);
-                color = mix(color, mix(hex(0xffebcd), hex(0xffd6b1), r / edge), glow);
-                const fade = 0.012 + softness * 0.15;
-                for (heights, [_]u24{ 0x6d7894, 0x485979, 0x334463, 0x172640 }) |h, ink| {
-                    color = mix(color, hex(ink), 0.5 + (v - h) / (2 * fade));
-                }
-            } else {
-                const span = 0.14 + softness * 0.16;
-                for (crests, [_]u24{ 0x60f0d5, 0xbca4ff, 0xf5b2a0 }) |h, ink| {
-                    const a = (0.94 - 0.36 * softness) * std.math.clamp((v - h + span) / (span - 0.026), 0, 1);
-                    const crest = mix(hex(ink), hex(0xffffff), (0.42 - 0.35 * softness) * std.math.clamp((v - h + 0.026) / 0.026, 0, 1));
-                    color = mix(color, crest, a * (1 - @max(0, v - h) / span));
-                }
-            }
-            const off = (y * thumb_w + x) * 4;
-            for (color, 0..) |channel, i| pixels[off + i] = @intFromFloat(@round(channel * 255));
-        }
-    }
-    const uv = try c.text.cacheColorRect(thumb_w, thumb_h, pixels);
+    const gen = try art.generatePreset(c.temp(), art.presets[index].preset, c.palette.dark, if (soft) 102 else 160, if (soft) 64 else 100);
+    const uv = try c.text.cacheColorRect(@intCast(gen.width), @intCast(gen.height), gen.rgba);
     s.wp_thumb_cache.putAssumeCapacity(key, uv);
     return uv;
 }
@@ -326,17 +261,26 @@ fn bindThumbAtlas(s: *m.SettingsState, c: *w.UiContext) void {
     }
 }
 
-fn wallpaperCaption(c: *w.UiContext, frame: w.Rect, label: m.Str) !void {
+fn wallpaperCaption(c: *w.UiContext, frame: w.Rect, label: m.Str, source: enum { preset, custom }) !void {
     const bar = rect(frame.x, frame.bottom() - 20, frame.w, 20);
-    const q = c.pixels(bar);
-    const ink = hex(0x0a0e18);
-    try c.scene.gradient(q, 0, false, .{ q[0], q[1], q[0], q[1] + q[3] }, &.{
-        .{ .at = 0, .color = alpha(ink, 0.14) },
-        .{ .at = 0.32, .color = alpha(ink, 0.64) },
-        .{ .at = 0.8, .color = ink },
-        .{ .at = 1, .color = ink },
-    });
-    try c.labelWeight(bar.inset(.symmetric(6, 0)), label, 10.5, .medium, hex(0xffffff), false);
+    const dark = c.palette.dark;
+    const shade = if (dark) hex(0x0a0e18) else hex(0xf7f8fa);
+    const ink = if (dark) hex(0xffffff) else hex(0x17191e);
+    if (ui.theme.system_high_contrast or c.palette.glass_level <= 0.005) {
+        try c.box(bar, 0, shade);
+    } else {
+        // Reach the required contrast just above the glyphs. Custom photos
+        // can have the opposite brightness to the current appearance.
+        const strength: f32 = if (source == .custom) 0.64 else 0.38;
+        const q = c.pixels(rect(frame.x, frame.bottom() - 28, frame.w, 28));
+        try c.scene.gradient(q, 0, false, .{ q[0], q[1], q[0], q[1] + q[3] }, &.{
+            .{ .at = 0, .color = alpha(shade, 0) },
+            .{ .at = 0.18, .color = alpha(shade, strength * 0.25) },
+            .{ .at = 0.42, .color = alpha(shade, strength) },
+            .{ .at = 1, .color = alpha(shade, strength + 0.12) },
+        });
+    }
+    try c.labelWeight(bar.inset(.symmetric(6, 0)), label, 10.5, .medium, ink, false);
 }
 
 fn cacheThumb(s: *m.SettingsState, c: *w.UiContext, wp: m.CustomWallpaper) !?ui.scene.Rect {
@@ -360,67 +304,41 @@ fn defaultPercent(kind: PreviewKind) u8 {
     };
 }
 
-fn settingsSliderPreview(c: *w.UiContext, s: *m.SettingsState, r: w.Rect, kind: PreviewKind, value: u8, wallpaper_key: m.Str) !void {
-    const fraction = l.num(value) / 100;
-    const pal = c.palette;
-    if (kind == .glass) {
-        const q = c.pixels(r);
-        try c.scene.pushClip(q, 6 * c.scale);
-        defer c.scene.popClip() catch unreachable;
-        const gcols: [3]u24 = switch (pal.preset) {
-            .spring_missive => if (pal.dark) .{ 0x132f34, 0x1e4745, 0x393424 } else .{ 0x88dccb, 0xd9ece3, 0xebd29e },
-            .nebula => if (pal.dark) .{ 0x1e1a48, 0x43247a, 0x163e5c } else .{ 0xb89dfb, 0xd9d4f8, 0x95d5fa },
-            .graphite => if (pal.dark) .{ 0x1a1d24, 0x2f3542, 0x14171d } else .{ 0xd2d7e0, 0xeff2f7, 0xc6cdd8 },
-            .velvet_eclipse => if (pal.dark) .{ 0x0a070a, 0x6e2342, 0x3e254d } else .{ 0xe8c49a, 0xebb9c8, 0xd4c2e0 },
-            .glacier_violet => if (pal.dark) .{ 0x080912, 0x4d4682, 0x2a436e } else .{ 0xdde4f4, 0xcac2ee, 0xa8c2e6 },
-            .wonder_horizon => if (pal.dark) .{ 0x0d0614, 0x8d3475, 0x4f6a7e } else .{ 0xefd1c2, 0xe8b2d6, 0xbad0df },
-            .aurora_slate => if (pal.dark) .{ 0x060b10, 0x246b6b, 0x243d78 } else .{ 0xbbe9f4, 0x9edcd7, 0xa5c0e4 },
-        };
-        try c.scene.gradient(q, 6 * c.scale, false, .{ q[0], q[1], q[0] + q[2], q[1] + q[3] }, &.{
-            .{ .at = 0, .color = hex(gcols[0]) },
-            .{ .at = 0.51, .color = hex(gcols[1]) },
-            .{ .at = 1, .color = hex(gcols[2]) },
-        });
-        // Subtle glowing ambient orbs visible through the frosted "Aa" pill
-        const orb1 = switch (pal.preset) {
-            .spring_missive => alpha(hex(if (pal.dark) 0x4ad4c2 else 0x209e90), 0.55),
-            .nebula => alpha(hex(if (pal.dark) 0xa78bfa else 0x7c3aed), 0.52),
-            .graphite => alpha(hex(if (pal.dark) 0xe4eaf2 else 0x1c2028), 0.42),
-            .velvet_eclipse => alpha(hex(if (pal.dark) 0xcfa06a else 0x9a2e4b), 0.58),
-            .glacier_violet => alpha(hex(if (pal.dark) 0xdde4f4 else 0x7c6eb8), 0.54),
-            .wonder_horizon => alpha(hex(if (pal.dark) 0xd7b7a6 else 0xc64a9e), 0.56),
-            .aurora_slate => alpha(hex(if (pal.dark) 0xbbe9f4 else 0x2b8b84), 0.56),
-        };
-        const orb2 = switch (pal.preset) {
-            .spring_missive => alpha(hex(if (pal.dark) 0xe0c486 else 0xfff0c4), 0.72),
-            .nebula => alpha(hex(if (pal.dark) 0x38bdf8 else 0x60b8ff), 0.65),
-            .graphite => alpha(hex(if (pal.dark) 0x6ec6a2 else 0xffffff), 0.72),
-            .velvet_eclipse => alpha(hex(if (pal.dark) 0x9a2e4b else 0xcfa06a), 0.68),
-            .glacier_violet => alpha(hex(if (pal.dark) 0x7c6eb8 else 0x4a6da8), 0.66),
-            .wonder_horizon => alpha(hex(if (pal.dark) 0xc64a9e else 0x4f6a7e), 0.68),
-            .aurora_slate => alpha(hex(if (pal.dark) 0x2b8b84 else 0x243d78), 0.68),
-        };
-        try c.box(rect(r.x + 5, r.y + 3, 14, 14), 7, orb1);
-        try c.box(rect(r.right() - 19, r.bottom() - 15, 14, 14), 7, orb2);
+fn previewBackdrop(c: *w.UiContext, r: w.Rect) !ui.wallpaper.Frame {
+    var frame = c.wallpaper;
+    try ui.glass.paintThemeBackdrop(c, r, 0);
+    if (frame.base == 0 or c.viewport.isEmpty()) return .{};
+    const b = frame.bounds;
+    const sx = r.w / c.viewport.w;
+    const sy = r.h / c.viewport.h;
+    frame.bounds = rect(r.x + (b.x - c.viewport.x) * sx, r.y + (b.y - c.viewport.y) * sy, b.w * sx, b.h * sy);
+    try c.scene.image(c.pixels(frame.bounds), 0, frame.base, .{ 0, 0, 1, 1 }, frame.revision);
+    try c.box(r, 0, alpha(c.palette.canvas, 0.20));
+    try ui.glass.paintBackdropAtmosphere(c, r, 0, true);
+    return frame;
+}
 
-        const tile = r.inset(.symmetric(6, 4));
-        const clear_u = ui.theme.glassClearMix(fraction);
-        const pill_a: f32 = if (fraction <= 0.005) 0.98 else ui.theme.glassTint(if (pal.dark) 0.58 else 0.68, fraction);
-        const pill_fill = alpha(if (pal.dark) pal.panel_opaque else hex(0xffffff), pill_a);
-        const rim_a: f32 = if (pal.dark) 0.28 + 0.16 * clear_u else 0.86 + 0.10 * clear_u;
-        try c.border(tile, 4.5, pill_fill, alpha(hex(0xffffff), rim_a), 1 / c.scale);
-        try c.labelWeight(tile, "Aa", 10.5, .semibold, pal.text, true);
-    } else {
-        const preset = l.selected(&wallpapers, wallpaper_key);
-        try scenic(c, s, r, if (preset == 0) 0 else preset - 1, if (kind == .blur) fraction else 0);
-        if (kind == .clarity) {
-            const veil = if (pal.dark) hex(0x0b1220) else hex(0xf8fafc);
-            const ink = if (pal.dark) hex(0xffffff) else pal.text;
-            try c.box(r, 6, alpha(veil, (if (pal.dark) @as(f32, 0.70) else 0.78) * fraction));
-            try c.labelWeight(r, "Aa", 12, .semibold, ink, true);
+fn settingsSliderPreview(c: *w.UiContext, s: *m.SettingsState, r: w.Rect, kind: PreviewKind, value: u8) !void {
+    try c.scene.pushClip(c.pixels(r), 6 * c.scale);
+    defer c.scene.popClip() catch unreachable;
+    const saved = c.palette;
+    defer c.palette = saved;
+    const fraction = l.num(value) / 100;
+    if (kind == .glass and !s.reduceTransparency() and !ui.theme.system_high_contrast) c.palette.glass_level = fraction;
+    const frame = try previewBackdrop(c, r);
+    if (kind != .blur) {
+        if (kind == .clarity and frame.base != 0) {
+            var sample = ui.theme.palette(saved.preset, saved.dark);
+            sample.wallpaper_clarity = fraction;
+            ui.wallpaper.adaptInk(&sample);
+            c.palette.text = sample.text;
+            c.palette.text_subtle = sample.text_subtle;
         }
+        const tile = r.inset(.{ .left = 4, .right = 4, .top = 3, .bottom = 3 });
+        try ui.glass.staticPanel(c, tile, 4.5, .stage, frame);
+        try c.labelWeight(tile, "Aa", 11, .medium, c.palette.text_subtle, true);
     }
-    try c.border(r, 6, @splat(0), pal.border, 1 / c.scale);
+    try c.border(r, 6, @splat(0), saved.border, 1 / c.scale);
 }
 
 fn tactileSlider(c: *w.UiContext, key: u64, r: w.Rect, value_pct: i32, default_pct: u8) !struct { changed: bool, pct: u8 } {
@@ -489,7 +407,7 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
     try c.icon(.rotate_ccw, l.centered(reset_r, 12.5, 12.5), if (is_default) alpha(pal.icon_muted, 0.34) else pal.icon_muted);
 
     try l.numericLabel(c, pct_r, try p.f.fmt("{d}%", .{shown_pct}), 12, pal.text);
-    try settingsSliderPreview(c, p.f.s, swatch, kind, shown_pct, p.f.s.prefs.Wallpaper);
+    try settingsSliderPreview(c, p.f.s, swatch, kind, shown_pct);
     if (kind == .glass and shown_pct == 0) {
         const s = p.f.s;
         const fix_lbl = s.local("Restore 60% frost", "恢复 60% 磨砂");
@@ -507,67 +425,19 @@ pub fn sliderRow(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, kind: PreviewK
 
 fn wallpaperBadgeName(s: *const m.SettingsState, ref: m.Str) m.Str {
     if (ref.len == 0) return s.local("Default theme gradient", "默认主题渐变");
-    if (m.equal(ref, "preset:alpine-dusk")) return s.local("Alpine Dusk", "远山叠影");
-    if (m.equal(ref, "preset:prism-waves")) return s.local("Prism Waves", "流光折波");
-    if (m.equal(ref, "preset:celestial-bloom")) return s.local("Starlight", "星海浮光");
+    for (art.presets) |spec| if (m.equal(canonical(ref), spec.id)) return s.local(spec.name_en, spec.name_zh);
     return std.fs.path.basename(ref);
 }
 
-fn previewBackdrop(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
-    const pal = c.palette;
-    const wp = s.prefs.Wallpaper;
-    const blur = pal.wallpaper_blur;
-    const clarity = pal.wallpaper_clarity;
-    const preset_idx = l.selected(&wallpapers, wp);
-    if (wp.len > 0 and preset_idx > 0 and m.equal(wallpapers[preset_idx], wp)) {
-        try scenic(c, s, r, preset_idx - 1, blur);
-    } else if (wp.len > 0) {
-        var painted_custom = false;
-        for (s.data.custom_wallpapers) |cw| {
-            if (m.equal(cw.ref, wp)) {
-                if (try cacheThumb(s, c, cw)) |uv| {
-                    const sx = r.w / l.num(cw.thumb_w);
-                    const sy = r.h / l.num(cw.thumb_h);
-                    const factor = if (m.equal(s.prefs.WallpaperFit, "contain")) @min(sx, sy) else @max(sx, sy);
-                    const width = l.num(cw.thumb_w) * factor;
-                    const height = l.num(cw.thumb_h) * factor;
-                    try c.box(r, 0, pal.canvas);
-                    try c.scene.pushClip(c.pixels(r), 0);
-                    defer c.scene.popClip() catch unreachable;
-                    const image = rect(r.x + (r.w - width) / 2, r.y + (r.h - height) / 2, width, height);
-                    try c.scene.glyph(c.pixels(image), uv, @splat(1), true);
-                    if (blur > 0.001) try c.scene.backdropBlur(c.pixels(r), 0, blur * 4 * c.scale);
-                    painted_custom = true;
-                }
-                break;
-            }
-        }
-        if (!painted_custom) try scenic(c, s, r, 0, blur);
-    } else {
-        const scale = c.scale;
-        defer c.scale = scale;
-        const zoom = r.w / 1200;
-        c.scale *= zoom;
-        try ui.glass.paintThemeBackdrop(c, desktopRect(r, zoom), 9 / zoom);
-    }
-    if (wp.len > 0 and clarity > 0) {
-        const veil = if (pal.dark) hex(0x0b1220) else hex(0xf8fafc);
-        try c.box(r, 0, alpha(veil, clarity * 0.45));
-    }
-}
-
-fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !void {
+fn paintMiniWorkbenchPreview(c: *w.UiContext, r: w.Rect) !void {
     const pal = c.palette;
     try c.scene.pushClip(c.pixels(r), 9 * c.scale);
     defer c.scene.popClip() catch unreachable;
-    try previewBackdrop(s, c, r);
-    const opaque_mode = s.reduceTransparency() or pal.glass_level <= 0.01;
-    const panel_alpha: f32 = if (opaque_mode) 0.98 else ui.theme.glassTint(if (pal.dark) 0.70 else 0.80, pal.glass_level);
+    const frame = try previewBackdrop(c, r);
 
     // Mini window topbar with subtle window chrome dots
     const bar = rect(r.x, r.y, r.w, 13);
-    try c.box(bar, 0, alpha(pal.toolbar, panel_alpha));
-    try c.box(rect(bar.x, bar.bottom() - 1 / c.scale, bar.w, 1 / c.scale), 0, alpha(pal.border, 0.55));
+    try ui.glass.staticPanel(c, bar, 0, .toolbar, frame);
     for ([_]f32{ 0.55, 0.40, 0.28 }, 0..) |op, i|
         try c.box(rect(bar.x + 6 + l.num(i) * 6, bar.y + 4.5, 3.5, 3.5), 1.75, alpha(pal.text_subtle, op));
 
@@ -575,8 +445,8 @@ fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !v
     const inner = rect(r.x + 5, bar.bottom() + 5, r.w - 10, r.h - 23);
     const side = rect(inner.x, inner.y, 34, inner.h);
     const main = rect(side.right() + 5, inner.y, inner.w - 39, inner.h);
-    try c.border(side, 5, alpha(pal.sidebar, panel_alpha), alpha(pal.border, 0.65), 1 / c.scale);
-    try c.border(main, 5, alpha(pal.surface_raised, panel_alpha), alpha(pal.border, 0.65), 1 / c.scale);
+    try ui.glass.staticPanel(c, side, 5, .sidebar, frame);
+    try ui.glass.staticPanel(c, main, 5, .stage, frame);
 
     // Sidebar indicator bars
     try c.box(rect(side.x + 4, side.y + 5, side.w - 8, 5), 2.5, alpha(pal.accent, 0.72));
@@ -584,15 +454,12 @@ fn paintMiniWorkbenchPreview(s: *m.SettingsState, c: *w.UiContext, r: w.Rect) !v
     try c.box(rect(side.x + 4, side.y + 19.5, side.w - 14, 3.5), 1.75, alpha(pal.text_muted, 0.18));
 
     // Mini chat stage: user bubble, assistant prose lines, bottom composer pill
-    const wp = s.prefs.Wallpaper;
-    const clarity = pal.wallpaper_clarity;
-    const ink_k: f32 = if (wp.len > 0) 0.5 + 0.5 * clarity else 0.65;
     try c.box(rect(main.right() - 36, main.y + 5, 30, 7), 3.5, pal.message_surface);
-    try c.box(rect(main.x + 6, main.y + 16, main.w - 14, 3.5), 1.75, alpha(pal.text, 0.42 * ink_k + 0.16));
-    try c.box(rect(main.x + 6, main.y + 23, (main.w - 14) * 0.68, 3.5), 1.75, alpha(pal.text_subtle, 0.34 * ink_k + 0.12));
+    try c.box(rect(main.x + 6, main.y + 16, main.w - 14, 3.5), 1.75, alpha(pal.text, 0.56));
+    try c.box(rect(main.x + 6, main.y + 23, (main.w - 14) * 0.68, 3.5), 1.75, alpha(pal.text_subtle, 0.45));
     const comp = rect(main.x + 5, main.bottom() - 16, main.w - 10, 12);
-    try c.border(comp, 5, pal.surface_raised, alpha(pal.border, 0.8), 1 / c.scale);
-    try c.box(rect(comp.right() - 9.5, comp.y + 3, 6, 6), 3, pal.accent_fill);
+    try c.border(comp, 5, pal.surface_raised, pal.border, 1 / c.scale);
+    try ui.glass.paintLiquidButton(c, rect(comp.right() - 9.5, comp.y + 3, 6, 6), 3, .accent, false, false, false, false, 0, 0, .{});
 
     try c.border(r, 9, @splat(0), pal.border_strong, 1 / c.scale);
 }
@@ -608,9 +475,7 @@ fn collectCustomWallpapers(s: *const m.SettingsState, c: *w.UiContext) ![]const 
     }
     const active_ref = s.prefs.Wallpaper;
     if (active_ref.len > 0) {
-        const is_preset = for (wallpapers) |k| {
-            if (m.equal(k, active_ref)) break true;
-        } else false;
+        const is_preset = art.matchPreset(active_ref) != null;
         const in_custom = for (items.items) |existing| {
             if (m.equal(existing.ref, active_ref)) break true;
         } else false;
@@ -620,7 +485,7 @@ fn collectCustomWallpapers(s: *const m.SettingsState, c: *w.UiContext) ![]const 
 }
 
 /// Unified Wallpaper card body: Mini-Workbench live preview + action buttons on top,
-/// compact 5-tile gallery strip (plus uploaded custom wallpapers) below, and conditional
+/// compact gallery strip (plus uploaded custom wallpapers) below, and conditional
 /// blur / clarity / fit rows only when a wallpaper is active.
 pub fn wallpaperSection(p: *l.Pane) !void {
     const f = p.f;
@@ -648,7 +513,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     const hero = p.spacedRow(hero_h, 14);
     if (!hero.intersect(p.view).isEmpty()) {
         const preview_r = rect(hero.x, hero.y + (if (wide) (hero.h - preview_h) / 2 else 0), preview_w, preview_h);
-        try paintMiniWorkbenchPreview(s, c, preview_r);
+        try paintMiniWorkbenchPreview(c, preview_r);
 
         const meta_x = if (wide) preview_r.right() + 16 else hero.x;
         const meta_y = if (wide) hero.y + (hero.h - meta_h) / 2 else preview_r.bottom() + 12;
@@ -702,7 +567,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
 
     // ── Bottom Gallery Strip: 5 Built-in Tiles + Custom Uploaded Tiles ──
     const custom_items = try collectCustomWallpapers(s, c);
-    const total_tiles = 5 + custom_items.len;
+    const total_tiles = wallpapers.len + 1 + custom_items.len;
     const tile_gap: f32 = 8;
     const preferred_w: f32 = 82;
     const tile_h: f32 = 50;
@@ -710,13 +575,10 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     const cols: usize = @min(max_cols, @max(5, total_tiles));
     const tile_w: f32 = @min(preferred_w, @max(54, (p.body.w - tile_gap * l.num(cols - 1)) / l.num(cols)));
 
-    const preset_labels = [_]m.Str{
-        s.local("None", "无壁纸"),
-        s.local("Alpine Dusk", "远山叠影"),
-        s.local("Prism Waves", "流光折波"),
-        s.local("Starlight", "星海浮光"),
-        s.local("Add", "添加"),
-    };
+    var preset_labels: [wallpapers.len + 1]m.Str = undefined;
+    preset_labels[0] = s.local("None", "无壁纸");
+    for (art.presets, 1..) |spec, i| preset_labels[i] = s.local(spec.name_en, spec.name_zh);
+    preset_labels[wallpapers.len] = s.local("Add", "添加");
 
     const sel_count = wallpapers.len + custom_items.len;
     const sel_tiles = try c.temp().alloc(w.Rect, sel_count);
@@ -729,7 +591,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
 
     var grid_row: w.Rect = undefined;
     for (0..total_tiles) |place| {
-        const slot = if (place == 0) 0 else if (place <= custom_items.len) place + 4 else place - custom_items.len;
+        const slot = if (place == 0) 0 else if (place <= custom_items.len) place + wallpapers.len else place - custom_items.len;
         if (place % cols == 0) {
             grid_row = p.spacedRow(tile_h, 8);
         }
@@ -738,10 +600,10 @@ pub fn wallpaperSection(p: *l.Pane) !void {
         if (slot == wallpapers.len) {
             add_frame = frame;
         } else {
-            const val = if (slot < wallpapers.len) wallpapers[slot] else custom_items[slot - 5].ref;
-            if (m.equal(s.prefs.Wallpaper, val)) active_wp_idx = sel_idx;
+            const val = if (slot < wallpapers.len) wallpapers[slot] else custom_items[slot - wallpapers.len - 1].ref;
+            if (m.equal(canonical(s.prefs.Wallpaper), val)) active_wp_idx = sel_idx;
             sel_tiles[sel_idx] = frame;
-            sel_ids[sel_idx] = if (slot < wallpapers.len) w.childId(m.id("wallpaper"), slot) else w.childId(m.id("wallpaper.custom"), slot - 5);
+            sel_ids[sel_idx] = if (slot < wallpapers.len) w.childId(m.id("wallpaper"), slot) else w.childId(m.id("wallpaper.custom"), slot - wallpapers.len - 1);
             sel_slots[sel_idx] = slot;
             sel_idx += 1;
         }
@@ -751,7 +613,7 @@ pub fn wallpaperSection(p: *l.Pane) !void {
     const wp_selected = wp_choice.index;
     if (wp_choice.activated and wp_choice.changed) {
         const slot = sel_slots[wp_selected];
-        const next_val = if (slot < wallpapers.len) wallpapers[slot] else custom_items[slot - 5].ref;
+        const next_val = if (slot < wallpapers.len) wallpapers[slot] else custom_items[slot - wallpapers.len - 1].ref;
         s.prefs.Wallpaper = next_val;
         try f.emit(.{ .set_wallpaper = next_val });
     }
@@ -762,13 +624,13 @@ pub fn wallpaperSection(p: *l.Pane) !void {
         if (frame.intersect(p.view).isEmpty()) continue;
         const active = i == wp_selected;
         if (slot < wallpapers.len) {
-            const edge = if (input.focused and c.focus_visible) pal.focus else if (active and wp_rest_k > 0.01) pal.accent else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
+            const edge = if (input.focused and c.focus_visible) ui.glass.buttonInk(pal, .glass, false) else if (active and wp_rest_k > 0.01) ui.glass.buttonInk(pal, .glass, false) else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
             {
                 try c.scene.pushClip(c.pixels(frame), 8 * c.scale);
                 defer c.scene.popClip() catch unreachable;
-                const art = rect(frame.x, frame.y, frame.w, 50);
+                const thumbnail = rect(frame.x, frame.y, frame.w, 50);
                 if (slot > 0) {
-                    try scenic(c, s, art, slot - 1, 0);
+                    try scenic(c, s, thumbnail, slot - 1, 0);
                 } else {
                     const prev_scale = c.scale;
                     defer c.scale = prev_scale;
@@ -776,12 +638,12 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                     c.scale *= zoom;
                     try ui.glass.paintThemeBackdrop(c, desktopRect(frame, zoom), 0);
                 }
-                try wallpaperCaption(c, frame, preset_labels[slot]);
+                try wallpaperCaption(c, frame, preset_labels[slot], .preset);
             }
             try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(if (active and wp_rest_k > 0.01) 2 * c.scale else 1), false);
             if (active and wp_rest_k > 0.01) try w.selectionBadge(c, rect(frame.right() - 18, frame.y + 4, 14, 14));
         } else {
-            const ci = slot - 5;
+            const ci = slot - wallpapers.len - 1;
             const item = custom_items[ci];
             const del_rect = rect(frame.right() - 19, frame.y + 4, 15, 15);
             const del_in = try c.control(w.childId(m.id("wallpaper.delete"), ci), del_rect, true);
@@ -794,14 +656,15 @@ pub fn wallpaperSection(p: *l.Pane) !void {
                     try c.box(frame, 8, if (input.hovered) pal.surface_hover else pal.canvas);
                     try c.icon(.image, l.centered(rect(frame.x, frame.y, frame.w, frame.h - 16), 16, 16), pal.text_muted);
                 }
-                try wallpaperCaption(c, frame, m.fallback(item.name, std.fs.path.basename(item.ref)));
+                try wallpaperCaption(c, frame, m.fallback(item.name, std.fs.path.basename(item.ref)), .custom);
             }
-            const edge = if (active and wp_rest_k > 0.01) pal.accent else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
+            const edge = if (active and wp_rest_k > 0.01) ui.glass.buttonInk(pal, .glass, false) else if (input.hovered and c.pressed == null) pal.border_strong else pal.border;
             try c.border(frame, 8, @splat(0), edge, if (active and wp_rest_k > 0.01) 2 else 1 / c.scale);
             if (active and wp_rest_k > 0.01) try w.selectionBadge(c, rect(frame.x + 4, frame.y + 4, 14, 14));
             if (input.hovered or del_in.hovered or (del_in.focused and c.focus_visible)) {
-                try c.box(del_rect, 7.5, if (del_in.hovered) pal.danger else alpha(hex(0x0f172a), 0.68));
-                try c.icon(.x, l.centered(del_rect, 9.5, 9.5), hex(0xffffff));
+                try c.box(del_rect, 7.5, if (pal.dark) hex(0x18191b) else hex(0xfcfcfd));
+                if (del_in.focused and c.focus_visible) try ui.glass.buttonFocus(c, del_rect, 7.5);
+                try c.icon(.x, l.centered(del_rect, 9.5, 9.5), ui.glass.buttonInk(pal, if (del_in.hovered or del_in.focused) .danger else .glass, false));
             }
             if (del_in.clicked) {
                 if (active) s.prefs.Wallpaper = "";
@@ -814,12 +677,12 @@ pub fn wallpaperSection(p: *l.Pane) !void {
             const add_id = w.childId(m.id("wallpaper"), wallpapers.len);
             const input = try c.control(add_id, frame, true);
             const add_ht = try c.tweenInteractive(w.childId(add_id, 777), if (input.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const edge = if (input.focused and c.focus_visible) pal.focus else ui.theme.mix(pal.border_strong, pal.accent, add_ht * 0.45);
-            const bg = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), add_ht);
+            const edge = if (input.focused and c.focus_visible) ui.glass.buttonInk(pal, .glass, false) else ui.theme.mix(pal.border_strong, ui.glass.buttonInk(pal, .glass, false), add_ht * 0.45);
+            const bg = ui.theme.mixSurface(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), add_ht);
             try c.box(frame, 8, bg);
             try c.scene.border(c.pixels(frame), 8 * c.scale, @splat(0), edge, @splat(1), true);
-            try c.icon(.plus, rect(frame.x + (frame.w - 14) / 2, frame.y + 11, 14, 14), ui.theme.mix(pal.icon_muted, pal.accent, add_ht));
-            try c.labelWeight(rect(frame.x + 4, frame.y + 28, frame.w - 8, 16), preset_labels[wallpapers.len], 10.5, .medium, ui.theme.mix(pal.text_muted, pal.accent, add_ht), true);
+            try c.icon(.plus, rect(frame.x + (frame.w - 14) / 2, frame.y + 11, 14, 14), ui.theme.mix(pal.icon_muted, ui.glass.buttonInk(pal, .glass, false), add_ht));
+            try c.labelWeight(rect(frame.x + 4, frame.y + 28, frame.w - 8, 16), preset_labels[wallpapers.len], 10.5, .medium, ui.theme.mix(pal.text_muted, ui.glass.buttonInk(pal, .glass, false), add_ht), true);
             if (input.clicked) try f.emit(.choose_wallpaper_file);
         }
     }
@@ -1103,7 +966,7 @@ fn fontPicker(p: *l.Pane, key: u64, title: m.Str, desc: m.Str, code: bool, divid
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        try c.labelWeight(trigger.inset(.{ .left = 14, .right = 28 }), display, 12.5, .medium, pal.text, false);
+        try c.labelWeight(trigger.inset(.{ .left = 14, .right = 28 }), display, 12.5, .medium, ui.glass.buttonInk(pal, .subtle, false), false);
         try l.rotatedIcon(c, .chevron_down, rect(trigger.right() - 24, trigger.y + 8, 13, 13), alpha(pal.text, 0.56), chev_rot * std.math.pi);
     }
 
@@ -1288,7 +1151,7 @@ pub fn typographyPreview(p: *l.Pane) !void {
     const heading_y = inner.y + text_h + 6;
     try c.icon(.file_zig, rect(inner.x, heading_y + 2, 16, 16), pal.accent2);
     try c.labelWeight(rect(inner.x + 21, heading_y, 28, 20), "Zig", 11.5, .semibold, pal.text_muted, false);
-    try c.box(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale));
     for (code.cells.items) |*cell| cell.color = pal.codeInk(zig_kinds[cell.start]);
     try code.emitGlyphs(c.scene, inner.x * c.scale, (heading_y + 26) * c.scale, pal.text);
 }
@@ -1480,7 +1343,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
                 const pill_rad: f32 = 11.5;
                 try choice.paintTrack(c, sample_track, sample_track.h / 2);
                 if (pv.sample_mode < count) try choice.lens.paint(c, choice.lens.bounds, pill_rad, 1);
-                const hov_bg = ui.theme.withAlpha(pal.text, if (pal.dark) 0.06 else 0.045);
+                const hov_bg = pal.surface_hover;
                 for (slots[0..count], 0..) |pill, idx| {
                     const active = choice.index == idx;
                     const item = w.childId(group, idx);
@@ -1529,7 +1392,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
                 defer lp.apply(c, lr);
                 lp.trackPointer(c, lr);
                 try ui.glass.paintLiquidButtonEx(c, lr, w.ControlMetrics.radius(lr.h), if (pv.loop) .accent_subtle else .subtle, lhit.hovered, lhit.pressed, lhit.focused, false, lp.hover, lp.lean(c, lr), std.math.clamp(lp.amount, 0, 1), lp.light);
-                try c.labelWeight(lr.inset(.symmetric(10, 0)), loop_lbl, 11.5, .medium, if (pv.loop) pal.accent else if (lhit.hovered or lhit.pressed) pal.text else pal.text_muted, true);
+                try c.labelWeight(lr.inset(.symmetric(10, 0)), loop_lbl, 11.5, .medium, if (pv.loop or lhit.hovered or lhit.pressed) ui.glass.buttonInk(pal, .subtle, false) else pal.text_muted, true);
             }
             if (lhit.clicked) {
                 pv.loop = !pv.loop;
@@ -1550,7 +1413,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
                 defer bp.apply(c, br);
                 bp.trackPointer(c, br);
                 try ui.glass.paintLiquidButtonEx(c, br, w.ControlMetrics.radius(br.h), if (pv.bursty) .accent_subtle else .subtle, bhit.hovered, bhit.pressed, bhit.focused, false, bp.hover, bp.lean(c, br), std.math.clamp(bp.amount, 0, 1), bp.light);
-                try c.labelWeight(br.inset(.symmetric(10, 0)), burst_lbl, 11.5, .medium, if (pv.bursty) pal.accent else if (bhit.hovered or bhit.pressed) pal.text else pal.text_muted, true);
+                try c.labelWeight(br.inset(.symmetric(10, 0)), burst_lbl, 11.5, .medium, if (pv.bursty or bhit.hovered or bhit.pressed) ui.glass.buttonInk(pal, .subtle, false) else pal.text_muted, true);
             }
             if (bhit.clicked) {
                 pv.bursty = !pv.bursty;
@@ -1724,7 +1587,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
                 const heading_y = cursor_y + 6;
                 try c.icon(.file_zig, rect(inner.x, heading_y + 2, 16, 16), pal.accent2);
                 try c.labelWeight(rect(inner.x + 21, heading_y, 28, 20), "Zig", 11.5, .semibold, pal.text_muted, false);
-                try c.box(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale), 0, pal.border_subtle);
+                try c.divider(rect(inner.x + 50, heading_y + 10, @max(0, inner.w - 50), 1 / c.scale));
                 cursor_y = heading_y + 26;
             }
             if (code_shown_len > 0) {
@@ -1745,7 +1608,7 @@ fn streamPreviewCard(p: *l.Pane, sp: StreamTextPrefs, cfg: stream.Config) !void 
 
     // Quiet status strip at bottom of preview card showing resolved effects & pace.
     const foot_y = box.bottom() - footer_h - 2;
-    try c.box(rect(inner.x, foot_y - 2, inner.w, 1 / c.scale), 0, alpha(pal.border_subtle, 0.7));
+    try c.divider(rect(inner.x, foot_y - 2, inner.w, 1 / c.scale));
     const prose_eff = cfg.resolveEffect(.prose).label(is_zh);
     const code_eff = cfg.resolveEffect(.code).label(is_zh);
     const summary = try f.fmt(
@@ -1806,19 +1669,16 @@ pub fn streamingTextSection(p: *l.Pane) !void {
             const first = c.scene.items.items.len;
             const clip = c.scene.clips.items.len;
             const ht = try c.tweenInteractive(w.childId(ids[i], 777), if (input.hovered and i != selected and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const bg = ui.theme.mix(l.glassTint(pal, 0.62, 0.42), l.glassTint(pal, 0.86, 0.58), ht);
-            const edge = ui.theme.mix(pal.border, pal.border_strong, ht);
-            try c.border(chip, chip_rad, bg, edge, 1 / c.scale);
+            try ui.glass.paintLiquidButtonEx(c, chip, chip_rad, .subtle, input.hovered, input.pressed, false, false, ht, 0, 0, .{});
             if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
         }
         if (rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
             try lens.paintRest(c, lens.bounds, chip_rad, 1);
-            try c.border(lens.bounds, chip_rad, @splat(0), alpha(pal.border_strong, (if (pal.dark) @as(f32, 0.65) else 0.55) * rest_k), 1 / c.scale);
         }
         for (stream.Effect.all, tiles, hits, 0..) |eff, chip, input, i| {
             if (chip.intersect(p.view).isEmpty()) continue;
             const active = i == selected;
-            if (input.focused and c.focus_visible) try c.border(chip, chip_rad, @splat(0), pal.focus, 1 / c.scale);
+            if (input.focused and c.focus_visible) try ui.glass.buttonFocus(c, chip, chip_rad);
             const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
             try c.labelWeight(chip, eff.label(is_zh), 12.5, weight, if (active or input.hovered) pal.text else pal.text_muted, true);
         }
@@ -1938,6 +1798,47 @@ pub fn streamingTextSection(p: *l.Pane) !void {
     try streamPreviewCard(p, sp, streamConfigOf(sp));
 }
 
+test "theme chips preview the session marker and select the same palette on release" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const s: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            c.palette = s.appearancePalette(false);
+            var f = m.Frame{ .s = s, .c = c };
+            var scroll: m.Scroll = .{};
+            var pane = try l.Pane.begin(&f, view, view.w, m.id("theme.test"), &scroll);
+            defer pane.restore();
+            try themes(&pane);
+            try pane.finish();
+        }
+    };
+    const tester = try ui.tester.Tester.init(t.allocator, 480, 200, false);
+    defer tester.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    tester.setView(Fixture.draw, &state);
+    state.prefs.Theme = "nebula";
+    try tester.frame();
+    try t.expectEqual(m.Theme.nebula, tester.ctx.palette.preset);
+    for (g.presets, 0..) |preset, i| {
+        const chip = for (tester.ctx.layout.regions.items) |region| {
+            if (region.id == w.childId(m.id("theme"), i)) break region.rect;
+        } else return error.MissingThemeChip;
+        const previous = tester.ctx.palette.preset;
+        try tester.mouseDown(chip.x + 16, chip.y + 16);
+        try tester.advance(16);
+        try t.expectEqual(previous, state.appearancePalette(false).preset);
+        try tester.mouseUp(chip.x + 16, chip.y + 16);
+        try tester.advance(16);
+        try tester.advance(16);
+        try t.expectEqual(preset, tester.ctx.palette.preset);
+        for (tester.ctx.scene.items.items) |item| {
+            if (item.i.rect[0] == chip.x + 10 and item.i.rect[2] == 13 and std.meta.eql(item.i.color, tester.ctx.palette.marker)) break;
+        } else return error.MissingThemeMarker;
+    }
+}
+
 test "streaming effect buttons stay inside the card and wrap before the caption" {
     const t = std.testing;
     const Fixture = struct {
@@ -1968,6 +1869,44 @@ test "streaming effect buttons stay inside the card and wrap before the caption"
             try t.expect(chip.y >= 12 and chip.right() <= 360 - 16);
         }
         try t.expect(chips[chips.len - 1].y >= chips[0].bottom() + 8);
+    }
+}
+
+test "wallpaper captions preserve the image and protect text over opposite-brightness photos" {
+    const t = std.testing;
+    const c = try w.UiContext.init(t.allocator, null);
+    defer c.deinit();
+    const prior = ui.theme.system_high_contrast;
+    defer ui.theme.system_high_contrast = prior;
+    var now: f64 = 0;
+    for ([_]bool{ false, true }) |dark| {
+        for ([_]enum { preset, photo, solid, high_contrast }{ .preset, .photo, .solid, .high_contrast }) |mode| {
+            ui.theme.system_high_contrast = mode == .high_contrast;
+            c.palette = ui.theme.palette(.spring_missive, dark);
+            if (mode == .solid) c.palette.glass_level = 0;
+            now += 1;
+            try c.beginFrame(200, 120, 2, now);
+            try wallpaperCaption(c, rect(0, 0, 82, 50), "Mist Forest", if (mode == .photo) .custom else .preset);
+            const items = c.scene.items.items;
+            const stops = c.scene.stops.items;
+            try t.expect(items.len > 1);
+            const ink = items[items.len - 1].i.color;
+            if (mode == .solid or mode == .high_contrast) {
+                try t.expectEqual(0, stops.len);
+                try t.expectEqual(@as(f32, 1), items[0].i.color[3]);
+                try t.expect(ui.theme.contrastRatio(ink, items[0].i.color) >= 7);
+            } else {
+                try t.expect(stops.len >= 3);
+                try t.expectEqual(@as(f32, 0), stops[0].color[3]);
+                try t.expect(stops[stops.len - 1].color[3] < 0.8);
+                if (mode == .photo) {
+                    const worst = if (dark) hex(0xffffff) else hex(0);
+                    const shade = stops[stops.len - 2].color;
+                    try t.expect(ui.theme.contrastRatio(ink, ui.theme.mix(worst, shade, shade[3])) >= 4.5);
+                }
+            }
+            _ = try c.finishFrame(false);
+        }
     }
 }
 

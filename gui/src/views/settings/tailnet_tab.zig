@@ -511,7 +511,7 @@ pub fn paint(p: *Pane, relay_enabled: bool) !bool {
     const v = s.data.tailnet;
     const default: usize = if (relay_enabled) 1 else 0;
     const options: []const Str = &.{ s.local("Computers", "机器"), s.local("Relay", "中继") };
-    if (try p.segmentAt(id("tn.tabs"), p.row(34), options, s.remote_page orelse default)) |page| {
+    if (try p.pageTabs(id("tn.tabs"), p.row(34), options, s.remote_page orelse default)) |page| {
         s.remote_page = page;
         p.scroll.offset = 0;
         s.tailnet_confirm = 0;

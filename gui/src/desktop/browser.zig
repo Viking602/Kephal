@@ -49,6 +49,8 @@ pub const Surface = struct {
     a: std.mem.Allocator,
     io: std.Io,
     path: []u8,
+    engine_pid: u32,
+    started_ms: i64,
     window: ?*root.ui.platform.Window,
     mutex: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
@@ -62,7 +64,15 @@ pub const Surface = struct {
     pub fn open(d: *D, path: Str) !*Surface {
         const s = try d.a.create(Surface);
         errdefer d.a.destroy(s);
-        s.* = .{ .a = d.a, .io = d.io, .window = d.window, .path = try d.a.dupe(u8, path), .thread = undefined };
+        s.* = .{
+            .a = d.a,
+            .io = d.io,
+            .window = d.window,
+            .path = try d.a.dupe(u8, path),
+            .engine_pid = d.pane.browser.engine.engine_pid,
+            .started_ms = std.Io.Clock.awake.now(d.io).toMilliseconds(),
+            .thread = undefined,
+        };
         errdefer d.a.free(s.path);
         const pid: u32 = root.ui.platform.currentPid();
         debugLog(d.io, "surface open path={s} pid={d}", .{ path, pid });
@@ -89,7 +99,15 @@ pub const Surface = struct {
         s.a.free(s.path);
         s.a.destroy(s);
     }
+    // The reader wakes the UI when a channel fails. Input and frame acks
+    // belong to that channel only, including during the writer's shutdown.
     pub fn send(s: *Surface, msg: anytype) !void {
+        s.enqueue(msg) catch |err| switch (err) {
+            error.BrowserDisconnected => return,
+            else => return err,
+        };
+    }
+    fn enqueue(s: *Surface, msg: anytype) !void {
         const line = try std.json.Stringify.valueAlloc(s.a, msg, .{ .emit_null_optional_fields = false });
         errdefer s.a.free(line);
         s.mutex.lockUncancelable(s.io);
@@ -202,6 +220,8 @@ pub const Surface = struct {
             for (batch.items) |msg| msg.deinit();
             batch.deinit(s.a);
         }
+        // An exited engine may already have unlinked the whole SHM pool.
+        if (failure) |err| return err;
         for (batch.items, 0..) |msg, i| {
             const v = msg.value;
             if (root.wb.same(v.type, "shm_pool")) {
@@ -219,9 +239,105 @@ pub const Surface = struct {
                 try d.pane.browser.setCursor(d.c, v.tab_id, v.cursor);
             }
         }
-        if (failure) |err| return err;
     }
 };
+
+/// Only the GUI frame channel is disposable. The daemon retains control of
+/// the tabs, so recovery uses a non-forcing ensure and never replays input.
+pub const Recovery = struct {
+    const delays = [_]f64{ 0.2, 0.7, 2.0 };
+    failures: usize = 0,
+    retry_at: ?f64 = null,
+    ticket: ?u64 = null,
+
+    fn failed(self: *Recovery, now: f64) void {
+        self.ticket = null;
+        self.failures +|= 1;
+        self.retry_at = if (self.failures <= delays.len) now + delays[self.failures - 1] else null;
+    }
+
+    fn exhausted(self: Recovery) bool {
+        return self.failures > delays.len;
+    }
+};
+
+pub fn paneShown(d: *const D) bool {
+    return d.work.workspace_open and d.work.surface.chrome().workspace_pane and
+        d.work.mode == .chat and !d.work.bot_active and d.pane.tab == .browser and !d.pane.launcher_open;
+}
+
+fn wanted(d: *const D) bool {
+    return paneShown(d) and d.pane.browser.tabs.len != 0 and d.store.connected and d.worker != null;
+}
+
+fn detach(d: *D) void {
+    const s = d.catalog.surface orelse return;
+    d.catalog.surface = null;
+    s.close();
+    d.pane.browser.detachSurface();
+}
+
+pub fn stop(d: *D) void {
+    detach(d);
+    d.catalog.browser_recovery = .{};
+    d.pane.browser.surface_unavailable = false;
+}
+
+pub fn failed(d: *D, err: anyerror) void {
+    if (!wanted(d)) return stop(d);
+    const recovery = &d.catalog.browser_recovery;
+    if (d.catalog.surface) |s| {
+        // Do not carry failures across healthy sessions. A socket that
+        // repeatedly accepts hello and then closes still exhausts its budget.
+        if (std.Io.Clock.awake.now(d.io).toMilliseconds() - s.started_ms >= 10_000) recovery.* = .{};
+    }
+    detach(d);
+    recovery.failed(d.c.now);
+    debugLog(d.io, "surface disconnected err={s} failures={d}", .{ @errorName(err), recovery.failures });
+    d.pane.browser.surface_unavailable = recovery.exhausted();
+    d.c.requestFrame();
+}
+
+pub fn drain(d: *D) void {
+    if (d.catalog.surface) |s| s.drain(d) catch |err| failed(d, err);
+}
+
+pub fn retry(d: *D) void {
+    stop(d);
+    d.catalog.browser_recovery.retry_at = d.c.now;
+    d.c.requestFrame();
+}
+
+/// Called by the UI owner after projecting the current project's tabs.
+/// The local start page has no renderer. Leave the engine free to go idle.
+pub fn sync(d: *D) void {
+    if (!wanted(d)) return stop(d);
+    const b = &d.pane.browser;
+    const engine = b.engine;
+    const ready = root.wb.same(engine.status, "ready") and engine.socket_path.len != 0;
+    if (d.catalog.surface) |s| {
+        if (ready and engine.engine_pid == s.engine_pid and root.wb.same(s.path, engine.socket_path)) return;
+        detach(d);
+    }
+    const recovery = &d.catalog.browser_recovery;
+    if (recovery.ticket != null or recovery.exhausted()) return;
+    if (recovery.retry_at) |due| {
+        if (due > d.c.now) {
+            d.c.scheduleRefresh(due - d.c.now);
+            return;
+        }
+    }
+    if (recovery.retry_at != null or root.wb.same(engine.status, "stopped")) {
+        recovery.retry_at = null;
+        recovery.ticket = d.submit("browser.ensure", .{}) catch |err| return failed(d, err);
+        return;
+    }
+    if (!ready) return;
+    d.catalog.surface = Surface.open(d, engine.socket_path) catch |err| return failed(d, err);
+    b.last_size = null;
+    b.sent_visible_tab = 0;
+}
+
 pub fn action(d: *D, a: root.workspace.WorkspaceAction) !void {
     const s = d.catalog.surface orelse {
         switch (a) {

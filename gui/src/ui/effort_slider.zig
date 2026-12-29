@@ -353,7 +353,7 @@ fn slider(c: *C, id: u64, r: Rect, o: EffortSliderOptions, ticks: []const Rect) 
     const cy = track.y + height / 2;
     const fill = rect(track.x, track.y, cx + height / 2 - track.x, height);
     const opacity: f32 = if (o.disabled) 0.55 else 1;
-    const bg = if (p.dark) mix(p.surface, p.border, 0.28) else mix(p.surface_hover, p.border, 0.35);
+    const bg = if (p.dark) mix(p.surface, p.border, 0.28) else theme.mixSurface(p.surface_hover, p.border, 0.35);
     try c.box(track, height / 2, fade(bg, opacity));
     if (ultra > 0.01 and ultra < 0.99) {
         try gradient(c, fill, height / 2, ramp, 0.52, opacity, true);
@@ -414,6 +414,15 @@ pub fn modeHeight(levels: []const []const u8) f32 {
     return if (levels.len > 1 and std.mem.eql(u8, levels[levels.len - 1], "persistent")) 34 else 0;
 }
 
+// Keep this mode recognisable across presets and distinct from the regular
+// effort gradient. The white thumb needs a saturated track even in dark mode.
+const persistent_fill = [3]Color{ theme.hex(0x4868E6), theme.hex(0x8950E4), theme.hex(0xCE4CA8) };
+
+pub fn persistentInk(p: theme.Palette) Color {
+    if (theme.system_high_contrast) return p.text;
+    return theme.hex(if (p.dark) 0xDEC9FF else 0x5E30A4);
+}
+
 const Mode = struct {
     count: usize,
     index: usize,
@@ -437,14 +446,22 @@ fn modeControl(c: *C, id: u64, area: Rect, o: anytype, fallback: usize) !Mode {
     const hit = try c.control(key, area, !o.disabled);
     const active = selected != hit.clicked;
     const t = std.math.clamp(try c.springWith(key, 0.2, 0.12, 0.0005, flag(active)), 0, 1);
-    const ink = if (active) p.accent else p.text_muted;
-    try c.box(rect(area.x, area.y, area.w, 1), 0, p.border_subtle);
-    if (hit.hovered) try c.box(area.inset(.symmetric(0, 2)), 7, p.surface_hover);
+    const ink = mix(p.text_muted, persistentInk(p), t);
+    // The entire row is clickable, but only the switch and its label carry color.
+    try c.divider(rect(area.x, area.y, area.w, 1));
     try c.labelWeight(rect(area.x, area.y, 20, area.h), "∞", 18, .medium, ink, true);
     try c.labelWeight(rect(area.x + 25, area.y, @max(0, area.w - 65), area.h), o.mode_label, 12, .medium, ink, false);
     const track = rect(area.right() - 33, area.y + area.h / 2 - 9, 32, 18);
-    try c.box(track, 9, mix(alpha(p.text_muted, 0.28), p.accent, t));
-    try c.box(rect(track.x + 2.5 + 14 * t, track.y + 2.5, 13, 13), 6.5, white);
+    const off = alpha(p.text_muted, 0.28);
+    if (t == 0 or theme.system_high_contrast) {
+        try c.box(track, 9, mix(off, p.text, t));
+    } else {
+        var fill = persistent_fill;
+        for (&fill) |*stop| stop.* = mix(off, stop.*, t);
+        try gradient(c, track, 9, fill, 0.36, 1, true);
+    }
+    const thumb = if (theme.system_high_contrast) mix(white, p.canvas, t) else white;
+    try c.box(rect(track.x + 2.5 + 14 * t, track.y + 2.5, 13, 13), 6.5, thumb);
     if (hit.focused and c.focus_visible) try c.border(area, 7, @splat(0), p.focus, 1);
     return .{ .count = n, .index = if (selected) prior else o.current_index, .active = active, .toggled = hit.clicked };
 }
@@ -463,7 +480,14 @@ pub fn effortSliderControl(c: *C, id: u64, r: Rect, o: EffortControlOptions) !Ef
     const i = result.index;
     const level = if (i < o.levels.len) o.levels[i] else "";
     const p = c.palette;
-    const ink = if (std.mem.eql(u8, level, "ultra")) theme.hex(if (p.dark) 0xf472b6 else 0xbe185d) else if (level.len == 0 or std.mem.eql(u8, level, "default")) p.text_muted else p.accent;
+    const ink = if (mode.active)
+        persistentInk(p)
+    else if (std.mem.eql(u8, level, "ultra"))
+        theme.hex(if (p.dark) 0xf472b6 else 0xbe185d)
+    else if (level.len == 0 or std.mem.eql(u8, level, "default"))
+        p.text_muted
+    else
+        p.accent;
     try kubai.paintIcon(c, .brain, rect(r.x, r.y + 3, 14, 14), 0, .{ .primary = ink, .secondary = ink, .tint = alpha(ink, 0.13) }, 1, false);
     const badge_label = label(o, i);
     const metrics = try c.text.measure(badge_label, .{ .px = 11 * c.scale, .weight = .medium }, 0);
@@ -510,6 +534,53 @@ pub const FlowCapsuleOptions = struct {
 
 pub fn flowCapsuleHeight(compact: bool) f32 {
     return if (compact) 26 + 2 + 20 else 34 + 2 + 24;
+}
+
+const ultra_transition = 0.24;
+
+pub fn flowLevelInk(p: theme.Palette, is_ultra: bool) Color {
+    if (theme.system_high_contrast) return p.text;
+    // Keep the small secondary-accent label readable on translucent glass.
+    return if (is_ultra) mix(p.accent2, p.text, 0.10) else p.accent;
+}
+
+// The composer gauge is a miniature version of the quick-config track.
+const FlowColors = struct {
+    track: Color,
+    rim: Color,
+    accent: Color,
+    fill: [3]Color,
+
+    fn init(p: theme.Palette, ultra: f32) FlowColors {
+        const graphite = p.preset == .graphite;
+        const from = if (graphite) theme.hex(if (p.dark) 0x6c7382 else 0x252830) else p.send_grad[0];
+        const to = if (graphite) theme.hex(if (p.dark) 0xcfd5e0 else 0x5b6372) else p.send_grad[1];
+        const recessed = if (p.dark) white else if (p.preset == .spring_missive) theme.hex(0x242a35) else theme.hex(0x221a52);
+        return .{
+            .track = alpha(recessed, if (p.dark) 0.095 else if (p.preset == .spring_missive) 0.085 else 0.075),
+            .rim = alpha(recessed, if (p.dark) 0.12 else 0.10),
+            .accent = if (graphite) theme.hex(if (p.dark) 0xd8dce4 else 0x23262d) else p.accent,
+            .fill = .{
+                mix(from, p.ultra_grad[0], ultra),
+                mix(mix(from, to, 0.5), p.ultra_grad[1], ultra),
+                mix(to, p.ultra_grad[2], ultra),
+            },
+        };
+    }
+
+    fn paintFill(colors: FlowColors, c: *C, fill: Rect) !void {
+        try gradient(c, fill, fill.h / 2, colors.fill, 0.52, 1, true);
+    }
+};
+
+pub fn paintFlowGauge(c: *C, id: u64, track: Rect, ratio: f32, is_ultra: bool) !void {
+    const progress = try c.springWith(id, 0.26, 0.0, 0.002, ratio);
+    const ultra = try c.tweenInteractive(id, flag(is_ultra), ultra_transition, .disclosureOpen);
+    const colors = FlowColors.init(c.palette, ultra);
+    try c.box(track, track.h / 2, colors.track);
+    var fill = track;
+    fill.w *= std.math.clamp(progress, 0.25, 1);
+    try colors.paintFill(c, fill);
 }
 
 fn centered(cx: f32, cy: f32, width: f32, height: f32) Rect {
@@ -600,27 +671,18 @@ fn flowTrack(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderRes
     const pos = unit(advanceSpring(c, &s.position, target, snap));
     const stretch = std.math.clamp(advanceSpring(c, &s.press, flag(dragging), snap), 0, 1.25);
     const hover = tween(c, &s.hover, flag(input.hit.hovered or dragging), 0.15, snap);
-    const ultra = tween(c, &s.ultra, flag(is_ultra), 0.24, snap);
+    const ultra = tween(c, &s.ultra, flag(is_ultra), ultra_transition, snap);
     const pulse = try flowPulse(c, s, is_ultra and !opts.disabled and (s.position.active or s.press.active or s.hover.active or s.ultra.active));
     s.initialized = true;
     s.index = index;
 
     const cx = min_x + span * pos;
     const fill = rect(track.x, track.y, cx + rad - track.x, h);
-    const recessed = if (p.dark) white else if (p.preset == .spring_missive) theme.hex(0x242a35) else theme.hex(0x221a52);
-    const base_alpha: f32 = if (p.dark) 0.095 else if (p.preset == .spring_missive) 0.085 else 0.075;
-    try c.border(track, rad, alpha(recessed, base_alpha), alpha(recessed, if (p.dark) 0.12 else 0.10), 1);
-    var from = p.send_grad[0];
-    var to = p.send_grad[1];
-    var accent = p.accent;
-    if (p.preset == .graphite) {
-        from = theme.hex(if (p.dark) 0x6c7382 else 0x252830);
-        to = theme.hex(if (p.dark) 0xcfd5e0 else 0x5b6372);
-        accent = theme.hex(if (p.dark) 0xd8dce4 else 0x23262d);
-    }
+    const colors = FlowColors.init(p, ultra);
+    try c.border(track, rad, colors.track, colors.rim, 1);
     if (!opts.disabled and (ultra > 0.3 or dragging))
-        try shadow(c, fill, 0, 6, if (ultra > 0.3) alpha(p.ultra_grad[1], 0.30 + 0.10 * pulse) else alpha(accent, 0.22));
-    try gradient(c, fill, rad, .{ mix(from, p.ultra_grad[0], ultra), mix(mix(from, to, 0.5), p.ultra_grad[1], ultra), mix(to, p.ultra_grad[2], ultra) }, 0.52, 1, true);
+        try shadow(c, fill, 0, 6, if (ultra > 0.3) alpha(p.ultra_grad[1], 0.30 + 0.10 * pulse) else alpha(colors.accent, 0.22));
+    try colors.paintFill(c, fill);
     const hi_inset = @min(fill.w * 0.5, @max(@as(f32, 1), rad * 0.65));
     if (fill.w > hi_inset * 2 + 0.5) {
         try c.box(rect(fill.x + hi_inset, fill.y + 0.5, fill.w - hi_inset * 2, 1.2), 0.6, alpha(white, 0.24));
@@ -632,7 +694,7 @@ fn flowTrack(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderRes
         const radius: f32 = if (tx < cx) (if (compact) @as(f32, 1.35) else 1.6) else if (is_default) (if (compact) @as(f32, 2.6) else 3.2) else if (compact) 1.45 else 1.75;
         const dot = centered(tx, cy, 2 * radius, 2 * radius);
         if (is_default) {
-            try c.border(dot, radius, alpha(p.panel_opaque, 0.85), alpha(accent, 0.75), 1.35);
+            try c.border(dot, radius, alpha(p.panel_opaque, 0.85), alpha(colors.accent, 0.75), 1.35);
         } else try c.box(dot, radius, if (tx < cx) alpha(white, 0.72) else if (p.dark) alpha(white, 0.25) else alpha(theme.hex(0x0f172a), 0.22));
     }
     const tw = thumb * (1.45 + stretch * 0.55);
@@ -650,8 +712,8 @@ fn flowTrack(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderRes
     try c.refraction.rail(c, cap, stretch, 1, .{
         .area = track,
         .fill = fill,
-        .idle = alpha(recessed, base_alpha),
-        .active = mix(to, p.ultra_grad[2], ultra),
+        .idle = colors.track,
+        .active = colors.fill[2],
         .refract_ratio = 37.0 / 120.0,
         .frost_at_rest = 1.0,
         .cursor_dir = if (has_ptr) .{ dx_ptr / dl_ptr, dy_ptr / dl_ptr } else .{ 0.707, -0.707 },
@@ -685,12 +747,77 @@ fn flowTrack(c: *C, id: u64, r: Rect, opts: FlowCapsuleOptions) !EffortSliderRes
         const over = !opts.disabled and c.hovered == tick;
         const selected = index == i and !opts.disabled;
         if (selected) {
-            try c.border(tile, chip_h / 2, alpha(ink, 0.11), alpha(ink, 0.28), 1);
+            try @import("glass.zig").paintGlassRowHighlight(c, tile, chip_h / 2, 1, 1);
         } else if (over) try c.box(tile, chip_h / 2, p.surface_hover);
         if (c.focus_visible and c.layout.focused == tick) try c.border(tile, chip_h / 2, @splat(0), p.focus, 1);
         try c.labelWeight(tile, stepLabel(opts.levels, opts.labels, i), font, numericWeight(480), if (selected) ink else if (over) p.text else p.text_muted, true);
     }
     return .{ .index = index, .changed = index != initial };
+}
+
+test "persistent mode keeps the whole row clear over hover and press" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    c.scheduler.reduce_motion = true;
+    const area = rect(10, 10, 260, 34);
+    const key = ui.childId(42, 0x70657273);
+    for ([_]usize{ 1, 2 }) |index| {
+        const opts = EffortControlOptions{ .levels = &.{ "low", "high", "persistent" }, .runtime = "codex", .current_index = index };
+        for ([_]bool{ false, true }) |pressed| {
+            try c.beginFrame(300, 60, 1, c.now + 0.1);
+            c.hovered = key;
+            c.pressed = if (pressed) key else null;
+            _ = try modeControl(c, 42, area, opts, 0);
+            for (c.scene.items.items) |item| {
+                // Only the hairline divider may span the row.
+                try t.expect(item.i.rect[2] < area.w - 1 or item.i.rect[3] <= 1);
+            }
+            _ = try c.finishFrame(false);
+        }
+    }
+}
+
+test "persistent mode keeps its own colors, readable ink and a high contrast fallback" {
+    const t = std.testing;
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    c.scheduler.reduce_motion = true;
+    const area = rect(10, 10, 260, 34);
+    var opts = EffortControlOptions{ .levels = &.{ "low", "high", "persistent" }, .runtime = "codex", .current_index = 2 };
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            const p = theme.palette(preset, dark);
+            c.palette = p;
+            try c.beginFrame(300, 60, 1, c.now + 0.1);
+            _ = try modeControl(c, 42, area, opts, 0);
+            const stops = for (c.scene.items.items) |item| {
+                if (item.i.rect[3] == 18 and item.stops_len == 3) break c.scene.stops.items[item.stops_start..][0..3];
+            } else return error.MissingPersistentGradient;
+            for (stops, persistent_fill) |stop, fill| {
+                try t.expectEqual(fill, stop.color);
+                try t.expect(theme.contrastRatio(white, fill) >= 3);
+            }
+            try t.expectEqual(@as(usize, 3), c.scene.stops.items.len);
+            try t.expect(theme.contrastRatio(persistentInk(p), p.panel_opaque) >= 4.5);
+            _ = try c.finishFrame(false);
+        }
+    }
+    for ([_]bool{ true, false }) |high| {
+        theme.system_high_contrast = high;
+        opts.current_index = if (high) 2 else 1;
+        c.palette = theme.palette(.nebula, true);
+        try c.beginFrame(300, 60, 1, c.now + 0.1);
+        _ = try modeControl(c, 42, area, opts, 0);
+        try t.expectEqual(0, c.scene.stops.items.len);
+        const items = c.scene.items.items;
+        try t.expectEqual(if (high) c.palette.text else alpha(c.palette.text_muted, 0.28), items[items.len - 2].i.color);
+        try t.expectEqual(if (high) c.palette.canvas else white, items[items.len - 1].i.color);
+        _ = try c.finishFrame(false);
+    }
 }
 
 test "persistent requires a separate click, restores the previous stop and settles" {

@@ -56,10 +56,11 @@ pub const Marker = struct {
 };
 
 pub const NavState = struct {
-    halo_tick: ?f64 = null,
-    halo_fraction: f32 = 0,
     hovered: ?usize = null,
+    wheel_over_rail: bool = false,
     dragging: bool = false,
+    // Don't resample a long rail under the pointer as we move the list.
+    press_active: usize = 0,
     // Retain the original selection through small pointer jitter. A null
     // origin during a press means the pointer already started scrubbing.
     press_y: ?f32 = null,
@@ -75,6 +76,13 @@ pub const NavState = struct {
         if (!self.dragging) return false;
         const origin = self.press_y orelse return true;
         return @abs(y - origin) >= 3;
+    }
+
+    pub fn resetPointer(self: *NavState) void {
+        self.hovered = null;
+        self.wheel_over_rail = false;
+        self.dragging = false;
+        self.press_y = null;
     }
 
     pub fn deinit(self: *NavState, a: A) void {
@@ -441,55 +449,86 @@ fn activeMarker(s: *b.chat.State) usize {
     return if (lo == 0) loaded[0] -| 1 else loaded[lo - 1];
 }
 
-pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
+fn railIndices(a: A, rail: b.R, nav: *const NavState, active: usize) ![]const usize {
+    const slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));
+    return sampledIndices(a, nav, slots, if (nav.dragging) nav.press_active else active);
+}
+
+fn scrubOffset(s: *const b.chat.State, indices: []const usize, slot: usize, limit: f64) f64 {
+    const marker = s.navigator.markers.items[indices[slot]];
+    if (!marker.loaded) return 0;
+    if (slot == indices.len - 1) return limit;
+    return @min(limit, s.list.rowOffset(marker.list_index));
+}
+
+// A tick represents a prompt, not a fixed number of pixels. Interpolate only
+// between adjacent displayed anchors so long replies get their full travel.
+fn scrub(s: *b.chat.State, rail: b.R, indices: []const usize, y: f32) void {
+    const nav = &s.navigator;
+    nav.press_y = null;
+    nav.scroll = null;
+    nav.pending_jump_seq = 0;
+    nav.flash_key = null;
+    const limit = s.list.maxScroll();
+    if (limit <= 0) return;
+    const offset = if (indices.len == 1)
+        limit * std.math.clamp((y - rail.y - 8) / @max(1, rail.h - 16), 0, 1)
+    else blk: {
+        const near = nearestMarkerIndex(rail, y, indices.len);
+        const left = @min(indices.len - 2, if (y < tickY(rail, near, indices.len)) near -| 1 else near);
+        const top = tickY(rail, left, indices.len);
+        const bottom = tickY(rail, left + 1, indices.len);
+        const u: f64 = std.math.clamp((y - top) / (bottom - top), 0, 1);
+        break :blk std.math.lerp(scrubOffset(s, indices, left, limit), scrubOffset(s, indices, left + 1, limit), u);
+    };
+    s.list.scrollTo(offset);
+    s.list.following_bottom = offset >= limit;
+}
+
+/// Apply rail input before the list measures and paints its visible window.
+/// Wheel events are handled by the list itself, including over the rail.
+pub fn handleInput(f: *b.Frame, timeline_rect: b.R) !void {
     const c = f.c;
     const s = &f.s.timeline;
     const nav = &s.navigator;
-    const rail = railRect(timeline_rect, s.top_pad, nav.markers.items.len, s.list.maxScroll()) orelse {
-        nav.hovered = null;
-        nav.dragging = false;
-        return;
-    };
-    const active = activeMarker(s);
-    const max_slots: usize = @max(3, 1 + @as(usize, @intFromFloat(@max(@as(f32, 0), (rail.h - 16) / 8.5))));
-    const indices = try sampledIndices(c.temp(), nav, max_slots, active);
-    const has_unloaded = indices.len > 0 and !nav.markers.items[indices[0]].loaded;
-    var loaded_first_slot: usize = indices.len;
-    for (indices, 0..) |index, i| {
-        const m = nav.markers.items[index];
-        if (m.loaded) {
-            loaded_first_slot = i;
-            break;
-        }
-    }
+    if (c.events.items.len == 0) return;
+    const rail = railRect(timeline_rect, s.top_pad, nav.markers.items.len, s.list.maxScroll()) orelse return;
     const rail_id = b.id("chat.nav.rail");
-    try c.region(rail_id, rail, true, .pointer);
-
-    const rail_hovered = rail.contains(c.pointer) and c.layout.focus_trap == null;
+    var selection: ?usize = null;
+    var samples: ?[]const usize = null;
     const previous_target = nav.pending_jump_seq;
     for (c.events.items) |ev| {
-        if (ev.input == .key and ev.input.key.mods.primary() and ev.input.key.mods.alt and indices.len > 0) {
-            if (ev.input.key.code == .up or ev.input.key.code == .down) {
-                const target_i: usize = if (ev.input.key.code == .up) (active -| 1) else @min(nav.markers.items.len - 1, active + 1);
-                activateMarker(f, nav.markers.items[target_i]);
-                continue;
-            }
+        switch (ev.input) {
+            .scroll => |v| nav.wheel_over_rail = rail.contains(v.at),
+            .move, .down, .leave, .blur => nav.wheel_over_rail = false,
+            else => {},
         }
-        if (ev.target != rail_id) continue;
-        if (ev.input == .key and indices.len > 0) {
-            switch (ev.input.key.code) {
-                .up => activateMarker(f, nav.markers.items[active -| 1]),
-                .down => activateMarker(f, nav.markers.items[@min(nav.markers.items.len - 1, active + 1)]),
-                .home => activateMarker(f, nav.markers.items[0]),
-                .end => {
-                    const last = nav.markers.items[nav.markers.items.len - 1];
-                    activateMarker(f, last);
-                    if (last.loaded) s.list.following_bottom = true;
-                },
-                else => {},
-            }
+        if (ev.input == .key) {
+            const key = ev.input.key;
+            const shortcut = key.mods.primary() and key.mods.alt and (key.code == .up or key.code == .down);
+            if (ev.target != rail_id and !shortcut) continue;
+            const active = selection orelse activeMarker(s);
+            const last = nav.markers.items.len - 1;
+            selection = switch (key.code) {
+                .up => active -| 1,
+                .down => @min(last, active + 1),
+                .home => 0,
+                .end => last,
+                else => continue,
+            };
+            const chosen = nav.markers.items[selection.?];
+            activateMarker(f, chosen);
+            if (key.code == .end and chosen.loaded) s.list.following_bottom = true;
             continue;
         }
+        if (ev.target != rail_id or (ev.input != .down and !nav.dragging)) continue;
+        if (ev.input == .down) {
+            nav.press_active = activeMarker(s);
+            nav.dragging = true;
+            nav.press_y = ev.input.down.y;
+        }
+        if (samples == null) samples = try railIndices(c.temp(), rail, nav, nav.press_active);
+        const indices = samples.?;
         if (ev.input == .up or ev.input == .blur) {
             // An append or a completed history read can resample the ticks
             // between down and up. Only an actual drag selects a new tick.
@@ -497,61 +536,57 @@ pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
                 const chosen = nav.markers.items[indices[nearestMarkerIndex(rail, ev.input.up.y, indices.len)]];
                 // A coalesced drag can arrive without any move event. Short
                 // lists have no scroll travel to position the chosen marker.
-                if (!chosen.loaded or nav.press_y != null or s.list.maxScroll() <= 0) activateMarker(f, chosen);
+                if (!chosen.loaded or s.list.maxScroll() <= 0) {
+                    activateMarker(f, chosen);
+                } else scrub(s, rail, indices, ev.input.up.y);
             }
             nav.dragging = false;
             nav.press_y = null;
             continue;
         }
         if (ev.input == .down) {
-            nav.dragging = true;
-            nav.press_y = ev.input.down.y;
             const chosen = nav.markers.items[indices[nearestMarkerIndex(rail, ev.input.down.y, indices.len)]];
             activateMarker(f, chosen);
         } else if (ev.input == .move and nav.scrubbing(ev.input.move.y)) {
-            nav.press_y = null;
-            nav.scroll = null;
-            nav.pending_jump_seq = 0;
-            if (s.list.maxScroll() > 0) {
-                const frac = std.math.clamp((ev.input.move.y - rail.y - 8) / @max(1, rail.h - 16), 0, 1);
-                const scrub_frac: f64 = if (!has_unloaded or loaded_first_slot == 0 or indices.len <= 1)
-                    frac
-                else if (loaded_first_slot >= indices.len)
-                    0
-                else blk: {
-                    const start_f = @as(f64, @floatFromInt(loaded_first_slot)) / @as(f64, @floatFromInt(indices.len - 1));
-                    break :blk std.math.clamp((@as(f64, frac) - start_f) / @max(0.001, 1.0 - start_f), 0.0, 1.0);
-                };
-                // Direct scrub during drag instead of restarting 220ms tween per pixel.
-                s.list.scrollTo(scrub_frac * s.list.maxScroll());
-                s.list.following_bottom = scrub_frac >= 0.995;
-                c.requestFrame();
-            }
+            scrub(s, rail, indices, ev.input.move.y);
         }
     }
     // A down, drag, and release may arrive in one input batch. Only the
     // final selection should reach the history worker.
     if (nav.pending_jump_seq > 0 and nav.pending_jump_seq != previous_target)
         try f.emit(.{ .load_history_to_seq = nav.pending_jump_seq });
-    nav.hovered = if ((rail_hovered or nav.dragging) and indices.len > 0) nearestMarkerIndex(rail, c.pointer.y, indices.len) else null;
+}
+
+pub fn paint(f: *b.Frame, timeline_rect: b.R) !void {
+    const c = f.c;
+    const s = &f.s.timeline;
+    const nav = &s.navigator;
+    const rail = railRect(timeline_rect, s.top_pad, nav.markers.items.len, s.list.maxScroll()) orelse return nav.resetPointer();
+    const active = activeMarker(s);
+    const indices = try railIndices(c.temp(), rail, nav, active);
+    {
+        const previous = c.layer.wheel;
+        c.layer.wheel = b.id("chat.list");
+        defer c.layer.wheel = previous;
+        try c.region(b.id("chat.nav.rail"), rail, true, .pointer);
+    }
+    const rail_hovered = !nav.wheel_over_rail and rail.contains(c.pointer) and c.layout.focus_trap == null;
+    const hovered = rail_hovered or nav.dragging;
+    nav.hovered = if (hovered) nearestMarkerIndex(rail, c.pointer.y, indices.len) else null;
     const active_idx = std.mem.indexOfScalar(usize, indices, active) orelse 0;
 
-    const hovered = rail_hovered or nav.dragging;
     const narrow = rail.w == 18;
     const base_w: f32 = if (narrow) 4 else 4.5;
     const active_w: f32 = if (narrow) 11 else 14;
     const peak: f32 = if (hovered) (if (narrow) @as(f32, 15) else 19) else active_w;
-    const tick = if (c.scene.scroll_blit) |blit| blit.decoration_tick else null;
-    if (hovered or tick == null or tick != nav.halo_tick)
-        nav.halo_fraction = @floatCast(s.list.scroll_y / @max(1, s.list.maxScroll()));
-    nav.halo_tick = if (hovered) null else tick;
-    const fraction = nav.halo_fraction;
-    const focus_y = if (hovered) c.pointer.y else if (!has_unloaded and s.list.maxScroll() > 24 and indices.len >= 2) rail.y + 8 + (rail.h - 16) * fraction else tickY(rail, active_idx, indices.len);
+    // Ticks are spaced by message, not by scroll distance. Both the ink
+    // and its falloff must follow the same turn in the frame just painted.
+    const focus_y = if (hovered) c.pointer.y else tickY(rail, active_idx, indices.len);
     for (indices, 0..) |index, i| {
         const m = nav.markers.items[index];
         const ty = tickY(rail, i, indices.len);
         const focused = if (nav.hovered) |idx| idx == i else i == active_idx;
-        const active_tick = i == active_idx;
+        const active_tick = !nav.dragging and index == active;
         const loading_tick = !m.loaded and nav.pending_jump_seq == m.seq;
         const sigma: f32 = if (hovered) 2 else 1.6;
         const d = (ty - focus_y) / (8.5 * sigma);
@@ -653,6 +688,7 @@ test "the rail follows the turn at the top even when three prompts fit on screen
     try c.beginFrame(1280, 720, 1, 0);
     c.scheduler.reduce_motion = true;
     try c.events.append(c.input_arena.allocator(), .{ .target = b.id("chat.nav.rail"), .input = .{ .key = .{ .code = .down } } });
+    try handleInput(&f, rect(280, 100, 960, 205));
     try paint(&f, rect(280, 100, 960, 205));
     try t.expectEqual(list.rowOffset(2), list.scroll_y);
     try t.expectEqual(2, nav.flash_key.?);
@@ -666,6 +702,41 @@ test "the rail follows the turn at the top even when three prompts fit on screen
     try t.expectEqual(8, activeMarker(&state.timeline));
     list.scrollTo(0);
     try t.expectEqual(0, activeMarker(&state.timeline));
+}
+
+test "uneven replies keep one width peak at the current turn in both scroll directions" {
+    const t = std.testing;
+    const a = t.allocator;
+    const c = try b.C.init(a, null);
+    defer c.deinit();
+    var store = try b.Store.init(a, "rail");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(a);
+    defer state.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+    const list = &state.timeline.list;
+    const nav = &state.timeline.navigator;
+    try list.setItemCount(26);
+    list.setViewportHeight(300);
+    for (0..26) |i| list.updateItemHeight(i, if (i == 1) 720 else 54);
+    for (0..13) |i| {
+        try nav.markers.append(a, .{ .list_index = i * 2, .segment_key = i + 1, .kind = .user, .title = "prompt" });
+        try nav.loaded.append(a, i);
+    }
+    for ([_]usize{ 5, 7, 4, 12, 0 }, 0..) |expected, frame| {
+        try c.beginFrame(1280, 720, 1, @as(f64, @floatFromInt(frame)) / 120);
+        list.scrollTo(list.rowOffset(expected * 2));
+        try t.expectEqual(expected, activeMarker(&state.timeline));
+        try paint(&f, rect(280, 100, 960, 300));
+        const ticks = c.scene.items.items;
+        try t.expectEqual(13, ticks.len);
+        for (ticks, 0..) |tick, i| {
+            if (i == expected) continue;
+            const nearer = if (i < expected) i + 1 else i - 1;
+            try t.expect(tick.i.rect[2] <= ticks[nearer].i.rect[2]);
+        }
+        _ = try c.finishFrame(false);
+    }
 }
 
 test "the rail distinguishes a partial reply from the first loaded prompt" {
@@ -831,12 +902,14 @@ test "a click on the long history rail keeps the pressed message across a live a
     const y = rail.y + rail.h * 0.75;
     var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
     try c.beginFrame(1280, 720, 1, 0);
+    try handleInput(&f, r);
     try paint(&f, r);
     _ = try c.finishFrame(false);
     try t.expectEqual(b.id("chat.nav.rail"), c.hitIdAt(x, y).?);
 
     try c.feed(.{ .down = .{ .x = x, .y = y } });
     try c.beginFrame(1280, 720, 1, 0.016);
+    try handleInput(&f, r);
     try paint(&f, r);
     try t.expectEqual(1, f.actions.items.len);
     const pressed = f.actions.items[0].load_history_to_seq;
@@ -851,6 +924,7 @@ test "a click on the long history rail keeps the pressed message across a live a
     try c.feed(.{ .move = .{ .x = x, .y = y + 1 } });
     try c.feed(.{ .up = .{ .x = x, .y = y + 1 } });
     try c.beginFrame(1280, 720, 1, 0.064);
+    try handleInput(&f, r);
     try paint(&f, r);
     try t.expectEqual(pressed, nav.pending_jump_seq);
     try t.expectEqual(0, f.actions.items.len);
@@ -864,6 +938,7 @@ test "a click on the long history rail keeps the pressed message across a live a
     try c.feed(.{ .up = .{ .x = x, .y = first_y } });
     try c.feed(.{ .move = .{ .x = x, .y = y } });
     try c.beginFrame(1280, 720, 1, 0.080);
+    try handleInput(&f, r);
     try paint(&f, r);
     try t.expectEqual(1, f.actions.items.len);
     try t.expectEqual(1, f.actions.items[0].load_history_to_seq);
@@ -877,6 +952,7 @@ test "a click on the long history rail keeps the pressed message across a live a
     try c.feed(.{ .move = .{ .x = x, .y = last_y } });
     try c.feed(.{ .up = .{ .x = x, .y = last_y } });
     try c.beginFrame(1280, 720, 1, 0.096);
+    try handleInput(&f, r);
     try paint(&f, r);
     try t.expectEqual(0, nav.pending_jump_seq);
     try t.expectEqual(0, f.actions.items.len);

@@ -528,7 +528,7 @@ pub fn paintSubagentAvatar(f: *b.Frame, slot: b.R, runtime: []const u8, moving: 
     const radius = outer - 0.8;
     try c.box(center(slot, 2 * radius), radius, c.palette.panel_opaque);
     try paintBrand(c, runtime, center(slot, outer * 1.1));
-    const ink = c.palette.run_accent;
+    const ink = c.palette.marker;
     try c.border(center(slot, radius * 2), radius, @splat(0), b.ui.theme.withAlpha(ink, 0.20), 1.4);
     const turn: f32 = if (moving and !c.paused() and !c.scheduler.reduce_motion and !c.instant_transition) blk: {
         c.animateSubtle();
@@ -1178,7 +1178,7 @@ fn paintDirectory(f: *b.Frame, pane: b.R, items: []const SideItem) !void {
             const it = items[index];
             try paintDirectoryRow(f, it, row, it.key == d.highlighted_key);
             if (n + 1 < items.len and n + 1 != live)
-                try c.box(rect(left + 60, row.bottom() + 1, @max(0, width - 80), 0.5), 0, c.palette.border_subtle);
+                try c.divider(rect(left + 60, row.bottom() + 1, @max(0, width - 80), 0.5));
         }
         y += stride;
     }
@@ -1598,7 +1598,7 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
         });
 
         var y = head.bottom();
-        try c.box(rect(panel.x + 12, y, @max(0, panel.w - 24), 1), 0, p.border_subtle);
+        try c.divider(rect(panel.x + 12, y, @max(0, panel.w - 24), 1));
         y += 1;
 
         // Reserve space at the bottom for the follow-up composer when backed by a live child thread.
@@ -2109,7 +2109,7 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
     }
 
     var y = head.bottom();
-    try c.box(rect(panel.x + 14, y, @max(0, panel.w - 28), 1), 0, p.border_subtle);
+    try c.divider(rect(panel.x + 14, y, @max(0, panel.w - 28), 1));
     y += 1;
 
     // Resolve live entries first so the real-time status & progress strip shows accurate step count and active phase.
@@ -2280,7 +2280,7 @@ fn paintModalContent(c: *b.C, panel: b.R) !void {
         const comp_r = rect(panel.x + 14, panel.bottom() - composer_h - 10, @max(40, panel.w - 28), composer_h);
         try paintFollowupComposer(f, comp_r, th, child_run);
     } else {
-        try c.box(rect(panel.x + 14, panel.bottom() - 36, @max(0, panel.w - 28), 1), 0, p.border_subtle);
+        try c.divider(rect(panel.x + 14, panel.bottom() - 36, @max(0, panel.w - 28), 1));
         const note = if (closed)
             f.s.tr("Closed · Read-only history", "已关闭 · 只读记录")
         else if (is_running)

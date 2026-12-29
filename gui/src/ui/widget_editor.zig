@@ -320,7 +320,7 @@ fn glassFieldFill(pal: theme.Palette, active: bool) theme.Color {
     else
         white;
     const base_alpha: f32 = if (pal.dark) (if (active) 0.64 else 0.48) else (if (active) 0.84 else 0.64);
-    return theme.withAlpha(base, theme.glassTint(base_alpha, pal.glass_level));
+    return theme.withAlpha(base, theme.glassTint(base_alpha, @import("glass.zig").overlayPalette(pal).glass_level));
 }
 
 fn glassFieldBorder(pal: theme.Palette, hovered: bool, focused: bool, invalid: bool) theme.Color {

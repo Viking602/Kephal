@@ -277,15 +277,8 @@ const PillRow = struct {
 };
 
 fn pillSurfaceRadius(c: *w.UiContext, key: u64, r: w.Rect, radius: f32, hit: w.Interaction, active: bool) !void {
-    const pal = c.palette;
     const ht = try c.tweenInteractive(w.childId(key, 777), if (!active and hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-    const fill = if (active) pal.accent_surface else ui.theme.mix(l.glassTint(pal, 0.44, 0.34), ui.glass.glassHoverBg(pal), ht);
-    const edge = if (hit.focused and c.focus_visible) pal.focus else if (active) ui.theme.withAlpha(pal.accent, 0.38) else ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
-    try c.border(r, radius, fill, edge, 1 / c.scale);
-}
-
-fn pillSurface(c: *w.UiContext, key: u64, r: w.Rect, hit: w.Interaction, active: bool) !void {
-    return pillSurfaceRadius(c, key, r, 8, hit, active);
+    try ui.glass.paintLiquidButtonEx(c, r, radius, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, ht, 0, 0, .{});
 }
 
 fn greenToggle(p: *Pane, key: u64, r: w.Rect, on: bool) !?bool {
@@ -299,8 +292,9 @@ fn greenToggle(p: *Pane, key: u64, r: w.Rect, on: bool) !?bool {
 fn policyRow(p: *Pane, comptime field: []const u8, title: m.Str, subtitle: m.Str) !void {
     const c = p.f.c;
     const tw = @max(1, p.body.w - (w.ControlMetrics.switch_w + 18));
-    var lines = try c.text.layoutLines(c.temp(), subtitle, .{ .px = 12 * c.scale }, tw * c.scale, .word, false);
-    defer lines.deinit();
+    var ref = try c.text.layoutLinesReadOnly(c.temp(), subtitle, .{ .px = 12 * c.scale }, tw * c.scale, .word, false);
+    defer ref.deinit();
+    var lines = ref.get().*;
     lines.line_height = 12 * 1.45 * c.scale;
     const sub_h = l.num(lines.metrics.line_count) * 12 * 1.45;
     const r = p.spacedRow(13 + 19 + 3 + sub_h + 13, 0);
@@ -391,17 +385,12 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
     }
     if (rest_k > 0.01 and !glass_lens.bounds.intersect(p.view).isEmpty()) {
         try glass_lens.paintRest(c, glass_lens.bounds, chip_rad, 1);
-        if (active_idx > 0) {
-            try c.border(glass_lens.bounds, chip_rad, ui.theme.withAlpha(c.palette.accent, (if (c.palette.dark) @as(f32, 0.14) else 0.09) * rest_k), ui.theme.withAlpha(c.palette.accent, 0.36 * rest_k), 1 / c.scale);
-        } else {
-            try c.border(glass_lens.bounds, chip_rad, @splat(0), ui.theme.withAlpha(c.palette.border_strong, (if (c.palette.dark) @as(f32, 0.65) else 0.55) * rest_k), 1 / c.scale);
-        }
     }
     for (items, lens_hits, 0..) |it, hit, i| {
         if (!it.visible) continue;
         const active = i == active_idx;
-        if (active and hit.focused and c.focus_visible) try c.border(it.r, chip_rad, @splat(0), c.palette.focus, 1 / c.scale);
-        const ink = if (active) (if (active_idx > 0) c.palette.accent else c.palette.text) else if (hit.hovered) c.palette.text else if (it.rid == null) c.palette.text_muted else c.palette.text;
+        if (hit.focused and c.focus_visible) try ui.glass.buttonFocus(c, it.r, chip_rad);
+        const ink = if (active or hit.hovered) ui.glass.buttonInk(c.palette, .glass, false) else if (it.rid == null) c.palette.text_muted else c.palette.text;
         const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
         const lw = try widthOfWeight(c, it.label, 12, weight);
         if (it.rid) |runtime| {
@@ -453,7 +442,7 @@ fn cleanStartupCard(p: *Pane, counts: Counts) !void {
             try l.numericLabel(c, rect(nums_x, nums_y, @min(summary_w, r.right() - nums_x - 8), 24), summary, 11.5, c.palette.text_muted);
             const reset_rect = rect(r.right() - bw - 6, r.bottom() - 27, bw, 22);
             if ((try l.shellButton(c, id("ext.lens.clear"), reset_rect)).clicked) lens = 0;
-            try c.labelWeight(reset_rect, reset, 11, .medium, c.palette.accent, true);
+            try c.labelWeight(reset_rect, reset, 11, .medium, ui.glass.buttonInk(c.palette, .subtle, false), true);
         }
     }
     if (lens != s.ext_agent_filter) {
@@ -512,14 +501,13 @@ fn tabBar(p: *Pane, counts: [5]usize) !void {
     const c = f.c;
     const s = f.s;
     var labels: [5]m.Str = undefined;
-    var tabs_w: f32 = 5 + 2 * 4;
     for ([_]m.Str{ s.local("Skills", "技能"), "MCP", s.local("Plugins", "插件"), s.local("Hooks", "钩子"), s.local("Host import", "本机导入") }, counts, &labels) |name, n, *label| {
         label.* = try f.fmt("{s} ({d})", .{ name, n });
-        tabs_w += 20 + try widthOfWeight(c, label.*, 12, w.numericWeight(540));
     }
     const row = p.row(32);
+    const tabs_w = try w.segmentedWidth(c, &labels, row.h);
     const seg = rect(row.x, row.y, @min(row.w, tabs_w), row.h);
-    if (try p.segmentAt(id("ext.tabs"), seg, &labels, s.extension_tab)) |i| {
+    if (try p.pageTabs(id("ext.tabs"), seg, &labels, s.extension_tab)) |i| {
         s.extension_tab = i;
         s.ext_scope_menu = null;
         if (i == 4 and counts[4] == 0) try f.emit(.extension_reload);
@@ -556,11 +544,8 @@ fn searchFilters(p: *Pane, comptime kind: Kind) !m.Str {
     const key = id("ext." ++ @tagName(kind) ++ ".search");
     const ed = try s.editor(key, "", false);
     const labels = [_]m.Str{ s.local("All", "全部"), s.local("Enabled", "已启用"), s.local("Shared folder", "共享目录"), s.local("Managed", "独立托管") };
-    var filters_w: f32 = 5 + 2 * 3;
-    for (labels) |label| {
-        filters_w += 20 + try widthOfWeight(c, label, 12, w.numericWeight(540));
-    }
     const row = p.row(32);
+    const filters_w = try w.segmentedWidth(c, &labels, row.h);
     const stacked = row.w < filters_w + 10 + 150;
     const search = rect(row.x, row.y, if (stacked) row.w else row.w - filters_w - 10, 32);
     if (!search.intersect(p.view).isEmpty()) {
@@ -902,29 +887,70 @@ fn paintOriginBadge(c: *w.UiContext, r: w.Rect, badge: Badge) !void {
     try c.labelWeight(r, badge.label, 10.5, w.numericWeight(560), fg, true);
 }
 
-fn trimUtf8ForEllipsis(c: *w.UiContext, text: m.Str, max_w: f32) !m.Str {
-    var trimmed = std.mem.trimEnd(u8, text, " \r\n\t,.;:、，。");
-    var cand = try std.fmt.allocPrint(c.temp(), "{s}…", .{trimmed});
-    while (trimmed.len > 0) {
-        const m_sz = try c.text.measure(cand, .{ .px = 11.5 * c.scale }, 0);
-        if (m_sz.width / c.scale <= max_w) return cand;
-        // Step back one UTF-8 codepoint.
-        var cut = trimmed.len - 1;
-        while (cut > 0 and (trimmed[cut] & 0xC0) == 0x80) cut -= 1;
-        trimmed = std.mem.trimEnd(u8, trimmed[0..cut], " \r\n\t,.;:、，。");
-        cand = try std.fmt.allocPrint(c.temp(), "{s}…", .{trimmed});
+// Two lines at most. A row's height only depends on whether its description
+// fits on one line. Keep that width across resizes, and wrap only visible rows.
+// Store byte offsets, never slices into a replaceable daemon snapshot.
+pub const DescriptionPreview = struct {
+    signature: u64 = 0,
+    single_width: f32 = -1,
+    wrap_width: f32 = 0,
+    first_end: usize = 0,
+    second_start: usize = 0,
+    second_end: usize = 0,
+    more: bool = false,
+
+    const px = 11.5;
+    const line_h = px * 1.4;
+
+    fn lineCount(self: *DescriptionPreview, c: *w.UiContext, desc: m.Str, width: f32) !usize {
+        if (desc.len == 0) return 0;
+        const fonts: u32 = @bitCast(c.text.fontKeys());
+        const signature = m.keyed((@as(u64, fonts) << 32) | @as(u32, @bitCast(c.scale)), desc);
+        if (self.single_width < 0 or self.signature != signature) {
+            const metrics = try c.text.measure(desc, .{ .px = px * c.scale }, 0);
+            self.* = .{ .signature = signature, .single_width = if (metrics.line_count == 1) metrics.width else std.math.inf(f32) };
+        }
+        return if (self.single_width <= width * c.scale) 1 else 2;
     }
-    return "…";
+
+    fn draw(self: *DescriptionPreview, c: *w.UiContext, r: w.Rect, desc: m.Str, count: usize) !void {
+        if (count == 0) return;
+        const ink = c.palette.text_muted;
+        if (count == 1) return c.label(r, desc, px, ink, false);
+        const width = r.w * c.scale;
+        if (self.wrap_width != width) {
+            var ref = try c.text.layoutLinesReadOnly(c.temp(), desc, .{ .px = px * c.scale }, width, .word, false);
+            defer ref.deinit();
+            const lines = ref.get().lines.items;
+            if (lines.len < 2) return c.label(r, desc, px, ink, false);
+            self.first_end = lines[0].to;
+            self.second_start = lines[1].from;
+            self.second_end = lines[1].to;
+            self.more = lines.len > 2;
+            self.wrap_width = width;
+        }
+        try c.label(r, desc[0..self.first_end], px, ink, false);
+        const second = desc[self.second_start..self.second_end];
+        // Leave fitting the final grapheme and ellipsis to the text engine.
+        const tail = if (self.more) try std.fmt.allocPrint(c.temp(), "{s}…", .{std.mem.trimEnd(u8, second, " \r\n\t,.;:")}) else second;
+        try c.label(rect(r.x, r.bottom(), r.w, r.h), tail, px, ink, false);
+    }
+};
+
+fn previewRows(s: *m.SettingsState, count: usize) ![]DescriptionPreview {
+    const list = &s.ext_previews[s.extension_tab];
+    const previous = list.items.len;
+    try list.resize(s.allocator, count);
+    if (count > previous) @memset(list.items[previous..], .{});
+    return list.items;
 }
 
-fn itemRow(p: *Pane, name: m.Str, desc: m.Str, badge: Badge, active: bool, controls_w: f32) !w.Rect {
+fn itemRow(p: *Pane, preview: *DescriptionPreview, name: m.Str, desc: m.Str, badge: Badge, active: bool, controls_w: f32) !w.Rect {
     const c = p.f.c;
     const stacked = controls_w + 130 > p.body.w;
     const tw = @max(1, if (stacked) p.body.w else p.body.w - controls_w - 14);
-    var lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 11.5 * c.scale }, tw * c.scale, .word, false);
-    defer lines.deinit();
-    const line_h: f32 = 11.5 * 1.4;
-    const line_count = if (desc.len == 0) 0 else @min(2, lines.lines.items.len);
+    const line_h: f32 = DescriptionPreview.line_h;
+    const line_count = try preview.lineCount(c, desc, tw);
     const th = 19 + (if (line_count == 0) @as(f32, 0) else 3 + l.num(line_count) * line_h);
     const content_h = if (stacked) th + 6 + 26 else @max(th, 26);
     const pad_y: f32 = 11;
@@ -935,12 +961,7 @@ fn itemRow(p: *Pane, name: m.Str, desc: m.Str, badge: Badge, active: bool, contr
         const nw = @max(0, @min(tw - bw - 7, try widthOfWeight(c, name, 13, w.numericWeight(580))));
         try c.labelWeight(rect(row.x, y, nw, 19), name, 13, w.numericWeight(580), if (active) c.palette.text else c.palette.text_muted, false);
         try paintOriginBadge(c, rect(row.x + nw + 7, y + 0.5, bw, 18), badge);
-        for (lines.lines.items[0..line_count], 0..) |line, i| {
-            const text = desc[line.from..line.to];
-            const more = i == 1 and lines.lines.items.len > 2;
-            const rendered = if (more) try trimUtf8ForEllipsis(c, text, tw) else text;
-            try c.label(rect(row.x, y + 22 + l.num(i) * line_h, tw, line_h), rendered, 11.5, c.palette.text_muted, false);
-        }
+        try preview.draw(c, rect(row.x, y + 22, tw, line_h), desc, line_count);
     }
     const cw = @min(p.body.w, controls_w);
     return rect(row.right() - cw, row.y + pad_y + (if (stacked) th + 6 else (content_h - 26) / 2), cw, 26);
@@ -1010,7 +1031,7 @@ fn ScopePanel(comptime kind: Kind) type {
                 c.requestFrame();
             }
             var y = all.bottom() + 5;
-            try c.box(rect(inner.x, y - 3, inner.w, 1), 0, c.palette.border_subtle);
+            try c.divider(rect(inner.x, y - 3, inner.w, 1));
             for (agents) |agent| {
                 if (query.len > 0 and std.ascii.findIgnoreCase(agent.label, query) == null) continue;
                 const on = item.selected(agent.rid);
@@ -1045,12 +1066,12 @@ fn actionIcon(c: *w.UiContext, key: u64, row: *w.Rect, icon: w.IconId, label: m.
     return (try w.iconButton(c, key, r, icon, .{ .tooltip = label, .icon_size = 14, .icon_color = ink })).clicked;
 }
 
-fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) !void {
+fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item, preview: *DescriptionPreview) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
     const key = m.keyed(id(@tagName(kind) ++ ".item"), raw.key);
-    const scope = try Scope.describe(f, item);
+    const scope = if (item.enabled) try Scope.describe(f, item) else Scope{ .label = "", .all = false, .count = 0 };
     const managed = !item.read_only and !item.builtin() and !item.shared();
     const icon_count: usize = switch (kind) {
         .skill => 1 + @as(usize, @intFromBool(managed)),
@@ -1061,7 +1082,7 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) 
     const show_scope = item.enabled;
     const scope_w: f32 = if (show_scope) @min(@max(0, p.body.w - fixed_w), 22 + 12 + (if (scope.all) @as(f32, 16) else 0) + try widthOfWeight(c, scope.label, 11.5, w.numericWeight(520))) else 0;
     const name = if (kind == .plugin and raw.version.len > 0) try f.fmt("{s} v{s}", .{ item.name, raw.version }) else item.name;
-    var row = try itemRow(p, name, item.desc, originBadge(s, item), item.enabled, fixed_w + scope_w);
+    var row = try itemRow(p, preview, name, item.desc, originBadge(s, item), item.enabled, fixed_w + scope_w);
     if (!row.intersect(p.view).isEmpty()) {
         if (show_scope) {
             const trigger = rect(row.x, row.y, scope_w, 26);
@@ -1073,12 +1094,12 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item) 
             }
             const scope_open = s.ext_scope_menu == key;
             const scope_highlighted = scope_open or !scope.all;
-            try pillSurface(c, scope_id, trigger, hit, scope_highlighted);
-            const scope_ink = if (scope_highlighted) c.palette.accent else c.palette.text_muted;
-            if (scope.all) try c.icon(.globe, rect(trigger.x + 8.5, trigger.y + 7, 12, 12), if (scope_highlighted) c.palette.accent else c.palette.icon_muted);
+            try pillSurfaceRadius(c, scope_id, trigger, trigger.h / 2, hit, scope_highlighted);
+            const scope_ink = ui.glass.buttonInk(c.palette, .subtle, false);
+            if (scope.all) try c.icon(.globe, rect(trigger.x + 8.5, trigger.y + 7, 12, 12), scope_ink);
             try c.labelWeight(trigger.inset(.{ .left = if (scope.all) 25.5 else 8.5, .right = 19 }), scope.label, 11.5, w.numericWeight(520), scope_ink, false);
             const chev_rot = try c.tweenInteractive(w.childId(key, 9), if (scope_open) 1.0 else 0.0, if (scope_open) 0.18 else 0.14, if (scope_open) .disclosureOpen else .softEase);
-            try l.rotatedIcon(c, .chevron_down, rect(trigger.right() - 16, trigger.y + 8, 10, 10), if (scope_highlighted) c.palette.accent else c.palette.icon_muted, chev_rot * std.math.pi);
+            try l.rotatedIcon(c, .chevron_down, rect(trigger.right() - 16, trigger.y + 8, 10, 10), scope_ink, chev_rot * std.math.pi);
             const menu_id = w.childId(key, id("scope.panel"));
             var open = s.ext_scope_menu == key;
             if (open or w.popoverMounted(c, menu_id)) {
@@ -1194,7 +1215,7 @@ pub fn projectOverrides(p: *Pane, project: pcol.Project) !void {
     }
     if (expanded) {
         const names = [_]m.Str{ s.local("Skills", "技能"), "MCP", s.local("Plugins", "插件"), s.local("Hooks", "钩子") };
-        if (try p.segmentAt(w.childId(key, 2), p.row(31), &names, s.project_extension_tab)) |i| s.project_extension_tab = i;
+        if (try p.pageTabs(w.childId(key, 2), p.row(31), &names, s.project_extension_tab)) |i| s.project_extension_tab = i;
         inline for (kinds, .{ "skills", "mcps", "plugins", "hooks" }, 0..) |kind, field, i| if (i == s.project_extension_tab) {
             const source = entries(kind, &s.data.extensions);
             if (source.len == 0) try p.note(s.local("No items in this category yet.", "此分类暂无条目。"));
@@ -1307,10 +1328,11 @@ fn library(p: *Pane, comptime kind: Kind) !void {
         try filtered.append(f.c.temp(), i);
     }
     try p.section(try f.fmt("{s} ({d})", .{ listTitle(s, kind), filtered.items.len }));
+    const previews = try previewRows(s, items.len);
     for (filtered.items, 0..) |idx, i| {
         if (i > 0) try divider(p);
         const raw = items[idx];
-        try itemControls(p, kind, raw, itemInfo(kind, raw));
+        try itemControls(p, kind, raw, itemInfo(kind, raw), &previews[idx]);
     }
     if (filtered.items.len == 0) try emptyRow(p, s.local("No matching items", "没有匹配的条目"));
     try p.endSection();
@@ -1350,8 +1372,17 @@ fn hostImport(p: *Pane, total: usize) !void {
         try p.endSection();
         return;
     }
+    var capacity: usize = 0;
+    inline for (kinds) |kind| capacity += hostEntries(kind, &s.data.extensions).len;
+    var remaining = try previewRows(s, capacity);
+    const add_label = s.local("Import", "导入");
+    const done_label = s.local("Imported", "已导入");
+    const add_w = try l.buttonWidth(f.c, add_label, .download);
+    const done_w = try l.buttonWidth(f.c, done_label, .check);
     inline for (kinds) |kind| {
         const candidates = hostEntries(kind, &s.data.extensions);
+        const previews = remaining[0..candidates.len];
+        remaining = remaining[candidates.len..];
         var count: usize = 0;
         for (candidates) |cand| {
             const cfg = if (kind == .mcp or kind == .hook) cand.config else cand;
@@ -1376,9 +1407,10 @@ fn hostImport(p: *Pane, total: usize) !void {
                     .mcp => m.fallback(cfg.url, cfg.command),
                     .hook => cfg.command,
                 };
-                const label = if (cand.imported) s.local("Imported", "已导入") else s.local("Import", "导入");
+                const label = if (cand.imported) done_label else add_label;
                 const icon: w.IconId = if (cand.imported) .check else .download;
-                const row = try itemRow(p, m.fallback(cfg.name, cand.key), m.fallback(cfg.description, fallback), .{ .label = m.fallback(hostOrigin(cfg.origin), s.local("Host", "本机")), .tone = .neutral }, true, try l.buttonWidth(f.c, label, icon));
+                const row = try itemRow(p, &previews[i], m.fallback(cfg.name, cand.key), m.fallback(cfg.description, fallback), .{ .label = m.fallback(hostOrigin(cfg.origin), s.local("Host", "本机")), .tone = .neutral }, true, if (cand.imported) done_w else add_w);
+                if (row.intersect(p.view).isEmpty()) continue;
                 if (try l.glassButton(f.c, w.childId(id("host." ++ @tagName(kind)), i), row, label, icon, !cand.imported)) {
                     // MCP and hook imports are config copies. Their host-import
                     // intent refreshes discovery after the managed config is saved.
@@ -1405,8 +1437,6 @@ pub fn paint(p: *Pane) !void {
     try cleanStartupCard(p, counts);
     if (s.ext_agent_filter != lens) counts = Counts.collect(data, s.ext_agent_filter);
     try tabBar(p, counts.tabs);
-    const slide = try l.PageSlide.begin(p.f.c, id("extensions.slide"), s.extension_tab, 16, 0.21);
-    defer slide.finish(p.f.c);
     switch (s.extension_tab) {
         0 => try library(p, .skill),
         1 => try library(p, .mcp),
@@ -1414,6 +1444,71 @@ pub fn paint(p: *Pane) !void {
         3 => try library(p, .hook),
         else => try hostImport(p, counts.tabs[4]),
     }
+}
+
+test "extension previews wrap only visible descriptions and follow refresh, resize and scrolling" {
+    const t = std.testing;
+    const Fixture = struct {
+        state: m.SettingsState,
+        scroll: m.Scroll = .{},
+
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            var frame = m.Frame{ .s = &self.state, .c = c };
+            var pane = try Pane.begin(&frame, view, view.w, id("ext.preview.test"), &self.scroll);
+            defer pane.restore();
+            try paint(&pane);
+            try pane.finish();
+        }
+
+        fn button(a: *ui.tester.Tester, index: usize) ?w.Rect {
+            for (a.ctx.layout.regions.items) |region| {
+                if (region.id == w.childId(id("host.skill"), index)) return region.rect.intersect(region.clip);
+            }
+            return null;
+        }
+    };
+    const tester = try ui.tester.Tester.init(t.allocator, 940, 760, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var view = Fixture{ .state = m.SettingsState.init(t.allocator) };
+    defer view.state.deinit();
+    const part = "An extension with a long description. 包含中英文和表情符号 🌍 ";
+    const long = part ++ part ++ part ++ part ++ part ++ part ++ part;
+    var host: [380]pcol.HostSkillCandidate = @splat(.{ .key = "demo", .origin = "host-codex", .description = long });
+    view.state.data.extensions.host_skills = &host;
+    view.state.extension_tab = 4;
+    tester.setView(Fixture.draw, &view);
+    try tester.frame();
+    const previews = view.state.ext_previews[4].items;
+    const last = host.len - 1;
+    const width = previews[0].wrap_width;
+    try t.expect(width > 0 and previews[0].more);
+    try t.expectEqual(0, previews[last].wrap_width);
+    try t.expect(Fixture.button(tester, last) == null);
+    const first = Fixture.button(tester, 0) orelse return error.MissingFirstImport;
+    const full_height = view.scroll.height;
+    const layouts = tester.ctx.text.layout_hits + tester.ctx.text.layout_misses;
+    try tester.trackpad(first.x + 4, first.y + 4, 180);
+    try tester.advance(16);
+    try t.expect(view.scroll.offset > 0);
+    try t.expectApproxEqAbs(full_height, view.scroll.height, 0.1);
+    try t.expect(tester.ctx.text.layout_hits + tester.ctx.text.layout_misses - layouts < 40);
+    try tester.trackpad(400, 500, full_height);
+    try tester.advance(16);
+    const end = Fixture.button(tester, last) orelse return error.MissingLastImport;
+    try t.expectEqual(w.childId(id("host.skill"), last), tester.hitIdAt(end.x + 4, end.y + 4).?);
+    try t.expect(previews[last].wrap_width == width);
+    tester.width = 740;
+    try tester.advance(16);
+    try t.expect(previews[last].wrap_width < width);
+    const resized_height = view.scroll.height;
+    host[last].description = "New short description";
+    try tester.advance(16);
+    try t.expectEqual(0, previews[last].wrap_width);
+    try t.expectApproxEqAbs(@as(f32, DescriptionPreview.line_h), resized_height - view.scroll.height, 0.1);
+    try tester.advance(16);
+    try t.expect(Fixture.button(tester, last) != null);
 }
 
 test "extension lens, item scope, search and host import use the visible tab" {

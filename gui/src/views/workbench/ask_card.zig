@@ -1376,7 +1376,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     }
 
     // Footer separator + full-capsule action buttons (h=30, R=15)
-    try c.box(rect(x, body_bottom + 10, width, 1), 0, theme.withAlpha(p.border_subtle, 0.72));
+    try c.divider(rect(x, body_bottom + 10, width, 1));
     const btn_h: f32 = 30;
     const btn_y = body_bottom + 18;
     const summary_detail = firstLineCompact(content);
@@ -1392,7 +1392,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
     bx += approve_w + 8;
 
     const decline_lbl = f.s.tr("Decline", "拒绝");
-    const decline_w = @min(width * 0.32, 38 + try b.textWidth(c, decline_lbl, 12, b.weight(580)));
+    const decline_w = @min(width * 0.32, 43 + try b.textWidth(c, decline_lbl, 12, b.weight(600)));
     const decline_r = rect(x + width - decline_w, btn_y, decline_w, btn_h);
 
     const session_lbl = f.s.tr("Allow for session", "本会话允许");
@@ -1404,30 +1404,7 @@ fn toolApproval(f: *b.Frame, state: *AskState, r: b.R, a: b.p.Approval, id: u64,
             try state.beginExit(c, id, .session_approved, total_h, f.s.tr("Allowed for session", "本会话已允许"), summary_detail);
         }
     }
-    // Right-aligned soft-danger full-capsule Decline button with unified ButtonPress optics
-    const dec_key = b.keyId(key, "decline");
-    const dec_hit = try c.control(dec_key, decline_r, can_decide);
-    {
-        const dec_press = try b.w.ButtonPress.begin(c, dec_key, dec_hit);
-        defer dec_press.apply(c, decline_r);
-        dec_press.trackPointer(c, decline_r);
-        const dec_rad = b.w.ControlMetrics.radius(decline_r.h);
-        const dec_hov = dec_press.hover;
-        const dec_prs = std.math.clamp(dec_press.amount, 0, 1);
-        const dec_bg_a = (if (p.dark) @as(f32, 0.14) else 0.10) + 0.06 * dec_hov + 0.09 * dec_prs;
-        const dec_rim_a = (if (p.dark) @as(f32, 0.36) else 0.32) + 0.16 * @max(dec_hov, dec_prs);
-        const dec_bg = theme.withAlpha(p.danger, dec_bg_a);
-        const dec_rim = if (dec_hit.focused and c.focus_visible) p.focus else theme.withAlpha(p.danger, dec_rim_a);
-        try c.border(decline_r, dec_rad, dec_bg, dec_rim, 1);
-        try b.ui.glass.paintLiquidGlassBevel(c, decline_r, dec_rad, false);
-        try b.ui.glass.paintPressLight(c, decline_r, dec_rad, dec_press.light);
-        const icon_s: f32 = 13;
-        const gap: f32 = 5;
-        const tw = @min(@max(0, decline_r.w - 20 - icon_s - gap), try b.textWidth(c, decline_lbl, 12, b.weight(580)));
-        const start_x = decline_r.x + @max(10, (decline_r.w - (icon_s + gap + tw)) * 0.5);
-        try c.icon(.x, rect(start_x, decline_r.y + (btn_h - icon_s) * 0.5, icon_s, icon_s), p.danger);
-        try c.labelWeight(rect(start_x + icon_s + gap, decline_r.y, tw + 2, btn_h), decline_lbl, 12, b.weight(580), p.danger, false);
-    }
+    const dec_hit = try b.w.button(c, b.keyId(key, "decline"), decline_r, .{ .variant = .danger, .label = decline_lbl, .leading = .x, .disabled = !can_decide });
     if (dec_hit.clicked) {
         try decision(f, a, "decline");
         try state.markDecided(id, key, c.now);
@@ -1496,11 +1473,11 @@ fn choice(f: *b.Frame, r: b.R, key: u64, label: []const u8, description: []const
     const row_first = c.scene.items.items.len;
     const row_clip = c.scene.clips.items.len;
 
-    const base_bg = theme.mix(b.ui.glass.glassControlBg(p, false), b.ui.glass.glassHoverBg(p), hov_p);
-    const sel_bg = theme.mix(base_bg, p.accent_surface, sel_p);
-    const row_bg = theme.mix(sel_bg, p.surface_pressed, prs_p * 0.65);
+    const base_bg = theme.mixSurface(b.ui.glass.glassControlBg(p, false), b.ui.glass.glassHoverBg(p), hov_p);
+    const sel_bg = theme.mixSurface(base_bg, b.ui.glass.glassActivePillBg(p), sel_p);
+    const row_bg = theme.mixSurface(sel_bg, p.surface_pressed, prs_p);
     const base_bd = theme.mix(b.ui.glass.glassCardBorder(p), b.ui.glass.glassHoverBorder(p), hov_p);
-    const sel_bd = theme.mix(base_bd, theme.withAlpha(p.accent, 0.62), sel_p);
+    const sel_bd = theme.mix(base_bd, p.selection_edge, sel_p);
     const row_bd = if (v.focused and c.focus_visible) p.focus else sel_bd;
     try c.border(row, 10, row_bg, row_bd, 1);
 
@@ -1698,8 +1675,6 @@ const AskActionMetrics = struct {
 
 fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, primary: bool, enabled: bool) !bool {
     const hit = try c.control(key, r, enabled);
-    const p = c.palette;
-    const theme = b.ui.theme;
     const rad = b.w.ControlMetrics.radius(r.h);
     const en_p = try c.tweenInteractive(b.keyId(key, "en"), if (enabled) 1.0 else 0.0, 0.16, .disclosureOpen);
 
@@ -1707,44 +1682,12 @@ fn askAction(c: *b.C, key: u64, r: b.R, label: []const u8, icon: ?b.w.IconId, pr
     defer press.apply(c, r);
     if (enabled) press.trackPointer(c, r);
 
-    const lean = press.lean(c, r);
-    const pressure = std.math.clamp(press.amount, 0, 1);
-    if (primary) {
-        try b.ui.glass.paintLiquidButtonEx(
-            c,
-            r,
-            rad,
-            if (en_p > 0.5) .accent else .subtle,
-            enabled and hit.hovered,
-            enabled and hit.pressed,
-            hit.focused,
-            !enabled,
-            press.hover,
-            lean,
-            pressure,
-            press.light,
-        );
-    } else {
-        try b.ui.glass.paintLiquidButtonEx(
-            c,
-            r,
-            rad,
-            .glass,
-            enabled and hit.hovered,
-            enabled and hit.pressed,
-            hit.focused,
-            !enabled,
-            press.hover,
-            lean,
-            pressure,
-            press.light,
-        );
-    }
-
     const ink = if (primary)
-        theme.mix(theme.withAlpha(p.text_subtle, 0.72), theme.hex(0xffffff), en_p)
-    else
-        theme.mix(theme.withAlpha(p.text_subtle, 0.65), p.text, en_p);
+        try b.ui.glass.paintPrimaryTransition(c, r, hit, en_p, press)
+    else blk: {
+        try b.ui.glass.paintLiquidButtonEx(c, r, rad, .glass, hit.hovered, hit.pressed, hit.focused, !enabled, press.hover, press.lean(c, r), press.amount, press.light);
+        break :blk b.ui.theme.mix(b.ui.glass.buttonInk(c.palette, .glass, true), b.ui.glass.buttonInk(c.palette, .glass, false), en_p);
+    };
     const icon_s = AskActionMetrics.icon_size;
     const gap = AskActionMetrics.gap;
     const inner = r.inset(.symmetric(@min(AskActionMetrics.pad, r.w * 0.25), 0));
@@ -2071,9 +2014,9 @@ fn paintQuestionsCard(
             if (v.clicked) draft.setStep(i, c);
             const is_active = step == i;
             const tab_p = try c.tweenInteractive(b.keyId(tab_id, "act"), if (is_active) 1.0 else 0.0, 0.16, .disclosureOpen);
-            const tab_bg = theme.mix(b.ui.glass.glassControlBg(p, v.hovered), p.accent_surface, tab_p);
+            const tab_bg = theme.mixSurface(if (v.hovered) p.surface_hover else b.ui.glass.glassControlBg(p, false), b.ui.glass.glassActivePillBg(p), tab_p);
             const idle_tab_bd = if (v.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.glassCardBorder(p);
-            const tab_bd = if (v.focused and c.focus_visible) p.focus else theme.mix(idle_tab_bd, theme.withAlpha(p.accent, 0.65), tab_p);
+            const tab_bd = if (v.focused and c.focus_visible) p.focus else theme.mix(idle_tab_bd, p.selection_edge, tab_p);
             try c.border(tab, 13, tab_bg, tab_bd, 1);
             const qid = try questionId(c.temp(), item, i);
             const is_ans = answered(draft, b.keyId(key, qid), item);
@@ -2212,12 +2155,12 @@ fn paintQuestionsCard(
         c.layer.hit_clip = old_hit_clip;
     }
     if (body_scrollable) {
-        if (scroll_y > 1) try c.box(rect(x, body_top, width, 1), 0, theme.withAlpha(p.border_subtle, 0.72));
+        if (scroll_y > 1) try c.divider(rect(x, body_top, width, 1));
         try paintThinScrollbar(c, body_rect, scroll_y, lay.body_h);
     }
 
     y = footer_top;
-    try c.box(rect(x, y, width, 1), 0, theme.withAlpha(p.border_subtle, 0.72));
+    try c.divider(rect(x, y, width, 1));
     y += 10;
     const btn_h: f32 = 30;
     var forget_draft = false;

@@ -281,10 +281,13 @@ fn syncLanguage(ctx: *const rpc.Ctx) ![]u8 {
 
 /// Only these tabs send frames to the GUI (Go "browser.visible").
 fn visibleTabs(ctx: *const rpc.Ctx) ![]u8 {
-    const P = struct { tab_ids: ?[]const u64 = null };
-    const p = try ctx.parse(P);
+    const p = try ctx.parse(shared.protocol.BrowserVisibleParams);
     defer p.deinit();
-    try ctx.subs.browser.setVisibleTabs(p.value.tab_ids orelse &.{});
+    try ctx.subs.browser.setVisibleTabs(p.value);
+    if (p.value.watch_thread_id != null) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        ctx.daemon.last_gui_poll_ms.store(@intCast(std.Io.Clock.awake.now(io).toMilliseconds()), .monotonic);
+    }
     return ctx.a.dupe(u8, "true");
 }
 
@@ -447,6 +450,7 @@ fn actionError(err: anyerror) Failure {
     return switch (err) {
         error.TabNotFound => .{ "TAB_NOT_FOUND", "No open tab with this tab_id in this session." },
         error.TabBusy => .{ "TAB_BUSY", "Another browser tool is running on this tab." },
+        error.BrowserNotVisible => .{ "BROWSER_NOT_VISIBLE", "The desktop did not show the target tab. Check browser_status before continuing. Do not replay input." },
         error.UserInControl => .{ "USER_IN_CONTROL", "The user controls this session. Wait with browser_wait_for_control. Only the user can return it." },
         error.BrowserTaskStopped => .{ "BROWSER_TASK_STOPPED", "The user ended this browser task. Stop using the browser. Do not retry, reopen tabs, or wait for control. Continue the conversation and other work." },
         error.NoHandoff => .{ "NO_HANDOFF", "No browser handoff exists in this session." },
@@ -715,7 +719,8 @@ fn navigationReply(a: Allocator, name: []const u8, page: automation.Page, args: 
     return std.json.Stringify.valueAlloc(a, .{ .ok = true, .tool = name, .tab_id = page.tab_id, .observation = obs }, .{ .emit_null_optional_fields = false });
 }
 
-fn batch(a: Allocator, page: automation.Page, name: []const u8, args: Args) ![]u8 {
+fn batch(ctx: *const rpc.Ctx, thread: []const u8, page: automation.Page, name: []const u8, args: Args) ![]u8 {
+    const a = ctx.a;
     const steps = args.steps orelse return error.InvalidArgs;
     if (steps != .array or steps.array.items.len == 0 or steps.array.items.len > 64) return error.InvalidArgs;
     const Plan = struct { action: Action, args: Args };
@@ -739,7 +744,7 @@ fn batch(a: Allocator, page: automation.Page, name: []const u8, args: Args) ![]u
         var current = page;
         current.a = arena.allocator();
         current.wait_ms = plan.args.timeout_ms;
-        const result = step(current, plan.action, plan.args);
+        const result = visibleStep(ctx, thread, current, plan.action, plan.args);
         if (result) |r| {
             if (r.matched != false) {
                 results[i] = .{ .dispatched = r.dispatched, .verified = r.verified };
@@ -864,6 +869,73 @@ fn callTool(ctx: *const rpc.Ctx) ![]u8 {
     return actionFailure(a, name, error.BrowserTaskStopped);
 }
 
+/// A hidden pane still follows the foreground conversation. No renderer
+/// handshake for a headless client, a different conversation or an old GUI.
+fn desktopFollows(ctx: *const rpc.Ctx, thread: []const u8) bool {
+    if (thread.len == 0) return false;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const last = ctx.daemon.last_gui_poll_ms.load(.monotonic);
+    // An idle GUI renews its events request at least every four seconds.
+    if (last < 0 or std.Io.Clock.awake.now(io).toMilliseconds() - last > 12_000) return false;
+    const bm = &ctx.subs.browser;
+    bm.mu.lockUncancelable(io);
+    defer bm.mu.unlock(io);
+    return std.mem.eql(u8, bm.watch_thread_id, thread);
+}
+
+/// Serialize changes of foreground tab. Never hold the actor across a wait
+/// or acquire it under the browser lock. The GUI needs both to acknowledge.
+fn presentPage(ctx: *const rpc.Ctx, thread: []const u8, page: automation.Page, opening: bool) !void {
+    // A new tab can become the dock's default before the event arrives.
+    // It still needs an actual frame, even if already in the streaming set.
+    if (!opening and !desktopFollows(ctx, thread)) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const d = ctx.daemon;
+    const bm = page.bm;
+    bm.reveal_mu.lockUncancelable(io);
+    defer bm.reveal_mu.unlock(io);
+    {
+        bm.mu.lockUncancelable(io);
+        defer bm.mu.unlock(io);
+        if (!std.mem.eql(u8, bm.watch_thread_id, thread)) return error.BrowserNotVisible;
+        const tab = bm.findTabLocked(page.tab_id) orelse return error.TabNotFound;
+        try bm.checkAgentTabLocked(tab, page.control_epoch);
+        if (!opening) if (bm.visible_tabs) |tabs| if (tabs.contains(page.tab_id)) return;
+        bm.reveal = .{ .id = bm.next_reveal, .tab_id = page.tab_id };
+        bm.next_reveal += 1;
+    }
+    const announced = blk: {
+        d.actor_mu.lockUncancelable(io);
+        defer d.actor_mu.unlock(io);
+        _ = d.store.emitEvent("browser.reveal", "browser", thread, "", 0, null) catch break :blk false;
+        d.event_cv.broadcast(io);
+        break :blk true;
+    };
+    bm.mu.lockUncancelable(io);
+    defer bm.mu.unlock(io);
+    defer bm.reveal = null;
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 4000;
+    while (announced and !d.stopping.load(.acquire)) {
+        const tab = bm.findTabLocked(page.tab_id) orelse return error.TabNotFound;
+        try bm.checkAgentTabLocked(tab, page.control_epoch);
+        if (page.generation != bm.engine_generation) return error.EngineInterrupted;
+        if (!std.mem.eql(u8, bm.watch_thread_id, thread)) break;
+        if (bm.reveal == null) {
+            if (bm.visible_tabs) |tabs| if (tabs.contains(page.tab_id)) return;
+            break;
+        }
+        const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
+        if (left <= 0) break;
+        bm.cdp_cv.waitTimeout(io, &bm.mu, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+    }
+    return error.BrowserNotVisible;
+}
+
+fn visibleStep(ctx: *const rpc.Ctx, thread: []const u8, page: automation.Page, action: Action, args: Args) !Receipt {
+    if (action != .wait) try presentPage(ctx, thread, page, false);
+    return step(page, action, args);
+}
+
 fn browserAction(ctx: *const rpc.Ctx, thread_id: []const u8, name: []const u8, args: Args, raw: ?std.json.Value) ![]u8 {
     const a = ctx.a;
     const bm = &ctx.subs.browser;
@@ -901,14 +973,22 @@ fn browserAction(ctx: *const rpc.Ctx, thread_id: []const u8, name: []const u8, a
             defer source.release();
             resolved.url = source.link(args.ref) catch |err| return actionFailure(a, name, err);
         }
-        const tab_id = bm.openAgentTab(thread_id, resolved.url) catch |err| switch (err) {
+        if (!@import("../../browser/browser.zig").isUrlAllowed(resolved.url) or shared.origin.isLocalFileUrl(resolved.url))
+            return failAlloc(a, name, "OPEN_FAILED", "UrlBlockedByPolicy");
+        const show = desktopFollows(ctx, thread_id);
+        const tab_id = bm.openAgentTab(thread_id, if (show) "about:blank" else resolved.url) catch |err| switch (err) {
             error.UserInControl, error.BrowserTaskStopped => return actionFailure(a, name, err),
             else => return failAlloc(a, name, "OPEN_FAILED", @errorName(err)),
         };
-        if (args.observe == null) return std.json.Stringify.valueAlloc(a, .{ .ok = true, .tool = name, .tab_id = tab_id }, .{});
+        if (!show and args.observe == null) return std.json.Stringify.valueAlloc(a, .{ .ok = true, .tool = name, .tab_id = tab_id }, .{});
         const opened = automation.Page.acquire(bm, thread_id, tab_id, mem.allocator(), args.timeout_ms) catch |err|
-            return std.json.Stringify.valueAlloc(a, .{ .ok = true, .tool = name, .tab_id = tab_id, .observation = .{ .errorCode = actionError(err)[0] } }, .{});
+            return if (show) actionFailure(a, name, err) else std.json.Stringify.valueAlloc(a, .{ .ok = true, .tool = name, .tab_id = tab_id, .observation = .{ .errorCode = actionError(err)[0] } }, .{});
         defer opened.release();
+        if (show) {
+            presentPage(ctx, thread_id, opened, true) catch |err| return actionFailure(a, name, err);
+            if (!std.mem.eql(u8, resolved.url, "about:blank"))
+                bm.navigateAgentTab(tab_id, resolved.url, opened.control_epoch) catch |err| return actionFailure(a, name, err);
+        }
         return navigationReply(a, name, opened, resolved, null);
     }
 
@@ -924,6 +1004,7 @@ fn browserAction(ctx: *const rpc.Ctx, thread_id: []const u8, name: []const u8, a
     defer a.free(tab_field);
 
     if (std.mem.eql(u8, name, "browser_navigate")) {
+        presentPage(ctx, thread_id, page, false) catch |err| return actionFailure(a, name, err);
         const previous: ?u64 = if (args.observe != null) page.navigationMarker() catch null else null;
         if (args.action.len > 0 and args.url.len == 0) {
             for ([_][]const u8{ "back", "forward", "stop", "reload" }) |action| {
@@ -984,6 +1065,7 @@ fn browserAction(ctx: *const rpc.Ctx, thread_id: []const u8, name: []const u8, a
     if (std.mem.eql(u8, name, "browser_upload")) {
         const files = try availableAttachments(ctx, page.a, thread_id);
         const path = files.path(args.attachment_id) catch |err| return actionFailure(a, name, err);
+        presentPage(ctx, thread_id, page, false) catch |err| return actionFailure(a, name, err);
         page.upload(args.origin, args.selector, path, args.picker_id) catch |err| return actionFailure(a, name, err);
         return std.json.Stringify.valueAlloc(a, .{ .ok = true, .tool = name, .tab_id = page.tab_id, .dispatched = true, .verified = false, .attachment_id = args.attachment_id }, .{});
     }
@@ -999,6 +1081,7 @@ fn browserAction(ctx: *const rpc.Ctx, thread_id: []const u8, name: []const u8, a
     if (std.mem.eql(u8, name, "browser_dialog")) {
         const accept = args.accept orelse return actionFailure(a, name, error.InvalidArgs);
         if (args.id == 0) return actionFailure(a, name, error.InvalidArgs);
+        presentPage(ctx, thread_id, page, false) catch |err| return actionFailure(a, name, err);
         if (std.mem.eql(u8, args.kind, "file_picker")) {
             if (accept or args.text != null) return actionFailure(a, name, error.InvalidArgs);
             bm.answerAgentFilePicker(page.tab_id, args.id, &.{}, page.control_epoch) catch |err| return actionFailure(a, name, err);
@@ -1009,11 +1092,11 @@ fn browserAction(ctx: *const rpc.Ctx, thread_id: []const u8, name: []const u8, a
         return okAlloc(a, name, tab_field);
     }
     if (std.mem.eql(u8, name, "browser_batch")) {
-        return batch(a, page, name, args) catch |err| return actionFailure(a, name, err);
+        return batch(ctx, thread_id, page, name, args) catch |err| return actionFailure(a, name, err);
     }
     if (std.meta.stringToEnum(Action, name["browser_".len..])) |action| {
         checkStep(page.a, action, args) catch |err| return actionFailure(a, name, err);
-        const r = step(page, action, args) catch |err| return stepFailure(a, page, name, args.observe, err);
+        const r = visibleStep(ctx, thread_id, page, action, args) catch |err| return stepFailure(a, page, name, args.observe, err);
         return std.json.Stringify.valueAlloc(a, .{
             .ok = true,
             .tool = name,

@@ -154,8 +154,17 @@ pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResul
     c.layer.motion_layer = .overlay;
     if (want_open) try c.region(trap, viewport, false, .default);
     const scrim = o.scrim_color orelse if (o.scrim_alpha) |a| w.Color{ 0, 0, 0, a } else glass.modalScrim(c.palette);
-    const scrim_col = theme.withAlpha(scrim, scrim[3] * sp);
-    if (o.dialog_material and !theme.system_high_contrast and c.palette.glass_level > 0.005 and sp > 0.001) {
+    // Compose at most one viewport blur. Further dialogs consume only
+    // the remaining dimming budget above the still-visible parent.
+    const parent_dim = c.modal_dimming;
+    const ceiling: f32 = if (c.palette.dark) 0.52 else 0.36;
+    const remaining = @max(0, ceiling - parent_dim) / @max(0.001, 1 - parent_dim);
+    // Alpha is quantized to 8 bits. Round the remaining budget down, so
+    // a stack never becomes darker than its ceiling.
+    const strength = if (parent_dim > 0) @min(scrim[3], @floor(remaining * 255) / 255) else scrim[3];
+    const scrim_col = theme.withAlpha(scrim, strength * sp);
+    c.modal_dimming += (1 - parent_dim) * scrim_col[3];
+    if (parent_dim == 0 and o.dialog_material and !theme.system_high_contrast and c.palette.glass_level > 0.005 and sp > 0.001) {
         // Blur once at target sigma and fade opacity smoothly instead of re-blurring
         // the entire viewport at a changing sigma on every animation frame.
         const scrim_blur = theme.glassBlur(7, c.palette.glass_level) * c.scale;
@@ -192,6 +201,7 @@ pub fn glassModal(c: *C, viewport: Rect, r: Rect, o: ModalOptions) !DismissResul
             } else theme.regularGlass(pal, short, c.scale, theme.withAlpha(base, theme.glassTint(if (pal.preset == .graphite) (if (pal.dark) @as(f32, 0.44) else 0.40) else if (pal.dark) 0.38 else 0.34, pal.glass_level)), 0.38, @splat(0));
             glass.shapeModalLens(&material, pal, o.radius, 1.65);
             try c.scene.backdropGlassLens(bounds, o.radius * c.scale, material);
+            if (pal.dark) try c.border(r, o.radius, @splat(0), theme.withAlpha(pal.text, 0.16), 1 / c.scale);
         }
     }
     // Dialog press light sits on the dialog glass surface behind foreground controls/text.
@@ -846,7 +856,8 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             content.w = @max(0, content.w - (side + 7));
         };
         const chev: f32 = 13;
-        const chev_ink = if (disabled) pal.text_subtle else theme.withAlpha(pal.text, 0.56);
+        const ink = glass.buttonInk(pal, .subtle, disabled or selected >= options.len);
+        const chev_ink = if (disabled) ink else theme.fade(ink, 0.72);
         var next_open = open.*;
         if (trig.clicked) next_open = !next_open;
         for (c.events.items) |e| if (e.target == id and e.input == .key and e.input.key.code == .down) {
@@ -870,7 +881,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             c.scene.transformLast(.{ cs, -sn, cx - cs * cx + sn * cy }, .{ sn, cs, cy - sn * cx - cs * cy });
         }
         content.w = @max(0, content.w - (chev + 8));
-        try c.labelWeight(content, label, 13, .medium, if (disabled or selected >= options.len) pal.text_subtle else pal.text, false);
+        try c.labelWeight(content, label, 13, .medium, ink, false);
         open.* = next_open;
     }
     if (options.len == 0) {
@@ -1672,7 +1683,7 @@ pub fn richContextMenuWithSub(c: *C, id: u64, anchor: Rect, items: []const RichM
 
     const icon_col: f32 = if (metrics.has_icon) menu_icon_size + menu_icon_gap else 0;
     const sep_inset: f32 = menu_pad + menu_row_px;
-    const sep_col = theme.withAlpha(c.palette.text, if (c.palette.dark) 0.14 else 0.11);
+    const sep_col = theme.dividerColor(c.palette);
 
     y = r.y + menu_pad;
     for (items, 0..) |it, i| {
@@ -2373,4 +2384,32 @@ test "long dropdown caps height to fixed 8 rows with translucent Liquid Glass an
     try t.expect(!f.open);
     try t.expect(f.changed);
     try t.expect(f.selected >= 12);
+}
+
+test "nested sheets spend the remaining dimming budget and reset it at frame boundaries" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    const prev = theme.system_high_contrast;
+    defer theme.system_high_contrast = prev;
+    theme.system_high_contrast = false;
+    for ([_]bool{ false, true }, 0..) |dark, i| {
+        c.palette = theme.palette(.velvet_eclipse, dark);
+        try c.beginFrame(640, 480, 1, @floatFromInt(i + 1));
+        try t.expectEqual(@as(f32, 0), c.modal_dimming);
+        const ceiling: f32 = if (dark) 0.52 else 0.36;
+        for (0..3) |j| {
+            _ = try glassModal(c, c.viewport, rect(80, 60, 480, 360), .{ .id = 400 + j, .motion = .dialog, .dialog_material = true, .scrim_alpha = 0.3 });
+            try t.expect(c.modal_dimming <= ceiling + 0.0001);
+        }
+        try t.expectApproxEqAbs(ceiling, c.modal_dimming, 1.0 / 255.0);
+        var full_blurs: usize = 0;
+        for (c.root.children.items) |layer| {
+            for (layer.scene.items.items) |item| {
+                if (item.blur > 0 and std.meta.eql(item.i.rect, c.pixels(c.viewport))) full_blurs += 1;
+            }
+        }
+        try t.expectEqual(@as(usize, 1), full_blurs);
+        _ = try c.finishFrame(false);
+    }
 }

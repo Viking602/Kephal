@@ -110,7 +110,7 @@ pub fn paint(p: *l.Pane, body: m.Str) !void {
                         const cell = cells[pos];
                         rh = @max(rh, 8 + try spans(&pane, doc, cell.spans, r.x + l.num(cell.column) * cw + 5, pane.y + 4, cw - 10, px, cell.header));
                     }
-                    try c.box(rect(r.x, pane.y + rh - 1, r.w, 1), 0, c.palette.border_subtle);
+                    try c.divider(rect(r.x, pane.y + rh - 1, r.w, 1));
                     pane.y += rh;
                 }
                 pane.y += 7;
