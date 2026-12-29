@@ -65,6 +65,10 @@ Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-pr
 
 预发布版本（如 `v1.0.0-alpha.1`、`beta`、`rc`）会标记为 GitHub Pre-release，不会覆盖稳定版 `Latest` 标签。如需在应用内接收预发布更新，请在 **设置 → 关于 → 包含预发布版本** 中开启。
 
+[发布工作流](.github/workflows/release.yml) 每天 UTC 00:00 检查 `main`。若当前提交尚未发布过夜间版，就以短提交 ID 作为版本号，按 `nightly-<短提交 ID>` 标签发布 GitHub 预发布版。相同提交已发布时，跳过全部打包任务。应用内更新器按语义版本比较，请在 [GitHub Releases](https://github.com/Viking602/Kephal/releases) 下载夜间版。
+
+合入 `main` 的每个 PR 都必须通过 **Release packages** 检查。它对预合并结果构建并验证同样的 8 个安装包。PR 中的 macOS 包使用临时签名，发布时使用 Apple Developer ID 签名并公证。
+
 ### 环境要求
 
 - **Zig 0.17.1**

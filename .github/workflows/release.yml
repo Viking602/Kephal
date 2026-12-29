@@ -1,6 +1,12 @@
 name: Release
 
 on:
+  schedule:
+    - cron: '0 0 * * *' # UTC, on the default branch
+  pull_request:
+    branches: [main]
+  merge_group:
+    branches: [main]
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
@@ -22,11 +28,11 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   meta:
@@ -38,60 +44,29 @@ jobs:
       pkgver: ${{ steps.meta.outputs.pkgver }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
+      should_build: ${{ steps.meta.outputs.should_build }}
     steps:
-      - name: Compute version and release flags
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Test release and retry policies
+        run: python3 -m unittest discover -s .github/scripts
+
+      - name: Resolve release or skip a published nightly
         id: meta
-        shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            VERSION="${TAG#v}"
-            VERSION="${VERSION#V}"
-            SHOULD_PUBLISH="true"
-            if [[ "$VERSION" == *-* ]]; then
-              PRERELEASE="true"
-            else
-              PRERELEASE="false"
-            fi
-          else
-            RAW="${INPUT_VERSION:-}"
-            RAW="${RAW#v}"
-            RAW="${RAW#V}"
-            if [[ -z "$RAW" ]]; then
-              SHORT_SHA="${GITHUB_SHA:0:7}"
-              VERSION="1.0.0-dev.${SHORT_SHA}"
-              TAG="v${VERSION}"
-              SHOULD_PUBLISH="false"
-              PRERELEASE="true"
-            else
-              VERSION="$RAW"
-              TAG="v${VERSION}"
-              SHOULD_PUBLISH="${INPUT_PUBLISH:-false}"
-              if [[ "${INPUT_PRERELEASE:-false}" == "true" || "$VERSION" == *-* ]]; then
-                PRERELEASE="true"
-              else
-                PRERELEASE="false"
-              fi
-            fi
-          fi
-          PKGVER="${VERSION//-/_}"
-          {
-            echo "tag=${TAG}"
-            echo "version=${VERSION}"
-            echo "pkgver=${PKGVER}"
-            echo "prerelease=${PRERELEASE}"
-            echo "should_publish=${SHOULD_PUBLISH}"
-          } >> "$GITHUB_OUTPUT"
-          echo "Resolved release metadata: tag=${TAG} version=${VERSION} pkgver=${PKGVER} prerelease=${PRERELEASE} publish=${SHOULD_PUBLISH}"
+          GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
+        run: python3 .github/scripts/release.py
 
   build-windows:
     name: Build Windows Setup Installer (amd64)
     needs: meta
+    if: needs.meta.outputs.should_build == 'true'
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -167,6 +142,7 @@ jobs:
           Get-FileHash -Algorithm SHA256 -LiteralPath $out | Format-List
 
       - name: Upload Windows installer artifact
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@v4
         with:
           name: kephal-windows-amd64
@@ -177,6 +153,7 @@ jobs:
   build-linux:
     name: Build Linux Release Archive (${{ matrix.arch }})
     needs: meta
+    if: needs.meta.outputs.should_build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -240,14 +217,15 @@ jobs:
           OUT="dist/kephal-linux-${{ matrix.arch }}.tar.gz"
           test -s "$OUT"
           CONTENTS="$(tar -tzf "$OUT")"
-          echo "$CONTENTS" | grep -q '/usr/bin/kephal$'
-          echo "$CONTENTS" | grep -q '/usr/bin/kephal-gui$'
-          echo "$CONTENTS" | grep -q '/kephal\.desktop$'
-          echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/libcef\.so$'
-          echo "$CONTENTS" | grep -q '/usr/bin/Kephal Browser Engine/kephal-browser-engine$'
+          grep -q '/usr/bin/kephal$' <<<"$CONTENTS"
+          grep -q '/usr/bin/kephal-gui$' <<<"$CONTENTS"
+          grep -q '/kephal\.desktop$' <<<"$CONTENTS"
+          grep -q '/usr/bin/Kephal Browser Engine/libcef\.so$' <<<"$CONTENTS"
+          grep -q '/usr/bin/Kephal Browser Engine/kephal-browser-engine$' <<<"$CONTENTS"
           sha256sum "$OUT"
 
       - name: Upload Linux release artifact
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@v4
         with:
           name: kephal-linux-${{ matrix.arch }}
@@ -256,8 +234,9 @@ jobs:
           retention-days: 7
 
   build-macos:
-    name: Build & Notarize macOS DMG (${{ matrix.arch }})
+    name: Build macOS DMG (${{ matrix.arch }})
     needs: meta
+    if: needs.meta.outputs.should_build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -303,6 +282,7 @@ jobs:
           key: cef-158.0.8127.89-darwin-${{ matrix.arch }}-v1
 
       - name: Import Apple Developer ID signing certificate
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -340,17 +320,20 @@ jobs:
             exit 1
           fi
           rm -f "$CERT_P12"
+          {
+            echo "KEPHAL_SIGN_IDENTITY=$(printf '%s' "$MACOS_SIGN_IDENTITY" | tr -d '\r\n')"
+            echo "KEPHAL_HARDENED_RUNTIME=1"
+            echo "APPLE_TEAM_ID=$(printf '%s' "$APPLE_TEAM_ID" | tr -d '\r\n')"
+          } >> "$GITHUB_ENV"
 
-      - name: Build and Developer ID sign macOS app & DMG
+      # PRs use ad hoc signing without Apple credentials.
+      - name: Build and verify macOS app and DMG
         env:
           KEPHAL_ARCH: ${{ matrix.arch }}
           KEPHAL_VERSION: ${{ needs.meta.outputs.version }}
-          KEPHAL_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          KEPHAL_HARDENED_RUNTIME: '1'
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          KEPHAL_SIGN_IDENTITY="$(printf '%s' "$KEPHAL_SIGN_IDENTITY" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+          KEPHAL_SIGN_IDENTITY="$(printf '%s' "${KEPHAL_SIGN_IDENTITY:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           export KEPHAL_SIGN_IDENTITY
           APPLE_TEAM_ID="$(printf '%s' "${APPLE_TEAM_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           bash packaging/macos/package-macos.sh --arch "${{ matrix.arch }}"
@@ -380,9 +363,13 @@ jobs:
           if [[ -n "$APPLE_TEAM_ID" ]]; then
             codesign -dvv "$APP_PATH" 2>&1 | grep -q "TeamIdentifier=${APPLE_TEAM_ID}"
           fi
-          codesign --verify --verbose=2 "$DMG_PATH"
+          if [[ -n "$KEPHAL_SIGN_IDENTITY" ]]; then
+            codesign --verify --verbose=2 "$DMG_PATH"
+          fi
+          hdiutil verify "$DMG_PATH"
 
       - name: Notarize and staple macOS DMG
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -439,12 +426,13 @@ jobs:
           shasum -a 256 "$DMG_PATH"
 
       - name: Cleanup macOS signing keychain and keys
-        if: always()
+        if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
         run: |
           security delete-keychain "${RUNNER_TEMP}/kephal-signing.keychain-db" 2>/dev/null || true
           rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/dev-id.p12"
 
       - name: Upload macOS DMG artifact
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@v4
         with:
           name: kephal-darwin-${{ matrix.arch }}
@@ -455,6 +443,7 @@ jobs:
   build-linux-arch:
     name: Build Linux Omarchy/Arch Package (x86_64)
     needs: meta
+    if: needs.meta.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -513,6 +502,7 @@ jobs:
           sha256sum "$OUT"
 
       - name: Upload Linux Omarchy/Arch artifact
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@v4
         with:
           name: kephal-linux-arch-x86_64
@@ -523,6 +513,7 @@ jobs:
   build-linux-nix:
     name: Build Linux Nix Package (${{ matrix.nix_arch }})
     needs: meta
+    if: needs.meta.outputs.should_build == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -572,6 +563,7 @@ jobs:
           sha256sum "$OUT"
 
       - name: Upload Linux Nix artifact
+        if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@v4
         with:
           name: kephal-nix-linux-${{ matrix.nix_arch }}
@@ -579,8 +571,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  verify-packages:
+    name: Release packages
+    needs: [meta, build-windows, build-macos, build-linux, build-linux-arch, build-linux-nix]
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every package build, including every matrix architecture
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq 'map_values(.result)' <<<"$RESULTS"
+          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS"
+
   release:
     name: Publish GitHub Release
+    if: needs.meta.outputs.should_build == 'true' && github.event_name != 'pull_request' && github.event_name != 'merge_group'
+    permissions:
+      contents: write
     needs: [meta, build-windows, build-macos, build-linux, build-linux-arch, build-linux-nix]
     runs-on: ubuntu-latest
     steps:
@@ -593,12 +602,23 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify the complete release and generate SHA256SUMS.txt
+        env:
+          PKGVER: ${{ needs.meta.outputs.pkgver }}
         run: |
           set -euo pipefail
           cd release-assets
-          ls -lh
-          LC_ALL=C sha256sum Kephal-* kephal-* > SHA256SUMS.txt
+          files=(
+            Kephal-Setup-windows-amd64.exe
+            Kephal-darwin-{amd64,arm64}.dmg
+            kephal-linux-{amd64,arm64}.tar.gz
+            "kephal-${PKGVER}-1-x86_64.pkg.tar.zst"
+            kephal-nix-linux-{aarch64,x86_64}.tar.zst
+          )
+          for file in "${files[@]}"; do
+            test -s "$file" || { echo "Missing or empty package: $file"; exit 1; }
+          done
+          LC_ALL=C sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS.txt artifact
@@ -621,7 +641,13 @@ jobs:
         run: |
           set -euo pipefail
           NOTES_FILE="$(mktemp)"
-          if [[ "$PRERELEASE" == "true" ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            cat > "$NOTES_FILE" <<EOF
+          **Nightly build \`${VERSION}\`** from [${COMMIT_SHA}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${COMMIT_SHA}).
+          This is a pre-release for testing. Download nightly builds directly from GitHub Releases.
+
+          EOF
+          elif [[ "$PRERELEASE" == "true" ]]; then
             cat > "$NOTES_FILE" <<EOF
           > [!WARNING]
           > **Pre-release (\`${TAG}\`)** — Early preview build for testing upcoming features and fixes. It does not replace the stable release channel. To receive pre-release updates inside Kephal, enable **Settings → About → Include pre-releases**.
@@ -669,7 +695,19 @@ jobs:
           All releases are 100% pure-Zig (GUI, daemon, CEF 158 browser sidecar, and installer) with SHA-256 checksums in \`SHA256SUMS.txt\`.
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            # gh uploads the assets to a draft before publishing. Resume a failed
+            # upload without ever overwriting a published nightly.
+            ARGS=(--prerelease --latest=false --target "$COMMIT_SHA" --title "Kephal Nightly $VERSION" --notes-file "$NOTES_FILE")
+            if DRAFT="$(gh release view "$TAG" --json isDraft --jq .isDraft)"; then
+              if [[ "$DRAFT" == "true" ]]; then
+                gh release upload "$TAG" release-assets/* --clobber
+                gh release edit "$TAG" "${ARGS[@]}" --draft=false
+              fi
+            else
+              gh release create "$TAG" release-assets/* "${ARGS[@]}"
+            fi
+          elif gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
             if [[ "$PRERELEASE" == "true" ]]; then
               gh release edit "$TAG" --prerelease

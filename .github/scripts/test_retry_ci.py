@@ -74,6 +74,23 @@ class RetryTest(unittest.TestCase):
         self.run.update(path=".github/workflows/ci.yml", event="workflow_dispatch")
         self.check()
 
+    def test_release_retries_scheduled_builds_but_never_a_tag_or_manual_publication(self):
+        self.run.update(path=retry_ci.RELEASE, event="schedule")
+        self.check("actions/jobs/10/rerun")
+        self.run.update(event="workflow_dispatch")
+        self.check()
+        self.run.update(event="push", head_branch="v1.0.0")
+        self.check()
+
+    def test_release_gate_does_not_hide_an_unassigned_runner_or_a_real_failure(self):
+        self.run.update(path=retry_ci.RELEASE, event="pull_request")
+        self.jobs.append(dict(name="Release packages", conclusion="failure", runner_id=5))
+        self.check("actions/jobs/10/rerun")
+        self.job.update(runner_id=10, conclusion="failure")
+        self.check()
+        self.job.update(conclusion="success")
+        self.check()
+
     def test_rejects_started_jobs_and_superseded_runs(self):
         self.job["runner_id"] = 123
         self.check()

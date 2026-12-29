@@ -2,7 +2,7 @@ name: Retry CI runner allocation
 
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release]
     types: [completed]
 
 permissions: {}

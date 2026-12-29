@@ -65,6 +65,10 @@ Download prebuilt installers from [GitHub Releases](https://github.com/Viking602
 
 Pre-release builds (e.g. `v1.0.0-alpha.1`, `beta`, `rc`) are published as GitHub Pre-releases without replacing the stable `Latest` release. To check for pre-releases inside Kephal, enable **Settings → About → Include pre-releases**.
 
+The [Release workflow](.github/workflows/release.yml) checks `main` daily at 00:00 UTC. Each new commit selected at that time gets a GitHub **pre-release** tagged `nightly-<short SHA>`. The version in the build is the short commit ID. A published nightly for the same commit skips all package builds. Download these snapshots from [GitHub Releases](https://github.com/Viking602/Kephal/releases) since the in-app updater compares semantic versions.
+
+Every PR into `main` must pass **Release packages**. It builds and verifies the same eight packages against the proposed merge, with ad hoc macOS signing. Release builds use Apple Developer ID signing and notarization.
+
 ### Prerequisites
 
 - **Zig 0.17.1**

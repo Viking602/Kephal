@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 # Run attempts include the original run and any manual retries.
 MAX_ATTEMPTS = 4
 NO_RUNNER = "The job was not acquired by Runner of type hosted"
+RELEASE = ".github/workflows/release.yml"
 
 
 def api(path, method="GET"):
@@ -54,12 +55,18 @@ def belongs_to_pr(run, pr):
 def still_current(run):
     if not run["head_repository"]:
         return False
+    if run["path"] == RELEASE:
+        # Never re-publish a version tag or a manual release automatically.
+        if run["event"] not in ("pull_request", "schedule"):
+            return False
+    elif run["path"] != ".github/workflows/ci.yml":
+        return False
     pr = None
     if run["event"] == "pull_request":
         pr = open_pr(run)
         if not pr or not belongs_to_pr(run, pr):
             return False
-    elif run["event"] == "push" and run["head_branch"] == "main":
+    elif run["event"] in ("push", "schedule") and run["head_branch"] == "main":
         if api("git/ref/heads/main")["object"]["sha"] != run["head_sha"]:
             return False
     else:
@@ -77,6 +84,9 @@ def still_current(run):
         if pr is not None:
             if not belongs_to_pr(other, pr):
                 continue
+        elif run["event"] == "schedule":
+            if other["event"] != "schedule":
+                continue
         elif other["event"] not in ("push", "workflow_dispatch"):
             continue
         if other["run_number"] > run["run_number"] or other["status"] != "completed":
@@ -92,15 +102,22 @@ def retry(event):
     path = f"actions/runs/{event['id']}"
     result = api(f"{path}/attempts/{attempt}/jobs?per_page=100")
     jobs = result["jobs"]
+    run = api(path)
+    if (run["status"] != "completed" or run["conclusion"] != "failure"
+            or run["run_attempt"] != attempt):
+        return "This CI attempt is no longer current."
+
     # Never bulk-retry if a job is missing, a real test failed or someone cancelled CI.
     blocked = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+    if run["path"] == RELEASE and run["event"] == "pull_request":
+        # The aggregate check also fails when an upstream runner was unavailable.
+        # Rerunning the upstream job automatically reruns its dependent check.
+        blocked = [j for j in blocked if not (j.get("name") == "Release packages"
+                                              and j.get("runner_id") and j["conclusion"] == "failure")]
     if len(jobs) != result["total_count"] or not blocked or not all(missed_runner(j) for j in blocked):
         return "Skipping automatic retry. Every failed job must have missed its runner."
 
-    run = api(path)
-    if (run["path"] != ".github/workflows/ci.yml" or run["status"] != "completed"
-            or run["conclusion"] != "failure" or run["run_attempt"] != attempt
-            or not still_current(run)):
+    if not still_current(run):
         return "This CI attempt is no longer current."
 
     # GitHub accepts only one re-run request at a time for a given run.
