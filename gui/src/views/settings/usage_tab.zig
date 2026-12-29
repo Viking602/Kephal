@@ -25,6 +25,7 @@ fn runtimeDisplayName(raw: m.Str) m.Str {
     if (m.equal(key, "codex")) return "Codex";
     if (m.equal(key, "claude")) return "Claude Code";
     if (m.equal(key, "agy")) return "AGY";
+    if (m.equal(key, "opencode")) return "OpenCode";
     if (m.equal(key, "pi")) return "Pi";
     if (m.equal(key, "dim")) return "DimAgent";
     return m.fallback(raw, "—");
@@ -93,10 +94,20 @@ fn projectHue(pal: ui.theme.Palette, name: m.Str) w.Color {
     return hues[@intCast(h % hues.len)];
 }
 
+const display = @import("app").quota_display;
+
 const CockpitCard = struct {
+    config_index: usize = 0,
+
     provider: m.protocol.ProviderQuotaInfo,
     builtin: bool,
     email: m.Str = "",
+
+    fn lessThan(_: void, a: CockpitCard, b: CockpitCard) bool {
+        if (a.builtin != b.builtin) return a.builtin;
+        if (a.builtin) return false; // Stable sort preserves the runtime order.
+        return display.Row.lessThan({}, .{ .provider = a.provider, .config_index = a.config_index }, .{ .provider = b.provider, .config_index = b.config_index });
+    }
 
     fn hasData(card: CockpitCard) bool {
         const p = card.provider;
@@ -110,6 +121,7 @@ const CockpitCard = struct {
     fn merge(card: *CockpitCard, incoming: m.protocol.ProviderQuotaInfo) void {
         const p = &card.provider;
         p.plan = m.fallback(incoming.plan, p.plan);
+        if (incoming.balance.len > 0) p.updated_at = incoming.updated_at;
         p.balance = m.fallback(incoming.balance, p.balance);
         p.balance_sub = m.fallback(incoming.balance_sub, p.balance_sub);
         p.balance_status = m.fallback(incoming.balance_status, p.balance_status);
@@ -158,7 +170,10 @@ fn isNonOAuthAccount(runtime_id: m.Str, account: m.protocol.AccountInfo) bool {
 
 fn cockpitCards(allocator: std.mem.Allocator, data: *const m.SettingsData) ![]const CockpitCard {
     var cards: std.ArrayList(CockpitCard) = .empty;
-    for (g.runtime_ids, g.runtime_names) |key, name| {
+    const configs = data.settings.model_providers orelse &.{};
+    for (comptime display.indices(g.runtime_ids)) |i| {
+        const key = g.runtime_ids[i];
+        const name = g.runtime_names[i];
         const rt = g.runtime(data, key) orelse continue;
         const account = rt.Account orelse m.protocol.AccountInfo{};
         if (account.isExpired()) continue;
@@ -170,13 +185,13 @@ fn cockpitCards(allocator: std.mem.Allocator, data: *const m.SettingsData) ![]co
         });
     }
     for (data.quotas) |provider| {
-        const key = quotaProviderKey(provider.provider_id);
         for (cards.items) |*card| {
-            if (key.len == 0 or !std.ascii.eqlIgnoreCase(key, quotaProviderKey(card.provider.provider_id))) continue;
+            if (!display.same(card.provider, provider)) continue;
             card.merge(provider);
             break;
-        } else try cards.append(allocator, .{ .builtin = false, .provider = provider });
+        } else try cards.append(allocator, .{ .builtin = false, .provider = provider, .config_index = display.configIndex(configs, provider) });
     }
+    std.mem.sort(CockpitCard, cards.items, {}, CockpitCard.lessThan);
 
     var visible: usize = 0;
     for (cards.items) |card| {
@@ -342,20 +357,36 @@ pub fn paint(p: *Pane) !void {
     const s = f.s;
     const c = f.c;
     const cockpit = try cockpitCards(c.temp(), &s.data);
+    if (s.usage_target != null) s.usage_filter = 0;
+    if (s.usage_highlight) |key| {
+        for (cockpit) |card| {
+            if (display.target(card.provider) == key) break;
+        } else {
+            // A refresh removed the provider, not necessarily the row count.
+            s.usage_highlight = null;
+            p.scroll.offset = 0;
+            c.requestFrame();
+        }
+    }
     const now = nowSeconds();
     const today = LocalTime.from(now) orelse return error.InvalidLocalTime;
 
     // Quota refreshes run silently (the header button reflects loading state without
     // inserting a notification banner or shifting the cockpit layout).
 
-    // 1. Quota Cockpit (header + 2x2 / 3-col radial dial cards or compact rows)
-    try cockpitDeck(p, cockpit, now, today);
-
-    // 2. Reset Schedule (7-day calendar strip + expandable timeline)
-    try resetSchedule(p, cockpit, now, today);
-
-    // 3. 4-Card KPI Telemetry Row
+    // Keep the totals in view before the variable-length provider and reset lists.
     try telemetry(p);
+    try cockpitDeck(p, cockpit, now, today);
+    // A stale selection never falls through to another provider at the same index.
+    if (s.usage_target != null and !s.data.quotas_loading) {
+        s.usage_target = null;
+        if (p.scroll.offset != 0) {
+            p.scroll.offset = 0;
+            c.requestFrame();
+        }
+    }
+
+    try resetSchedule(p, cockpit, now, today);
 
     const stats = s.data.usage_stats;
     const days: []const m.protocol.UsageDayBucket = if (stats) |v| v.daily orelse &.{} else &.{};
@@ -370,13 +401,7 @@ pub fn paint(p: *Pane) !void {
         if (windows.items.len > 0) try p.note(try std.mem.join(c.temp(), "     ·     ", windows.items));
     }
 
-    if (stats) |v| {
-        // 4. 2-Column Analytics Bento: Activity Trend Card | Agent Composition Card
-        try analyticsBento(p, v, today);
-
-        // 5. 2-Column Bottom Leaderboards: Project Activity Card | Top Models Card
-        try leaderboardBento(p, v);
-    }
+    if (stats) |v| try analyticsBento(p, v, today);
 
     // Codex Quota Reset Confirmation Modal
     if (s.confirm_reset_open) {
@@ -402,7 +427,7 @@ pub fn paint(p: *Pane) !void {
 }
 
 // ============================================================================
-// Section 4: 2-Column Analytics Bento (Trend + Rhythm | Agent Composition)
+// Usage trends, agent composition and rankings
 // ============================================================================
 
 const TrendSummary = struct {
@@ -555,48 +580,58 @@ fn paintTokenStackedBar(c: *w.UiContext, r: w.Rect, read_tok: i64, write_tok: i6
     }
 }
 
-fn trendCardHeight(narrow_card: bool) f32 {
-    // Header (40) + Plot (108) + X-axis (18) + Summary (58) + Breakdown (48) + Rhythm (74 or 146) + paddings/gaps
-    return if (narrow_card) 442 else 374;
-}
+const AnalyticsColumn = struct {
+    x: f32,
+    y: f32,
+    width: f32,
 
-fn agentCardHeight(runtimes: []const m.protocol.RuntimeUsageStat) f32 {
-    const count = @max(@as(usize, 1), @min(runtimes.len, 6));
-    return 74 + l.num(count) * 48 + 14;
-}
+    fn next(col: *AnalyticsColumn, h: f32) w.Rect {
+        const card = rect(col.x, col.y, col.width, h);
+        col.y += h + 10;
+        return card;
+    }
+};
 
 fn analyticsBento(p: *Pane, stats: m.protocol.UsageStats, today: LocalTime) !void {
-    const days = stats.daily orelse &.{};
     const runtimes = stats.by_runtime orelse &.{};
+    const models = stats.by_model orelse &.{};
+    const projects = try buildProjectRows(p.f, stats);
+    const daily = stats.daily orelse &.{};
     const hourly = stats.hourly_turns orelse &.{};
-    const weekday = stats.weekday_turns orelse &.{};
-    const has_trend = days.len > 0 or hourly.len > 0 or weekday.len > 0;
+    const weekdays = stats.weekday_turns orelse &.{};
+    const has_trend = daily.len > 0 or hourly.len > 0 or weekdays.len > 0;
     const has_agents = runtimes.len > 0;
-    if (!has_trend and !has_agents) return;
+    const has_projects = projects.len > 0;
+    const has_models = models.len > 0;
+    if (!has_trend and !has_agents and !has_projects and !has_models) return;
 
-    p.y += 4;
-    const side_by_side = has_trend and has_agents and p.body.w >= 760;
-    if (side_by_side) {
-        const gap: f32 = 12;
-        const left_w = @floor((p.body.w - gap) * (14.0 / 24.0));
-        const right_w = p.body.w - gap - left_w;
-        const h = @max(trendCardHeight(left_w < 430), agentCardHeight(runtimes));
-        const row = p.spacedRow(h, 12);
-        if (row.intersect(p.view).isEmpty()) return;
-        try paintTrendCard(p.f, rect(row.x, row.y, left_w, row.h), stats, today);
-        try paintAgentCard(p.f, rect(row.x + left_w + gap, row.y, right_w, row.h), runtimes);
-    } else {
-        if (has_trend) {
-            const h = trendCardHeight(p.body.w < 430);
-            const row = p.spacedRow(h, 12);
-            if (!row.intersect(p.view).isEmpty()) try paintTrendCard(p.f, row, stats, today);
-        }
-        if (has_agents) {
-            const h = agentCardHeight(runtimes);
-            const row = p.spacedRow(h, 12);
-            if (!row.intersect(p.view).isEmpty()) try paintAgentCard(p.f, row, runtimes);
-        }
+    // Advance columns independently. Short agent lists should not inherit the
+    // full height of the trend plot, and small windows keep the same reading order.
+    const split = p.body.w >= 820 and (has_trend or has_projects) and (has_agents or has_models);
+    const left_w = if (split) @floor((p.body.w - 10) * (14.0 / 24.0)) else p.body.w;
+    var left = AnalyticsColumn{ .x = p.body.x, .y = p.y, .width = left_w };
+    var right = AnalyticsColumn{ .x = p.body.x + left_w + 10, .y = p.y, .width = p.body.w - left_w - 10 };
+    const secondary = if (split) &right else &left;
+    if (has_trend) {
+        const card = left.next(if (left.width - 32 < 430) 442 else 374);
+        if (!card.intersect(p.view).isEmpty()) try paintTrendCard(p.f, card, stats, today);
     }
+    if (has_agents) {
+        const card = secondary.next(88 + l.num(@min(runtimes.len, 6)) * 48);
+        if (!card.intersect(p.view).isEmpty()) try paintAgentCard(p.f, card, runtimes);
+    }
+    if (has_projects) {
+        const col = if (!has_models and secondary.y < left.y) secondary else &left;
+        const shown = @min(projects.len, 10);
+        const card = col.next(60 + l.num(shown) * 50);
+        if (!card.intersect(p.view).isEmpty()) try paintProjectActivityCard(p.f, card, projects, shown);
+    }
+    if (has_models) {
+        const shown = @min(models.len, 8);
+        const card = secondary.next(60 + l.num(shown) * 50);
+        if (!card.intersect(p.view).isEmpty()) try paintTopModelsCard(p.f, card, models, shown);
+    }
+    p.y = @max(left.y, right.y);
 }
 
 fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, today: LocalTime) !void {
@@ -685,26 +720,13 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
         try c.labelStyled(avg_r, avg_lbl, .{ .px = 9.5, .mono = true, .weight = .medium, .align_x = .right, .color = alpha(pal.accent, 0.85) });
     }
 
-    // Paint bars with staggered entrance + smooth period/unit height transitions
+    // The first sample is already final, including data delivered after navigation.
     for (window, 0..) |d, idx| {
         const raw_v = @max(0, if (s.trend_tokens) d.total_tokens else d.turns);
         const frac: f32 = if (summary.max_val > 0) @floatCast(@as(f64, @floatFromInt(raw_v)) / max_den) else 0;
         const item_id = m.keyed(id("usage.trend.bar"), d.date);
         const bar_key = w.childId(item_id, 1);
-        const entry = try c.memory(item_id);
-        var stamp = entry.stamp;
-        if (!entry.flag) {
-            entry.flag = true;
-            stamp = c.now + l.num(idx) * 0.012;
-            entry.stamp = stamp;
-            if (!c.scheduler.reduce_motion and !c.instant_transition) {
-                (try c.memory(bar_key)).tween = .init(0, 0, 0, .disclosureOpen);
-            }
-        }
-        const delayed = !c.scheduler.reduce_motion and !c.instant_transition and c.now < stamp;
-        const target_frac: f64 = if (delayed) 0 else frac;
-        const anim_frac = try c.tweenInteractive(bar_key, target_frac, 0.26, .disclosureOpen);
-        if (delayed and !c.paused()) c.scheduleWake(stamp - c.now);
+        const anim_frac = try c.tweenInteractive(bar_key, frac, 0.26, .disclosureOpen);
         const sx = bar_area.x + l.num(idx) * (slot_w + gap);
         const bx = sx + (slot_w - bw) / 2;
         const is_hov = hovered_day == idx;
@@ -735,7 +757,7 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
 
     // Module 1: 4-Column Period Summary Strip
     var y = axis_y + 20;
-    try c.box(rect(body.x, y, body.w, 1), 0, pal.border_subtle);
+    try c.divider(rect(body.x, y, body.w, 1));
     y += 9;
     const sum_r = rect(body.x, y, body.w, 48);
     const total_main = if (s.trend_tokens)
@@ -799,7 +821,7 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
 
     // Module 2: Hover-Linked Token Breakdown & Cache Hit Proportion Bar
     y = sum_r.bottom() + 6;
-    try c.box(rect(body.x, y, body.w, 1), 0, pal.border_subtle);
+    try c.divider(rect(body.x, y, body.w, 1));
     y += 9;
     var bk_read: i64 = 0;
     var bk_write: i64 = 0;
@@ -872,7 +894,7 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
 
     // Module 3: Activity Rhythm Strip (24h Hourly | Mon-Sun Weekday)
     y = bk_head.bottom() + 18;
-    try c.box(rect(body.x, y, body.w, 1), 0, pal.border_subtle);
+    try c.divider(rect(body.x, y, body.w, 1));
     y += 9;
 
     const hourly = stats.hourly_turns orelse &.{};
@@ -1074,7 +1096,7 @@ fn paintAgentCard(f: *m.Frame, card_r: w.Rect, runtimes: []const m.protocol.Runt
         const row_h: f32 = 46;
         if (y + row_h > body.bottom() + 4) break;
         const rr = rect(body.x, y, body.w, row_h);
-        if (i + 1 < limit) try c.box(rect(rr.x, rr.bottom() - 1, rr.w, 1), 0, pal.border_subtle);
+        if (i + 1 < limit) try c.divider(rect(rr.x, rr.bottom() - 1, rr.w, 1));
 
         const hue = agentBrandHue(pal, rt.runtime);
         try c.box(rect(rr.x + 2, rr.y + (rr.h - 7) / 2, 7, 7), 3.5, hue);
@@ -1107,7 +1129,7 @@ fn paintAgentCard(f: *m.Frame, card_r: w.Rect, runtimes: []const m.protocol.Runt
 }
 
 // ============================================================================
-// Section 5: Bottom 2-Column Leaderboards (Project Activity | Top Models)
+// Project activity and top models
 // ============================================================================
 
 const ProjectRow = struct {
@@ -1181,40 +1203,6 @@ fn buildProjectRows(f: *m.Frame, stats: m.protocol.UsageStats) ![]const ProjectR
     return rows.items;
 }
 
-fn leaderboardBento(p: *Pane, stats: m.protocol.UsageStats) !void {
-    const proj_rows = try buildProjectRows(p.f, stats);
-    const models = stats.by_model orelse &.{};
-    const has_proj = proj_rows.len > 0;
-    const has_models = models.len > 0;
-    if (!has_proj and !has_models) return;
-
-    const proj_shown = @min(proj_rows.len, 10);
-    const model_shown = @min(models.len, 8);
-    const proj_h: f32 = 52 + l.num(proj_shown) * 50 + 8;
-    const model_h: f32 = 52 + l.num(model_shown) * 50 + 8;
-
-    const side_by_side = has_proj and has_models and p.body.w >= 760;
-    if (side_by_side) {
-        const gap: f32 = 12;
-        const left_w = @floor((p.body.w - gap) * (14.0 / 24.0));
-        const right_w = p.body.w - gap - left_w;
-        const h = @max(proj_h, model_h);
-        const row = p.spacedRow(h, 12);
-        if (row.intersect(p.view).isEmpty()) return;
-        try paintProjectActivityCard(p.f, rect(row.x, row.y, left_w, row.h), proj_rows, proj_shown);
-        try paintTopModelsCard(p.f, rect(row.x + left_w + gap, row.y, right_w, row.h), models, model_shown);
-    } else {
-        if (has_proj) {
-            const row = p.spacedRow(proj_h, 12);
-            if (!row.intersect(p.view).isEmpty()) try paintProjectActivityCard(p.f, row, proj_rows, proj_shown);
-        }
-        if (has_models) {
-            const row = p.spacedRow(model_h, 12);
-            if (!row.intersect(p.view).isEmpty()) try paintTopModelsCard(p.f, row, models, model_shown);
-        }
-    }
-}
-
 fn paintProjectActivityCard(f: *m.Frame, card_r: w.Rect, rows: []const ProjectRow, limit: usize) !void {
     const c = f.c;
     const s = f.s;
@@ -1232,7 +1220,7 @@ fn paintProjectActivityCard(f: *m.Frame, card_r: w.Rect, rows: []const ProjectRo
     var y = body.y + 30;
     for (rows[0..limit], 0..) |item, i| {
         const rr = rect(body.x, y, body.w, 48);
-        if (i + 1 < limit) try c.box(rect(rr.x, rr.bottom() - 1, rr.w, 1), 0, pal.border_subtle);
+        if (i + 1 < limit) try c.divider(rect(rr.x, rr.bottom() - 1, rr.w, 1));
 
         // 24x24 Monogram avatar
         var init_buf: [2]u8 = undefined;
@@ -1294,7 +1282,7 @@ fn paintTopModelsCard(f: *m.Frame, card_r: w.Rect, models: []const m.protocol.Mo
     var y = body.y + 30;
     for (models[0..limit], 0..) |item, i| {
         const rr = rect(body.x, y, body.w, 48);
-        if (i + 1 < limit) try c.box(rect(rr.x, rr.bottom() - 1, rr.w, 1), 0, pal.border_subtle);
+        if (i + 1 < limit) try c.divider(rect(rr.x, rr.bottom() - 1, rr.w, 1));
 
         try c.modelBrand(quotaProviderKey(item.runtime), item.model, rect(rr.x + 2, rr.y + (rr.h - 16) / 2, 16, 16), null);
 
@@ -1480,6 +1468,7 @@ fn progress(c: *w.UiContext, r: w.Rect, pct: f32, color: w.Color) !void {
 const Pill = struct {
     label: m.Str,
     tint: ?w.Color = null,
+    selected: bool = false,
     brand: ?m.Str = null,
     dot: bool = false,
     key: ?u64 = null,
@@ -1493,22 +1482,15 @@ const Pill = struct {
     fn paint(v: Pill, c: *w.UiContext, r: w.Rect) !bool {
         if (r.intersect(c.layer.clip).isEmpty()) return false;
         const hit = if (v.key) |key| try c.control(key, r, v.enabled) else w.Interaction{};
-        const ht: f32 = if (v.key) |key|
-            try c.tweenInteractive(w.childId(key, 777), if (v.enabled and hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen)
-        else
-            0;
-        const fg = if (v.enabled) v.tint orelse c.palette.text_muted else c.palette.text_subtle;
-        const bg = if (v.tint != null)
-            alpha(fg, 0.10 + 0.09 * ht)
-        else
-            ui.theme.mix(l.glassTint(c.palette, 0.44, 0.34), ui.glass.glassHoverBg(c.palette), ht);
-        const edge = if (hit.focused and c.focus_visible)
-            c.palette.focus
-        else if (v.tint != null)
-            alpha(fg, 0.24 + 0.10 * ht)
-        else
-            ui.theme.mix(c.palette.border_subtle, ui.glass.glassHoverBorder(c.palette), ht);
-        try c.border(r, r.h / 2, bg, edge, 1 / c.scale);
+        const fg = if (v.key != null) ui.glass.buttonInk(c.palette, .glass, !v.enabled) else v.tint orelse c.palette.text_muted;
+        if (v.key) |key| {
+            const ht = try c.tweenInteractive(w.childId(key, 777), if (v.enabled and hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+            try ui.glass.paintLiquidButtonEx(c, r, r.h / 2, if (v.selected) .accent_subtle else .glass, hit.hovered, hit.pressed, hit.focused, !v.enabled, ht, 0, 0, .{});
+        } else {
+            const bg = if (v.tint != null) alpha(fg, 0.10) else l.glassTint(c.palette, 0.44, 0.34);
+            const edge = if (v.tint != null) alpha(fg, 0.24) else c.palette.border_subtle;
+            try c.border(r, r.h / 2, bg, edge, 1 / c.scale);
+        }
         var label_r = r.inset(.symmetric(5, 0));
         if (v.dot) {
             try c.box(rect(label_r.x + 2, r.y + (r.h - 4.5) / 2, 4.5, 4.5), 2.25, fg);
@@ -1619,14 +1601,16 @@ fn segmentChoices(c: *w.UiContext, key: u64, r: w.Rect, choices: []const GlassCh
         ids[i] = ch.item_id orelse w.childId(key, i);
         x = tile.right() + glass_seg_gap;
     }
-    const choice = try ui.liquid.choose(c, key, tiles, value, .{ .bar = true, .ids = ids, .hits = hits });
+    const page_tabs = key == id("usage.filter") or key == id("usage.view");
+    const choice = try ui.liquid.choose(c, key, tiles, value, .{ .bar = true, .snap_on_change = page_tabs, .ids = ids, .hits = hits });
+    if (page_tabs and choice.changed) c.instant_transition = true;
     const selected = choice.index;
     if (choice.changed) c.requestFrame();
     try choice.paintTrack(c, track, track.h / 2);
     try choice.lens.paint(c, choice.lens.bounds, inner.h / 2, 1);
 
     const pal = c.palette;
-    const hov_bg = ui.theme.withAlpha(pal.text, if (pal.dark) 0.06 else 0.045);
+    const hov_bg = pal.surface_hover;
     for (choices, tiles, hits, 0..) |ch, tile, hit, i| {
         const active = i == selected;
         if (!active and hit.hovered and c.pressed == null) {
@@ -1664,7 +1648,7 @@ fn cockpitHeader(p: *Pane, cards: []const CockpitCard) !void {
     const c = p.f.c;
     const s = p.f.s;
     const pal = c.palette;
-    const title = s.local("Quota overview", "配额驾驶舱");
+    const title = s.local("Quota overview", "配额概览");
     const categories = [_]m.Str{ s.local("All", "全部"), s.local("Subscriptions", "订阅 Agent"), s.local("Model providers", "模型供应商") };
     const modes = [_]m.Str{ s.local("Dashboard", "仪表盘"), s.local("Compact", "紧凑") };
     const mode_icons = [_]?w.IconId{ .gauge, .align_left };
@@ -1732,7 +1716,18 @@ fn bucketGroups(c: *w.UiContext, buckets: []const Bucket) ![]const Group {
 fn quotaStatus(s: *const m.SettingsState, p: ui.theme.Palette, provider: Provider, minimum: ?f32) Pill {
     if (provider.@"error".len > 0) return .{ .label = s.local("Error", "错误"), .tint = p.danger };
     if (provider.quota != null and provider.quota.?.note.len > 0) return .{ .label = s.local("Last fetched quota", "上次拉取配额"), .tint = p.warning };
-    const pct = minimum orelse return .{ .label = s.local("No data", "暂无数据"), .tint = p.text_subtle };
+    const pct = minimum orelse {
+        if (provider.quota) |q| {
+            if (q.unlimited) return .{ .label = s.local("Unlimited", "无限制"), .tint = p.success };
+        }
+        if (balanceValue(provider).len > 0) {
+            if (m.equal(provider.balance_status, "empty")) return .{ .label = s.local("Depleted", "已耗尽"), .tint = p.danger };
+            if (m.equal(provider.balance_status, "low")) return .{ .label = s.local("Low balance", "余额偏低"), .tint = p.warning };
+            if (m.equal(provider.balance_status, "ok")) return .{ .label = s.local("Available", "可用"), .tint = p.success };
+            return .{ .label = s.local("Balance", "余额"), .tint = p.text_muted };
+        }
+        return .{ .label = s.local("No data", "暂无数据"), .tint = p.text_subtle };
+    };
     if (pct <= 1) return .{ .label = s.local("Depleted", "已耗尽"), .tint = p.danger };
     if (pct <= 30) return .{ .label = s.local("Running low", "偏紧"), .tint = p.warning };
     if (pct <= 60) return .{ .label = s.local("Steady", "平稳"), .tint = p.accent };
@@ -1754,7 +1749,9 @@ fn providerHeader(f: *m.Frame, r: w.Rect, card: CockpitCard, minimum: ?f32) !voi
         try c.runtimeBrand(bkey, rect(r.x + 4, r.y + (r.h - 14) / 2, 14, 14), null);
     }
     const name = providerName(provider);
-    const sub = m.fallback(provider.plan, card.email);
+    const plan = provider.plan;
+    const repeated = plan.len > 0 and std.ascii.endsWithIgnoreCase(name, plan) and (name.len == plan.len or name[name.len - plan.len - 1] == ' ');
+    const sub = if (repeated) card.email else m.fallback(plan, card.email);
     const text = rect(r.x + 30, r.y, @max(0, r.w - 30 - sw - 8), r.h);
     const nw = @min(text.w, try textWidth(c, name, 13.5, w.numericWeight(650)) + 1);
     try c.labelWeight(rect(text.x, text.y, nw, text.h), name, 13.5, w.numericWeight(650), pal.text, false);
@@ -1763,30 +1760,24 @@ fn providerHeader(f: *m.Frame, r: w.Rect, card: CockpitCard, minimum: ?f32) !voi
     }
 }
 
-fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, cols: usize, now: i64, today: LocalTime) !void {
+fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, now: i64, today: LocalTime) !void {
     const c = f.c;
     const pal = c.palette;
-    const is_triple = count == 3;
-    const desired_size: f32 = if (is_triple and cols >= 3) 74 else if (is_triple) 80 else 96;
-    const size: f32 = @min(slot.w, desired_size);
-    const stroke: f32 = if (is_triple and cols >= 3) 5.8 else if (is_triple) 6.2 else 7.0;
-    const pct_px: f32 = if (is_triple and cols >= 3) 15.5 else if (is_triple) 16.5 else 19;
-    const win_px: f32 = if (is_triple and cols >= 3) 9.5 else if (is_triple) 10 else 10.5;
-    const cap_gap: f32 = if (is_triple) 5 else 8;
-
     const stamp = normalizeUnixSec(b.resets_at);
     const local_opt = LocalTime.from(stamp);
-    const cap_h: f32 = if (local_opt == null) 0 else if (is_triple) 27 else 16;
-    const block_h = size + (if (cap_h > 0) cap_gap + cap_h else 0);
-    const top_y = slot.y + @max(0, (slot.h - block_h) / 2);
-    const dial = rect(slot.x + (slot.w - size) / 2, top_y, size, size);
+    const beside = slot.w >= 218 and local_opt != null;
+    const cap_h: f32 = if (beside or local_opt == null) 0 else 31;
+    const size = @min(slot.w - 4, slot.h - cap_h, if (beside) @as(f32, 90) else 80);
+    const stroke = std.math.clamp(size * 0.074, 5, 7);
+    const pct_px = std.math.clamp(size * 0.205, 13, 19);
+    const offset: f32 = if (beside) 126 else 0;
+    const dial = rect(slot.x + (slot.w - size - offset) / 2, slot.y + (slot.h - size - cap_h) / 2, size, size);
 
     const target = remaining(b);
     const mem = try c.memory(key);
     var gauge_starting = false;
     if (mem.tween == null) {
-        mem.tween = .init(0, target, 0.38, .disclosureOpen);
-        gauge_starting = true;
+        mem.tween = .init(target, target, 0, .disclosureOpen);
     } else if (mem.tween.?.to != target) {
         mem.tween.?.retarget(target, 0.28, .disclosureOpen);
         gauge_starting = true;
@@ -1800,32 +1791,27 @@ fn drawDial(f: *m.Frame, key: u64, slot: w.Rect, b: Bucket, count: usize, cols: 
     try ui.kubai_motion.paintArcGauge(c, dial, stroke, pct, arc_fg, alpha(pal.text_subtle, if (pal.dark) 0.22 else 0.14));
 
     const cy = dial.y + size / 2;
-    const pct_h = pct_px + 5;
-    const number = rect(dial.x, cy - pct_h * 0.72, size, pct_h);
-    const pixels = c.pixels(number);
-    var digits = try c.text.layoutLines(c.temp(), try percent(f, pct), .{ .px = pct_px * c.scale, .weight = .bold, .tnum = true }, pixels[2], .none, true);
-    defer digits.deinit();
-    try digits.emitGlyphs(c.scene, pixels[0] + (pixels[2] - digits.metrics.width) / 2, pixels[1] + (pixels[3] - digits.line_height) / 2, pal.text);
-    try c.label(rect(dial.x + 4, cy + pct_px * 0.28, size - 8, 14), try windowLabel(f, b), win_px, pal.text_subtle, true);
+    try c.labelStyled(rect(dial.x + 4, cy - pct_px, size - 8, pct_px + 6), try percent(f, pct), .{
+        .px = pct_px,
+        .weight = .bold,
+        .tnum = true,
+        .align_x = .center,
+        .color = pal.text,
+    });
+    try c.label(rect(dial.x + 7, cy + 5, size - 14, 14), try windowLabel(f, b), if (size < 76) 9.5 else 10.5, pal.text_muted, true);
 
     if (local_opt) |t| {
         const eta = try countdown(f, stamp, now);
-        const cap_y = dial.bottom() + cap_gap;
-        if (is_triple) {
-            const date_short = try t.compactMilestone(f, today);
-            try c.labelStyled(rect(slot.x, cap_y, slot.w, 14), date_short, .{ .px = 10, .align_x = .center, .color = pal.text_muted });
-            if (!m.equal(eta, date_short)) {
-                try c.labelStyled(rect(slot.x, cap_y + 14, slot.w, 13), eta, .{ .px = 9.5, .align_x = .center, .color = pal.text_subtle });
-            }
+        if (beside) {
+            const x = dial.right() + 18;
+            const width = slot.right() - x;
+            try c.label(rect(x, cy - 32, width, 16), f.s.local("Resets in", "距重置"), 11, pal.text_muted, false);
+            try c.labelStyled(rect(x, cy - 14, width, 26), eta, .{ .px = 17, .weight = .semibold, .tnum = true, .color = pal.text });
+            try c.labelStyled(rect(x, cy + 14, width, 17), try t.milestone(f, today), .{ .px = 11, .tnum = true, .color = pal.text_muted });
         } else {
             const date = try t.compactMilestone(f, today);
-            const both = try f.fmt("{s} · {s}", .{ date, eta });
-            if (try textWidth(c, both, 10.5, .regular) <= slot.w + 4) {
-                try c.labelStyled(rect(slot.x, cap_y, slot.w, 16), both, .{ .px = 10.5, .align_x = .center, .color = pal.text_subtle });
-            } else {
-                try c.labelStyled(rect(slot.x, cap_y, slot.w, 14), date, .{ .px = 10, .align_x = .center, .color = pal.text_muted });
-                try c.labelStyled(rect(slot.x, cap_y + 14, slot.w, 13), eta, .{ .px = 9.5, .align_x = .center, .color = pal.text_subtle });
-            }
+            try c.labelStyled(rect(slot.x, dial.bottom(), slot.w, 16), date, .{ .px = 10.5, .weight = .medium, .tnum = true, .align_x = .center, .color = pal.text_muted });
+            try c.labelStyled(rect(slot.x, dial.bottom() + 16, slot.w, 14), eta, .{ .px = 10.5, .tnum = true, .align_x = .center, .color = pal.text_subtle });
         }
     }
 }
@@ -1838,12 +1824,12 @@ fn balanceLabel(f: *m.Frame, card: CockpitCard) !m.Str {
     return f.fmt("{s} {s}", .{ q.credits, f.s.local("credits", "积分余额") });
 }
 
-fn creditFooter(f: *m.Frame, r: w.Rect, card: CockpitCard) !void {
+fn creditFooter(f: *m.Frame, r: w.Rect, card: CockpitCard, show_balance: bool) !void {
     const c = f.c;
     const s = f.s;
-    const balance = Pill{ .label = try balanceLabel(f, card) };
+    const balance = Pill{ .label = if (show_balance) try balanceLabel(f, card) else "" };
     const credits = if (card.provider.quota) |q| q.reset_credits else 0;
-    const action = Pill{ .label = if (s.language() == .en) try f.fmt("{d} resets", .{credits}) else try f.fmt("可用 {d} 次", .{credits}), .tint = c.palette.accent, .key = id("usage.reset"), .enabled = !s.data.codex_reset_busy };
+    const action = Pill{ .label = if (s.language() == .en) try f.fmt("{d} resets", .{credits}) else try f.fmt("可用 {d} 次", .{credits}), .key = id("usage.reset"), .enabled = !s.data.codex_reset_busy };
     const aw = if (isCodex(card) and credits > 0) @min(r.w, try action.width(c)) else 0;
     const gap: f32 = if (aw > 0 and balance.label.len > 0) 6 else 0;
     const bw = if (balance.label.len > 0) @min(@max(0, r.w - aw - gap), try balance.width(c)) else 0;
@@ -1860,27 +1846,27 @@ fn paintGroupSwitcherPill(f: *m.Frame, key: u64, area: w.Rect, name: m.Str, page
     const c = f.c;
     const pal = c.palette;
     const count_lbl = try f.fmt("{d}/{d}", .{ page + 1, total });
-    const name_w = try textWidth(c, name, 10.5, .medium);
+    const label_w = try textWidth(c, name, 10.5, .medium);
     const count_w = try monoWidth(c, count_lbl, 10, .medium) + 3;
-    const dots_w = 12 + l.num(total - 1) * 7;
+    const dots_w: f32 = if (total <= 6) 12 + l.num(total - 1) * 7 else 0;
+    const name_w = @min(label_w, @max(0, area.w - dots_w - count_w - 47));
     const pill_w = @min(area.w, 18 + name_w + 7 + dots_w + 7 + count_w + 15);
     const pill_r = l.centered(area, pill_w, 22);
     const hit = try c.control(key, pill_r, true);
-    const bg = if (hit.hovered) alpha(pal.accent, 0.12) else l.glassTint(pal, 0.46, 0.34);
-    const edge = if (hit.focused and c.focus_visible) pal.focus else if (hit.hovered) alpha(pal.accent, 0.36) else pal.border_subtle;
-    try c.border(pill_r, 11, bg, edge, 1 / c.scale);
+    try ui.glass.paintLiquidButton(c, pill_r, 11, .glass, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+    const ink = ui.glass.buttonInk(pal, .glass, false);
     var x = pill_r.x + 9;
-    try c.labelWeight(rect(x, pill_r.y, name_w + 2, pill_r.h), name, 10.5, .medium, if (hit.hovered) pal.accent else pal.text_muted, false);
+    try c.labelWeight(rect(x, pill_r.y, name_w + 2, pill_r.h), name, 10.5, .medium, ink, false);
     x += name_w + 7;
-    for (0..total) |gi| {
+    for (0..if (dots_w > 0) total else 0) |gi| {
         const dw: f32 = if (gi == page) 12 else 4;
-        const dc = if (gi == page) pal.accent else alpha(pal.text_subtle, 0.38);
+        const dc = if (gi == page) ink else alpha(pal.text_subtle, 0.38);
         try c.box(rect(x, pill_r.y + (pill_r.h - 4) / 2, dw, 4), 2, dc);
         x += dw + 3;
     }
     x += 4;
     try c.labelStyled(rect(x, pill_r.y, count_w, pill_r.h), count_lbl, .{ .px = 10, .mono = true, .color = pal.text_subtle });
-    try c.icon(.chevron_right, rect(pill_r.right() - 15, pill_r.y + (pill_r.h - 10) / 2, 10, 10), if (hit.hovered) pal.accent else pal.icon_muted);
+    try c.icon(.chevron_right, rect(pill_r.right() - 15, pill_r.y + (pill_r.h - 10) / 2, 10, 10), ink);
     return hit.clicked;
 }
 
@@ -1900,62 +1886,133 @@ fn hasCredits(card: CockpitCard) bool {
     return card.provider.balance.len > 0 or q.credits.len > 0 or q.note.len > 0 or (isCodex(card) and q.reset_credits > 0);
 }
 
+fn balanceValue(provider: Provider) m.Str {
+    if (provider.balance.len > 0) return provider.balance;
+    return if (provider.quota) |q| q.credits else "";
+}
+
+fn balanceSummary(f: *m.Frame, area: w.Rect, card: CockpitCard, today: LocalTime) !void {
+    const c = f.c;
+    const pal = c.palette;
+    const provider = card.provider;
+    const value = balanceValue(provider);
+    const unlimited = provider.quota != null and provider.quota.?.unlimited;
+    if (value.len == 0) {
+        const note = if (provider.quota) |q| q.note else "";
+        const caption = if (unlimited) f.s.local("No usage limit", "用量不受限") else m.fallback(note, f.s.local("No quota windows", "暂无配额窗口"));
+        try c.labelWeight(area, caption, if (unlimited) 16 else 12, .medium, pal.text_muted, true);
+        return;
+    }
+
+    const updated = LocalTime.from(normalizeUnixSec(provider.updated_at));
+    const label = if (provider.balance.len > 0) f.s.local("Account balance", "账户余额") else f.s.local("Credits", "积分余额");
+    const size: f32 = if (area.w >= 240) 26 else 21;
+    const cy = area.y + area.h / 2 - @as(f32, if (updated != null) 10 else 0);
+    const label_w = try textWidth(c, label, 11.5, .medium) + 20;
+    const top = rect(area.x + (area.w - label_w) / 2, cy - 27, label_w, 17);
+    try c.icon(.coins, rect(top.x, top.y + 2, 13, 13), pal.text_muted);
+    try c.labelWeight(top.inset(.{ .left = 18 }), label, 11.5, .medium, pal.text_muted, false);
+    try c.labelStyled(rect(area.x, cy - 7, area.w, 36), value, .{ .px = size, .weight = .bold, .tnum = true, .align_x = .center, .color = pal.text });
+    if (updated) |time| {
+        const stamp = try f.fmt("{s} {s}", .{ f.s.local("Updated", "更新于"), try time.milestone(f, today) });
+        try c.labelStyled(rect(area.x, cy + 34, area.w, 17), stamp, .{ .px = 11, .tnum = true, .align_x = .center, .color = pal.text_muted });
+    }
+}
+
 const CardView = struct {
+    const side_by_side_width = 540;
     index: usize,
     card: CockpitCard,
     groups: []const Group,
     detail: m.Str,
 
-    fn height(v: CardView) f32 {
-        return 192 +
-            @as(f32, if (hasCredits(v.card) or v.groups.len > 1) 28 else 0) +
-            @as(f32, if (hasCredits(v.card) and v.groups.len > 1) 28 else 0) +
-            @as(f32, if (v.detail.len > 0) 18 else 0);
+    fn footer(v: CardView) bool {
+        if (v.groups.len != 0) return hasCredits(v.card);
+        return isCodex(v.card) and v.card.provider.quota != null and v.card.provider.quota.?.reset_credits > 0;
     }
 
-    fn paint(v: CardView, f: *m.Frame, tile: w.Rect, cols: usize, now: i64, today: LocalTime) !void {
+    fn infoHeight(v: CardView) f32 {
+        var h: f32 = 26;
+        if (v.footer()) h += 28;
+        if (v.groups.len > 1) h += 28;
+        if (v.detail.len > 0) h += 20;
+        return h;
+    }
+
+    fn height(v: CardView, width: f32) f32 {
+        const content: f32 = if (v.groups.len > 0) 112 else if (balanceValue(v.card.provider).len > 0) 88 else 38;
+        // A lone provider or a wide pair can put identity and actions beside the gauges.
+        if (width >= side_by_side_width) return 24 + @max(content, v.infoHeight());
+        return 24 + v.infoHeight() + 8 + content;
+    }
+
+    fn paint(v: CardView, f: *m.Frame, tile: w.Rect, now: i64, today: LocalTime) !void {
         const c = f.c;
         const s = f.s;
         try l.glassCardRadius(c, tile, 14);
-        const body = tile.inset(.symmetric(16, 14));
+        const body = tile.inset(.symmetric(14, 12));
         const key = w.childId(id("usage.group"), v.index);
         const stored = if (v.index < s.usage_group_page.len) s.usage_group_page[v.index] else (try c.memory(key)).index;
         const page = stored % @max(1, v.groups.len);
         const group = if (v.groups.len > 0) v.groups[page] else null;
-        const head_h: f32 = 26;
-        try providerHeader(f, rect(body.x, body.y, body.w, head_h), v.card, if (group) |grp| grp.minimum else null);
-        var bottom = body.bottom();
+        const wide = tile.w >= side_by_side_width;
+        const info_w = if (wide) std.math.clamp(body.w * 0.40, 206, 390) else body.w;
+        const info = rect(body.x, body.y, info_w, body.h);
+        const offset = if (wide) @max(0, (info.h - v.infoHeight()) / 2) else 0;
+        try providerHeader(f, rect(info.x, info.y + offset, info.w, 26), v.card, if (group) |grp| grp.minimum else null);
+        var bottom = info.bottom() - offset;
         if (v.groups.len > 1) {
             const name = m.fallback(groupLabel(s, v.groups[page].name), s.local("General", "通用"));
-            if (try paintGroupSwitcherPill(f, key, rect(body.x, bottom - 22, body.w, 22), name, page, v.groups.len)) {
+            if (try paintGroupSwitcherPill(f, key, rect(info.x, bottom - 22, info.w, 22), name, page, v.groups.len)) {
                 const next = (page + 1) % v.groups.len;
                 if (v.index < s.usage_group_page.len) s.usage_group_page[v.index] = next else (try c.memory(key)).index = next;
                 c.requestFrame();
             }
             bottom -= 28;
         }
-        if (hasCredits(v.card)) {
-            try creditFooter(f, rect(body.x, bottom - 22, body.w, 22), v.card);
+        if (v.footer()) {
+            try creditFooter(f, rect(info.x, bottom - 22, info.w, 22), v.card, group != null);
             bottom -= 28;
         }
         if (v.detail.len > 0) {
-            try c.label(rect(body.x, bottom - 17, body.w, 17), v.detail, 11.5, c.palette.text_muted, true);
+            try c.label(rect(info.x, bottom - 17, info.w, 17), v.detail, 11, c.palette.text_muted, true);
             bottom -= 20;
         }
-        const dial_top = body.y + head_h + 8;
-        const dial_h = @max(112, bottom - dial_top);
+        const content = if (wide) body.inset(.{ .left = info.w + 24 }) else rect(body.x, body.y + 34, body.w, bottom - body.y - 34);
+        if (wide) try c.divider(rect(info.right() + 12, info.y + 5, 1 / c.scale, info.h - 10));
         if (group) |grp| {
-            const col_gap: f32 = if (grp.count == 3) 6 else 10;
             for (grp.dials[0..grp.count], 0..) |b, i| {
-                const slot = l.column(rect(body.x, dial_top, body.w, dial_h), i, grp.count, col_gap);
-                try drawDial(f, w.childId(w.childId(key, page), i + 100), slot, b, grp.count, cols, now, today);
+                const slot = l.column(content, i, grp.count, 6);
+                try drawDial(f, w.childId(w.childId(key, page), i + 100), slot, b, now, today);
             }
         } else {
-            const msg = if (v.card.provider.quota != null and v.card.provider.quota.?.unlimited) s.local("Unlimited", "无限制") else s.local("No quota windows", "暂无配额窗口");
-            try c.label(rect(body.x, dial_top, body.w, dial_h), msg, 12, c.palette.text_muted, true);
+            try balanceSummary(f, content, v.card, today);
         }
     }
 };
+
+fn highlightProvider(p: *Pane, card: CockpitCard, tile: w.Rect) !void {
+    const s = p.f.s;
+    if (s.usage_target == null and s.usage_highlight == null) return;
+    const key = display.target(card.provider);
+    const c = p.f.c;
+    if (s.usage_target == key) {
+        s.usage_target = null;
+        s.usage_highlight = key;
+        s.usage_highlight_until = c.now + 1.5;
+        if (tile.y < p.view.y or tile.bottom() > p.view.bottom()) {
+            p.scroll.offset = @max(0, tile.y - p.start - 12);
+            c.requestFrame();
+        }
+    }
+    if (s.usage_highlight != key) return;
+    if (c.now >= s.usage_highlight_until) {
+        s.usage_highlight = null;
+        return;
+    }
+    if (!tile.intersect(p.view).isEmpty()) try c.border(tile, 14, @splat(0), c.palette.focus, 2);
+    c.scheduleWake(s.usage_highlight_until - c.now);
+}
 
 fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
     const f = p.f;
@@ -1965,6 +2022,7 @@ fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
     const head_h: f32 = 26;
     const height = 22 + head_h + 26 * l.num(buckets.len) + @as(f32, if (hasCredits(card)) 26 else 0) + @as(f32, if (detail.len > 0) 18 else 0);
     const r = p.spacedRow(height, 10);
+    try highlightProvider(p, card, r);
     if (r.intersect(p.view).isEmpty()) return;
     try l.glassCardRadius(c, r, 14);
     const body = r.inset(.symmetric(16, 12));
@@ -1990,7 +2048,7 @@ fn compactCard(p: *Pane, card: CockpitCard, now: i64, today: LocalTime) !void {
         try c.label(rect(body.x, y, body.w, 17), detail, 11.5, c.palette.text_muted, true);
         y += 18;
     }
-    if (hasCredits(card)) try creditFooter(f, rect(body.x, y + 2, body.w, 21), card);
+    if (hasCredits(card)) try creditFooter(f, rect(body.x, y + 2, body.w, 21), card, true);
 }
 
 fn cockpitEmptyCard(p: *Pane, show_refresh: bool) !void {
@@ -2004,20 +2062,32 @@ fn cockpitEmptyCard(p: *Pane, show_refresh: bool) !void {
     const body = r.inset(.symmetric(18, 14));
     try c.icon(.gauge, rect(body.x, body.y + (body.h - 18) / 2, 18, 18), pal.icon_muted);
     const btn_lbl = if (s.data.quotas_loading) s.local("Refreshing…", "查询中…") else s.local("Refresh quota", "刷新配额");
-    const btn_w = if (show_refresh) @min(148, try l.buttonWidth(c, btn_lbl, .refresh)) else 0;
+    // The page header already owns Refresh. Keep the in-row fallback only
+    // when the header has scrolled away and the empty state is still visible.
+    const inline_refresh = show_refresh and p.start + 32 < p.view.y;
+    const btn_w = if (inline_refresh) @min(148, try l.buttonWidth(c, btn_lbl, .refresh)) else 0;
     const text_x = body.x + 30;
     const text_w = @max(40, body.right() - text_x - (if (btn_w > 0) btn_w + 12 else 0));
-    try c.labelWeight(rect(text_x, body.y + 1, text_w, 19), s.local("Quota overview", "配额驾驶舱"), 13.5, .semibold, pal.text, false);
+    try c.labelWeight(rect(text_x, body.y + 1, text_w, 19), s.local("Quota overview", "配额概览"), 13.5, .semibold, pal.text, false);
     const sub = if (s.data.quotas_loading)
         s.local("Checking connected providers for live quota…", "正在向已连接供应商查询实时配额…")
     else
         s.local("No live quota reported yet.", "暂无实时配额数据。");
     try c.label(rect(text_x, body.y + 21, text_w, 17), sub, 12, pal.text_muted, false);
-    if (show_refresh) {
+    if (inline_refresh) {
         if (try l.glassButtonState(c, id("usage.empty.refresh"), rect(body.right() - btn_w, body.y + (body.h - 28) / 2, btn_w, 28), btn_lbl, .refresh, true, s.data.quotas_loading)) {
             try f.emit(.refresh_usage);
         }
     }
+}
+
+fn quotaColumns(width: f32, count: usize) usize {
+    // Leave room for three dials per provider. Keep the last row balanced.
+    if (count <= 1) return 1;
+    const min_width = 270;
+    const capacity: usize = if (width >= 4 * min_width + 30) 4 else if (width >= 3 * min_width + 20) 3 else if (width >= 2 * min_width + 10) 2 else 1;
+    const rows = std.math.divCeil(usize, count, capacity) catch unreachable;
+    return std.math.divCeil(usize, count, rows) catch unreachable;
 }
 
 fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime) !void {
@@ -2042,21 +2112,19 @@ fn cockpitDeck(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime)
         });
     }
     if (shown == 0) try cockpitEmptyCard(p, false);
-    // Match MyGo cockpit grid: balanced 2x2 when 4 cards, 3-col on wide screens, 2-col on medium, 1-col on narrow.
-    const cols: usize = if (p.body.w < 540 or views.items.len <= 1)
-        1
-    else if (views.items.len == 4 or p.body.w < 860)
-        2
-    else
-        @min(views.items.len, 3);
+    const cols = quotaColumns(p.body.w, views.items.len);
     var start: usize = 0;
     while (start < views.items.len) : (start += cols) {
         const group = views.items[start..@min(start + cols, views.items.len)];
+        const width = l.column(p.body, 0, group.len, 10).w;
         var height: f32 = 0;
-        for (group) |v| height = @max(height, v.height());
-        const row = p.spacedRow(height, 12);
-        if (row.intersect(p.view).isEmpty()) continue;
-        for (group, 0..) |v, i| try v.paint(p.f, l.column(row, i, cols, 12), cols, now, today);
+        for (group) |v| height = @max(height, v.height(width));
+        const row = p.spacedRow(height, 10);
+        for (group, 0..) |v, i| {
+            const tile = l.column(row, i, group.len, 10);
+            if (!row.intersect(p.view).isEmpty()) try v.paint(p.f, tile, now, today);
+            try highlightProvider(p, v.card, tile);
+        }
     }
 }
 
@@ -2086,11 +2154,10 @@ fn scheduleHeader(p: *Pane, cards: []const CockpitCard, has_events: []const bool
     const c = f.c;
     const pal = c.palette;
     p.y += 4;
-    const title = s.local("Reset schedule", "恢复周期日程");
+    const title = s.local("Reset schedule", "重置日程");
     const tw = try textWidth(c, title, 14.5, w.numericWeight(640));
 
-    // Neutral frosted glass "Next reset" capsule matching Go hud_dashboard.go
-    const next_lbl = try f.fmt("{s} · {s} ({s})", .{ s.local("Next reset", "下次刷新"), try countdown(f, first.stamp, now), try first.local.milestone(f, today) });
+    const next_lbl = try f.fmt("{s} · {s} ({s})", .{ s.local("Next reset", "下次重置"), try countdown(f, first.stamp, now), try first.local.milestone(f, today) });
     const next_w = 20 + 5.5 + 6 + 12.5 + 6 + try textWidth(c, next_lbl, 11, w.numericWeight(540));
 
     var choices: std.ArrayList(GlassChoice) = .empty;
@@ -2146,7 +2213,7 @@ fn scheduleHeader(p: *Pane, cards: []const CockpitCard, has_events: []const bool
                 .label = ch.label,
                 .brand = ch.brand,
                 .key = ch.item_id,
-                .tint = if (s.usage_schedule_filter == val) pal.accent else null,
+                .selected = s.usage_schedule_filter == val,
                 .px = 11.5,
             };
             const pw = @min(row.w, try pill.width(c) + 4);
@@ -2164,65 +2231,55 @@ fn scheduleHeader(p: *Pane, cards: []const CockpitCard, has_events: []const bool
     }
 }
 
-fn calendarCell(f: *m.Frame, r: w.Rect, day: usize, today: LocalTime, events: []const ResetEvent) !void {
+const calendar_inline_width = 144;
+const agenda_inline_width = 540;
+const agenda_gap = 18;
+
+// The week is a filter. Show who resets on each day, and keep timestamps and
+// window details together in the agenda, including resets beyond this week.
+fn calendarCell(f: *m.Frame, r: w.Rect, day: usize, today: LocalTime, events: []const ResetEvent, cards: []const CockpitCard) !void {
     const s = f.s;
     const c = f.c;
     const pal = c.palette;
     const pinned = s.usage_selected_day == day;
-    const is_today = day == 0;
-    const has_ev = events.len > 0;
-    const hit = try c.control(w.childId(id("usage.schedule.day"), day), r, has_ev or pinned);
+    const enabled = events.len > 0;
+    const key = w.childId(id("usage.schedule.day"), day);
+    const hit = try c.control(key, r, enabled or pinned);
     if (hit.clicked) {
         s.usage_selected_day = if (pinned) null else day;
         c.requestFrame();
     }
-    const fill = if (pinned)
-        alpha(pal.accent, 0.16)
-    else if (is_today)
-        alpha(pal.accent, if (pal.dark) 0.11 else 0.065)
-    else if (has_ev)
-        (if (hit.hovered) l.glassTint(pal, 0.72, 0.54) else l.glassTint(pal, 0.44, 0.34))
-    else
-        l.glassTint(pal, 0.22, 0.18);
-    const edge = if (hit.focused and c.focus_visible)
-        pal.focus
-    else if (pinned)
-        alpha(pal.accent, 0.58)
-    else if (is_today)
-        alpha(pal.accent, 0.34)
-    else if (has_ev)
-        (if (hit.hovered) pal.border_strong else pal.border_subtle)
-    else
-        alpha(pal.border_subtle, 0.55);
-    try c.border(r, 11, fill, edge, if (pinned) 1.5 else 1 / c.scale);
-
-    const body = r.inset(.symmetric(if (r.w >= 80) 8 else 3, 7));
-    const week = if (is_today) s.local("Today", "今天") else weekdayName(s, (@as(usize, @intCast(today.weekday)) + day) % 7);
+    const hover = try c.tweenInteractive(w.childId(key, 777), if (enabled and hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
+    const fill = if (pinned) alpha(pal.accent, 0.14) else if (enabled) l.glassTint(pal, 0.62, 0.56) else alpha(pal.text, 0.028);
+    const edge = if (hit.focused and c.focus_visible) pal.focus else if (pinned) pal.accent else if (enabled) pal.border else pal.border_subtle;
+    try c.border(r, 10, ui.theme.mixSurface(fill, ui.glass.glassHoverBg(pal), hover), edge, if (pinned) 1.5 else 1 / c.scale);
+    const week = if (day == 0) s.local("Today", "今天") else weekdayName(s, (@as(usize, @intCast(today.weekday)) + day) % 7);
     const date = try today.dateAt(f, day);
-    const stacked = body.w < 72;
-    const top = rect(body.x, body.y, body.w, 16);
-    const week_col = if (is_today or pinned) pal.accent else if (has_ev) pal.text else pal.text_subtle;
-    try c.labelWeight(top, week, 11, .medium, week_col, stacked);
-    try c.labelStyled(rect(top.x, if (stacked) top.bottom() else top.y, top.w, 15), date, .{ .px = 10, .mono = true, .align_x = if (stacked) .center else .right, .color = pal.text_subtle });
-    const y = top.bottom() + @as(f32, if (stacked) 16 else 6);
-    if (!has_ev) {
-        try c.label(rect(body.x, y, body.w, @max(14, body.bottom() - y)), "—", 11, alpha(pal.text_subtle, 0.42), true);
-        return;
+    const week_ink = if (pinned or day == 0) pal.accent else if (enabled) pal.text else pal.text_muted;
+
+    const stacked = r.w < calendar_inline_width;
+    const limit: usize = if (r.w < 60) 1 else if (r.w < 164) 2 else 3;
+    const count = @min(events.len, limit);
+    const extra = if (events.len > limit) try f.fmt("+{d}", .{events.len - limit}) else "";
+    const extra_w = if (extra.len > 0) try monoWidth(c, extra, 10, .medium) + 3 else 0;
+    const icons_w = l.num(count) * 17 + extra_w;
+    const label_w = if (stacked) r.w else try textWidth(c, week, 11.5, .semibold) + 40;
+    const gap: f32 = if (enabled and !stacked) 9 else 0;
+    const group = l.centered(r, label_w + gap + icons_w, r.h);
+    const x = if (stacked) r.x else group.x;
+    const label_y = if (stacked) r.y + 4 else r.y + (r.h - 18) / 2;
+    const label = rect(x, label_y, if (stacked) r.w else label_w - 38, 18);
+    try c.labelWeight(label, week, 11.5, .semibold, week_ink, stacked);
+    const date_r = if (stacked) rect(x, label.bottom() - 1, r.w, 15) else rect(label.right() + 4, label.y, 34, label.h);
+    try c.labelStyled(date_r, date, .{ .px = 10.5, .tnum = true, .align_x = .center, .color = if (enabled) pal.text_muted else pal.text_subtle });
+    if (!enabled) return;
+    var icon_x = if (stacked) r.x + (r.w - icons_w) / 2 else x + label_w + gap;
+    const icon_y = if (stacked) r.bottom() - 20 else r.y + (r.h - 15) / 2;
+    for (events[0..count]) |ev| {
+        try c.runtimeBrand(brandKey(cards[ev.index].provider), rect(icon_x + 1.5, icon_y + 0.5, 14, 14), null);
+        icon_x += 17;
     }
-    const short = body.w < 57;
-    const chip_h: f32 = if (short) 28 else 21;
-    const step: f32 = chip_h + 4;
-    for (events[0..@min(3, events.len)], 0..) |ev, i| {
-        const chip = rect(body.x, y + step * l.num(i), body.w, chip_h);
-        try c.border(chip, 6, l.glassTint(pal, 0.70, 0.48), pal.border_subtle, 1 / c.scale);
-        const dot_col = quotaInk(pal, remaining(ev.bucket));
-        const dot: f32 = if (chip.w >= 44) 5 else 0;
-        if (dot > 0) try c.box(rect(chip.x + 6, chip.y + (chip.h - dot) / 2, dot, dot), dot / 2, dot_col);
-        const clock_r = chip.inset(.{ .left = if (dot > 0) dot + 10 else 4, .right = 4, .bottom = if (short) 12 else 0 });
-        try c.labelStyled(clock_r, try ev.local.clock(f), .{ .px = 10, .mono = true, .weight = .semibold, .color = pal.text });
-        const tag = if (short) chip.inset(.{ .top = 13 }) else chip.inset(.{ .left = 44, .right = 6 });
-        try c.labelStyled(tag, try shortTag(f, ev.bucket), .{ .px = 9.5, .mono = true, .align_x = if (short) .center else .right, .color = pal.text_subtle });
-    }
+    if (extra.len > 0) try c.labelStyled(rect(icon_x, icon_y, extra_w, 15), extra, .{ .px = 10, .mono = true, .weight = .medium, .align_x = .center, .color = pal.text_muted });
 }
 
 fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: LocalTime, now: i64, is_first: bool, idx: usize) !void {
@@ -2234,33 +2291,19 @@ fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: L
     try c.region(row_id, r, false, .default);
     const hovered = c.hovered == row_id;
 
-    if (is_first) {
-        try c.border(r, 10, l.glassTint(pal, 0.34, 0.28), alpha(pal.border_subtle, 0.65), 1 / c.scale);
-    }
+    if (is_first) try c.box(r, 9, l.glassTint(pal, 0.38, 0.32));
     _ = try l.hoverGlassTween(c, w.childId(row_id, 777), r, 10, hovered and c.pressed == null);
 
     const inner = r.inset(.symmetric(9, 6));
-    const narrow = inner.w < 460;
+    const narrow = r.w < agenda_inline_width;
     const label_row = rect(inner.x, inner.y, inner.w, if (narrow) 24 else inner.h);
     const pct = remaining(ev.bucket);
     const ink = quotaInk(pal, pct);
     const imminent = ev.stamp > now and (ev.stamp - now) <= 2 * 3600;
     const time_lbl = try ev.local.milestone(f, today);
-    const badge_w = @max(106, try monoWidth(c, time_lbl, 11, w.numericWeight(580)) + 28);
+    const badge_w: f32 = if (s.language() == .en) 126 else 106;
     const tr = rect(inner.x, label_row.y + (label_row.h - 24) / 2, badge_w, 24);
-    const badge_bg = if (is_first or imminent)
-        alpha(pal.accent, 0.12)
-    else if (hovered)
-        alpha(ink, 0.11)
-    else
-        l.glassTint(pal, 0.44, 0.34);
-    const badge_rim = if (is_first or imminent)
-        alpha(pal.accent, 0.26)
-    else if (hovered)
-        alpha(ink, 0.24)
-    else
-        alpha(pal.border_subtle, 0.65);
-    try c.border(tr, 7, badge_bg, badge_rim, 1 / c.scale);
+    if (is_first or imminent) try c.border(tr, 7, alpha(pal.accent, 0.10), alpha(pal.accent, 0.24), 1 / c.scale);
     try c.box(rect(tr.x + 9, tr.y + (tr.h - 5.5) / 2, 5.5, 5.5), 2.75, ink);
     try c.labelStyled(rect(tr.x + 20, tr.y, tr.w - 24, tr.h), time_lbl, .{
         .px = 11,
@@ -2273,9 +2316,9 @@ fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: L
     const full = pct >= 99.5;
     const eta = try countdown(f, ev.stamp, now);
     const meta = rect(inner.x, if (narrow) label_row.bottom() + 2 else inner.y, inner.w, if (narrow) 18 else inner.h);
-    const eta_w: f32 = 86;
-    const val_w: f32 = 90;
-    const bar_w: f32 = 52;
+    const eta_w: f32 = 65;
+    const val_w: f32 = 77;
+    const bar_w: f32 = if (narrow) @max(36, inner.w - eta_w - val_w - 16) else std.math.clamp(inner.w * 0.10, 40, 100);
     const eta_r = rect(meta.right() - eta_w, meta.y, eta_w, meta.h);
     const value_r = rect(eta_r.x - val_w - 8, meta.y, val_w, meta.h);
     const bar = rect(value_r.x - bar_w - 8, meta.y + (meta.h - 4.5) / 2, bar_w, 4.5);
@@ -2293,7 +2336,6 @@ fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: L
         try c.labelWeight(rect(bkt_x, label_row.y, @max(0, name_max_r - bkt_x), label_row.h), try bucketName(f, provider, ev.bucket), 12, .medium, pal.text_muted, false);
     }
 
-    // Left-aligned capacity recovery right beside the bar (exact Go alignment)
     try progress(c, bar, pct, ink);
     if (full) {
         const p100_w = try monoWidth(c, "100%", 11.5, w.numericWeight(620)) + 2;
@@ -2306,6 +2348,21 @@ fn agendaRow(f: *m.Frame, r: w.Rect, ev: ResetEvent, card: CockpitCard, today: L
         try c.labelStyled(rect(value_r.x + pct_w + 3, value_r.y, @max(0, value_r.w - pct_w - 3), value_r.h), "→ 100%", .{ .px = 10.5, .mono = true, .color = pal.text_subtle });
     }
     try c.labelStyled(eta_r, eta, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(520), .align_x = .right, .color = if (imminent) pal.accent else pal.text_muted });
+}
+
+fn agendaRows(p: *Pane, queue: []const ResetEvent, cards: []const CockpitCard, today: LocalTime, now: i64, start: usize) !void {
+    const c = p.f.c;
+    const cols: usize = if (p.body.w >= 2 * agenda_inline_width + agenda_gap and queue.len > 1) 2 else 1;
+    const row_h: f32 = if (p.body.w < agenda_inline_width) 58 else 36;
+    var row: w.Rect = undefined;
+    for (queue, start..) |ev, idx| {
+        const col = (idx - start) % cols;
+        if (col == 0) row = p.spacedRow(row_h, 2);
+        if (row.intersect(p.view).isEmpty()) continue;
+        const cell = l.column(row, col, cols, agenda_gap);
+        if (col == 1) try c.divider(rect(cell.x - agenda_gap / 2, row.y, 1 / c.scale, row.h));
+        try agendaRow(p.f, cell, ev, cards[ev.index], today, now, idx == 0 and p.f.s.usage_selected_day == null, idx);
+    }
 }
 
 fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTime) !void {
@@ -2346,45 +2403,27 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
         if (day >= days.len or days[day].items.len == 0) s.usage_selected_day = null;
     }
 
-    // Unified 14px-radius frosted glass card with exact Go Padding(14, 15, 13, 15)
     const card_outer_x = p.body.x;
     const card_outer_w = p.body.w;
     const card_top = p.y;
     const first_item = c.scene.items.items.len;
-    p.body = p.body.inset(.symmetric(15, 0));
-    p.y += 14;
+    p.body = p.body.inset(.symmetric(12, 0));
+    p.y += 12;
 
-    var max_entries: usize = 0;
-    for (days) |d| max_entries = @max(max_entries, @min(3, d.items.len));
     const gap: f32 = if (p.body.w < 480) 4 else 6;
     const width = l.column(p.body, 0, 7, gap).w;
-    const cell_body_w = width - @as(f32, if (width >= 80) 16 else 6);
-    const cell_top: f32 = if (cell_body_w < 72) 46 else 36;
-    const chip_step: f32 = if (cell_body_w < 57) 32 else 25;
-    const strip = p.spacedRow(@max(88, cell_top + chip_step * l.num(max_entries)), 12);
-    for (days, 0..) |day, i| {
-        if (!strip.intersect(p.view).isEmpty()) try calendarCell(f, l.column(strip, i, 7, gap), i, today, day.items);
+    const strip = p.spacedRow(if (width < calendar_inline_width) 60 else 40, 10);
+    if (!strip.intersect(p.view).isEmpty()) {
+        for (days, 0..) |day, i| try calendarCell(f, l.column(strip, i, 7, gap), i, today, day.items, cards);
     }
-    const divider = p.spacedRow(1, 10);
-    if (!divider.intersect(p.view).isEmpty()) try c.box(divider, 0, c.palette.border_subtle);
 
     const queue = if (s.usage_selected_day) |day| days[day].items else filtered.items;
     const can_collapse = s.usage_selected_day == null and queue.len > 6;
     const head_len = if (can_collapse) 6 else queue.len;
-    for (queue[0..head_len], 0..) |ev, idx| {
-        const row = p.spacedRow(if (p.body.w < 460) 54 else 38, 3);
-        if (!row.intersect(p.view).isEmpty()) {
-            try agendaRow(f, row, ev, cards[ev.index], today, now, idx == 0 and s.usage_selected_day == null, idx);
-        }
-    }
+    try agendaRows(p, queue[0..head_len], cards, today, now, 0);
     if (can_collapse) {
         if (try l.Disclosure.begin(p, id("usage.schedule.disclosure"), s.usage_schedule_expanded)) |disc| {
-            for (queue[6..], 6..) |ev, idx| {
-                const row = p.spacedRow(if (p.body.w < 460) 54 else 38, 3);
-                if (!row.intersect(p.view).isEmpty()) {
-                    try agendaRow(f, row, ev, cards[ev.index], today, now, false, idx);
-                }
-            }
+            try agendaRows(p, queue[head_len..], cards, today, now, head_len);
             try disc.finish();
         }
         const toggle_row = p.spacedRow(30, 4);
@@ -2403,7 +2442,7 @@ fn resetSchedule(p: *Pane, cards: []const CockpitCard, now: i64, today: LocalTim
                 c.requestFrame();
             }
             const ht = try c.tweenInteractive(w.childId(id("usage.schedule.expand"), 777), if (hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const bg = ui.theme.mix(l.glassTint(c.palette, 0.44, 0.34), ui.glass.glassHoverBg(c.palette), ht);
+            const bg = ui.theme.mixSurface(l.glassTint(c.palette, 0.44, 0.34), ui.glass.glassHoverBg(c.palette), ht);
             const edge = if (hit.focused and c.focus_visible) c.palette.focus else ui.theme.mix(c.palette.border_subtle, ui.glass.glassHoverBorder(c.palette), ht);
             try c.border(br, 13, bg, edge, 1 / c.scale);
             try c.labelWeight(rect(br.x + 12, br.y, br.w - 30, br.h), lbl, 11, .medium, ui.theme.mix(c.palette.text_muted, c.palette.text, ht), false);
@@ -2472,42 +2511,78 @@ fn telemetry(p: *Pane) !void {
         .{ .title = s.local("Average speed", "平均速率"), .value = if (v.avg_tok_per_sec > 0) try f.fmt("{d:.1} tok/s", .{v.avg_tok_per_sec}) else "—", .detail = try totalRuntime(f, v.total_duration_ms), .icon = .zap, .ink = pal.warning },
         .{ .title = s.local("Active projects", "活跃项目"), .value = try f.fmt("{d}", .{v.projects}), .detail = if (projects.len > 0) try f.fmt("{s} · {s}", .{ s.local("Most active", "最活跃"), projectName(s, projects[0].project_id) }) else try f.fmt("{d} {s}", .{ v.threads, s.local("sessions", "会话") }), .icon = .folder_kanban, .ink = pal.icon_muted },
     };
-    const cols: usize = if (p.body.w >= 760) 4 else if (p.body.w >= 380) 2 else 1;
+    const cols: usize = if (p.body.w >= 820) 4 else if (p.body.w >= 400) 2 else 1;
     const inner_w = l.column(p.body, 0, cols, 10).w - 30;
-    var lines = try c.text.layoutLines(c.temp(), detail_tokens, .{ .px = 11 * c.scale }, @max(1, inner_w * c.scale), .word, false);
+    var lines = try c.text.layoutLines(c.temp(), detail_tokens, .{ .px = 11 * c.scale, .tnum = true }, @max(1, inner_w * c.scale), .word, false);
     defer lines.deinit();
     const line_h = lines.metrics.height / c.scale;
-    const row_h = @max(102, 84 + line_h);
+    const row_h = @max(94, 80 + line_h);
     var row: w.Rect = undefined;
     for (metrics, 0..) |metric, i| {
-        if (i % cols == 0) row = p.spacedRow(row_h, 12);
+        if (i % cols == 0) {
+            row = p.spacedRow(row_h, if (i + cols == metrics.len) 16 else 10);
+            if (!row.intersect(p.view).isEmpty()) try l.glassCardRadius(c, row, 14);
+        }
         const tile = l.column(row, i % cols, cols, 10);
         if (tile.intersect(p.view).isEmpty()) continue;
-        try l.glassCardRadius(c, tile, 14);
-        const body = tile.inset(.symmetric(15, 13));
-        const emblem = rect(body.right() - 26, body.y, 26, 26);
-        try c.border(emblem, 8, alpha(metric.ink, 0.11), alpha(metric.ink, 0.20), 1 / c.scale);
-        try c.icon(metric.icon, l.centered(emblem, 12.5, 12.5), metric.ink);
-        try c.labelWeight(rect(body.x, body.y, body.w - 30, 22), metric.title, 11.5, w.numericWeight(540), pal.text_muted, false);
+        if (i % cols != 0) try c.divider(rect(tile.x - 5, tile.y + 14, 1 / c.scale, tile.h - 28));
+        const body = tile.inset(.symmetric(15, 10));
+        try c.icon(metric.icon, rect(body.x, body.y + 3.5, 13, 13), metric.ink);
+        try c.labelWeight(rect(body.x + 19, body.y, body.w - 19, 20), metric.title, 11.5, w.numericWeight(560), pal.text_muted, false);
         const value = if (stats != null) metric.value else "—";
-        const val_r = rect(body.x, body.y + 24, body.w, 28);
-        const show_hit = i == 0 and hit_opt != null;
-        const badge_w = if (show_hit) try monoWidth(c, hit_lbl, 10, .semibold) + 14 else 0;
-        var value_layout = try c.text.layoutLines(c.temp(), value, .{ .px = 22 * c.scale, .weight = w.numericWeight(680), .tnum = true }, @max(1, val_r.w - badge_w - 6) * c.scale, .none, true);
+        const val_r = rect(body.x, body.y + 21, body.w, 28);
+        const badge_w = if (i == 0 and hit_opt != null) try monoWidth(c, hit_lbl, 10, .semibold) + 14 else 0;
+        const px: f32 = if (body.w < 190) 19 else 22;
+        var value_layout = try c.text.layoutLines(c.temp(), value, .{ .px = px * c.scale, .weight = w.numericWeight(680), .tnum = true }, @max(1, val_r.w) * c.scale, .none, true);
         defer value_layout.deinit();
         const vw = value_layout.metrics.width / c.scale;
         try value_layout.emitGlyphs(c.scene, val_r.x * c.scale, (val_r.y + val_r.h / 2) * c.scale - value_layout.line_height / 2, pal.text);
-        if (show_hit) {
-            const pr = rect(val_r.x + vw + 6, val_r.y + 4.5, badge_w, 19);
+        if (badge_w > 0) {
+            const pr = if (vw + 6 + badge_w <= val_r.w)
+                rect(val_r.x + vw + 6, val_r.y + 4.5, badge_w, 19)
+            else
+                rect(body.right() - badge_w, body.y, badge_w, 19);
             try c.box(pr, 9.5, if (hit_pct >= 50) pal.success_surface else pal.surface);
             try c.labelStyled(pr, hit_lbl, .{ .px = 10, .mono = true, .weight = .semibold, .align_x = .center, .color = if (hit_pct >= 50) pal.success else pal.text_muted });
-            try paintTokenStackedBar(c, rect(body.x, val_r.bottom() + 4, body.w, 4), v.cache_read_tokens, v.cache_write_tokens, v.input_tokens, v.output_tokens);
+            try paintTokenStackedBar(c, rect(body.x, val_r.bottom() + 3, body.w, 3), v.cache_read_tokens, v.cache_write_tokens, v.input_tokens, v.output_tokens);
         }
         if (i == 0 and stats != null) {
-            const sub_y = if (show_hit) val_r.bottom() + 12 else val_r.bottom() + 7;
-            try lines.emitGlyphs(c.scene, body.x * c.scale, sub_y * c.scale, pal.text_subtle);
-        } else try c.label(rect(body.x, val_r.bottom() + 7, body.w, 18), if (stats != null) metric.detail else "—", 11, pal.text_subtle, false);
+            try lines.emitGlyphs(c.scene, body.x * c.scale, (val_r.bottom() + 10) * c.scale, pal.text_muted);
+        } else try c.labelStyled(rect(body.x, val_r.bottom() + 8, body.w, 18), if (stats != null) metric.detail else "—", .{ .px = 11, .tnum = true, .color = pal.text_muted });
     }
+}
+
+test "quota cards fit four providers at full width and rebalance before shrinking the dials" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 4), quotaColumns(1280, 4));
+    try t.expectEqual(@as(usize, 3), quotaColumns(1280, 5));
+    try t.expectEqual(@as(usize, 2), quotaColumns(980, 4));
+    try t.expectEqual(@as(usize, 3), quotaColumns(980, 3));
+    try t.expectEqual(@as(usize, 2), quotaColumns(640, 4));
+    try t.expectEqual(@as(usize, 1), quotaColumns(510, 4));
+    try t.expectEqual(@as(usize, 1), quotaColumns(1280, 1));
+}
+
+test "balance-only providers use the reported status, value and refresh time" {
+    const t = std.testing;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.prefs.Language = "zh-CN";
+    var card = CockpitCard{ .builtin = false, .provider = .{ .kind = "balance", .balance = "¥281.10" } };
+    for ([_]m.Str{ "", "ok", "low", "empty" }, [_]m.Str{ "余额", "可用", "余额偏低", "已耗尽" }) |status, label| {
+        card.provider.balance_status = status;
+        for ([_]bool{ false, true }) |dark| {
+            const pill = quotaStatus(&state, ui.theme.palette(.spring_missive, dark), card.provider, null);
+            try t.expectEqualStrings(label, pill.label);
+        }
+    }
+    card.merge(.{ .balance = "¥12.34", .balance_status = "ok", .updated_at = 1_800_000_000_000 });
+    try t.expectEqualStrings("¥12.34", balanceValue(card.provider));
+    try t.expectEqual(@as(i64, 1_800_000_000), normalizeUnixSec(card.provider.updated_at));
+    const view = CardView{ .index = 0, .card = card, .groups = &.{}, .detail = "" };
+    try t.expect(!view.footer());
+    card.provider.@"error" = "offline";
+    try t.expectEqualStrings("错误", quotaStatus(&state, ui.theme.palette(.spring_missive, false), card.provider, null).label);
 }
 
 test "MyGo usage cockpit switches groups and filters the local reset calendar" {
@@ -2609,6 +2684,12 @@ test "MyGo usage cockpit switches groups and filters the local reset calendar" {
     // Each nonempty dial paints one track and one fill. The first group has
     // three interleaved windows, the second has one.
     try t.expectEqual(@as(usize, 10), Fixture.arcs(a));
+    // Two providers reset at the same instant. Keep both in the agenda.
+    const first = try Fixture.bounds(a, w.childId(id("usage.schedule.row"), 0));
+    const second = try Fixture.bounds(a, w.childId(id("usage.schedule.row"), 1));
+    const third = try Fixture.bounds(a, w.childId(id("usage.schedule.row"), 2));
+    try t.expect(first.y == second.y and first.right() < second.x);
+    try t.expect(third.y > first.bottom() and third.x == first.x);
     for ([_]u32{ 1080, 580 }) |width| {
         const small = try Tester.init(t.allocator, width, 1000, false);
         defer small.deinit();
@@ -2750,7 +2831,7 @@ test "MyGo usage bento toggles trend period/unit, agent metric, schedule expand,
     try a.frame();
     for (0..35) |_| try a.advance(16);
 
-    // 4 cards must form a balanced 2x2 grid (row 0 = 2 cards, row 1 = 2 cards).
+    // Neighboring providers keep their footer controls aligned.
     const reset_btn = try Fixture.bounds(a, id("usage.reset"));
     const agy_grp = try Fixture.bounds(a, w.childId(id("usage.group"), 1));
     try t.expect(reset_btn.y == agy_grp.y and agy_grp.x > reset_btn.right());
@@ -2788,4 +2869,57 @@ test "MyGo usage bento toggles trend period/unit, agent metric, schedule expand,
     for (0..45) |_| try a.advance(16);
     try a.frame();
     try t.expect(!a.frameRequested() and a.ctx.next_wake_at == 0);
+}
+
+test "quota links distinguish balance from subscription, reveal the right card once and tolerate removal" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn draw(c: *w.UiContext, r: w.Rect) !void {
+            const state: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            _ = try m.paintSettingsModal(c, r, state);
+        }
+    };
+    const a = try ui.tester.Tester.init(t.allocator, 790, 600, true);
+    defer a.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    const rows = [_]m.protocol.ProviderQuotaInfo{
+        .{ .provider_id = "z", .kind = "balance", .balance = "$80" },
+        .{ .provider_id = "a", .quota = .{ .note = "a" } },
+        .{ .provider_id = "z", .quota = .{ .note = "subscription" } },
+        .{ .provider_id = "b", .quota = .{ .note = "b" } },
+        .{ .provider_id = "c", .quota = .{ .note = "c" } },
+        .{ .provider_id = "d", .quota = .{ .note = "d" } },
+    };
+    state.data.quotas = &rows;
+    state.data.settings.model_providers = &.{ .{ .id = "z" }, .{ .id = "b" } };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const cards = try cockpitCards(arena.allocator(), &state.data);
+    try t.expectEqual(rows.len, cards.len);
+    try t.expect(display.same(cards[0].provider, rows[2]));
+    try t.expect(display.same(cards[1].provider, rows[3]));
+    try t.expect(display.same(cards[cards.len - 1].provider, rows[0]));
+    const balance_target = display.target(rows[0]);
+    state.show(.usage);
+    state.usage_filter = 1;
+    state.usage_target = balance_target;
+    a.setView(Fixture.draw, &state);
+    try a.frame();
+    for (0..20) |_| try a.advance(16);
+    try t.expect(state.usage_target == null);
+    try t.expectEqual(@as(usize, 0), state.usage_filter);
+    try t.expectEqual(balance_target, state.usage_highlight.?);
+    const page = &state.pages[@backingInt(m.SettingsTab.usage)];
+    try t.expect(page.offset > 0);
+    const until = state.usage_highlight_until;
+    try a.advance(50);
+    try t.expectEqual(until, state.usage_highlight_until);
+    state.data.quotas = rows[1..];
+    try a.frame();
+    try t.expect(state.usage_highlight == null);
+    try t.expectEqual(@as(f32, 0), page.offset);
+    state.usage_target = balance_target;
+    try a.frame();
+    try t.expect(state.usage_target == null and state.usage_highlight == null);
 }

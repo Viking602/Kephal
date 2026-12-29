@@ -164,6 +164,7 @@ pub const Desktop = struct {
     startup_trim_pending: bool = @import("builtin").os.tag == .linux,
     last_run_active_at: f64 = -1000,
     last_scroll_blit_at: f64 = -10,
+    return_to_quota: bool = false,
     wallpaper: u64 = 0,
     wallpaper_size: [2]f32 = .{ 1, 1 },
     wallpaper_key: ?u64 = null,
@@ -2326,6 +2327,12 @@ pub const Desktop = struct {
         const mode = try c.finishFrame(present);
         if (present and d.catalog.browser_reveal != null) {
             if (r != null and r.?.present_deferred) c.requestFrame() else data.browserFrameSubmitted(d);
+        }
+        if (d.return_to_quota and !d.modal.open and c.layout.focus_trap == null) {
+            d.return_to_quota = false;
+            if (c.layout.setFocus(wb.id("hud.open")) and c.focus_visible) c.requestFrame();
+            d.modal.usage_target = null;
+            d.modal.usage_highlight = null;
         }
         // Periodically reclaim stale offscreen clip masks, scroll-blit caches,
         // and transient blur/upload buffers without invalidating caller-owned textures.

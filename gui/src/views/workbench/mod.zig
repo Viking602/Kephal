@@ -176,6 +176,7 @@ pub const WorkbenchAction = union(enum) {
     refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
     open_updater,
     open_usage_settings,
+    open_provider_usage: u64,
     open_dag_run: struct { run_id: []const u8 },
     cancel_dag_run: []const u8,
     close_dag_run: []const u8,

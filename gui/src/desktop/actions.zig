@@ -1160,7 +1160,17 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 }
             } else try d.settingsTab(.about);
         },
-        .open_usage_settings => try d.settingsTab(.usage),
+        .open_usage_settings, .open_provider_usage => {
+            d.return_to_quota = true;
+            d.modal.usage_filter = 0;
+            d.modal.usage_target = switch (action) {
+                .open_provider_usage => |target| target,
+                else => null,
+            };
+            d.modal.usage_highlight = null;
+            d.modal.pages[@backingInt(st.SettingsTab.usage)].offset = 0;
+            try d.settingsTab(.usage);
+        },
         .open_dag_run => |v| {
             try d.switchMode(.dag);
             d.studio.dag.run_id = try d.own(v.run_id);
