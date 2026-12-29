@@ -5324,6 +5324,10 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
 /// Enforces single-writer ownership via cross-process `TurnLockGuard` + monotonic writer `epoch`,
 /// and NEVER releases the thread lease or drains queued runs until AFTER the child process exits.
 pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
+    runLiveTurnWithWatchdog(daemon, spec, null);
+}
+
+fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config: ?turn_watchdog.WatchdogConfig) void {
     const a = daemon.allocator;
     defer {
         spec.deinit(a);
@@ -5518,7 +5522,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 rt,
                 wd_interactive,
                 wd_is_zh,
-                turn_watchdog.WatchdogConfig.fromEnv(a),
+                watchdog_config orelse turn_watchdog.WatchdogConfig.fromEnv(a),
             );
             defer {
                 sink.watchdog = null;
@@ -7809,22 +7813,6 @@ test "runLiveTurnThread watchdog recovers stalled AGY and Claude turns cleanly o
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
 
-    // Override watchdog thresholds via env for fast deterministic execution.
-    const SetEnv = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_POLL_MS", "25", 1);
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_PROMPT_MS", "80", 1);
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_GRACE_MS", "80", 1);
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_CANCEL_WAIT_MS", "300", 1);
-    defer {
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_POLL_MS");
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_PROMPT_MS");
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_GRACE_MS");
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_CANCEL_WAIT_MS");
-    }
-
     // Mock Claude stream-json binary: opens Bash tool, streams final reply, then hangs until interrupt!
     const claude_script =
         \\#!/bin/sh
@@ -7901,7 +7889,14 @@ test "runLiveTurnThread watchdog recovers stalled AGY and Claude turns cleanly o
         .started_at = try a.dupe(u8, "2026-12-20T00:00:00Z"),
     };
     _ = d.active_runs.fetchAdd(1, .acq_rel);
-    runLiveTurnThread(d, spec);
+    // setenv can invalidate the environment slice used by the shared process I/O.
+    runLiveTurnWithWatchdog(d, spec, .{
+        .poll_interval_ms = 25,
+        .cmd_prompt_ms = 80,
+        .grace_ms = 80,
+        .no_tool_grace_ms = 80,
+        .cancel_wait_ms = 300,
+    });
 
     const run_raw = (try d.store.getRunJsonAlloc("r-claude-stall")).?;
     defer a.free(run_raw);

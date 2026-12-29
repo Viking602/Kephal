@@ -65,6 +65,14 @@ Download prebuilt installers from [GitHub Releases](https://github.com/Viking602
 
 Pre-release builds (e.g. `v1.0.0-alpha.1`, `beta`, `rc`) are published as GitHub Pre-releases without replacing the stable `Latest` release. To check for pre-releases inside Kephal, enable **Settings → About → Include pre-releases**.
 
+The [Release workflow](.github/workflows/release.yml) checks `main` daily at 00:00 UTC. Each new commit selected at that time gets a GitHub **pre-release** tagged `nightly-<short SHA>`. The version in the build is the short commit ID. A published nightly for the same commit skips all package builds. Download these snapshots from [GitHub Releases](https://github.com/Viking602/Kephal/releases) since the in-app updater compares semantic versions.
+
+Every PR into `main` must pass **Release packages**. It builds and verifies the same eight packages against the proposed merge, with ad hoc macOS signing. One ARM64 macOS runner runs the tests and builds the Apple Silicon and Intel DMGs in sequence. Release builds use Apple Developer ID signing and notarization. Linux runners cross-compile the Windows x64 binaries and test suites with Zig. Wine runs the compatible tests and verifies installer extraction and DLL loading. Tests that depend on native Windows networking, services or the installer UI require a Windows host to run.
+
+For the owner's same-repository PRs and normal owner-triggered CI on `main`, the first attempt prefers the ARM64 VM `virtual-1`. If its job is still unassigned after a 60-second queue check, the retry workflow requests a GitHub-hosted `macos-15` runner when the current attempt finishes. Build and test failures remain visible. Other contributors, signed releases (including nightlies), merge groups and memory benchmarks use hosted runners directly.
+
+The VM also runs [an owner check](.github/scripts/runner-owner-only.sh) before job steps. Install a trusted copy outside the checkout, set `ACTIONS_RUNNER_HOOK_JOB_STARTED` in the runner's `.env` to its absolute path and restart the runner. The hook rejects unauthorized jobs after assignment. Keep the VM isolated from credentials and other machines.
+
 ### Prerequisites
 
 - **Zig 0.17.1**

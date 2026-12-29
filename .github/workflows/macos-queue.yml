@@ -1,0 +1,71 @@
+name: macOS queue
+on:
+  workflow_call:
+    inputs:
+      deadline:
+        type: string
+        required: true
+
+permissions:
+  actions: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      expired: ${{ steps.queue.outputs.expired }}
+    steps:
+      # timeout-minutes on the Mac itself only starts after a runner accepts it.
+      # The jobs API needs no access to repository administration or PR code.
+      - id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEADLINE: ${{ inputs.deadline }}
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          # A transient failure or a pending/requested job is not a claim.
+          # Require two fresh waiting results after admission closes. Even
+          # a runner assigned during concurrency cancellation will stop at
+          # the deadline step, before checkout, tests or packaging.
+          confirmations=0
+          # A congested Ubuntu pool can start this job after the deadline.
+          stop=$(( $(date +%s) + 135 ))
+          while (( $(date +%s) < stop )); do
+            state="$(timeout 10 gh api "$path" --jq '
+              .jobs[] | select(.labels | index("virtual-1")) |
+              if .status == "completed" or .status == "in_progress" or
+                 (.runner_id // 0) != 0 or (.runner_name // "") != "" then "claimed"
+              elif .status == "queued" or .status == "pending" or
+                   .status == "requested" or .status == "waiting" then "waiting"
+              else "unknown" end
+            ')" || state=unknown
+            if [[ "$state" == claimed ]]; then
+              echo "virtual-1 accepted the job or it has already finished."
+              exit 0
+            fi
+            if [[ "$state" == waiting ]] && (( $(date +%s) > DEADLINE + 5 )); then
+              confirmations=$((confirmations + 1))
+              if (( confirmations == 2 )); then
+                echo "expired=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              confirmations=0
+            fi
+            sleep 5
+          done
+          echo "::warning::VM queue status unavailable. Leaving the Mac job untouched."
+
+  expire:
+    needs: watch
+    if: needs.watch.outputs.expired == 'true'
+    # Displace just this unassigned Mac. The default-branch workflow_run
+    # handler retries its job and dependents on macos-15 after this attempt.
+    concurrency:
+      group: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No VM after 60s. Request a hosted Mac through the retry workflow."

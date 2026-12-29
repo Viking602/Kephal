@@ -65,6 +65,14 @@ Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-pr
 
 预发布版本（如 `v1.0.0-alpha.1`、`beta`、`rc`）会标记为 GitHub Pre-release，不会覆盖稳定版 `Latest` 标签。如需在应用内接收预发布更新，请在 **设置 → 关于 → 包含预发布版本** 中开启。
 
+[发布工作流](.github/workflows/release.yml) 每天 UTC 00:00 检查 `main`。若当前提交尚未发布过夜间版，就以短提交 ID 作为版本号，按 `nightly-<短提交 ID>` 标签发布 GitHub 预发布版。相同提交已发布时，跳过全部打包任务。应用内更新器按语义版本比较，请在 [GitHub Releases](https://github.com/Viking602/Kephal/releases) 下载夜间版。
+
+合入 `main` 的每个 PR 都必须通过 **Release packages** 检查。它对预合并结果构建并验证同样的 8 个安装包。一台 ARM64 macOS 虚拟机完成测试，并依次构建 Apple Silicon 和 Intel 两个 DMG。PR 中的 macOS 包使用临时签名，发布时使用 Apple Developer ID 签名并公证。Linux 运行器用 Zig 交叉编译 Windows x64 程序和测试，在 Wine 下运行兼容的测试，并验证安装包解压和 DLL 加载。依赖 Windows 原生网络、系统服务或安装界面的测试需要在 Windows 上运行。
+
+仓库所有者在本仓库提交并触发的 PR，以及本人触发的 `main` 常规 CI，首次运行优先使用 ARM64 虚拟机 `virtual-1`。若监测 60 秒后任务仍未被领取，等本轮其他任务结束，重试工作流会改用 GitHub 托管的 `macos-15`。编译或测试失败会保留错误。其他贡献者、签名发布（含夜间版）、合并队列和内存基准测试直接使用托管机器。
+
+虚拟机在任务步骤执行前还会[校验触发人身份](.github/scripts/runner-owner-only.sh)。将可信脚本安装到工作目录外，在 runner 的 `.env` 中将 `ACTIONS_RUNNER_HOOK_JOB_STARTED` 设为其绝对路径，再重启 runner。该检查在任务分配后拒绝未授权的执行。虚拟机应与凭据和其他机器隔离。
+
 ### 环境要求
 
 - **Zig 0.17.1**

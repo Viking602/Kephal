@@ -106,6 +106,7 @@ esac
 ZIG_TARGET="${ZIG_ARCH}-macos"
 ZIG_TARGET_FLAGS=()
 DAEMON_SDK_FLAGS=()
+BROWSER_SDK_FLAGS=()
 MACOS_SDK=""
 if [[ "$ZIG_TARGET" != "$HOST_ZIG_TARGET" ]]; then
   ZIG_TARGET_FLAGS=("-Dtarget=${ZIG_TARGET}")
@@ -115,6 +116,9 @@ if [[ "$ZIG_TARGET" != "$HOST_ZIG_TARGET" ]]; then
     exit 1
   fi
   DAEMON_SDK_FLAGS=("-Dmacos-sdk=${MACOS_SDK}")
+  # Both browser executables link libz via shared. A cross-target Zig build
+  # needs an explicit search prefix for the SDK's usr/lib/libz.tbd.
+  BROWSER_SDK_FLAGS=(--search-prefix "$MACOS_SDK/usr")
 fi
 
 if [[ "$DEV_MODE" -eq 1 ]]; then
@@ -203,7 +207,7 @@ PIDS+=($!)
 if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   (
     cd "$ROOT/browser-engine"
-    "${ZIG:-zig}" build -Doptimize=ReleaseFast "-Dversion=$APP_VERSION" ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"}
+    "${ZIG:-zig}" build -Doptimize=ReleaseFast "-Dversion=$APP_VERSION" ${ZIG_TARGET_FLAGS[@]+"${ZIG_TARGET_FLAGS[@]}"} ${BROWSER_SDK_FLAGS[@]+"${BROWSER_SDK_FLAGS[@]}"}
   ) &
   PIDS+=($!)
 fi
