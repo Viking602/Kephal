@@ -66,6 +66,8 @@ pub fn build(b: *std.Build) void {
     test_mod.addOptions("test_options", test_options);
     const test_filter = b.option([]const u8, "test-filter", "Run daemon tests whose name contains the given text");
     const tests = b.addTest(.{ .root_module = test_mod, .filters = if (test_filter) |filter| &.{filter} else &.{} });
+    const check = b.step("check", "Compile daemon and CLI tests for the selected target");
+    check.dependOn(&tests.step);
     const live_tests = b.option(bool, "live-tests", "Print each daemon test as the native runner starts it") orelse false;
     const run_tests = testRun(b, tests, live_tests);
     // No desktop notification for the human gates of test runs.
@@ -96,7 +98,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     e2e_mod.addImport("shared", shared_mod);
-    const run_e2e = testRun(b, b.addTest(.{ .root_module = e2e_mod }), live_tests);
+    const e2e_tests = b.addTest(.{ .root_module = e2e_mod });
+    check.dependOn(&e2e_tests.step);
+    const run_e2e = testRun(b, e2e_tests, live_tests);
     run_e2e.setCwd(exe.getEmittedBinDirectory());
     run_e2e.setEnvironmentVariable("KEPHAL_E2E_EXE", if (os_tag == .windows) "kephal.exe" else exe.name);
     run_e2e.setEnvironmentVariable("KEPHAL_DAG_NOTIFY", "0");

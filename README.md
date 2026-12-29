@@ -67,7 +67,7 @@ Pre-release builds (e.g. `v1.0.0-alpha.1`, `beta`, `rc`) are published as GitHub
 
 The [Release workflow](.github/workflows/release.yml) checks `main` daily at 00:00 UTC. Each new commit selected at that time gets a GitHub **pre-release** tagged `nightly-<short SHA>`. The version in the build is the short commit ID. A published nightly for the same commit skips all package builds. Download these snapshots from [GitHub Releases](https://github.com/Viking602/Kephal/releases) since the in-app updater compares semantic versions.
 
-Every PR into `main` must pass **Release packages**. It builds and verifies the same eight packages against the proposed merge, with ad hoc macOS signing. One ARM64 macOS runner runs the tests and builds the Apple Silicon and Intel DMGs in sequence. Release builds use Apple Developer ID signing and notarization. Linux runners cross-compile Windows x64 with Zig and run the Windows tests, installer extraction and DLL load checks under Wine.
+Every PR into `main` must pass **Release packages**. It builds and verifies the same eight packages against the proposed merge, with ad hoc macOS signing. One ARM64 macOS runner runs the tests and builds the Apple Silicon and Intel DMGs in sequence. Release builds use Apple Developer ID signing and notarization. Linux runners cross-compile the Windows x64 binaries and test suites with Zig. Wine runs the compatible tests and verifies installer extraction and DLL loading. Tests that depend on native Windows networking, services or the installer UI require a Windows host to run.
 
 ### Prerequisites
 
