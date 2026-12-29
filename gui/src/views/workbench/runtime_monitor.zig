@@ -155,7 +155,7 @@ pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        const fg = if (active) p.accent else if (v.hovered or v.pressed) p.text else p.text_muted;
+        const fg = if (active or v.hovered or v.pressed) b.ui.glass.buttonInk(p, .subtle, false) else p.text_muted;
         try c.icon(.cpu, rect(r.x + (r.w - 14.5) / 2, r.y + (r.h - 14.5) / 2, 14.5, 14.5), fg);
     }
 
@@ -184,22 +184,6 @@ pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
 
 fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color) !void {
     const p = c.palette;
-    const t = b.ui.theme;
-    const white = t.hex(0xffffff);
-    const base = if (p.dark)
-        (if (p.surface[3] >= 200.0 / 255.0) p.surface else t.mix(t.withAlpha(p.panel_opaque, 1), white, 0.06))
-    else if (p.surface_raised[3] >= 200.0 / 255.0)
-        p.surface_raised
-    else
-        white;
-    const solid = p.glass_level <= 0.005;
-    const border = if (solid) p.border else if (p.dark) t.mix(p.border, t.withAlpha(white, 0.24), 0.34) else t.mix(p.border, t.withAlpha(white, 0.78), 0.38);
-    if (!solid and !p.dark) {
-        var q = c.pixels(r);
-        q[1] += c.scale;
-        try c.scene.shadow(q, 11 * c.scale, t.withAlpha(p.shadow, 0.14), 3 * c.scale, c.pixels(r), false);
-    }
-    try c.border(r, 11, t.withAlpha(base, t.glassTint(if (p.dark) 0.34 else 0.56, p.glass_level)), border, 1);
     var line = try c.text.layoutLines(c.temp(), value, .{ .px = 14.5 * c.scale, .weight = b.weight(660), .tnum = true }, @max(0, r.w - 14) * c.scale, .none, true);
     defer line.deinit();
     try line.emitGlyphs(c.scene, (r.x + r.w / 2) * c.scale - line.metrics.width / 2, (r.y + 9) * c.scale, ink);
@@ -407,7 +391,7 @@ fn paintPopoverContent(c: *b.C, panel: b.R) !void {
         y += 21;
     }
     // 4. Divider + Table column header
-    try c.box(rect(r.x, y, r.w, 1), 0, p.border_subtle);
+    try c.divider(rect(r.x, y, r.w, 1));
     y += 7;
 
     const list_y = y + 22;

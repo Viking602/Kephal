@@ -720,15 +720,10 @@ pub const State = struct {
         paint_above: f32 = 0,
         paint_below: f32 = 0,
         total: usize = 0,
-        reveal_first: usize = 0,
-        reveal_last: usize = 0,
     } = .{},
     live_row_painted: bool = false,
     suppress_row_hover: bool = false,
     measurements: std.ArrayList(SizeChange) = .empty,
-    // Chat transition animations (thread-switch reveal, incoming arrival fade, disclosure height cache).
-    reveal_on_load: bool = false,
-    reveal_start: ?f64 = null,
     // Only the latest older page is eligible. An offscreen row has no clock
     // until its first paint, and never keeps the renderer awake on its own.
     history_arrivals: std.AutoHashMapUnmanaged(u64, ?f64) = .empty,
@@ -1194,10 +1189,53 @@ test "send launch starts at measured composer, fades by media type and settles a
     try std.testing.expect(bubbleLaunchPose(0.36, false, input, 437) == null);
 }
 
+fn sentBubbleShadow(c: *b.C, bubble: b.R, radii: [4]f32) !void {
+    if (b.ui.theme.system_high_contrast or bubble.isEmpty()) return;
+    const q = c.pixels(bubble);
+    const ink = if (c.palette.dark) b.ui.theme.rgba(0, 0, 0, 0.32) else b.ui.theme.rgba(15, 23, 42, 0.10);
+    var shadow = q;
+    shadow[1] += 3 * c.scale;
+    try c.scene.shadow(shadow, radii[0] * c.scale, ink, 4 * c.scale, q, false);
+    // Cut out the unshifted silhouette, including the tighter corner on the sending side.
+    const item = &c.scene.items.items[c.scene.items.items.len - 1].i;
+    for (radii, 0..) |radius, i| item.radii[i] = @min(radius, bubble.w / 2, bubble.h / 2) * c.scale;
+    item.inner = item.radii;
+}
+
+test "sent shadows follow the bubble outline without tinting the glass or incoming messages" {
+    const t = std.testing;
+    const theme = b.ui.theme;
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(640, 320, 2, 1);
+    const bubble = rect(32, 24, 210, 48);
+    for ([_]bool{ false, true }) |dark| {
+        c.palette = theme.palette(.spring_missive, dark);
+        const start = c.scene.items.items.len;
+        try bubbleMaterial(c, bubble, 14, 6);
+        const items = c.scene.items.items[start..];
+        try t.expectEqual(8, items[0].classes);
+        const shadow = items[0].i;
+        try t.expect(shadow.rect[1] > shadow.uv[1] and shadow.color[3] > 0);
+        try t.expectEqual(c.pixels(bubble), shadow.uv);
+        try t.expectEqual(items[1].i.radii, shadow.radii);
+        try t.expectEqual([4]f32{ 28, 28, 12, 28 }, shadow.inner);
+    }
+    const start = c.scene.items.items.len;
+    try paintImessageBubble(c, bubble, .{}, false, c.palette.surface, false);
+    theme.system_high_contrast = true;
+    try bubbleMaterial(c, bubble, 14, 6);
+    for (c.scene.items.items[start..]) |item| try t.expect(item.classes != 8);
+}
+
 fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
     const p = c.palette;
     const q = c.pixels(bubble);
     const rad = radius * c.scale;
+    try sentBubbleShadow(c, bubble, .{ radius, radius, tail, radius });
     const first = c.scene.items.items.len;
     if (p.glass_level <= 0.005 or !nebulaPalette(p)) {
         try c.border(bubble, radius, p.message_surface, p.message_border, 1);
@@ -1205,8 +1243,6 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
         const t = b.ui.theme;
         const mono = p.preset == .graphite;
         const spring = p.preset == .spring_missive;
-        const shadow = if (p.dark) t.rgba(0, 0, 0, 0.30) else if (mono) t.rgba(18, 24, 34, 0.075) else if (spring) t.rgba(22, 88, 82, 0.085) else t.rgba(46, 32, 118, 0.085);
-        try c.scene.shadow(.{ q[0], q[1] + 4 * c.scale, q[2], q[3] }, rad, shadow, 7 * c.scale, q, false);
         const colors: [3]w.Color = switch (p.preset) {
             .graphite => if (p.dark)
                 .{ t.rgba(255, 255, 255, 0.095), @splat(0), t.rgba(255, 255, 255, 0.055) }
@@ -1248,12 +1284,11 @@ fn bubbleMaterial(c: *b.C, bubble: b.R, radius: f32, tail: f32) !void {
         if (n == 2) stops[1] = stops[2];
         try c.scene.linearOklab(q, rad, .{ cx - ux * half, cy - uy * half, cx + ux * half, cy + uy * half }, stops[0..n]);
         const rim = if (p.dark) (if (mono) t.rgba(255, 255, 255, 0.15) else if (spring) t.rgba(218, 248, 242, 0.19) else t.rgba(232, 226, 255, 0.19)) else t.rgba(255, 255, 255, if (mono) 0.86 else 0.88);
-        try c.border(bubble, radius, @splat(0), rim, 1);
+        try c.border(bubble, radius, @splat(0), t.fade(rim, 0.68), 1 / c.scale);
     }
     const tail_px = @min(tail, bubble.h / 2, bubble.w / 2) * c.scale;
     for (c.scene.items.items[first..]) |*item| item.i.radii[2] = tail_px;
     if (c.scene.items.items.len > first) c.scene.items.items[c.scene.items.items.len - 1].i.inner[2] = @max(0, tail_px - c.scale);
-    if (p.glass_level > 0.005 and nebulaPalette(p)) try b.ui.glass.paintLiquidGlassBevel(c, bubble, radius, false);
 }
 
 pub fn botError(f: *b.Frame, code: []const u8) []const u8 {
@@ -1351,6 +1386,7 @@ fn paintImessageBubble(c: *b.C, bubble: b.R, cluster: BotCluster, outgoing: bool
     const sc = c.scale;
     const r = cluster.radii(outgoing, bubble.w, bubble.h);
     const max_r = @max(@max(r[0], r[1]), @max(r[2], r[3]));
+    if (outgoing) try sentBubbleShadow(c, bubble, r);
     const first = c.scene.items.items.len;
     if (high_contrast) {
         try c.border(bubble, max_r, fill, c.palette.border, 1);
@@ -1647,7 +1683,9 @@ fn userBubble(f: *b.Frame, key: u64, r: b.R, entry: b.p.Entry, delegated: bool) 
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
     if (f.s.bot_active) {
-        try c.box(bubble, @min(20, bubble.h / 2), b.bot.color(c, f.s.bots, f.s.bots.state.bot_id));
+        const radius = @min(20, bubble.h / 2);
+        try sentBubbleShadow(c, bubble, @splat(radius));
+        try c.box(bubble, radius, b.bot.color(c, f.s.bots, f.s.bots.state.bot_id));
     } else try bubbleMaterial(c, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     try b.chat_navigator.paintBubbleHighlight(f, key, bubble, if (only) 14 else if (media) 16 else if (nebulaPalette(p)) 14 else 18, if (only) 14 else 6);
     if (media) _ = try attachmentGrid(f, att_key, rect(bubble.x + padx, bubble.y + top, width - 2 * padx, 0), files, false, true, null);
@@ -2510,14 +2548,9 @@ fn segments(f: *b.Frame) !usize {
     if (prepended > 0) try s.prependRows(prepended);
     s.first_seq = if (entries.len > 0) entries[0].Seq else null;
     // Selection clears the timeline before the asynchronous snapshot arrives.
-    // Spend the reveal once on the first populated frame, and keep `known_seeded`
-    // false while displaying a local cold-start bootstrap cache so the first live
-    // daemon snapshot reconciles newer completed messages without replaying them.
+    // Seed existing rows at full opacity. Only later deltas can be arrivals.
+    // The first live snapshot may contain more history than the bootstrap cache.
     if (!s.known_seeded) {
-        if (s.reveal_on_load and entries.len != 0) {
-            if (motionAllowed(f)) s.reveal_start = f.c.now;
-            s.reveal_on_load = false;
-        }
         // Reserve the initial set once. Repeated rehashing otherwise adds a
         // second peak just after publishing a large, mostly textual history.
         try s.known_entries.ensureTotalCapacity(f.s.allocator, @intCast(raw_keys.items.len));
@@ -2788,7 +2821,7 @@ fn paintStop(f: *b.Frame, r: b.R, hit: w.Interaction) !void {
     if (hit.hovered or hit.focused) try c.box(r, 7, b.ui.theme.withAlpha(c.palette.fail_accent, 0.09));
     const cap = rect(r.x + 6, r.y + (r.h - 16) / 2, try escWidth(c), 16);
     const ink = if (hit.hovered) c.palette.fail_accent else c.palette.text_subtle;
-    try c.border(cap, 4, b.ui.theme.withAlpha(c.palette.surface, 0.85), b.ui.theme.withAlpha(c.palette.border, 0.75), 1);
+    try c.border(cap, 4, b.ui.theme.surfaceFor(c.palette, .keycap), c.palette.border, 1 / c.scale);
     try c.labelStyled(cap, "Esc", .{ .px = 9.5, .mono = true, .weight = b.weight(540), .color = ink, .align_x = .center });
     try c.labelWeight(rect(cap.right() + 4, r.y, r.right() - cap.right() - 10, r.h), f.s.tr("Interrupt", "中断"), 11.5, .medium, ink, false);
 }
@@ -3440,8 +3473,7 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
             }
         }
     }
-    const ink = if (!p.dark and p.preset == .spring_missive) b.ui.theme.withAlpha(b.ui.theme.hex(0xE5E0D3), 0.82) else b.ui.theme.withAlpha(p.border, 0.62);
-    try c.box(rect(r.x, r.y + 31, r.w, 1), 0, ink);
+    try c.divider(rect(r.x, r.y + 31, r.w, 1));
 }
 
 fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
@@ -4098,7 +4130,7 @@ fn toolRowControl(f: *b.Frame, id: u64, tile: b.R, interactive: bool, inspected:
     } else if (inspected) {
         try c.border(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * 0.72), b.ui.theme.withAlpha(c.palette.border, c.palette.border[3] * 0.55), 1);
     } else if (hov_t > 0.005) {
-        try c.box(tile, 8, b.ui.theme.withAlpha(c.palette.surface_hover, c.palette.surface_hover[3] * hov_t));
+        try c.box(tile, 8, b.ui.theme.fade(c.palette.surface_hover, hov_t));
     }
     return hit.clicked;
 }
@@ -4853,6 +4885,14 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try t.frame();
     const s = &work.timeline;
     try std.testing.expect(!s.history_slot and !showHistoryRetry(&f));
+    // The partial page stays pinned while the earlier tools load.
+    const turn = turnKey("a", "run");
+    const pending_y = s.paint_offset + s.top_pad + 12;
+    try std.testing.expect(s.paint_offset > 0);
+    try t.wheel(300, pending_y, -60);
+    try t.advance(16);
+    try std.testing.expectEqual(turn, t.hitIdAt(300, pending_y));
+
     const Source = struct {
         pub fn read(_: @This(), before: i64) !std.json.Parsed(b.p.History) {
             try std.testing.expectEqual(5000, before);
@@ -4870,6 +4910,19 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try t.advance(33);
     try std.testing.expect(!s.history_slot and !showHistoryRetry(&f));
     try std.testing.expectEqual(4, f.store.timeline.len);
+    // The complete turn fits in the viewport once its tools are folded.
+    // Scrolling either way must leave it at the same top inset.
+    try std.testing.expectEqual(0, s.list.maxScroll());
+    try std.testing.expectEqual(0, s.paint_offset);
+    const header_y: f32 = @floatCast(s.list.rowOffset(1) + 12);
+    try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
+    for ([_]f32{ -60, 60 }) |dy| {
+        try t.trackpad(300, header_y, dy);
+        try t.advance(16);
+        try std.testing.expect(s.list.following_bottom);
+        try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
+    }
+
     var turns: usize = 0;
     for (s.segments.items) |g| if (g.kind == .turn) {
         turns += 1;
@@ -4880,7 +4933,7 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try std.testing.expectEqual(0, s.tool_cache.count());
     try std.testing.expectEqual(2, s.folded_edits.count());
     // Opening the turn must build the real labels for both pages.
-    try s.expanded.put(a, turnKey("a", "run"), {});
+    try s.expanded.put(a, turn, {});
     s.revision = null;
     s.list.setStickToBottom(true);
     try t.advance(33);
@@ -4888,6 +4941,62 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try std.testing.expectEqual(tools.ToolCategory.edit, s.tool_cache.get(entryKey("a", f.store.timeline[1])).?.category);
     try std.testing.expectEqual(4, (try store.historyView(&view)).timeline.len);
     try std.testing.expectEqual(2, store.timeline.len);
+}
+
+test "navigation rail forwards scroll and scrubs the painted list in the same frame" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "rail");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    var rows: [24]struct { ID: []const u8, Seq: usize, Kind: []const u8 = "input", Text: []const u8 = "prompt" } = undefined;
+    var ids: [rows.len][8]u8 = undefined;
+    for (&rows, &ids, 0..) |*entry, *id, i| {
+        entry.* = .{ .ID = try std.fmt.bufPrint(id, "q{d}", .{i}), .Seq = i + 1 };
+    }
+    rows[1].Text = "A long prompt\nwith\nseveral\nlines\nof\ntext\nabove\nthe\ndrag\ntarget";
+    const json = try std.json.Stringify.valueAlloc(a, .{ .Timeline = &rows }, .{});
+    defer a.free(json);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, json), "a");
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 960, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const s = &work.timeline;
+    s.list.scrollTo(0);
+    try t.advance(16);
+    const rail = for (t.ctx.layout.hitRegions()) |hit| {
+        if (hit.id == b.id("chat.nav.rail")) break hit.rect;
+    } else return error.MissingRegion;
+    const x = rail.x + 3;
+    const first = b.chat_navigator.tickY(rail, 0, rows.len);
+    try t.wheel(x, first, 110);
+    try t.advance(16);
+    try std.testing.expectEqual(110, s.list.scroll_y);
+    try std.testing.expect(s.navigator.hovered == null);
+    try t.trackpad(x, first, -110);
+    try t.advance(8);
+    try std.testing.expectEqual(0, s.list.scroll_y);
+    try t.endTrackpad(false);
+
+    try t.mouseDown(x, first);
+    for ([_]usize{ 7, 10, 3 }) |i| {
+        try t.moveMouse(x, b.chat_navigator.tickY(rail, i, rows.len));
+        try t.advance(8);
+        try std.testing.expectEqual(i, s.navigator.hovered.?);
+        const target = s.list.rowOffset(s.navigator.markers.items[i].list_index);
+        try std.testing.expectApproxEqAbs(target, s.painted_scroll_y.?, 0.01);
+        try std.testing.expectApproxEqAbs(target, s.list.scroll_y, 0.01);
+    }
+    // Release can have a newer pointer location than the final move.
+    try t.mouseUp(x, b.chat_navigator.tickY(rail, 6, rows.len));
+    try t.advance(8);
+    try std.testing.expect(!s.navigator.dragging and s.navigator.scroll == null);
+    try std.testing.expectEqual(s.list.rowOffset(s.navigator.markers.items[6].list_index), s.painted_scroll_y.?);
 }
 
 test "a large scroll can cross the complete history in both directions without another request" {
@@ -5121,7 +5230,7 @@ test "delayed usage is attached to the latest reply in the matching run" {
     try std.testing.expectEqual(5, usage.get(3).?);
 }
 
-test "a partial turn keeps its receipt and bottom position when history arrives during the reveal" {
+test "a partial turn keeps its receipt and bottom position when older history arrives" {
     const t = std.testing;
     const a = t.allocator;
     var store = try b.Store.init(a, "partial-turn");
@@ -5147,7 +5256,6 @@ test "a partial turn keeps its receipt and bottom position when history arrives 
     try t.expectEqual(1, s.usage.count());
     try t.expectEqual(2, s.usage.get(4).?);
     try t.expect(s.paint_offset > 0);
-    const start = s.reveal_start;
     const height = s.list.rowHeight(s.list.itemCount() - 2);
     const y = s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y + s.paint_offset;
     const Source = struct {
@@ -5167,7 +5275,7 @@ test "a partial turn keeps its receipt and bottom position when history arrives 
     f.store = try store.historyView(&view);
     try tester.advance(80);
     try t.expectEqual(1, s.usage.count());
-    try t.expectEqual(start, s.reveal_start);
+    try t.expectEqual(0, s.arrival_times.count());
     try t.expect(s.list.scroll_y > 0 and s.paint_offset == 0);
     try t.expectEqual(height, s.list.rowHeight(s.list.itemCount() - 2));
     try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
@@ -6735,7 +6843,7 @@ fn queuedBubbleColors(p: b.ui.theme.Palette) struct { fill: w.Color, border: w.C
     if (!p.dark) {
         return .{ .fill = p.canvas, .border = b.ui.theme.hex(0xC6CAD2) };
     }
-    return .{ .fill = b.ui.theme.withAlpha(p.surface, 0.45), .border = p.border_strong };
+    return .{ .fill = b.ui.theme.surfaceFor(p, .inset), .border = p.border };
 }
 
 fn queuedSteerBlock(rt: []const u8, run: b.p.Run) ?b.composer.SteerBlock {
@@ -6805,7 +6913,7 @@ fn paintQueuedSummary(f: *b.Frame, r: b.R) !f32 {
     const pill_w = @min(max_w, 14 + 13 + 8 + count_w + prev_w + 14);
     const pill = rect(r.right() - pill_w, r.y, pill_w, 36);
     const hit = try c.control(b.id("queue.collapsed.summary"), pill, true);
-    const fill = if (hit.hovered) b.ui.theme.withAlpha(p.surface_hover, 0.75) else colors.fill;
+    const fill = if (hit.hovered) p.surface_hover else colors.fill;
     try c.scene.border(c.pixels(pill), 16 * c.scale, fill, colors.border, @splat(1 * c.scale), true);
     try c.icon(.clock, rect(pill.x + 14, pill.y + 11.5, 13, 13), p.text_muted);
     try c.labelWeight(rect(pill.x + 35, pill.y, count_w + 2, pill.h), count_lbl, 12.5, b.weight(560), p.text_muted, false);
@@ -7539,18 +7647,6 @@ fn failedRunFor(f: *const b.Frame) ?b.p.Run {
     return null;
 }
 
-fn recoveryAction(c: *b.C, key: u64, r: b.R, icon: w.IconId, label: []const u8, tinted: bool) !bool {
-    const hit = try c.control(key, r, true);
-    const p = c.palette;
-    if (tinted) {
-        try c.border(r, 5, if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.18) else p.accent_surface, b.ui.theme.withAlpha(p.accent, 0.28), 1);
-    } else if (hit.hovered or (c.focus_visible and hit.focused)) try c.box(r, 5, p.surface_hover);
-    const ink = if (tinted) p.accent else p.text_muted;
-    try c.icon(icon, rect(r.x + 9, r.y + 5, 12, 12), ink);
-    try c.labelStyled(rect(r.x + 26, r.y, r.w - 34, 22), label, .{ .px = 11.5, .weight = .medium, .color = ink, .ellipsis = false });
-    return hit.clicked;
-}
-
 fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_hint: []const u8, status: []const u8, detail: []const u8) !f32 {
     const c = f.c;
     const p = c.palette;
@@ -7568,8 +7664,9 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
     const first_action: usize = if (f.s.machines.host != null) 2 else 0;
     var widths: [3]f32 = undefined;
     var actions_w: f32 = 0;
-    for (labels[first_action..count], widths[first_action..count]) |label, *width| {
-        width.* = 12 + 5 + try b.textWidth(c, label, 11.5, .medium) + 18;
+    for (labels[first_action..count], widths[first_action..count], first_action..) |label, *width, i| {
+        const weight = if (i == 0) b.weight(600) else b.weight(560);
+        width.* = @ceil(12 + 5.5 + try b.textWidth(c, label, 11.5, weight) + 18);
         actions_w += width.* + 4;
     }
     actions_w -= 4;
@@ -7592,7 +7689,12 @@ fn paintRecoveryBar(f: *b.Frame, key: u64, r: b.R, run_id: []const u8, runtime_h
             x = left;
             y += 26;
         }
-        if (try recoveryAction(c, b.keyId(key, ids[i]), rect(x, y, widths[i], 22), icons[i], labels[i], i == 0)) {
+        const action = try w.button(c, b.keyId(key, ids[i]), rect(x, y, widths[i], 22), .{
+            .variant = if (i == 0) .primary else .ghost,
+            .leading = icons[i],
+            .label = labels[i],
+        });
+        if (action.clicked) {
             switch (i) {
                 0 => try f.emit(.{ .continue_turn = .{ .thread_id = f.thread.ID, .run_id = run_id } }),
                 1 => try f.emit(.{ .retry_turn = .{ .thread_id = f.thread.ID, .run_id = run_id } }),
@@ -7676,10 +7778,9 @@ fn paintAsyncAskDivider(f: *b.Frame, r: b.R, e: b.p.Entry) !f32 {
     const tw = @min(max_pill_w - 34, try b.textWidth(c, label, 11.5, .medium));
     const pill_w = @min(max_pill_w, 22 + 12 + 6 + tw);
     const pill = rect(r.x + (r.w - pill_w) / 2, r.y + 2, pill_w, 24);
-    const line_col = b.ui.theme.withAlpha(p.border_subtle, 0.75);
     const line_y = pill.y + pill.h / 2;
-    if (pill.x > r.x + 12) try c.box(rect(r.x, line_y, pill.x - r.x - 12, 1), 0, line_col);
-    if (r.right() > pill.right() + 12) try c.box(rect(pill.right() + 12, line_y, r.right() - pill.right() - 12, 1), 0, line_col);
+    if (pill.x > r.x + 12) try c.divider(rect(r.x, line_y, pill.x - r.x - 12, 1));
+    if (r.right() > pill.right() + 12) try c.divider(rect(pill.right() + 12, line_y, r.right() - pill.right() - 12, 1));
     try c.border(pill, 12, p.surface, p.border_subtle, 1);
     try c.icon(.circle_help, rect(pill.x + 10, pill.y + 6, 12, 12), p.accent);
     try c.labelWeight(rect(pill.x + 26, pill.y, @max(0, pill.w - 34), pill.h), label, 11.5, .medium, p.text_muted, false);
@@ -7859,21 +7960,6 @@ fn semanticGap(f: *const b.Frame, s: *const State, i: usize, total: usize) f32 {
         return 18;
     }
     return 14;
-}
-
-// Start on the first populated frame. Leave the rows legible even during
-// their stagger delay and let the visible motion span several display frames.
-const reveal_row_duration: f64 = 0.220;
-const reveal_stagger: f64 = 0.014;
-const reveal_max_rank: usize = 4;
-
-fn revealElapsed(now: f64, start: f64) f64 {
-    return @max(0, now - start);
-}
-
-fn revealTotalDuration(first: usize, last: usize) f64 {
-    const span: usize = if (last > first) @min(reveal_max_rank, last - first - 1) else 0;
-    return reveal_row_duration + @as(f64, @floatFromInt(span)) * reveal_stagger;
 }
 
 fn rowFocalPivotRatio(s: *const State, entries: []const b.p.Entry, i: usize, total: usize) f32 {
@@ -8221,38 +8307,6 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
         }
     };
 
-    // Thread-switch choreographed reveal: per-row staggered optical depth focus
-    // (bottom-up wave when anchored at latest message, top-down when reading history).
-    if (!folding_turn and row_first_item < c.scene.items.items.len) if (s.reveal_start) |start| {
-        if (motionAllowed(f)) {
-            const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
-            const dt_rev = revealElapsed(c.now, start);
-            if (dt_rev < total_dur) {
-                const vis_first = s.paint_window_ctx.reveal_first;
-                const vis_last = s.paint_window_ctx.reveal_last;
-                const rank: usize = if (s.list.following_bottom) blk: {
-                    if (vis_last > index) break :blk @min(reveal_max_rank, vis_last - 1 - index);
-                    break :blk 0;
-                } else blk: {
-                    if (index >= vis_first) break :blk @min(reveal_max_rank, index - vis_first);
-                    break :blk 0;
-                };
-                const delay = @as(f64, @floatFromInt(rank)) * reveal_stagger;
-                const local_t = std.math.clamp((dt_rev - delay) / reveal_row_duration, 0.0, 1.0);
-                const u: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutQuad, local_t));
-                const op = 0.76 + 0.24 * u;
-                const sc: f32 = 0.978 + 0.022 * u;
-                const dy = (1.0 - u) * 9.0 * c.scale;
-                const px = (r.x + r.w * rowFocalPivotRatio(s, entries, i, total)) * c.scale;
-                // A long reply may start thousands of pixels above the clip.
-                // Scale around the visible portion so its tail stays in view.
-                const clip = c.layer.clip;
-                const py = (@max(r.y, clip.y) + @min(r.y + h, clip.bottom())) * 0.5 * c.scale;
-                c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, dy, sc, sc, px, py, op);
-            }
-        }
-    };
-
     if (intro != null) return;
     const row_gap: f32 = if (i >= now_end and i < queue_end)
         (if (i + 1 < queue_end) @as(f32, 10) else @as(f32, 6))
@@ -8369,7 +8423,7 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        const ink = b.ui.theme.withAlpha(b.ui.theme.hex(0xffffff), if (f.store.connected) 1 else 0.42);
+        const ink = b.ui.glass.buttonInk(p, .accent, !f.store.connected);
         try c.icon(.plus, rect(button.x + 14, button.y + (button.h - 14.5) * 0.5, 14.5, 14.5), ink);
         try c.labelWeight(rect(button.x + 34.5, button.y, @max(0, button.w - 48.5), button.h), label, 13, .medium, ink, false);
     }
@@ -8425,7 +8479,7 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
         defer press.apply(c, proj_r);
         press.trackPointer(c, proj_r);
         try b.ui.glass.paintSelectPill(c, proj_r, p_hit.hovered, false, p_hit.focused, false, press.lean(c, proj_r), std.math.clamp(press.amount, 0, 1), press.light);
-        try c.icon(.folder_git, rect(proj_r.x + 11, proj_r.y + 8.25, 13.5, 13.5), p.accent);
+        try c.icon(.folder_git, rect(proj_r.x + 11, proj_r.y + 8.25, 13.5, 13.5), b.ui.glass.buttonInk(p, .subtle, false));
         try c.labelWeight(rect(proj_r.x + 29, proj_r.y, @max(0, proj_r.w - 49), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
         try c.icon(.chevron_down, rect(proj_r.right() - 19, proj_r.y + 9.25, 11.5, 11.5), b.ui.theme.withAlpha(p.text, 0.56));
     }
@@ -8492,16 +8546,7 @@ fn starterCards(f: *b.Frame, area: b.R, existing: bool, draw: bool, stagger_age:
             const card_first = c.scene.items.items.len;
             const card_clips = c.scene.clips.items.len;
             const hit = try c.control(w.childId(b.id("starter"), i + j), card, true);
-            const white = b.ui.theme.hex(0xFFFFFF);
-            const base = if (p.dark) (if (p.surface[3] >= 0.78) p.surface else b.ui.theme.mix(p.panel_opaque, white, 0.06)) else (if (p.surface_raised[3] >= 0.78) p.surface_raised else white);
-            const glass_border = if (p.glass_level <= 0.005) p.border else b.ui.theme.mix(p.border, b.ui.theme.withAlpha(white, if (p.dark) 0.24 else 0.78), if (p.dark) 0.34 else 0.38);
-            const bg = if (hit.hovered or hit.pressed) b.ui.theme.mix(base, p.text, if (hit.pressed) 0.083 else 0.035) else base;
-            const tint = if (hit.hovered or hit.pressed) @as(f32, if (p.dark) 0.58 else 0.64) else @as(f32, if (p.dark) 0.44 else 0.50);
-            try c.border(card, 12, b.ui.theme.withAlpha(bg, b.ui.theme.glassTint(tint, p.glass_level)), if (hit.focused and c.focus_visible) p.focus else if (hit.hovered or hit.pressed) b.ui.theme.mix(glass_border, p.text, 0.14) else glass_border, 1);
-            if (p.glass_level > 0.005) {
-                const mult = if (p.glass_level <= 0.60) p.glass_level / 0.60 else 1 + 0.18 * (p.glass_level - 0.60) / 0.40;
-                try b.ui.glass.paintGlassOpticalSheen(c, card, 12, b.ui.theme.withAlpha(white, mult * @as(f32, if (p.dark) 0.036 else 0.22)), b.ui.theme.withAlpha(white, mult * @as(f32, if (p.dark) 0.11 else 0.72)));
-            }
+            try b.ui.glass.paintLiquidButton(c, card, 12, .glass, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
             const badge = rect(card.x + 13, card.y + 12, 23, 23);
             try c.box(badge, 6, p.accent_surface);
             try c.icon(item.icon, badge.inset(.all(5)), p.accent);
@@ -8628,9 +8673,10 @@ fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
     if (!b.same(t.Role, "reviewer")) {
         const effort = if (catalog_row) |m| try b.composer.rowEffort(f, m) else b.fallback(t.Effort, f.project.DefaultEffort);
         if (!@import("model_catalog.zig").isDefault(effort)) {
-            const ultra = b.same(effort, "ultra");
-            const accent = b.ui.theme.hex(if (p.dark) 0xF472B6 else 0xBE185D);
-            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = .brain, .ink = if (ultra) accent else p.text, .border = if (ultra) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (ultra) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .gap = 5, .glyph = 12.5 });
+            const persistent = b.same(effort, "persistent");
+            const highlighted = persistent or b.same(effort, "ultra");
+            const accent = if (persistent) b.ui.effort_slider.persistentInk(p) else b.ui.theme.hex(if (p.dark) 0xF472B6 else 0xBE185D);
+            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = .brain, .ink = if (highlighted) accent else p.text, .border = if (highlighted) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (highlighted) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .gap = 5, .glyph = 12.5 });
         }
         const perm = b.composer.findPermissionMode(b.composer.activePermissionMode(f));
         const auto = b.same(perm.id, "auto") or b.same(perm.id, "auto-accept-edits");
@@ -8732,6 +8778,26 @@ fn liveBackdrop(f: *b.Frame) bool {
     return if (f.run != null) b.runAllowsMotion(f, f.run, .stream) else s.run_key != null or s.isCompletionAnimating(c.now);
 }
 
+fn threadKey(f: *const b.Frame) u64 {
+    return b.keyId(b.id("chat.thread"), f.store.active_thread);
+}
+
+/// Snap both the selection frame and the first frame after a cache miss.
+/// Creating a thread by sending its first message keeps the bubble launch.
+pub fn snapSession(f: *const b.Frame) bool {
+    if (f.s.mode != .chat or f.s.surface.usesSessions() or
+        (f.project.ID.len == 0 and b.composer.isNewSessionCanvas(f))) return false;
+    const s = &f.s.timeline;
+    const previous = s.thread orelse return false;
+    const changed = previous != threadKey(f);
+    if (!changed and (s.loading_since == null or f.store.timeline_pending)) return false;
+    if (s.launch) |launch| {
+        if (launch.thread == null and launch.project == b.keyId(0, f.project.ID) and f.c.now - launch.submitted <= 1.5 and
+            (!changed or previous == b.keyId(b.id("chat.thread"), ""))) return false;
+    }
+    return true;
+}
+
 pub fn prepare(f: *b.Frame) !?Anchor {
     const layer = f.c.layer;
     layer.live_backdrop = liveBackdrop(f);
@@ -8747,17 +8813,15 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             }
         }
     }
-    const key = b.keyId(b.id("chat.thread"), f.store.active_thread);
+    const key = threadKey(f);
+    if (!f.store.timeline_pending) s.loading_since = null;
     if (s.thread != key) {
-        // Keep a live indicator visible on its initial mount and let an
-        // outgoing first message own its composer-to-bubble transition.
-        s.reveal_on_load = (s.thread != null or f.run == null) and
-            (s.launch == null or f.c.now - s.launch.?.submitted > 1.5);
+        // Discard a previous send even if this page has no bubbles to paint.
+        if (s.launch != null and snapSession(f)) s.launch = null;
+        s.loading_since = null;
         s.resetHistoryRows(f.s.allocator);
         s.list.setStickToBottom(true);
         s.thread = key;
-        s.loading_since = null;
-        s.reveal_start = null;
         s.tail_at = -10;
         s.reply_intro = null;
         s.reply_wrap = null;
@@ -8786,8 +8850,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.annotations.clear(f.s.allocator);
         s.navigator.scroll = null;
         s.navigator.pending_jump_seq = 0;
-        s.navigator.hovered = null;
-        s.navigator.dragging = false;
+        s.navigator.resetPointer();
         s.dock_expanded = false;
         s.clearDiffLists();
         s.dock_drag = null;
@@ -10256,10 +10319,9 @@ fn beforePaintList(c: *b.C, r: b.R, list: *b.core.virtual_list.VirtualList, padd
         try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, down, &budget, true, scrolling_up and down == vis_after.first);
         covered += list.rowHeight(down);
     }
-    // A page starting inside a folded turn can be shorter than the window.
-    // Keep the latest message against the composer while the prefix loads.
-    // This is a paint offset only, so it never becomes part of a cached row.
-    if ((f.store.has_older or f.store.history_cache != null) and !s.history_slot and list.following_bottom and !f.s.bot_active)
+    // Pin a partial page to the composer only while older rows are missing.
+    // historyView clears has_older once it includes the cached prefix.
+    if (f.store.has_older and !s.history_slot and list.following_bottom and !f.s.bot_active)
         s.paint_offset = @floatCast(@max(0, r.h - list.totalHeight()));
 }
 
@@ -10661,6 +10723,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             if (f.s.bot_active) try b.bot.welcome(f, r) else if (f.s.machines.host == null) try welcome(f, r);
         }
         if (!f.s.bot_active and s.navigator.markers.items.len > 0) {
+            try b.chat_navigator.handleInput(f, r);
             try b.chat_navigator.paint(f, r);
         }
     } else {
@@ -10702,6 +10765,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         b.chat_navigator.resolvePendingJump(f);
         const list_first_item = c.scene.items.items.len;
         b.chat_navigator.advance(f);
+        if (!f.s.bot_active) try b.chat_navigator.handleInput(f, r);
         s.history_moving = false;
         s.live_row_painted = false;
         if (s.history_arrivals.count() != 0 and !motionAllowed(f)) s.history_arrivals.clearRetainingCapacity();
@@ -10718,9 +10782,6 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 break;
             }
         }
-        // Hand control straight back to scrolling. Re-ranking the reveal
-        // against a moving viewport would make rows jump backwards.
-        if (incoming_scroll or s.navigator.scroll != null) s.reveal_start = null;
         // Suppress row hover highlights & hover-reveal action buttons while actively scrolling
         // (matching native macOS scroll views) so buttons do not strobe at 120 Hz or invalidate scroll-blit.
         const suppress_row_hover = c.pressed == null and !c.selection.state.dragging and (s.list.isActivelyScrolling() or incoming_scroll or s.navigator.scroll != null);
@@ -10730,16 +10791,11 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         if (suppress_row_hover) c.hovered = null;
         const regions_before = c.layer.regions.items.len;
         const paint_above = if (archived_h == 0) top_inset else 0;
-        const rev_vis = if (s.reveal_start != null) s.list.visibleRange(r.h, 0) else b.core.virtual_list.VisibleWindow{ .first = 0, .last = 0, .first_y = 0, .total_height = 0 };
-        const rev_first = @max(rev_vis.first, @as(usize, @intFromBool(s.history_slot and !showHistoryRetry(f))));
-        const rev_last = @min(rev_vis.last, tail);
         s.paint_window_ctx = .{
             .top_pad = top_pad,
             .paint_above = paint_above,
             .paint_below = bottom_inset,
             .total = total,
-            .reveal_first = rev_first,
-            .reveal_last = rev_last,
         };
         {
             defer if (suppress_row_hover) {
@@ -10810,7 +10866,6 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             !s.queue_edit.enter_tween.active and
             !s.queue_edit.exit_tween.active and
             !s.ask.isAnimating() and
-            s.reveal_start == null and
             !s.history_moving and
             s.turn_folds.count() == 0 and
             s.reply_intro == null and
@@ -10892,19 +10947,6 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             }
         }
         s.painted_scroll_y = s.list.scroll_y;
-        // Thread switch reveal: per-row staggered spatial depth cascade runs inside row()
-        // at full display refresh rate (ProMotion/60Hz+) and settles strictly to 0 FPS.
-        if (s.reveal_start) |start| {
-            const total_dur = revealTotalDuration(s.paint_window_ctx.reveal_first, s.paint_window_ctx.reveal_last);
-            const dt_rev = revealElapsed(c.now, start);
-            if (dt_rev < total_dur and motionAllowed(f)) {
-                // Keep stationary chrome frozen while rows settle into focus.
-                c.scene.scroll_base = list_first_item;
-                if (!c.paused()) c.animate();
-            } else {
-                s.reveal_start = null;
-            }
-        }
         if (!f.s.bot_active) try b.chat_navigator.paint(f, r);
     }
     for (s.measurements.items) |m| measurePaintedRow(s, m);
@@ -10948,7 +10990,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
                 press.light,
             );
             const start_x = pill.x + @max(pad_x * 0.6, (pill.w - content_w) * 0.5);
-            try c.icon(.chevron_down, rect(start_x, pill.y + (pill.h - icon_s) * 0.5, icon_s, icon_s), p.accent);
+            try c.icon(.chevron_down, rect(start_x, pill.y + (pill.h - icon_s) * 0.5, icon_s, icon_s), b.ui.glass.buttonInk(p, .glass, false));
             try c.labelStyled(rect(start_x + icon_s + gap, pill.y, @max(0, pill.right() - pad_x * 0.6 - (start_x + icon_s + gap)), pill.h), lbl, .{ .px = 12, .weight = .medium, .color = p.text, .ellipsis = false });
         }
         if (show_bottom < 0.998) {
@@ -11419,10 +11461,7 @@ test "cold start reconciling stale bootstrap cache with first live snapshot does
         .thread = store.snapshot.?.value.Threads.?[0],
     };
     _ = try prepare(&f1);
-    // Cold start paints the cached conversation offline; reveal_on_load is consumed on
-    // the first populated frame so the subsequent live snapshot does not re-fade the view.
-    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
-    try t.expect(!state.timeline.reveal_on_load);
+    // Reconcile the offline cache with the first live snapshot before animating new events.
     try t.expect(!state.timeline.known_seeded);
     try t.expect(state.timeline.bootstrap_seen);
     try t.expectEqual(@as(usize, 0), state.timeline.arrival_times.count());
@@ -11456,7 +11495,6 @@ test "cold start reconciling stale bootstrap cache with first live snapshot does
     try t.expect(!state.timeline.bootstrap_seen);
     // Latest completed message must NOT be treated as a live arrival or trigger a second reveal.
     try t.expectEqual(@as(usize, 0), state.timeline.arrival_times.count());
-    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
     const tail_seg = state.timeline.segments.getLast();
     const tail_entry = store.timeline[tail_seg.start];
     const pacer = try paced(&f2, tail_seg, tail_entry.Text);
@@ -12312,7 +12350,41 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
     }
 }
 
-test "session switch uses staggered spatial depth reveal and settles to idle" {
+test "only session changes and their first uncached page snap, including a switch during a send" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var store = try b.Store.init(t.allocator, "session-launch");
+    defer store.deinit();
+    try c.beginFrame(900, 640, 1, 1);
+    var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .project = .{ .ID = "p" } };
+    try store.select("p", "");
+    _ = try prepare(&f);
+    recordLaunch(&f, rect(100, 100, 300, 50), "first");
+    try store.select("p", "created");
+    try t.expect(!snapSession(&f));
+    _ = try prepare(&f);
+    try t.expect(state.timeline.launch != null);
+    state.timeline.loading_since = c.now;
+    store.timeline_pending = false;
+    try t.expect(!snapSession(&f));
+
+    try store.select("p", "other");
+    try t.expect(snapSession(&f));
+    _ = try prepare(&f);
+    try t.expect(state.timeline.launch == null);
+    state.timeline.loading_since = c.now;
+    try t.expect(!snapSession(&f));
+    store.timeline_pending = false;
+    try t.expect(snapSession(&f));
+    _ = try prepare(&f);
+    try t.expect(!snapSession(&f));
+    _ = try c.finishFrame(false);
+}
+
+test "session switches paint history at its resting pose on the first populated frame" {
     const t = std.testing;
     const a = t.allocator;
     const Tester = b.ui.tester.Tester;
@@ -12321,14 +12393,14 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
 
     var state = try b.WorkbenchState.init(a);
     defer state.deinit();
-    var store = try b.Store.init(a, "reveal-stagger");
+    var store = try b.Store.init(a, "session-snap");
     defer store.deinit();
     store.connected = true;
 
     const snap_t1_json =
         \\{"CutoffSeq":2,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[
-        \\  {"ID":"t1","ProjectID":"p1","Runtime":"agy","Title":"First"},
-        \\  {"ID":"t2","ProjectID":"p1","Runtime":"agy","Title":"Second"}
+        \\  {"ID":"t1","ProjectID":"p1","Runtime":"agy","Title":"First","LastActiveAt":"first"},
+        \\  {"ID":"t2","ProjectID":"p1","Runtime":"agy","Title":"Second","LastActiveAt":"second"}
         \\],"Runs":[],"Timeline":[
         \\  {"Seq":1,"ID":"a1","Kind":"input","Text":"Thread one question"},
         \\  {"Seq":2,"ID":"a2","Kind":"assistant","Status":"completed","Text":"Thread one reply"}
@@ -12336,8 +12408,8 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
     ;
     const snap_t2_json =
         \\{"CutoffSeq":4,"Projects":[{"ID":"p1","Name":"Proj"}],"Threads":[
-        \\  {"ID":"t1","ProjectID":"p1","Runtime":"agy","Title":"First"},
-        \\  {"ID":"t2","ProjectID":"p1","Runtime":"agy","Title":"Second"}
+        \\  {"ID":"t1","ProjectID":"p1","Runtime":"agy","Title":"First","LastActiveAt":"first"},
+        \\  {"ID":"t2","ProjectID":"p1","Runtime":"agy","Title":"Second","LastActiveAt":"second"}
         \\],"Runs":[],"Timeline":[
         \\  {"Seq":1,"ID":"b1","Kind":"input","Text":"First question in second thread"},
         \\  {"Seq":2,"ID":"b2","Kind":"assistant","Status":"completed","Text":"First answer in second thread"},
@@ -12367,81 +12439,66 @@ test "session switch uses staggered spatial depth reveal and settles to idle" {
     var host = Host{ .state = &state, .store = &store };
     tester.setView(Host.draw, &host);
 
-    // 1. Mount thread t1 and settle.
+    const Check = struct {
+        fn settled(ui: *Tester, timeline: *const State, rows: usize) !void {
+            try t.expectEqual(rows, timeline.segments.items.len);
+            try t.expect(timeline.rows_painted >= rows);
+            try t.expect(timeline.known_seeded and !timeline.isCompletionAnimating(ui.ctx.now));
+            try t.expectEqual(0, timeline.arrival_times.count());
+            var glyphs: usize = 0;
+            for (ui.ctx.scene.items.items) |it| {
+                try t.expectApproxEqAbs(@as(f32, 1), it.i.transform0[0], 0.0001);
+                try t.expectApproxEqAbs(@as(f32, 1), it.i.transform1[1], 0.0001);
+                if (it.i.params[0] == 2) {
+                    try t.expectApproxEqAbs(@as(f32, 1), it.i.params[3], 0.0001);
+                    glyphs += 1;
+                }
+            }
+            try t.expect(glyphs > 0);
+            try t.expectEqual(0, ui.ctx.animationRate());
+        }
+    };
+
     try store.select("p1", "t1");
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
     try tester.frame();
-    try tester.advance(420);
-    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+    try Check.settled(tester, &state.timeline, 2);
 
-    // 2. Time spent waiting for the new snapshot cannot consume the reveal.
+    // A delayed snapshot never replays the old thread or stages the new rows.
     try store.select("p1", "t2");
     try tester.advance(16);
-    try t.expect(state.timeline.reveal_on_load and state.timeline.reveal_start == null);
+    try t.expect(store.timeline_pending and !state.timeline.known_seeded);
+    try t.expectEqual(0, state.timeline.segments.items.len);
+    try tester.advance(150);
+    try t.expectEqual(0, tester.ctx.animationRate());
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
-    tester.ctx.instant_transition = false;
-    tester.ctx.requestFrame();
-    try tester.advance(350);
-    try t.expect(state.timeline.reveal_start != null);
-    var min_sx: f32 = 1.0;
-    var scaled_items: usize = 0;
-    var visible_glyphs: usize = 0;
-    for (tester.ctx.scene.items.items) |it| {
-        const sx = it.i.transform0[0];
-        if (sx < 0.999) {
-            if (it.i.params[0] == 2) {
-                try t.expect(it.i.params[3] >= 0.75);
-                visible_glyphs += 1;
-            }
-            scaled_items += 1;
-            min_sx = @min(min_sx, sx);
-        }
-    }
-    try t.expect(scaled_items > 0 and visible_glyphs > 0);
-    try t.expect(min_sx >= 0.97 and min_sx < 0.985);
-    // At 80 ms even the newest row should still be visibly settling.
-    try tester.advance(80);
-    var slowest: f32 = 1;
-    var fastest: f32 = 0;
-    for (tester.ctx.scene.items.items) |it| {
-        const sx = it.i.transform0[0];
-        if (sx >= 1) continue;
-        slowest = @min(slowest, sx);
-        fastest = @max(fastest, sx);
-    }
-    try t.expect(slowest > min_sx and fastest < 0.995);
-    try t.expect(fastest - slowest > 0.003);
-
-    // 3. After full cascade settles, reveal_start clears, every item rests at 1:1 scale,
-    //    and subsequent idle frames produce .unchanged (strictly 0 FPS at rest).
-    try tester.advance(210);
-    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
-    for (tester.ctx.scene.items.items) |it| {
-        try t.expectApproxEqAbs(@as(f32, 1.0), it.i.transform0[0], 0.0001);
-    }
     try tester.advance(16);
+    try Check.settled(tester, &state.timeline, 4);
+    try t.expect(state.timeline.loading_since == null);
     try tester.advance(16);
-    try t.expect(tester.mode == .unchanged);
+    try t.expectEqual(b.ui.scene.Mode.unchanged, tester.mode);
+    try t.expect(!tester.frameRequested());
 
-    // A wheel event during a switch hands the list back to scrolling immediately.
+    // Switch back before the daemon replies. A valid preview is already complete.
     try store.select("p1", "t1");
+    try t.expect(!store.timeline_pending and store.refresh_snapshot and store.timeline_cutoff == 0);
+    try tester.advance(8);
+    try Check.settled(tester, &state.timeline, 2);
+    try t.expectEqualStrings("a2", store.timeline[1].ID);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
-    try tester.advance(16);
-    try t.expect(state.timeline.reveal_start != null);
-    try tester.wheel(480, 240, -48);
-    try tester.advance(16);
-    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
+    try tester.advance(8);
+    try Check.settled(tester, &state.timeline, 2);
 
-    // 4. Under ReduceMotion, switching threads snaps cleanly with zero spatial scale and
-    //    no pending reveal timer.
-    tester.ctx.scheduler.reduce_motion = true;
-    try store.select("p1", "t2");
-    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
-    tester.ctx.instant_transition = false;
-    tester.ctx.requestFrame();
-    try tester.advance(16);
-    try t.expectEqual(@as(?f64, null), state.timeline.reveal_start);
-    for (tester.ctx.scene.items.items) |it| {
-        try t.expectApproxEqAbs(@as(f32, 1.0), it.i.transform0[0], 0.0001);
+    // Rapid selection with data ready in the same frame, with and without reduced motion.
+    for ([_]bool{ false, true }) |reduced| {
+        tester.ctx.scheduler.reduce_motion = reduced;
+        try store.select("p1", "t1");
+        try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t1_json), "t1");
+        try tester.advance(8);
+        try Check.settled(tester, &state.timeline, 2);
+        try store.select("p1", "t2");
+        try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap_t2_json), "t2");
+        try tester.advance(8);
+        try Check.settled(tester, &state.timeline, 4);
     }
 }

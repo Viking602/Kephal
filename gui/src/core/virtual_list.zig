@@ -278,7 +278,7 @@ pub const VirtualList = struct {
 
     /// An immediate user-directed scroll (keyboard, search result, scrollbar).
     pub fn scrollTo(self: *VirtualList, y: f64) void {
-        if (!std.math.isFinite(y)) return;
+        if (!std.math.isFinite(y) or self.maxScroll() == 0) return;
         self.place(self.destination(y, y - self.scroll_y));
         self.showScrollbar();
     }
@@ -286,7 +286,8 @@ pub const VirtualList = struct {
     /// Positive deltas move toward the end. Wheel deltas are pixels after
     /// platform notch scaling. A trackpad sample is 1:1 until endTrackpad().
     pub fn onScroll(self: *VirtualList, input: ScrollInput, delta_px: f64, sample_dt: f64) void {
-        if (!std.math.isFinite(delta_px) or delta_px == 0) return;
+        // With no scroll range, direction must not change follow mode or start a gesture.
+        if (!std.math.isFinite(delta_px) or delta_px == 0 or self.maxScroll() == 0) return;
         self.grab_fraction = null;
         self.showScrollbar();
         switch (input) {
@@ -579,6 +580,35 @@ test "opposing block reflows keep the reading point inside a tall row" {
     list.grab_fraction = 0.5;
     list.applyRowMeasurement(1, 810, 21);
     try std.testing.expectEqual(430, list.scroll_y);
+}
+
+test "scroll input cannot change follow mode while a single row fits" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setViewportHeight(100);
+    try list.setItemCount(1);
+    list.setStickToBottom(true);
+    for ([_]f64{ 32, 100 }) |height| {
+        list.updateItemHeight(0, height);
+        for ([_]ScrollInput{ .wheel, .trackpad }) |input| {
+            list.onScroll(input, -40, 0.01);
+            try std.testing.expect(list.following_bottom);
+            try std.testing.expect(!list.isActivelyScrolling());
+            list.onScroll(input, 40, 0.01);
+            try std.testing.expect(!list.isActivelyScrolling());
+        }
+        list.scrollTo(-100);
+        try std.testing.expect(list.following_bottom);
+        try std.testing.expect(!list.needsFrame());
+    }
+    list.updateItemHeight(0, 140);
+    try std.testing.expectEqual(40, list.scroll_y);
+    list.onScroll(.trackpad, -10, 0.01);
+    try std.testing.expectEqual(30, list.scroll_y);
+    try std.testing.expect(!list.following_bottom);
+    list.updateItemHeight(0, 60);
+    list.onScroll(.wheel, 40, 0.01);
+    try std.testing.expect(!list.following_bottom);
 }
 
 test "sticky bottom streams, disengages on one upward pixel, and re-engages near bottom" {

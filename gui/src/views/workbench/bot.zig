@@ -195,18 +195,7 @@ pub fn paintAvatar(c: *b.C, r: b.R, view: View, item: b.p.Bot, images: ?*b.image
 }
 
 pub fn panelButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, tip: Str) !bool {
-    const hit = try c.control(key, r, true);
-    const hover = try c.tween(w.childId(key, 777), if (hit.hovered) 1 else 0, 0.14, .softEase);
-    const inset = try c.springWith(w.childId(key, 778), 0.20, 0.06, 0.01, if (hit.pressed) 1 else if (hit.hovered) -0.5 else 0);
-    const bg = b.ui.glass.glassHoverBg(c.palette);
-    const radius = r.h / 2;
-    try c.border(r, radius, theme.withAlpha(bg, bg[3] * hover), if (hit.focused and c.focus_visible) c.palette.focus else @splat(0), 1.5);
-    try c.icon(icon, r.inset(.all(radius - 7.5 + inset)), theme.mix(c.palette.icon_muted, c.palette.text, hover));
-    if (hit.hovered) {
-        const elapsed = c.now - c.hover_since;
-        if (elapsed >= 0.5) try w.tooltip(c, r, tip) else c.scheduleWake(0.5 - elapsed);
-    }
-    return hit.clicked;
+    return (try w.iconButton(c, key, r, icon, .{ .tooltip = tip, .icon_size = 15 })).clicked;
 }
 
 pub fn header(f: *b.Frame, r: b.R, live_glass: bool) !void {
@@ -222,21 +211,10 @@ pub fn header(f: *b.Frame, r: b.R, live_glass: bool) !void {
     const pill_r = pill_h / 2;
     const pill = rect(r.x + (r.w - tw - 44) / 2, inner_y + (inner_h - pill_h) * 0.5, tw + 44, pill_h);
     const hit = try c.control(b.id("bot.identity"), pill, true);
-    // Zero-blur optical capsule on top of the header's Liquid Glass bar (avoids nested blur / GPU spikes).
-    const q = c.pixels(pill);
-    try c.scene.shadow(.{ q[0], q[1] + 2.0 * c.scale, q[2], q[3] }, pill_r * c.scale, b.ui.theme.rgba(16, 22, 34, if (p.dark) 0.26 else 0.075), 6 * c.scale, q, false);
-    const pill_bg = if (p.glass_level > 0.005)
-        b.ui.glass.glassTintColor(p, if (hit.hovered) 0.72 else 0.52, if (hit.hovered) 0.56 else 0.42)
-    else if (hit.hovered)
-        p.surface_hover
-    else
-        p.surface_raised;
-    const pill_bd = if (hit.focused and c.focus_visible) p.focus else if (hit.hovered) b.ui.glass.glassHoverBorder(p) else b.ui.glass.liquidGlassBorder(p);
-    try c.border(pill, pill_r, pill_bg, pill_bd, if (hit.focused and c.focus_visible) 1.5 else 1);
-    try b.ui.glass.paintLiquidGlassBevel(c, pill, pill_r, hit.hovered);
+    try b.ui.glass.paintLiquidButton(c, pill, pill_r, .glass, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
     const av: f32 = @min(20, @max(14, pill_h - 10));
     try avatar(f, rect(pill.x + 6, pill.y + (pill.h - av) * 0.5, av, av), item);
-    try c.labelWeight(rect(pill.x + 12 + av, pill.y, tw, pill.h), item.name, 13.5, .semibold, p.text, false);
+    try c.labelWeight(rect(pill.x + 12 + av, pill.y, tw, pill.h), item.name, 13.5, .semibold, b.ui.glass.buttonInk(p, .glass, false), false);
     if (hit.clicked) try f.emit(.toggle_workspace_pane);
     if (hit.hovered) try w.tooltip(c, pill, s.tr("Bot details", "Bot 详情"));
     const btn_sz: f32 = @min(30, inner_h);
@@ -435,7 +413,7 @@ pub fn details(f: *b.Frame, r: b.R) !void {
     const choice = try w.liquid.choose(c, b.id("bot.sections"), &tabs, @intFromBool(s.bot_library), .{ .bar = true, .ids = &.{ b.id("bot.activity"), b.id("bot.library") }, .hits = &hits });
     try choice.paintTrack(c, track_r, track_r.h / 2);
     try choice.lens.paint(c, choice.lens.bounds, 14, 1);
-    const hov_bg = b.ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
+    const hov_bg = p.surface_hover;
     for (tabs, hits, 0..) |tab, hit, index| {
         const lib = index == 1;
         const active = index == choice.index;

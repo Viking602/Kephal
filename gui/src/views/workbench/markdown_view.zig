@@ -1708,7 +1708,7 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
         const qh = c.pixels(header);
         try c.scene.linearOklab(qh, 0, .{ qh[0], qh[1], qh[0] + qh[2], qh[1] }, &.{ .{ .at = 0, .color = b.ui.theme.hex(0xF8F6F0) }, .{ .at = 1, .color = b.ui.theme.hex(0xF1FAF8) } });
     } else try c.box(header, 0, c.palette.surface);
-    try c.box(rect(header.x, header.bottom(), header.w, 1), 0, if (light_spring) b.ui.theme.hex(0xECE8DD) else c.palette.code_border);
+    try c.divider(rect(header.x, header.bottom(), header.w, 1));
     const compact = area.w < (if (block.is_mermaid) @as(f32, 310) else 160);
     const copy_w: f32 = if (light_spring) 25 else if (compact) 30 else 82;
     const copy = rect(card.right() - copy_w - @as(f32, if (light_spring) 10 else 6), card.y + 4, copy_w, if (light_spring) 22 else 26);
@@ -2859,7 +2859,7 @@ pub fn paintProse(f: *b.Frame, key: u64, raw: *const md.Document, r: b.R, draw: 
                         try c.labelWeight(rect(head_r.x + 28, head_r.y, @max(0, head_r.w - 38), head_r.h), seg.summary, 13, .medium, c.palette.text, false);
                         if (is_open) {
                             if (sub_doc) |sd| {
-                                try c.box(rect(card.x + 10, card.y + header_h, card.w - 20, 1), 0, c.palette.border_subtle);
+                                try c.divider(rect(card.x + 10, card.y + header_h, card.w - 20, 1));
                                 _ = try paintBlocks(f, b.keyId(skey, "body"), sd, rect(r.x + 14, r.y + y + header_h + 6, @max(1, r.w - 28), 0), true, state, base, prose, sub_opts);
                             }
                         }
@@ -2979,7 +2979,7 @@ fn paintSingleBlock(
         },
         .alert => y += (try callout(f, block_key, doc, block, rect(r.x, r.y + y, r.w, 0), draw, state, base, prose, opts)) + if (trim_last) @as(f32, 0) else gap,
         .thematic_break => {
-            if (draw) try c.box(rect(r.x, r.y + y + 7, r.w, 1), 0, c.palette.border);
+            if (draw) try c.divider(rect(r.x, r.y + y + 7, r.w, 1));
             y += 16;
         },
         .table => {

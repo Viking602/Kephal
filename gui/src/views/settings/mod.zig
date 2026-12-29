@@ -653,6 +653,7 @@ pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     open: bool = false,
     tab: SettingsTab = .appearance,
+    painted_tab: ?SettingsTab = null,
     prefs: app.prefs.Prefs = .{},
     data: SettingsData = .{},
     palette: OverlayState = .{},
@@ -725,6 +726,7 @@ pub const SettingsState = struct {
     new_provider: ?u32 = null,
     next_provider_number: u32 = 1,
     extension_tab: usize = 0,
+    ext_previews: [5]std.ArrayList(@import("extensions_tab.zig").DescriptionPreview) = @splat(.empty),
     ext_agent_filter: usize = 0,
     ext_origin_filter: usize = 0,
     market_category: usize = 0,
@@ -842,6 +844,7 @@ pub const SettingsState = struct {
         s.provider_models_draft.deinit(s.allocator);
         if (s.provider_models_arena) |*arena| arena.deinit();
         s.wp_thumb_cache.deinit(s.allocator);
+        for (&s.ext_previews) |*previews| previews.deinit(s.allocator);
         s.archived_expanded.deinit(s.allocator);
         for (s.picker_dir_entries.items) |entry| s.allocator.free(entry.name);
         s.picker_dir_entries.deinit(s.allocator);
@@ -1097,6 +1100,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("extensions_tab.zig");
     _ = @import("overlays.zig");
     _ = @import("sandbox_projects.zig");
     _ = @import("project_git.zig");

@@ -99,7 +99,7 @@ pub fn controlResolved(p: *l.Pane, id: u64, advertised: []const m.Str, current: 
     const tint = (try c.tweenInteractive(ui.widgets.childId(id, 898), if (m.equal(values[next_selected], "ultra")) 1 else 0, 0.16, .disclosureOpen)) * rest_k;
     const pink = ui.theme.hex(if (c.palette.dark) 0xf472b6 else 0xbe185d);
     if (tint > 0.01) try c.border(pill, 13, ui.theme.withAlpha(pink, 0.14 * tint), ui.theme.withAlpha(pink, 0.38 * tint), 1);
-    const hov_bg = ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.06 else 0.045);
+    const hov_bg = c.palette.surface_hover;
     for (tiles, hits, labels, values[0..n], 0..) |tile, input, name, key, i| {
         const ultra = m.equal(key, "ultra");
         const active = i == next_selected;

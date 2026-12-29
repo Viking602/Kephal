@@ -1342,7 +1342,7 @@ fn paintScreenshotBlock(f: *b.Frame, key: u64, x: f32, y: f32, width: f32, shot:
     // Headless / un-uploaded fallback chip (never dumps base64 text).
     const chip_h: f32 = 30;
     const chip = rect(x, y, @min(width, 320), chip_h);
-    try c.border(chip, 8, b.ui.theme.withAlpha(pal.surface_raised, 0.85), pal.border_subtle, 1);
+    try c.border(chip, 8, b.ui.theme.surfaceFor(pal, .inset), pal.border_subtle, 1);
     try c.icon(.camera, rect(chip.x + 9, chip.y + 8, 14, 14), pal.icon_muted);
     const sz_str = try formatByteSize(a, shot.approx_bytes);
     const label = if (shot.width > 0 and shot.height > 0 and sz_str.len > 0)
@@ -1403,7 +1403,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 2. Request parameters section.
     if (parsed.params.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintKeyValueGrid(c, inner_x, cur_y, inner_w, parsed.params);
     }
@@ -1450,7 +1450,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 4. Structured result facts.
     if (parsed.facts.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintKeyValueGrid(c, inner_x, cur_y, inner_w, parsed.facts);
     }
@@ -1458,7 +1458,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 5. Window list (from `list_windows`).
     if (parsed.windows.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintSectionLabel(c, inner_x, cur_y, inner_w, tr(lang, "WINDOWS", "窗口列表"));
         for (parsed.windows) |win| {
@@ -1503,7 +1503,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 6. App list (from `list_apps`).
     if (parsed.apps.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintSectionLabel(c, inner_x, cur_y, inner_w, tr(lang, "APPLICATIONS", "应用列表"));
         for (parsed.apps) |app| {
@@ -1535,7 +1535,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 7. Accessibility / UI elements preview.
     if (parsed.elements.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintSectionLabel(c, inner_x, cur_y, inner_w, tr(lang, "UI ELEMENTS", "界面控件"));
         for (parsed.elements) |el| {
@@ -1568,7 +1568,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 8. Listed tools (from `list_tools`).
     if (parsed.tools_listed.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintSectionLabel(c, inner_x, cur_y, inner_w, tr(lang, "AVAILABLE ACTIONS", "可用操作"));
         const joined = try std.mem.join(a, "  ·  ", parsed.tools_listed);
@@ -1586,7 +1586,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 9. Postcondition verification strip.
     if (parsed.postcondition_ok != null or parsed.postcondition_text.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         const ok = parsed.postcondition_ok orelse true;
         const pc_col = if (ok) pal.success else pal.warning;
@@ -1603,7 +1603,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 10. Post-action observation facts.
     if (parsed.observation_facts.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 7;
         cur_y += try paintSectionLabel(c, inner_x, cur_y, inner_w, tr(lang, "AFTER ACTION", "操作后状态"));
         cur_y += try paintKeyValueGrid(c, inner_x, cur_y, inner_w, parsed.observation_facts);
@@ -1624,7 +1624,7 @@ pub fn paint(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, live: bool) !f32 {
     // 12. Decoded inline screenshots (clickable into lightbox).
     if (parsed.screenshots.len > 0) {
         cur_y += 6;
-        try c.box(rect(inner_x, cur_y, inner_w, 1), 0, b.ui.theme.withAlpha(pal.border_subtle, 0.75));
+        try c.divider(rect(inner_x, cur_y, inner_w, 1));
         cur_y += 8;
         for (parsed.screenshots, 0..) |shot, idx| {
             if (idx > 0) cur_y += 6;

@@ -79,7 +79,7 @@ fn pathRow(p: *l.Pane, key: u64, title: m.Str, path: m.Str) !void {
     const c = f.c;
     const row = p.spacedRow(42, 0);
     if (row.intersect(p.view).isEmpty()) return;
-    try c.box(rect(row.x, row.y, row.w, 1 / c.scale), 0, c.palette.border_subtle);
+    try c.divider(rect(row.x, row.y, row.w, 1 / c.scale));
     const title_w = @min(row.w * 0.37, 292);
     try c.labelWeight(rect(row.x, row.y, title_w, row.h), title, 12.5, .medium, c.palette.text, false);
     const path_r = row.inset(.{ .left = title_w + 12, .right = 40 });
@@ -109,7 +109,7 @@ pub fn paint(p: *l.Pane, pr: Project) !void {
         var cells: [4]w.Rect = undefined;
         for (&cells, 0..) |*cell, i| {
             cell.* = rect(summary.x + l.num(i) * (col + gap), summary.y + 15, col, 42);
-            if (i != 0) try c.box(rect(cell.x - gap / 2, cell.y + 3, 1 / c.scale, 36), 0, pal.border_subtle);
+            if (i != 0) try c.divider(rect(cell.x - gap / 2, cell.y + 3, 1 / c.scale, 36));
         }
         const branch = try heading(c, cells[0], .git_branch, s.local("Git branch", "Git 分支"));
         try gitRef(f, w.childId(key, 5), branch, pr.Branch, true);
@@ -144,7 +144,7 @@ pub fn paint(p: *l.Pane, pr: Project) !void {
         if (pages > 1) {
             const r = p.spacedRow(40, 0);
             if (!r.intersect(p.view).isEmpty()) {
-                try c.box(rect(r.x, r.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+                try c.divider(rect(r.x, r.y, r.w, 1 / c.scale));
                 const prev = try w.iconButton(c, w.childId(key, 3), rect(r.right() - 116, r.y + 6, 28, 28), .chevron_left, .{ .disabled = page == 0, .tooltip = s.local("Previous", "上一页") });
                 const next = try w.iconButton(c, w.childId(key, 4), rect(r.right() - 28, r.y + 6, 28, 28), .chevron_right, .{ .disabled = page + 1 == pages, .tooltip = s.local("Next", "下一页") });
                 try l.numericLabel(c, rect(r.right() - 88, r.y, 60, 40), try f.fmt("{d} / {d}", .{ page + 1, pages }), 11.5, pal.text_muted);

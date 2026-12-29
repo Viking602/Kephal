@@ -1649,9 +1649,9 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
         const rm_hit = try c.control(b.keyId(key, "x"), rm_r, true);
         const hit = try c.control(key, rect(chip.x, chip.y, @max(0, chip.w - 19), chip.h), true);
         const active = s.chip_config_open and s.chip_config_index == i;
-        try c.border(chip, 11, if (active or hit.hovered) c.palette.accent_surface else c.palette.surface_raised, if (active) c.palette.accent else c.palette.border_subtle, 1);
+        try b.ui.glass.paintLiquidButton(c, chip, 11, if (active) .accent_subtle else .glass, hit.hovered, hit.pressed, hit.focused or rm_hit.focused, false, 0, 0, .{});
         try c.runtimeBrand(m.agent, rect(chip.x + 6, chip.y + 4, 14, 14), null);
-        try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .medium, c.palette.accent, false);
+        try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .medium, b.ui.glass.buttonInk(c.palette, .glass, false), false);
         try c.icon(.x, rm_r.inset(.all(3)), if (rm_hit.hovered) c.palette.danger else c.palette.text_muted);
         if (rm_hit.clicked) remove_agent = i;
         if (hit.clicked) {
@@ -1752,8 +1752,8 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
             const er = rect(ex, y, ew, 22);
             const active = b.same(m.effort, ef);
             const hit = try c.control(w.childId(b.id("chip.cfg.effort"), ei), er, true);
-            try c.border(er, 11, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-            try c.labelWeight(er, lbl, 11, .medium, if (active) p.accent else p.text, true);
+            try b.ui.glass.paintLiquidButton(c, er, 11, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+            try c.labelWeight(er, lbl, 11, if (active) .semibold else .medium, b.ui.glass.buttonInk(p, .subtle, false), true);
             if (hit.clicked) {
                 try m.setEffort(d.editor.allocator, ef);
                 c.requestFrame();
@@ -1903,8 +1903,8 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
                 const er = rect(selector.x + b.num(i) * ew, y, ew - 2, 20);
                 const active = b.same(level.*, ef);
                 const hit = try c.control(w.childId(w.childId(b.id("orch.effort"), ri), i), er, true);
-                try c.border(er, 10, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-                try c.labelWeight(er, label, 10.5, .medium, if (active) p.accent else p.text_muted, true);
+                try b.ui.glass.paintLiquidButton(c, er, 10, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+                try c.labelWeight(er, label, 10.5, if (active) .semibold else .medium, b.ui.glass.buttonInk(p, .subtle, false), true);
                 if (hit.clicked) {
                     level.* = ef;
                     changed = true;
@@ -2053,7 +2053,7 @@ fn paintRichMenu(
     const p = c.palette;
     var hover_target: ?b.R = null;
     if (open.*) for (items, 0..) |_, i| {
-        if (c.hovered == w.childId(menu_id, i)) {
+        if (i != selected and c.hovered == w.childId(menu_id, i)) {
             hover_target = rect(6, 6 + row_h * b.num(i), pop.w - 12, row_h);
             break;
         }
@@ -2090,15 +2090,7 @@ fn paintRichMenu(
                 const row_clip = c.scene.clips.items.len;
                 const is_sel = i == selected;
                 const accent = item.tint orelse p.accent;
-                if (is_sel) {
-                    const sel_bg = if (item.tint) |t|
-                        b.ui.theme.withAlpha(t, if (p.dark) 0.14 else 0.09)
-                    else if (p.dark)
-                        b.ui.theme.rgba(255, 255, 255, 0.08)
-                    else
-                        b.ui.theme.rgba(0, 0, 0, 0.055);
-                    try c.box(row_r, 16, sel_bg);
-                }
+                if (is_sel) try b.ui.glass.paintGlassRowHighlight(c, row_r, 16, 1, 1);
                 if (hit.focused and c.focus_visible) try c.border(row_r, 16, @splat(0), p.focus, 1);
                 const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.text;
                 const title_ink = if (item.tint) |t| t else p.text;
@@ -2210,7 +2202,7 @@ const ActionStrip = struct {
 };
 
 pub fn toolbarInk(p: b.ui.theme.Palette) w.Color {
-    return b.ui.theme.mix(p.text_muted, p.text, 0.40);
+    return b.ui.theme.fade(b.ui.glass.buttonInk(p, .subtle, false), 0.82);
 }
 
 // Use the same capsule for hit testing, shadows, hover, focus and clipping.
@@ -2362,6 +2354,42 @@ test "composer edge and secondary text remain visible on plain canvases in every
     }
 }
 
+test "composer effort gauge and quick config use identical gradients across themes" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const row = models.Row{ .choice = .{ .runtime = "codex", .model = "gpt" }, .label = "GPT", .levels = &.{ "low", "max", "ultra" } };
+    c.scheduler.reduce_motion = true;
+    for (std.enums.values(b.ui.theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            c.palette = b.ui.theme.palette(preset, dark);
+            for (row.levels, 0..) |level, index| {
+                try c.beginFrame(320, 140, 1, 1);
+                _ = try b.ui.effort_slider.flowCapsuleSlider(c, 42, rect(10, 10, 260, 60), .{
+                    .runtime = row.choice.runtime,
+                    .levels = row.levels,
+                    .current_index = index,
+                });
+                const split = c.scene.items.items.len;
+                _ = try paintUnifiedCapsule(&f, Toolbar.button(10, 80, 220), 130, 89, row.choice, row, row.label, true, false, level, level, "");
+                const popup = for (c.scene.items.items[0..split]) |item| {
+                    if (item.stops_len == 3 and item.i.rect[3] == 20) break item.stops_start;
+                } else return error.MissingSliderFill;
+                const gauge = for (c.scene.items.items[split..]) |item| {
+                    if (item.stops_len == 3 and item.i.rect[3] == 4.5) break item.stops_start;
+                } else return error.MissingGaugeFill;
+                const stops = c.scene.stops.items;
+                try t.expectEqualSlices(b.ui.scene.Stop, stops[popup..][0..3], stops[gauge..][0..3]);
+            }
+        }
+    }
+}
+
 test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
     const t = std.testing;
     for ([_]f32{ 0, 71, 104 }) |tier| {
@@ -2412,6 +2440,7 @@ fn paintUnifiedCapsule(
     const s = &f.s.compose;
     const p = c.palette;
     const has_right = has_effort or has_orch;
+    const persistent = has_effort and b.same(effort_level, "persistent");
     const r_left = rect(capsule.x, capsule.y, left_w, capsule.h);
     const r_right = if (has_right) rect(r_left.right() + 1, capsule.y, right_w, capsule.h) else b.R{};
     s.model_rect = r_left;
@@ -2438,6 +2467,7 @@ fn paintUnifiedCapsule(
     const q = c.pixels(capsule);
     const rad = Toolbar.radius * c.scale;
     const capsule_open = s.picker_open or s.effort_open or s.orch_open;
+    const capsule_ink = b.ui.glass.buttonInk(p, .subtle, false);
     try b.ui.glass.paintSoftCapsule(
         c,
         capsule,
@@ -2453,13 +2483,16 @@ fn paintUnifiedCapsule(
     );
 
     // Subtle zone hover highlight clipped inside the capsule pill.
-    const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.09) else b.ui.theme.rgba(255, 255, 255, 0.36);
+    const hover_wash = p.surface_hover;
+    // A second white wash on the active dark capsule obscures the colored level label.
+    const colored_level = persistent or (has_effort and right_w != Toolbar.height and current != null);
+    const option_wash = if (p.dark and colored_level) b.ui.theme.rgba(0, 0, 0, 0.50) else hover_wash;
     const left_wash = try c.tweenInteractive(b.id("composer.model.wash"), if (left_hit.hovered or s.picker_open) 1 else 0, 0.12, .easeOutCubic);
     const right_wash = try c.tweenInteractive(b.id("composer.option.wash"), if (has_right and (right_hit.hovered or s.effort_open or s.orch_open)) 1 else 0, 0.12, .easeOutCubic);
     if (left_wash > 0.001 or right_wash > 0.001) {
         try c.scene.pushClip(q, rad);
-        if (left_wash > 0.001) try c.box(r_left, 0, b.ui.theme.withAlpha(hover_wash, hover_wash[3] * left_wash));
-        if (has_right and right_wash > 0.001) try c.box(r_right, 0, b.ui.theme.withAlpha(hover_wash, hover_wash[3] * right_wash));
+        if (left_wash > 0.001) try c.box(r_left, 0, b.ui.theme.fade(hover_wash, left_wash));
+        if (has_right and right_wash > 0.001) try c.box(r_right, 0, b.ui.theme.fade(option_wash, right_wash));
         try c.scene.popClip();
     }
 
@@ -2469,7 +2502,7 @@ fn paintUnifiedCapsule(
         try c.border(capsule, Toolbar.radius, b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06), rim, 1);
     }
     if ((left_hit.focused or right_hit.focused) and c.focus_visible) {
-        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), p.focus, 1.5);
+        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), capsule_ink, if (b.ui.theme.system_high_contrast) 2 else 1.5);
     }
 
     // 2. Left zone: 18x18 circular icon badge + 13.5px brand logo + 11.5px semibold model name + rotating 10px chevron.
@@ -2508,18 +2541,21 @@ fn paintUnifiedCapsule(
     if (!compact_left) {
         const text_x = r_left.x + 29;
         const chev_x = r_left.right() - 16;
-        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else p.text, false);
+        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else capsule_ink, false);
         const model_chev = try c.tweenInteractive(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
         try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else toolbarInk(p));
     }
 
     // 3. Center 1x14 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
     if (has_right) {
-        const sep_col = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.14) else b.ui.theme.rgba(22, 26, 34, 0.12);
-        try c.box(rect(r_left.right(), capsule.y + (capsule.h - 14) / 2, 1, 14), 0, sep_col);
+        try c.divider(rect(r_left.right(), capsule.y + (capsule.h - 14) / 2, 1, 14));
 
         if (right_w == Toolbar.height) {
-            try c.runtimeBrand(selected.runtime, Toolbar.centered(r_right, Toolbar.icon_size), null);
+            if (persistent) {
+                try c.labelWeight(r_right, "∞", 18, .medium, b.ui.effort_slider.persistentInk(p), true);
+            } else {
+                try c.runtimeBrand(selected.runtime, Toolbar.centered(r_right, Toolbar.icon_size), null);
+            }
             if (right_hit.hovered) try tooltipDelayed(c, r_right, if (has_effort) effort_label else orch_label, 0.35);
             return .{ .model_clicked = left_hit.clicked, .effort_clicked = has_effort and right_hit.clicked, .orch_clicked = has_orch and right_hit.clicked };
         }
@@ -2527,38 +2563,20 @@ fn paintUnifiedCapsule(
         try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, 12), null);
         zx += 16;
 
-        if (has_effort and (current == null or b.same(effort_level, "persistent"))) {
-            try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, p.accent, true);
+        if (persistent) {
+            const ink = b.ui.effort_slider.persistentInk(p);
+            try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, ink, true);
             zx += 19;
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, p.accent, false);
-        } else if (has_effort) {
+            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, ink, false);
+        } else if (has_effort and current != null) {
             const gauge = try effortGaugeRatio(f, current.?, effort_level);
-            const anim_ratio = try c.springWith(b.id("composer.effort.gauge"), 0.26, 0.0, 0.002, gauge.ratio);
             const track = rect(zx, r_right.y + (r_right.h - 4.5) * 0.5, 14, 4.5);
-            const track_col = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.14) else b.ui.theme.rgba(22, 26, 34, 0.12);
-            try c.box(track, 2.25, track_col);
-            const fill_w = std.math.clamp(14 * anim_ratio, 3.5, 14);
-            const fill_r = rect(track.x, track.y, fill_w, track.h);
-            const fq = c.pixels(fill_r);
-            const fr = 2.25 * c.scale;
-            if (gauge.ultra) {
-                try c.scene.shadow(fq, fr, b.ui.theme.withAlpha(p.ultra_grad[1], 0.50), 2.5 * c.scale, .{ 0, 0, 0, 0 }, false);
-                try c.scene.linearOklab(fq, fr, .{ fq[0], fq[1], fq[0] + fq[2], fq[1] }, &.{
-                    .{ .at = 0, .color = p.ultra_grad[0] },
-                    .{ .at = 0.5, .color = p.ultra_grad[1] },
-                    .{ .at = 1, .color = p.ultra_grad[2] },
-                });
-            } else {
-                try c.scene.linearOklab(fq, fr, .{ fq[0], fq[1], fq[0] + fq[2], fq[1] }, &.{
-                    .{ .at = 0, .color = p.send_grad[0] },
-                    .{ .at = 1, .color = p.send_grad[1] },
-                });
-            }
+            try b.ui.effort_slider.paintFlowGauge(c, b.id("composer.effort.gauge"), track, gauge.ratio, gauge.ultra);
             zx += 19;
-            const eff_ink = if (gauge.ultra) p.accent2 else toolbarInk(p);
+            const eff_ink = b.ui.effort_slider.flowLevelInk(p, gauge.ultra);
             try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, eff_ink, false);
-        } else if (has_orch) {
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), orch_label, 11, .medium, p.accent, false);
+        } else {
+            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), if (has_effort) effort_label else orch_label, 11, .medium, capsule_ink, false);
         }
     }
 
@@ -2584,7 +2602,7 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
     const wt_hit = try c.control(b.id("composer.worktree"), wt_r, !remote);
     if (wt_hit.hovered or s.worktree_open) try c.box(wt_r, 7, b.ui.glass.glassHoverBg(p));
     if (wt_hit.focused and c.focus_visible) try c.border(wt_r, 7, @splat(0), p.focus, 1);
-    const wt_ink = if (is_wt) p.accent else if (wt_hit.hovered) p.text else p.text_muted;
+    const wt_ink = if (is_wt or wt_hit.hovered) b.ui.glass.buttonInk(p, .subtle, false) else toolbarInk(p);
     try c.icon(if (remote) .monitor else if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, wt_r.y + 5.75, 12.5, 12.5), wt_ink);
     try c.labelWeight(rect(wt_r.x + 23, wt_r.y, @max(0, wt_r.w - 40), wt_r.h), mode_lbl, 12, .medium, wt_ink, false);
     const wt_chev = try c.tween(b.id("composer.worktree.chev"), if (s.worktree_open) 1 else 0, 0.16, .easeOut);
@@ -2622,7 +2640,6 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     try textArea(f, state.editor_rect);
     const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
     const plus = Toolbar.button(r.x + 10, r.bottom() - 10 - Toolbar.height, Toolbar.height);
-    try c.box(plus, Toolbar.radius, c.palette.surface_hover);
     if ((try w.iconButton(c, b.id("bot.assign"), plus, .plus, .{
         .pill = true,
         .tooltip = f.s.tr("Delegate a task", "派发任务"),
@@ -2630,13 +2647,23 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     })).clicked) try f.emit(.{ .bot_panel = .dispatch });
     const stop = f.run != null and !ready;
     const send = Toolbar.button(r.right() - 10 - Toolbar.height, plus.y, Toolbar.height);
-    const hit = try c.control(b.id("send"), send, !f.s.bots.pending and (ready or stop));
+    const cancelling = stop and b.same(f.run.?.State, "cancelling");
+    const enabled = !f.s.bots.pending and (ready or stop) and !cancelling;
+    const hit = try c.control(b.id("send"), send, enabled);
     const press = try w.ButtonPress.begin(c, b.id("send"), hit);
-    const tint = b.bot.color(c, f.s.bots, bot.id);
-    try c.box(send, Toolbar.radius, if (hit.pressed) b.ui.theme.mix(tint, b.ui.theme.hex(0), 0.15) else if (ready or stop) tint else b.ui.theme.withAlpha(tint, 0.72));
-    const white = b.ui.theme.hex(0xffffff);
-    if (stop) try c.box(Toolbar.centered(send, Toolbar.stop_size), 2, white) else try c.icon(.arrow_up, Toolbar.centered(send, Toolbar.icon_size), white);
-    if (hit.focused and c.focus_visible) try c.border(send, Toolbar.radius, @splat(0), c.palette.focus, 1.5);
+    if (enabled) press.trackPointer(c, send);
+    if (stop) {
+        try b.ui.glass.paintLiquidButtonEx(c, send, Toolbar.radius, .stop, hit.hovered, hit.pressed, hit.focused, !enabled, press.hover, press.lean(c, send), std.math.clamp(press.amount, 0, 1), press.light);
+        const stop_ink = b.ui.glass.buttonInk(c.palette, .stop, !enabled and !cancelling);
+        if (cancelling) {
+            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(send, 14), stop_ink, f.store.connected);
+        } else {
+            try c.box(Toolbar.centered(send, Toolbar.stop_size), 2, stop_ink);
+        }
+    } else {
+        const arrow_ink = try b.ui.glass.paintPrimaryTransition(c, send, hit, if (enabled) 1 else 0, press);
+        try c.icon(.arrow_up, Toolbar.centered(send, Toolbar.icon_size), arrow_ink);
+    }
     press.apply(c, send);
     if (hit.clicked) {
         if (stop) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } }) else try submitMode(f, false);
@@ -2806,32 +2833,11 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     if (send_r.w >= 1) {
         const send_hit = if (send_r.w >= 20 and (f.run == null or ready)) try c.control(b.id("send"), send_r, ready) else w.Interaction{};
         const press = try w.ButtonPress.begin(c, b.id("send"), send_hit);
-        const disabled_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(35, 41, 53, 0.08);
         const charge = std.math.clamp(pose.ready / send_alpha, 0, 1);
-        if (charge < 1) try c.box(send_r, (send_r.w / 2), b.ui.theme.withAlpha(disabled_bg, disabled_bg[3] * (1 - charge)));
-        if (charge > 0) {
-            const face = c.scene.items.items.len;
-            const clip = c.scene.clips.items.len;
-            if (ready) press.trackPointer(c, send_r);
-            try b.ui.glass.paintLiquidButtonEx(
-                c,
-                send_r,
-                send_r.w * 0.5,
-                .accent,
-                send_hit.hovered,
-                send_hit.pressed,
-                send_hit.focused,
-                false,
-                press.hover,
-                press.lean(c, send_r),
-                std.math.clamp(press.amount, 0, 1),
-                press.light,
-            );
-            if (charge < 1) c.scene.applyPoseAndOpacity(face, clip, 0, 0, 1, 1, 0, 0, charge);
-        }
+        if (ready) press.trackPointer(c, send_r);
+        const arrow_ink = try b.ui.glass.paintPrimaryTransition(c, send_r, send_hit, charge, press);
         const arrow = Toolbar.centered(send_r, (Toolbar.icon_size - 2 * (1 - charge)) * send_alpha);
-        if (send_r.w >= 8) try c.icon(.arrow_up, arrow, b.ui.theme.mix(p.text_subtle, b.ui.theme.hex(0xffffff), charge));
-        if (send_hit.focused and c.focus_visible) try c.border(send_r, (send_r.w / 2), @splat(0), p.focus, 1.5);
+        if (send_r.w >= 8) try c.icon(.arrow_up, arrow, arrow_ink);
         press.apply(c, send_r);
         if (send_hit.hovered and ready) {
             const rt = activeRunRuntime(f);
@@ -2853,29 +2859,25 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const stop_hit = if (f.run != null and stop_r.w >= 20) try c.control(b.id("stop"), stop_r, !cancelling) else w.Interaction{};
         const press = try w.ButtonPress.begin(c, b.id("stop"), stop_hit);
         if (!cancelling) press.trackPointer(c, stop_r);
-        const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.pressed) 0.24 else if (stop_hit.hovered) 0.18 else 0.11);
-        const stop_rim = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.46 else 0.30);
-        try c.border(stop_r, stop_r.w * 0.5, stop_bg, stop_rim, 1);
-        try b.ui.glass.paintHoverLiquidButton(
+        try b.ui.glass.paintLiquidButtonEx(
             c,
             stop_r,
             stop_r.w * 0.5,
-            .subtle,
+            .stop,
             stop_hit.hovered,
             stop_hit.pressed,
             stop_hit.focused,
             cancelling,
-            false,
             press.hover,
             press.lean(c, stop_r),
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        if (stop_hit.focused and c.focus_visible) try c.border(stop_r, (stop_r.w / 2), @splat(0), p.focus, 1.5);
+        const stop_ink = b.ui.glass.buttonInk(p, .stop, false);
         if (cancelling and stop_r.w >= 20) {
-            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(stop_r, 14), p.danger, f.store.connected);
+            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(stop_r, 14), stop_ink, f.store.connected);
         } else if (stop_r.w >= 8) {
-            try c.box(Toolbar.centered(stop_r, Toolbar.stop_size * pose.stop), 2 * pose.stop, p.danger);
+            try c.box(Toolbar.centered(stop_r, Toolbar.stop_size * pose.stop), 2 * pose.stop, stop_ink);
         }
         press.apply(c, stop_r);
         if (stop_hit.hovered) try tooltipDelayed(c, stop_r, if (cancelling) f.s.tr("Stopping…", "正在停止…") else f.s.tr("Stop run (Esc)", "停止运行 (Esc)"), 0.35);
@@ -2922,10 +2924,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             const tw = @min(avail_tw, steer_tw);
             const content_w = if (label_alpha > 0) size + steer_gap + tw else size;
             const start_x = if (label_alpha > 0) inner.x + @max(0, (inner.w - content_w) * 0.5) else steer_r.x + (visible_w - size) * 0.5;
-            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, start_x, size), if (sh.hovered and !disabled) p.accent else p.icon_muted);
+            const steer_ink = b.ui.glass.buttonInk(p, .glass, disabled);
+            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, start_x, size), steer_ink);
             if (label_alpha > 0) {
-                const ink = if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20);
-                try c.labelWeight(rect(start_x + size + steer_gap, steer_r.y, @min(avail_tw, tw + 1), steer_r.h), steer_lbl, 12, b.weight(540), theme.withAlpha(ink, ink[3] * label_alpha), false);
+                try c.labelWeight(rect(start_x + size + steer_gap, steer_r.y, @min(avail_tw, tw + 1), steer_r.h), steer_lbl, 12, b.weight(540), theme.fade(steer_ink, label_alpha), false);
             }
         }
         const opacity = @min(1, pose.steer * 2);
@@ -3043,12 +3045,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const t_hit = try c.control(b.id("composer.tier"), tr_r, has_tiers);
         const tier_press = try w.ButtonPress.begin(c, b.id("composer.tier"), .{ .hovered = t_hit.hovered or s.tier_open, .pressed = t_hit.pressed, .clicked = t_hit.clicked });
         if (has_tiers) try Toolbar.surface(c, tr_r, t_hit, tier_press);
-        const base_ink = switch (kind) {
-            .ultra => b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9),
-            .fast => p.accent,
-            .standard => if (t_hit.hovered and has_tiers) p.text else ink,
-        };
-        const t_ink = if (has_tiers) base_ink else b.ui.theme.withAlpha(p.text_muted, 0.48);
+        const t_ink = if (!has_tiers or t_hit.hovered or s.tier_open) b.ui.glass.buttonInk(p, .subtle, !has_tiers) else ink;
         const t_icon: w.IconId = switch (kind) {
             .ultra => .rocket,
             .fast => .zap,
@@ -3073,7 +3070,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const p_hit = try c.control(b.id("composer.perm"), pr, !on_host);
     const perm_press = try w.ButtonPress.begin(c, b.id("composer.perm"), .{ .hovered = p_hit.hovered or s.perm_open, .pressed = p_hit.pressed, .clicked = p_hit.clicked });
     try Toolbar.surface(c, pr, p_hit, perm_press);
-    const p_ink = if (p_hit.hovered) p.text else if (b.same(pm.id, "full-access")) ink else p.accent;
+    const p_ink = if (p_hit.hovered or s.perm_open) b.ui.glass.buttonInk(p, .subtle, false) else ink;
     try Toolbar.menu(c, pr, pm.icon, perm_lbl, p_ink, b.id("composer.perm.chev"), s.perm_open);
     perm_press.apply(c, pr);
     if (p_hit.hovered and !s.perm_open and sizes.perm == Toolbar.height) try tooltipDelayed(c, pr, perm_lbl, 0.35);

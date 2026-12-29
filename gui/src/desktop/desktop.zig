@@ -103,24 +103,6 @@ const DockIcon = struct {
         return null;
     }
 };
-const Appearance = @import("kit_appearance").Appearance;
-
-fn systemAppearance() Appearance {
-    if (@import("builtin").os.tag != .macos) return @import("kit_appearance").detect();
-    // The native AppKit host links libobjc directly.
-    const ObjC = struct {
-        extern fn objc_getClass(name: [*:0]const u8) ?*anyopaque;
-        extern fn sel_registerName(name: [*:0]const u8) *anyopaque;
-    };
-    var result = Appearance{ .dark = platform.systemPrefersDark() };
-    const cls = ObjC.objc_getClass("NSWorkspace") orelse return result;
-    const send = @extern(*const fn (*anyopaque, *anyopaque) callconv(.c) ?*anyopaque, .{ .name = "objc_msgSend" });
-    const ns_workspace = send(cls, ObjC.sel_registerName("sharedWorkspace")) orelse return result;
-    const get_bool = @extern(*const fn (*anyopaque, *anyopaque) callconv(.c) u8, .{ .name = "objc_msgSend" });
-    result.reduce_motion = get_bool(ns_workspace, ObjC.sel_registerName("accessibilityDisplayShouldReduceMotion")) != 0;
-    result.high_contrast = get_bool(ns_workspace, ObjC.sel_registerName("accessibilityDisplayShouldIncreaseContrast")) != 0;
-    return result;
-}
 pub const Message = struct { project: Str, params: app.protocol.TextParams };
 pub const Desktop = struct {
     messages: std.AutoHashMapUnmanaged(u64, std.json.Parsed(Message)) = .empty,
@@ -165,10 +147,7 @@ pub const Desktop = struct {
     last_run_active_at: f64 = -1000,
     last_scroll_blit_at: f64 = -10,
     return_to_quota: bool = false,
-    wallpaper: u64 = 0,
-    wallpaper_size: [2]f32 = .{ 1, 1 },
-    wallpaper_key: ?u64 = null,
-    wallpaper_luminance: f32 = 0.5,
+    wallpaper: @import("wallpaper_cache.zig").Cache = .{},
     system_dark: bool,
     system_reduce_motion: bool,
     quit: bool = false,
@@ -180,9 +159,10 @@ pub const Desktop = struct {
     last_watch_changes_at: f64 = -10,
     os_fonts: []const Str = &.{},
     os_fonts_loaded: bool = false,
-    os_fonts_thread: ?std.Thread = null,
-    os_fonts_ready: std.atomic.Value(bool) = .init(false),
+    settings_thread: ?std.Thread = null,
+    settings_ready: std.atomic.Value(bool) = .init(false),
     os_fonts_pending: []const Str = &.{},
+    settings_icons: [settings_icon_sizes.len]?ui.icon_renderer.BrandBitmap = @splat(null),
     custom_wallpapers: []settings.CustomWallpaper = &.{},
     was_connected: bool = false,
     /// Set at each entry to `.terminal` and at each connection in `.terminal`.
@@ -293,7 +273,7 @@ pub const Desktop = struct {
         }
         var mermaid_cache = try mermaid_sidecar.Cache.init(a, io, config.dir);
         errdefer mermaid_cache.deinit();
-        const appearance = systemAppearance();
+        const appearance = platform.systemAppearance();
         ui.theme.system_high_contrast = appearance.high_contrast;
         var out = Desktop{
             .a = a,
@@ -315,6 +295,7 @@ pub const Desktop = struct {
             .mermaid_cache = mermaid_cache,
             .fs_watcher = fs_watch.Watcher.init(a, io),
         };
+        out.modal.system_reduce_transparency = appearance.reduce_transparency;
         try project_workspace.restore(&out);
         out.refreshWallpapers();
         if (config.persist and config.dir.len > 0) {
@@ -451,6 +432,7 @@ pub const Desktop = struct {
         d.c.text.fonts.saveFallbackCache(d.io, d.config.dir);
     }
     pub fn refreshWallpapers(d: *Desktop) void {
+        d.wallpaper.invalidate();
         for (d.custom_wallpapers) |wp| {
             d.a.free(wp.ref);
             d.a.free(wp.name);
@@ -497,10 +479,8 @@ pub const Desktop = struct {
         if (d.window != null) platform.setNotificationHandlers(null, null, null, null);
         d.fs_watcher.deinit();
         d.joinStarter();
-        if (d.os_fonts_thread) |t| {
-            t.join();
-            d.os_fonts_thread = null;
-        }
+        if (d.settings_thread) |t| t.join();
+        for (d.settings_icons) |icon| if (icon) |bitmap| bitmap.deinit(d.a);
         if (d.worker) |worker| {
             worker.destroy();
             d.worker = null;
@@ -534,7 +514,7 @@ pub const Desktop = struct {
         d.async_answers.deinit(d.a);
         d.store.deinit();
         d.prefs.deinit();
-        if (d.wallpaper != 0) if (d.c.renderer) |r| r.resources.drop(d.wallpaper) catch {};
+        d.wallpaper.deinit(d.c.renderer);
         d.c.deinit();
     }
     pub fn bind(d: *Desktop, window: ?*Window) void {
@@ -860,6 +840,7 @@ pub const Desktop = struct {
     }
     pub fn drain(d: *Desktop) !void {
         d.awakened = false;
+        if (d.wallpaper.ready()) d.c.requestFrame();
         if (d.external_opener.takeError()) |err| d.noticeError(err);
         if (@import("builtin").os.tag == .macos and d.dock_icon.thread != null and d.dock_icon.ready.load(.acquire)) {
             if (d.window) |wnd| d.syncAppIcon(wnd, d.c.palette);
@@ -900,8 +881,8 @@ pub const Desktop = struct {
             }
             d.c.requestFrame();
         }
-        if (d.os_fonts_thread != null and d.os_fonts_ready.load(.acquire)) {
-            d.adoptOsFonts();
+        if (d.settings_thread != null and d.settings_ready.load(.acquire)) {
+            d.adoptSettingsAssets();
             if (d.modal.open) d.c.requestFrame();
         }
         const drain_t0 = d.c.beginLap();
@@ -1270,17 +1251,17 @@ pub const Desktop = struct {
     }
 
     pub fn refreshSystemAppearance(d: *Desktop) void {
-        const appearance = systemAppearance();
-        if (ui.theme.system_high_contrast != appearance.high_contrast) d.c.requestFrame();
+        const appearance = platform.systemAppearance();
+        if (d.system_dark != appearance.dark or d.system_reduce_motion != appearance.reduce_motion or
+            d.modal.system_reduce_transparency != appearance.reduce_transparency or ui.theme.system_high_contrast != appearance.high_contrast)
+        {
+            d.c.clearIslands();
+            d.c.requestFrame();
+        }
         ui.theme.system_high_contrast = appearance.high_contrast;
-        if (d.system_reduce_motion != appearance.reduce_motion) {
-            d.system_reduce_motion = appearance.reduce_motion;
-            d.c.requestFrame();
-        }
-        if (std.mem.eql(u8, d.prefs.value.Appearance, "system") and d.system_dark != appearance.dark) {
-            d.system_dark = appearance.dark;
-            d.c.requestFrame();
-        }
+        d.system_reduce_motion = appearance.reduce_motion;
+        d.modal.system_reduce_transparency = appearance.reduce_transparency;
+        d.system_dark = appearance.dark;
     }
     fn colorToRgb(col: w.Color) rich.kephal_brand.Rgb {
         var out: rich.kephal_brand.Rgb = undefined;
@@ -1354,15 +1335,28 @@ pub const Desktop = struct {
     pub fn overlay(d: *Desktop) bool {
         return d.work.lightbox.open or d.work.subagent_drawer.modal_open or d.modal.open or d.modal.palette.open or d.modal.picker.open or d.bots.view.open;
     }
-    fn loadOsFontsWorker(d: *Desktop) void {
+    // AGY's filtered SVG is expensive at Retina scale. Prepare the exact
+    // Agent tiles (wide/compact), provider row and extension filter sizes.
+    const settings_icon_sizes = [_]f32{ 26 * 0.62, 22 * 0.62, 26 * 0.56, 14 };
+
+    fn loadSettingsAssets(d: *Desktop, scale: f32, dark: bool) void {
         d.os_fonts_pending = platform.enumerateFontFamilies(d.a) catch &.{};
-        d.os_fonts_ready.store(true, .release);
+        for (settings_icon_sizes, &d.settings_icons) |dip, *slot| {
+            slot.* = ui.icon_renderer.BrandBitmap.prepare(d.a, "antigravity", dip, scale, dark) catch null;
+        }
+        d.settings_ready.store(true, .release);
         wake(d.window);
     }
-    fn adoptOsFonts(d: *Desktop) void {
-        if (d.os_fonts_thread) |t| {
+    fn adoptSettingsAssets(d: *Desktop) void {
+        if (d.settings_thread) |t| {
             t.join();
-            d.os_fonts_thread = null;
+            d.settings_thread = null;
+        }
+        for (&d.settings_icons) |*slot| {
+            const bitmap = slot.* orelse continue;
+            d.c.icons.cacheBrand(bitmap) catch {};
+            bitmap.deinit(d.a);
+            slot.* = null;
         }
         if (d.os_fonts_pending.len > 0) {
             for (d.os_fonts) |f| d.a.free(f);
@@ -1372,23 +1366,23 @@ pub const Desktop = struct {
         }
         d.os_fonts_loaded = true;
     }
-    /// Starts enumerating OS font families on a background thread so opening
-    /// Settings for the first time never blocks the UI thread on CoreText/DirectWrite.
-    pub fn startOsFontsPrefetch(d: *Desktop) void {
-        if (d.os_fonts_loaded or d.os_fonts_thread != null) return;
-        d.os_fonts_ready.store(false, .release);
-        d.os_fonts_thread = std.Thread.spawn(app.worker_thread, loadOsFontsWorker, .{d}) catch null;
+    /// Share one startup worker for OS fonts and filtered settings icons.
+    fn startSettingsPrefetch(d: *Desktop) void {
+        if (d.os_fonts_loaded or d.settings_thread != null) return;
+        d.settings_ready.store(false, .release);
+        const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
+        d.settings_thread = std.Thread.spawn(app.worker_thread, loadSettingsAssets, .{ d, scale, d.c.palette.dark }) catch null;
     }
     pub fn ensureOsFonts(d: *Desktop) void {
         if (d.os_fonts_loaded) return;
-        if (d.os_fonts_thread != null) {
-            if (d.os_fonts_ready.load(.acquire)) d.adoptOsFonts();
+        if (d.settings_thread != null) {
+            if (d.settings_ready.load(.acquire)) d.adoptSettingsAssets();
             return;
         }
         // In live GUI mode, never block the UI thread on first click; enumerate
         // asynchronously and let drain() adopt the list seamlessly.
         if (d.window != null) {
-            d.startOsFontsPrefetch();
+            d.startSettingsPrefetch();
             return;
         }
         d.os_fonts_loaded = true;
@@ -1492,7 +1486,7 @@ pub const Desktop = struct {
     /// icons, brand logos, glyphs, and overlay pipelines so the very first click
     /// renders with near-zero CPU stall.
     pub fn warmupSettingsUi(d: *Desktop) void {
-        d.startOsFontsPrefetch();
+        d.startSettingsPrefetch();
         wb.cli_stage.warmLaunchpad(d.c);
         const scale = if (d.dpi_scale > 0) d.dpi_scale else 2.0;
         const lang = d.modal.language();
@@ -1737,6 +1731,7 @@ pub const Desktop = struct {
                 return;
             },
             .focus_change => |focused| {
+                if (focused) d.wallpaper.invalidate();
                 if (!focused) d.terminal_focus_ticket = null;
                 if (focused and !d.notifications.window_focused) d.catalog.branches_dirty = true;
                 d.notifications.window_focused = focused;
@@ -1778,59 +1773,15 @@ pub const Desktop = struct {
     }
     fn wallpaperPaint(d: *Desktop) !void {
         const c = d.c;
-        const p = d.prefs.value;
-        const seed: u64 = if (c.palette.dark) 1 else 0;
-        const key = std.hash.Wyhash.hash(seed, p.Wallpaper);
-        if (d.wallpaper_key != key) {
-            d.wallpaper_key = key;
-            if (d.wallpaper != 0 and d.wallpaper_size[0] > 0 and d.wallpaper_size[1] > 0) {
-                if (c.renderer) |r| try r.resources.drop(d.wallpaper);
-                d.wallpaper = 0;
-            }
-            if (p.Wallpaper.len != 0) {
-                if (wallpapers.matchPreset(p.Wallpaper)) |preset_id| {
-                    if (c.renderer) |r| {
-                        var gen = try wallpapers.generatePreset(d.a, preset_id, c.palette.dark, 1280, 800);
-                        defer gen.deinit(d.a);
-                        if (r.cb == null) try r.begin();
-                        d.wallpaper = try r.uploadImage(0, gen.width, gen.height, 2, .{ .x = 0, .y = 0, .w = gen.width, .h = gen.height }, gen.rgba, @as(usize, gen.width) * 4);
-                        d.wallpaper_size = .{ num(gen.width), num(gen.height) };
-                        d.wallpaper_luminance = gen.luminance;
-                    }
-                } else {
-                    const bytes = try std.Io.Dir.cwd().readFileAlloc(d.io, p.Wallpaper, d.a, .limited(256 << 20));
-                    defer d.a.free(bytes);
-                    var img = try rich.image_decode.decodeToFit(d.a, bytes, 2560, 2560, null);
-                    defer img.deinit(d.a);
-                    d.wallpaper_luminance = wallpapers.averageLuminance(img.pixels, img.width, img.height);
-                    const r = c.renderer orelse return;
-                    if (r.cb == null) try r.begin();
-                    d.wallpaper = try r.uploadImage(0, img.width, img.height, 2, .{ .x = 0, .y = 0, .w = img.width, .h = img.height }, img.pixels, @as(usize, img.width) * 4);
-                    d.wallpaper_size = .{ num(img.width), num(img.height) };
-                }
-            }
-        }
-        if (p.Wallpaper.len == 0) return;
-        const q = c.pixels(c.viewport);
-        if (d.wallpaper != 0 and d.wallpaper_size[0] > 0 and d.wallpaper_size[1] > 0) {
-            const x = q[2] / d.wallpaper_size[0];
-            const y = q[3] / d.wallpaper_size[1];
-            const scale = if (wb.same(p.WallpaperFit, "contain")) @min(x, y) else @max(x, y);
-            const width = d.wallpaper_size[0] * scale;
-            const height = d.wallpaper_size[1] * scale;
-            try c.scene.image(.{ (q[2] - width) / 2, (q[3] - height) / 2, width, height }, 0, d.wallpaper, .{ 0, 0, 1, 1 }, key);
-        } else if (std.mem.startsWith(u8, p.Wallpaper, "preset:")) {
-            const hue = if (wb.same(p.Wallpaper, "preset:alpine-dusk")) ui.theme.hex(0x516d80) else if (wb.same(p.Wallpaper, "preset:prism-waves")) ui.theme.hex(0x966a9a) else ui.theme.hex(0x39588f);
-            try c.scene.gradient(q, 0, true, .{ q[2] * 0.58, q[3] * 0.4, q[2] * 0.8, 0 }, &.{ .{ .at = 0, .color = hue }, .{ .at = 1, .color = c.palette.canvas } });
-        } else return;
-        if (c.palette.wallpaper_blur > 0 and !p.ReduceTransparency) try c.scene.backdropBlur(q, 0, c.palette.wallpaper_blur * 20 * c.scale);
-        // Adapt veil opacity subtly when wallpaper luminance opposes the active light/dark theme.
-        const contrast_boost: f32 = if (c.palette.dark and d.wallpaper_luminance > 0.55) 0.16 else if (!c.palette.dark and d.wallpaper_luminance < 0.45) 0.16 else 0;
-        const veil = std.math.clamp(c.palette.wallpaper_clarity * 0.8 + contrast_boost, 0.05, 0.92);
-        try c.box(c.viewport, 0, ui.theme.withAlpha(c.palette.canvas, veil));
-        // Paint boosted theme washes & FireFly 32px warm plaid grid over the wallpaper veil.
+        const artwork = c.wallpaper;
+        if (artwork.base == 0) return;
+        try c.scene.image(c.pixels(artwork.bounds), 0, artwork.base, .{ 0, 0, 1, 1 }, artwork.revision);
+        // Keep colour in the gutters. Readability is resolved independently
+        // for each panel, and the clarity slider affects only ink.
+        try c.box(c.viewport, 0, ui.theme.withAlpha(c.palette.canvas, 0.20));
         try ui.glass.paintBackdropAtmosphere(c, c.viewport, 0, true);
     }
+
     fn splitter(d: *Desktop) !void {
         const c = d.c;
         const r = d.work.workspace_rect;
@@ -1970,10 +1921,11 @@ pub const Desktop = struct {
 
     fn backdropIslandSig(d: *const Desktop) u64 {
         var h = std.hash.Wyhash.init(0xba0cd409);
-        h.update(std.mem.asBytes(&d.wallpaper));
-        h.update(std.mem.asBytes(&d.wallpaper_size));
-        h.update(std.mem.asBytes(&d.wallpaper_luminance));
-        h.update(d.prefs.value.Wallpaper);
+        const artwork = d.c.wallpaper;
+        h.update(std.mem.asBytes(&artwork.revision));
+        h.update(std.mem.asBytes(&artwork.bounds));
+        h.update(std.mem.asBytes(&d.c.palette.wallpaper_blur));
+        h.update(d.prefs.value.WallpaperFit);
         return h.final();
     }
 
@@ -1986,11 +1938,10 @@ pub const Desktop = struct {
         try c.scene.pushClip(c.pixels(clip.inset(.all(1))), 13 * c.scale);
         defer c.scene.popClip() catch {};
         const canvas = c.palette.canvas;
-        if (surface == .studio) c.palette.canvas = wb.stageColor(c.palette);
         if (surface == .workspace or surface == .git_log) c.palette.canvas = .{ 0, 0, 0, 0 };
         defer c.palette.canvas = canvas;
         switch (surface) {
-            .studio => try studio.paint(c, bounds, &d.studio),
+            .studio => try studio.paintOnGlass(c, bounds, &d.studio),
             .workspace => {
                 const ws_t0 = c.beginLap();
                 const pane_start = c.scene.items.items.len;
@@ -2115,7 +2066,9 @@ pub const Desktop = struct {
             d.dpi_scale = scale;
         }
         const reduce_motion = d.prefs.value.ReduceMotion or d.system_reduce_motion;
-        if (reduce_motion) {
+        if (reduce_motion or d.modal.system_reduce_transparency or d.prefs.value.ReduceTransparency or
+            ui.theme.system_high_contrast or d.prefs.value.GlassTransparency == 0)
+        {
             d.clearWave();
             d.wave_origin = null;
         }
@@ -2143,8 +2096,8 @@ pub const Desktop = struct {
         d.modal.prefs = d.prefs.value;
         d.modal.data.supports_tray = ui.platform.supports_system_tray;
         d.modal.data.tray_available = if (d.window) |wnd| ui.platform.trayAvailable(wnd) else false;
+        d.modal.data.reduce_transparency = d.prefs.value.ReduceTransparency;
         c.palette = d.modal.appearancePalette(d.system_dark);
-        if (d.prefs.value.ReduceTransparency) c.palette.glass_level = 0;
         const active_lang = d.modal.language();
         if (d.window) |wnd| ui.platform.setTrayLanguage(wnd, active_lang != .en);
         d.work.language = active_lang;
@@ -2191,12 +2144,22 @@ pub const Desktop = struct {
             d.rpc("changes", app.protocol.FileParams{ .ProjectID = d.store.active_project, .ThreadID = d.store.active_thread }) catch |err| d.notice(@errorName(err));
             d.refresh_change_summary = false;
         }
+        const old_wallpaper = c.wallpaper;
+        c.wallpaper = d.wallpaper.update(d.io, c, d.prefs.value.Wallpaper, wb.same(d.prefs.value.WallpaperFit, "contain")) catch |err| blk: {
+            d.noticeError(err);
+            break :blk .{};
+        };
+        c.wallpaper_visible = c.wallpaper.base != 0;
+        if (old_wallpaper.revision != c.wallpaper.revision or !std.meta.eql(old_wallpaper.bounds, c.wallpaper.bounds)) {
+            c.clearIslands();
+            if (d.wave != null and d.wave.?.new != 0) d.clearWave();
+        }
         const needs_backdrop = if (d.wave) |wave| wave.new == 0 or now >= wave.start + Wave.duration else true;
         const bk_t0 = c.beginLap();
         if (needs_backdrop) {
             const bk_sig = d.backdropIslandSig();
             // Backdrop has no interactive regions; replay directly whenever wave is inactive and wallpaper is settled.
-            const can_bk_cache = d.wave == null and d.wallpaper_key != null;
+            const can_bk_cache = d.wave == null;
             if (!(can_bk_cache and try c.tryReplayIsland(wb.id("island.backdrop"), .{}, bk_sig))) {
                 const rec = if (can_bk_cache) c.beginIslandRecord(wb.id("island.backdrop"), .{}, bk_sig) else w.IslandRecorder{};
                 try ui.glass.paintThemeBackdrop(c, c.viewport, 0);
@@ -2210,7 +2173,8 @@ pub const Desktop = struct {
             try effect(c);
         }
         d.backdrop_items = c.scene.items.items.len;
-        d.work.wallpaper_visible = d.wallpaper != 0 or std.mem.startsWith(u8, d.prefs.value.Wallpaper, "preset:");
+        d.work.wallpaper_visible = c.wallpaper_visible;
+        if (c.wallpaper_visible) ui.wallpaper.adaptInk(&c.palette);
         d.work.settings_open = d.modal.open;
         d.work.palette_open = d.modal.palette.open;
         d.work.file_explorer_open = d.fileExplorerOpen();
@@ -2221,7 +2185,6 @@ pub const Desktop = struct {
         d.pane.paint_subagents = paintSubagentsInWorkspace;
         d.subagent_pane_jobs = &.{};
         d.workspace_link = null;
-        c.wallpaper_visible = d.work.wallpaper_visible;
         d.work.bots = d.bots.chatView();
         d.work.bots.data_dir = d.config.dir;
         defer d.work.bots = .{};
@@ -3162,28 +3125,47 @@ test "macOS native layer tree switches tabs, modals, and sessions smoothly" {
     var now: f64 = 1.0;
     _ = try d.frame(1920, 1200, 2.0, now, false);
 
-    // 1. Session switch t1 -> t2 (staggered per-row scale+slide+fade reveal)
+    // 1. Switch directly to the final session page and reuse its glyphs.
     try d.store.select("p", "t2");
     try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, snap2), "t2");
-    for (0..12) |_| {
+    var max_switch_misses: u32 = 0;
+    for (0..12) |i| {
         now += 1.0 / 120.0;
         _ = try d.frame(1920, 1200, 2.0, now, false);
+        if (i == 0) {
+            try t.expectEqual(4, d.work.timeline.segments.items.len);
+            try t.expect(!d.work.timeline.isCompletionAnimating(now));
+            try t.expectEqual(0, d.c.animationRate());
+        }
+        if (i != 0) max_switch_misses = @max(max_switch_misses, renderer.text_cache.frame_misses);
     }
+    try t.expect(max_switch_misses <= 8);
 
-    // 2. Open Settings (sheet slide+fade)
+    // 2. Let the sheet finish opening before measuring page switches.
     d.modal.show(.appearance);
-    for (0..12) |_| {
-        now += 1.0 / 120.0;
+    for (0..40) |_| {
+        now += 1.0 / 60.0;
         _ = try d.frame(1920, 1200, 2.0, now, false);
     }
 
-    // 3. Switch Settings tabs appearance -> projects -> appearance -> projects
+    // 3. Switching pages snaps the rail and content without invalidating the workbench.
     var max_return_misses: u32 = 0;
     for ([_]settings.SettingsTab{ .projects, .appearance, .projects }, 0..) |tab, ti| {
-        d.modal.tab = tab;
-        for (0..10) |_| {
+        const key = w.childId(settings.id("settings.tab"), @backingInt(tab));
+        for (d.c.layout.regions.items) |region| {
+            if (region.id != key) continue;
+            const rect = region.rect;
+            const center = @import("core").geometry.Vec2{ .x = rect.x + rect.w / 2, .y = rect.y + rect.h / 2 };
+            try d.c.feed(.{ .down = center });
+            try d.c.feed(.{ .up = center });
+            break;
+        } else return error.MissingSettingsTab;
+        for (0..10) |i| {
             now += 1.0 / 120.0;
-            _ = try d.frame(1920, 1200, 2.0, now, false);
+            const mode = try d.frame(1920, 1200, 2.0, now, false);
+            try t.expectEqual(tab, d.modal.tab);
+            try t.expectEqual(0, d.c.animationRate());
+            if (i >= 2) try t.expectEqual(draw.Mode.unchanged, mode);
             if (ti == 2) max_return_misses = @max(max_return_misses, renderer.text_cache.frame_misses);
         }
     }
@@ -3199,4 +3181,53 @@ test "macOS native layer tree switches tabs, modals, and sessions smoothly" {
     }
     try t.expect(!d.modal.open);
     try t.expect(renderer.text_cache.entries.count() * 2 >= cached_before_dismiss);
+}
+
+test "wallpaper changes reuse the source, clarity changes only ink, solid mode releases textures" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    const renderer = try draw.gpu.Renderer.open(null, 960, 640, 1);
+    defer renderer.close();
+    var d = try Desktop.init(t.allocator, t.io, .{ .persist = false }, renderer);
+    defer d.deinit();
+    d.bind(null);
+    const hc = ui.theme.system_high_contrast;
+    defer ui.theme.system_high_contrast = hc;
+    ui.theme.system_high_contrast = false;
+    d.modal.system_reduce_transparency = false;
+    const prefs = &d.prefs.value;
+    prefs.ReduceMotion = true;
+    prefs.GlassTransparency = 100;
+    prefs.Wallpaper = "preset:mist_forest";
+    prefs.WallpaperBlur = 0;
+    prefs.WallpaperTextClarity = 0;
+    _ = try d.frame(960, 640, 1, 0, false);
+    const sharp = d.c.wallpaper;
+    try t.expect(sharp.base != 0 and sharp.panel == sharp.base);
+    const pixels = d.wallpaper.source.?.pixels.ptr;
+    const before = d.c.palette.text_subtle;
+    prefs.WallpaperTextClarity = 100;
+    _ = try d.frame(960, 640, 1, 1, false);
+    try t.expectEqual(sharp.revision, d.c.wallpaper.revision);
+    try t.expect(!std.meta.eql(before, d.c.palette.text_subtle));
+    prefs.WallpaperBlur = 90;
+    _ = try d.frame(960, 640, 1, 2, false);
+    const soft = d.c.wallpaper;
+    try t.expect(soft.revision > sharp.revision and soft.base != soft.panel);
+    try t.expectEqual(pixels, d.wallpaper.source.?.pixels.ptr);
+    _ = try d.frame(960, 640, 1, 3, false);
+    try t.expectEqual(soft.revision, d.c.wallpaper.revision);
+    prefs.ReduceTransparency = true;
+    _ = try d.frame(960, 640, 1, 4, false);
+    try t.expect(!d.c.wallpaper_visible and d.wallpaper.source == null);
+    prefs.ReduceTransparency = false;
+    ui.theme.system_high_contrast = true;
+    _ = try d.frame(960, 640, 1, 5, false);
+    try t.expect(!d.c.wallpaper_visible and d.c.palette.glass_level == 0);
+    ui.theme.system_high_contrast = false;
+    _ = try d.frame(960, 640, 1, 6, false);
+    try t.expect(d.c.wallpaper_visible and d.c.wallpaper.revision > soft.revision);
+    prefs.Wallpaper = "";
+    _ = try d.frame(960, 640, 1, 7, false);
+    try t.expect(!d.c.wallpaper_visible and d.wallpaper.published == null);
 }

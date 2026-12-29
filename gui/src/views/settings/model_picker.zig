@@ -736,7 +736,7 @@ fn railFilterButton(ctx: *MenuCtx, key: u64, r: Rect, icon: ?w.IconId, label: St
     if (group) |g| {
         try groupBadge(c, g, mark, sel);
     } else if (icon) |glyph| {
-        const active_ink = if (glyph == .star_filled) c.palette.warning else c.palette.accent;
+        const active_ink = if (glyph == .star_filled) c.palette.warning else ui.glass.buttonInk(c.palette, .subtle, false);
         try c.icon(glyph, mark, if (sel) active_ink else c.palette.icon_muted);
     } else {
         const ink = if (sel) c.palette.accent else c.palette.icon_muted;
@@ -758,8 +758,8 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
     const c = ctx.frame.c;
     const s = ctx.frame.s;
     const ps = &s.model_picker;
-    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 12, ui.theme.withAlpha(c.palette.surface, if (c.palette.dark) 0.28 else 0.50));
-    try c.box(rect(r.right() - 1, r.y + 1, 1, @max(0, r.h - 2)), 0, c.palette.border_subtle);
+    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 12, ui.theme.surfaceFor(c.palette, .inset));
+    try c.divider(rect(r.right() - 1, r.y + 1, 1, @max(0, r.h - 2)));
 
     const labels = [_]Str{ s.local("All models", "全部模型"), s.local("Favorites", "收藏") };
     const keys = [_]u64{ m.id("settings.rail.all"), m.id("settings.rail.favorites") };
@@ -777,7 +777,7 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
     }
     const line = static_rects[1].bottom() + 4;
     if (ctx.catalog.groups.items.len > 0) {
-        try c.box(rect(r.x + 10, line, 22, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(r.x + 10, line, 22, 1));
     }
     const list_r = rect(r.x, line + 4, r.w - 1, @max(0, footer_y - (line + 4)));
     try w.virtualListView(c, w.childId(ctx.key, m.id("rail.list")), list_r, &ps.rail, ctx.catalog.groups.items.len, paintRailGroup);
@@ -817,7 +817,7 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
 
     if (ctx.opts.show_add_provider) {
         const add = rect(r.x + 7, footer_y + 5, 28, 28);
-        try c.box(rect(r.x + 1, footer_y, @max(0, r.w - 2), 1), 0, c.palette.border_subtle);
+        try c.divider(rect(r.x + 1, footer_y, @max(0, r.w - 2), 1));
         const dash_ink = if (c.palette.dark) ui.theme.rgba(255, 255, 255, 0.22) else ui.theme.rgba(34, 26, 82, 0.22);
         for (0..4) |i| {
             const offset = 5 + 5 * @as(f32, @floatFromInt(i));
@@ -827,7 +827,6 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
         if ((try w.iconButton(c, w.childId(ctx.key, m.id("rail.add")), add, .plus, .{
             .tooltip = s.local("Add provider", "添加供应商"),
             .icon_size = 13,
-            .icon_color = c.palette.accent,
         })).clicked) {
             ctx.open = false;
             try ctx.frame.emit(.{ .select_tab = .model_providers });
@@ -942,10 +941,11 @@ fn paintItem(c: *w.UiContext, index: usize, r: Rect) !void {
         .custom => |cm| {
             const row = row_r.inset(.symmetric(2, 4));
             const hit = try c.control(w.childId(ctx.key, m.id("custom")), row, true);
-            try c.border(row, 8, ui.theme.withAlpha(c.palette.primary_fill, if (hit.hovered) 0.20 else 0.12), ui.theme.withAlpha(c.palette.accent, 0.32), 1);
-            try c.icon(.plus, rect(row.x + 9, row.y + (row.h - 13) / 2, 13, 13), c.palette.accent);
+            try ui.glass.paintLiquidButton(c, row, row.h / 2, .glass, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+            const button_ink = ui.glass.buttonInk(c.palette, .glass, false);
+            try c.icon(.plus, rect(row.x + 9, row.y + (row.h - 13) / 2, 13, 13), button_ink);
             const label = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ s.local("Use custom model", "使用自定义模型"), cm.model });
-            try c.labelWeight(rect(row.x + 28, row.y, @max(0, row.w - 37), row.h), label, 12, w.numericWeight(560), c.palette.accent, false);
+            try c.labelWeight(rect(row.x + 28, row.y, @max(0, row.w - 37), row.h), label, 12, w.numericWeight(560), button_ink, false);
             if (hit.clicked) {
                 ctx.result = .{ .provider = cm.runtime, .model = cm.model, .effort = "" };
                 ctx.open = false;
@@ -1004,7 +1004,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
         ps.list.scrollTo(0);
         ps.focused_index = null;
     }
-    try c.box(rect(right_x, r.y + 42, right_w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(right_x, r.y + 42, right_w, 1));
 
     const query = std.mem.trim(u8, ed.text(), " \t\n\r");
     var items: std.ArrayList(Item) = .empty;
@@ -1161,7 +1161,7 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
     }
 
     if (has_effort) {
-        try c.box(rect(right_x, area.bottom() + 2, right_w, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(right_x, area.bottom() + 2, right_w, 1));
         const eff_r = rect(right_x + 8, area.bottom() + 6, @max(0, right_w - 16), 48 + mode_h);
         const labels = try c.temp().alloc(Str, levels.len);
         for (levels, labels) |level, *name| name.* = thinking.label(s, level);
@@ -1194,7 +1194,7 @@ pub fn trigger(c: *w.UiContext, key: u64, anchor: Rect, caption: Str, mark: Mark
     const press = try w.ButtonPress.begin(c, key, hit);
     defer press.apply(c, anchor);
     press.trackPointer(c, anchor);
-    const pal = c.palette;
+    const ink = ui.glass.buttonInk(c.palette, .subtle, false);
     const active = try c.tweenInteractive(w.childId(key, 779), if (open) 1 else 0, if (open) 0.18 else 0.14, if (open) .disclosureOpen else .softEase);
     try ui.glass.paintSelectPill(
         c,
@@ -1214,15 +1214,15 @@ pub fn trigger(c: *w.UiContext, key: u64, anchor: Rect, caption: Str, mark: Mark
     switch (mark) {
         .brand => |slug| try c.brandSlug(slug, icon_r, null),
         .runtime => |runtime| try c.runtimeBrand(runtime, icon_r, null),
-        .icon => |icon| try c.icon(icon, icon_r, pal.icon_muted),
+        .icon => |icon| try c.icon(icon, icon_r, ink),
     }
     try c.labelStyled(anchor.inset(.{ .left = pad_l + 21, .right = pad_r + 18 }), caption, .{
         .px = 12.5,
         .weight = w.numericWeight(520),
-        .color = pal.text,
+        .color = ink,
         .ellipsis = true,
     });
-    const chev_ink = ui.theme.withAlpha(pal.text, 0.56);
+    const chev_ink = ui.theme.withAlpha(ink, 0.56);
     try l.rotatedIcon(c, .chevron_down, rect(anchor.right() - pad_r - 12, anchor.y + (anchor.h - 12) / 2, 12, 12), chev_ink, active * std.math.pi);
     for (c.events.items) |event| {
         if (event.target == key and event.input == .key and event.input.key.code == .down) return !open;

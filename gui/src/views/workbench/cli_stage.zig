@@ -64,10 +64,9 @@ fn cliRowKey(f: *const b.Frame, row_idx: usize) u64 {
     return b.keyId(y_id, f.s.active_cli_block);
 }
 
-pub fn prepareTabGlide(f: *b.Frame, list_r: b.R) !void {
+pub fn prepareTabGlide(c: *b.C, list_r: b.R, list: *b.core.virtual_list.VirtualList, _: f32) !void {
+    const f = b.Frame.get(c);
     const s = &f.s.side;
-    const c = f.c;
-    const list = &f.s.cli_tab_list;
     var active_idx: ?usize = null;
     if (!f.s.cli_composing and f.s.mode == .chat and f.s.active_cli_block.len > 0) {
         for (s.cli_rows.items, 0..) |item, idx| {
@@ -518,7 +517,7 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     const s = f.s;
     const head = rect(pane.x, pane.y, pane.w, @min(38, pane.h));
     try c.box(head, 0, b.ui.theme.withAlpha(c.palette.toolbar, 0.5));
-    try c.box(rect(head.x, head.bottom() - 1, head.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(head.x, head.bottom() - 1, head.w, 1));
     var edge = head.right() - 8;
     const show_reopen = !tab.live or tab.exited;
     const btn_y = head.y + (head.h - 26) / 2;
@@ -592,7 +591,7 @@ fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     try c.labelWeight(rect(x, head.y, tw, head.h), title, 12.5, .medium, c.palette.text, false);
     x += tw + 7;
     if (show_meta) {
-        try c.box(rect(x, cy - 5.5, 1, 11), 0, c.palette.border_subtle);
+        try c.divider(rect(x, cy - 5.5, 1, 11));
         x += 8;
         if (host.len != 0) {
             try c.labelWeight(rect(x, head.y, hw, head.h), host, 11, .medium, c.palette.text_subtle, false);

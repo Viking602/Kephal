@@ -110,8 +110,9 @@ fn colorHexRow(p: *l.Pane, key: u64, title: m.Str, current: w.Color, swatches: [
             press.light,
         );
         try c.border(rect(anchor.x + 8, anchor.y + 6, 16, 16), 8, current, c.palette.border_strong, 1);
-        try c.labelStyled(anchor.inset(.{ .left = 30, .right = 20 }), value, .{ .px = 11.5, .mono = true });
-        try l.rotatedIcon(c, .chevron_down, rect(anchor.right() - 18, anchor.y + 9, 10, 10), ui.theme.withAlpha(c.palette.text, 0.56), chev_rot * std.math.pi);
+        const ink = ui.glass.buttonInk(c.palette, .subtle, false);
+        try c.labelStyled(anchor.inset(.{ .left = 30, .right = 20 }), value, .{ .px = 11.5, .mono = true, .color = ink });
+        try l.rotatedIcon(c, .chevron_down, rect(anchor.right() - 18, anchor.y + 9, 10, 10), ui.theme.fade(ink, 0.72), chev_rot * std.math.pi);
     }
     if (hit.clicked) {
         s.terminal_color_open = if (s.terminal_color_open == key) null else key;

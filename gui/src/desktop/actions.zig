@@ -1702,7 +1702,10 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_theme_preset => |v| appearance(d, v, null, null),
         .set_dark_mode => |v| appearance(d, null, v, null),
         .set_glass_transparency => |v| pref.GlassTransparency = v,
-        .set_wallpaper => |s| pref.Wallpaper = try d.own(s),
+        .set_wallpaper => |s| {
+            pref.Wallpaper = try d.own(s);
+            d.wallpaper.invalidate();
+        },
         .choose_wallpaper_file => if (try platform.selectPath(d.a, d.window, .file)) |s| {
             defer d.a.free(s);
             const stored = if (d.config.dir.len > 0)

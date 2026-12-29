@@ -76,9 +76,9 @@ fn projectChip(f: *b.Frame, r: b.R, label: []const u8, named: bool) !bool {
     const content_w = side + gap + tw;
     const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
     const chip_icon: w.IconId = if (!named) .folder_plus else if (f.project.isWorkspace()) .layers else .folder;
-    const icon_col = if (named and f.project.isWorkspace()) c.palette.accent else c.palette.text_muted;
+    const icon_col = b.ui.glass.buttonInk(c.palette, .subtle, false);
     try c.icon(chip_icon, rect(start_x, r.y + (r.h - side) / 2, side, side), icon_col);
-    try c.labelWeight(rect(start_x + side + gap, r.y, @min(avail_w, tw + 1), r.h), label, 12, b.weight(560), c.palette.text, false);
+    try c.labelWeight(rect(start_x + side + gap, r.y, @min(avail_w, tw + 1), r.h), label, 12, b.weight(560), icon_col, false);
     return v.clicked;
 }
 
@@ -142,7 +142,7 @@ fn dockToggleButton(c: *b.C, key: u64, r: b.R, icon: w.IconId, active: bool, tip
         std.math.clamp(press.amount, 0, 1),
         press.light,
     );
-    const fg = if (active) c.palette.accent else if (v.hovered or v.pressed) c.palette.text else c.palette.text_muted;
+    const fg = if (active or v.hovered or v.pressed) b.ui.glass.buttonInk(c.palette, .subtle, false) else c.palette.text_muted;
     try c.icon(icon, rect(r.x + (r.w - 15) / 2, r.y + (r.h - 15) / 2, 15, 15), fg);
     press.apply(c, r);
     if (v.hovered and !v.focused and tip.len > 0) {
@@ -181,7 +181,7 @@ fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !voi
         const hovered = v.hovered or c.hovered == key;
         const moving = !c.scheduler.reduce_motion and !c.paused();
         const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0.5;
-        const ink = if (outdated) p.warning else p.accent;
+        const ink = if (outdated) p.warning else b.ui.glass.buttonInk(p, .subtle, false);
         try b.ui.glass.paintLiquidButtonEx(c, r, rad, .subtle, false, false, false, false, 0, 0, 0, .{});
         try c.border(r, rad, b.ui.theme.withAlpha(ink, 0.12 + 0.08 * pulse), b.ui.theme.withAlpha(ink, 0.36 + 0.20 * pulse), 1);
         const angle: f32 = if (moving) @floatCast(@mod(c.now, 0.85) / 0.85 * (2 * std.math.pi)) else 0;
@@ -266,7 +266,7 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     defer press.apply(c, r);
     press.trackPointer(c, r);
     const rad = r.h * 0.5;
-    const ink = if (ready or downloaded) p.ok_text else p.accent;
+    const ink = if (ready or downloaded) p.ok_text else b.ui.glass.buttonInk(p, .subtle, false);
     try b.ui.glass.paintLiquidButtonEx(
         c,
         r,
@@ -478,11 +478,8 @@ fn branchPopoverContent(c: *b.C, r: b.R) !void {
 
     if (can_create) {
         const cr = rect(r.x + 8, r.bottom() - 36, r.w - 16, 30);
-        const hit = try c.control(b.id("branch.create"), cr, true);
-        try c.border(cr, 8, if (hit.hovered) b.ui.theme.withAlpha(p.accent, 0.20) else p.accent_surface, b.ui.theme.withAlpha(p.accent, 0.35), 1);
-        try c.icon(.plus, rect(cr.x + 8, cr.y + 8, 14, 14), p.accent);
         const clbl = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ s.tr("Create & switch branch", "新建并切换分支"), query });
-        try c.labelWeight(rect(cr.x + 26, cr.y, @max(0, cr.w - 32), cr.h), clbl, 12, .medium, p.accent, false);
+        const hit = try w.button(c, b.id("branch.create"), cr, .{ .variant = .primary, .label = clbl, .leading = .plus });
         if (hit.clicked) {
             s.chrome.branch_open = false;
             try f.emit(.{ .create_branch = .{ .thread_id = f.thread.ID, .project_id = f.project.ID, .branch = try c.temp().dupe(u8, query) } });
@@ -613,24 +610,17 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
                 defer press.apply(c, btn_rect);
                 press.trackPointer(c, btn_rect);
                 const cap_rad = w.ControlMetrics.rectRadius(btn_rect.h);
-                const tone: b.ui.glass.ButtonTone = if (is_close and (v.hovered or v.pressed)) .danger else .subtle;
-                try b.ui.glass.paintHoverLiquidButton(
-                    c,
-                    btn_rect,
-                    cap_rad,
-                    tone,
-                    v.hovered,
-                    v.pressed,
-                    v.focused,
-                    false,
-                    false,
-                    press.hover,
-                    press.lean(c, btn_rect),
-                    std.math.clamp(press.amount, 0, 1),
-                    press.light,
-                );
-                const fg = if (is_close and (v.hovered or v.pressed))
-                    b.ui.theme.Color{ 1, 1, 1, 1 }
+                // The native-style Close affordance has its own specified red
+                // hover target and white glyph, independent of in-app Delete.
+                const close_hot = is_close and (v.hovered or v.pressed);
+                if (close_hot) {
+                    try c.box(btn_rect, cap_rad, b.ui.theme.withAlpha(b.ui.theme.hex(0xc42b1c), if (v.pressed) 0.84 else 1));
+                    if (v.focused and c.focus_visible) try b.ui.glass.buttonFocus(c, btn_rect, cap_rad);
+                } else {
+                    try b.ui.glass.paintHoverLiquidButton(c, btn_rect, cap_rad, .subtle, v.hovered, v.pressed, v.focused, false, false, press.hover, press.lean(c, btn_rect), press.amount, press.light);
+                }
+                const fg = if (close_hot)
+                    b.ui.theme.hex(0xffffff)
                 else if (v.hovered or v.pressed)
                     c.palette.text
                 else

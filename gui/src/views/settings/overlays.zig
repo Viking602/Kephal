@@ -6,8 +6,6 @@ const m = @import("mod.zig");
 const l = @import("controls.zig");
 const general = @import("tabs_general.zig");
 const rect = w.rect;
-const alpha = ui.theme.withAlpha;
-const white = ui.theme.hex(0xffffff);
 
 const Kind = enum { palette, picker };
 const max_dir_scan_entries: usize = 2500;
@@ -34,45 +32,9 @@ const builtins = [_]m.Command{
 // Shared Go-Parity Frosted Glass Row Highlight, Keycaps, Header & Submit Btn
 // ============================================================================
 
-fn glassHoverFill(pal: ui.theme.Palette) w.Color {
-    if (pal.glass_level <= 0.005) return pal.surface_hover;
-    return alpha(white, if (pal.dark) 0.085 else 0.60);
-}
-
-fn glassActivePillFill(pal: ui.theme.Palette) w.Color {
-    if (pal.dark) {
-        if (pal.preset == .graphite) return ui.theme.rgba(255, 255, 255, 0.13);
-        return pal.accent_surface;
-    }
-    if (pal.glass_level <= 0.005) return pal.surface_raised;
-    return alpha(white, ui.theme.glassTint(0.76, pal.glass_level));
-}
-
-/// Exact Go `paintGlassRowHighlight(..., selectedMix=1)`: crisp elevated frosted glass pill
-/// with `accent.Alpha(0.32)` border and subtle light shadow (never flat opaque beige).
-fn paintGlassRowHighlight(c: *w.UiContext, r: w.Rect, radius: f32, opacity: f32) !void {
-    const op = std.math.clamp(opacity, 0, 1);
-    if (r.w <= 0.5 or r.h <= 0.5 or op <= 0.01) return;
-    const pal = c.palette;
-    const rad = @min(radius, @min(r.w, r.h) * 0.5);
-    const bg = glassActivePillFill(pal);
-    const bd = alpha(pal.accent, 0.32);
-    if (pal.glass_level > 0.005 and !pal.dark) {
-        var sh = c.pixels(r);
-        sh[1] += 1 * c.scale;
-        try c.scene.shadow(sh, rad * c.scale, alpha(pal.accent_fill, 0.10 * op), 2.5 * c.scale, c.pixels(r), false);
-    }
-    try c.border(r, rad, alpha(bg, bg[3] * op), alpha(bd, bd[3] * op), 1 / c.scale);
-}
-
 fn paintRowHoverWash(c: *w.UiContext, r: w.Rect, radius: f32, pressed: bool) !void {
-    const pal = c.palette;
-    const base = glassHoverFill(pal);
-    if (pressed) {
-        try c.border(r, radius, base, pal.border_subtle, 1 / c.scale);
-    } else {
-        try c.box(r, radius, alpha(base, base[3] * 0.45));
-    }
+    if (pressed) return c.border(r, radius, c.palette.surface_pressed, c.palette.selection_edge, 1 / c.scale);
+    try ui.glass.paintGlassRowHighlight(c, r, radius, 0, 1);
 }
 
 fn textWidth(c: *w.UiContext, label: m.Str, px: f32, weight: w.FontWeight) !f32 {
@@ -135,7 +97,7 @@ fn paintHeaderInput(
     return res;
 }
 
-/// Exact Go `pickerSubmitKeyBtn`: theme gradient CTA with embedded shortcut keycap badge.
+/// Keep the shortcut keycap legible on both primary button polarities.
 fn submitKeyButtonWidth(c: *w.UiContext, label: m.Str, shortcut: m.Str) !f32 {
     const lw = try textWidth(c, label, 12.5, w.numericWeight(580));
     const sw = try monoWidth(c, shortcut, 10.5, w.numericWeight(540)) + 10;
@@ -167,10 +129,10 @@ fn paintSubmitKeyButton(c: *w.UiContext, key: u64, r: w.Rect, label: m.Str, shor
         std.math.clamp(press.amount, 0, 1),
         press.light,
     );
-    const ink = if (enabled) white else alpha(white, 0.48);
+    const ink = ui.glass.buttonInk(pal, .accent, !enabled);
     try c.labelWeight(label_r, label, 12.5, w.numericWeight(600), ink, false);
-    try c.border(badge_r, badge_r.h * 0.5, if (enabled) alpha(white, 0.16) else l.glassTint(pal, 0.32, 0.24), if (enabled) alpha(white, 0.28) else pal.border_subtle, 1 / c.scale);
-    try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = if (enabled) white else pal.text_subtle });
+    try c.border(badge_r, badge_r.h * 0.5, ui.theme.fade(ink, 0.11), ui.theme.fade(ink, 0.24), 1 / c.scale);
+    try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = ink });
     return enabled and hit.clicked;
 }
 
@@ -1062,7 +1024,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
             if (dir_hl.alpha > 0.01 and !dir_hl.r.isEmpty()) {
                 const before_hl = c.scene.items.items.len;
                 const hl_r = rect(list_r.x + dir_hl.r.x, list_r.y + dir_hl.r.y, dir_hl.r.w, dir_hl.r.h);
-                try paintGlassRowHighlight(c, hl_r, 8, dir_hl.alpha);
+                try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 1, dir_hl.alpha);
                 const slice = c.scene.items.items[rows_first..];
                 std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
             }
@@ -1071,7 +1033,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     }
 
     // Footer (42px): keycap hints on left + Native File Explorer button on right
-    try c.box(rect(r.x, footer.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, footer.y, r.w, 1 / c.scale));
     const fm_lbl = if (builtin.os.tag == .macos)
         s.local("Open in Finder", "在访达中打开")
     else if (builtin.os.tag == .windows)
@@ -1167,7 +1129,7 @@ fn pickerCreateOrCloneView(f: *m.Frame, r: w.Rect, create_mode: bool, github: bo
     const submit_clicked = try paintSubmitKeyButton(c, submit_key, rect(header.right() - 12 - btn_w, header.y + 10, btn_w, 32), submit_lbl, "Enter", raw_main.len > 0);
 
     // Body: Create in / Clone into + parent glass input + [Browse…] + live preview
-    try c.box(rect(r.x, header.bottom(), r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, header.bottom(), r.w, 1 / c.scale));
     const body_r = rect(r.x + 14, header.bottom() + 12, r.w - 28, footer.y - header.bottom() - 20);
     const dest_lbl = if (create_mode) s.local("Create in", "创建到") else s.local("Clone into", "克隆到");
     const dest_lbl_w = try textWidth(c, dest_lbl, 12, .medium);
@@ -1222,7 +1184,7 @@ fn pickerCreateOrCloneView(f: *m.Frame, r: w.Rect, create_mode: bool, github: bo
     }
 
     // Footer (42px)
-    try c.box(rect(r.x, footer.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, footer.y, r.w, 1 / c.scale));
     const fcy = footer.y + footer.h / 2;
     var hx = footer.x + 12;
     hx = try paintKeyHintPair(c, hx, fcy, &.{"Enter"}, submit_lbl);
@@ -1608,7 +1570,11 @@ fn body(comptime kind: Kind, c: *w.UiContext, r: w.Rect) !void {
     const state = if (picker) &s.picker else &s.palette;
     const search_id = m.id(if (picker) "picker.search" else "palette.search");
 
+    const instant = c.instant_transition;
+    defer c.instant_transition = instant;
     if (picker and s.picker_focus_page != s.picker_tab) {
+        // Follow Settings navigation when launched from its Projects page.
+        if (s.open) c.instant_transition = true;
         const returning = s.picker_focus_page == m.workspace_folder_tab;
         s.picker_focus_page = s.picker_tab;
         c.layer.initial_focus = switch (s.picker_tab) {
@@ -1650,7 +1616,7 @@ fn body(comptime kind: Kind, c: *w.UiContext, r: w.Rect) !void {
         }
         input = try paintHeaderInput(c, search_id, rect(header.x + 50, header.y + 10, @max(100, header.w - 62), 32), query, s.local("Search…", "搜索…"), .search, false);
     } else {
-        try c.box(rect(r.x, header.bottom() - 1, r.w, 1 / c.scale), 0, pal.border_subtle);
+        try c.divider(rect(r.x, header.bottom() - 1, r.w, 1 / c.scale));
         const kbd = rect(header.right() - 46, header.y + (header.h - 22) / 2, 32, 22);
         try w.keycap(c, kbd, "Esc");
         if ((try c.control(w.childId(search_id, 1), kbd, true)).clicked) {
@@ -1706,7 +1672,7 @@ fn body(comptime kind: Kind, c: *w.UiContext, r: w.Rect) !void {
     }
 
     // Footer with Go-parity keycap hints
-    try c.box(rect(r.x, footer.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, footer.y, r.w, 1 / c.scale));
     {
         const fcy = footer.y + footer.h / 2;
         var hx = footer.x + 12;
@@ -1756,7 +1722,7 @@ fn body(comptime kind: Kind, c: *w.UiContext, r: w.Rect) !void {
         if (src_hl.alpha > 0.01 and !src_hl.r.isEmpty()) {
             const before_hl = c.scene.items.items.len;
             const hl_r = rect(area.x + src_hl.r.x, area.y + src_hl.r.y, src_hl.r.w, src_hl.r.h);
-            try paintGlassRowHighlight(c, hl_r, 8, src_hl.alpha);
+            try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 1, src_hl.alpha);
             const slice = c.scene.items.items[src_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - src_first);
         }
@@ -1849,7 +1815,7 @@ fn body(comptime kind: Kind, c: *w.UiContext, r: w.Rect) !void {
     if (pal_hl.alpha > 0.01 and !pal_hl.r.isEmpty()) {
         const before_hl = c.scene.items.items.len;
         const hl_r = rect(area.x + pal_hl.r.x, area.y + pal_hl.r.y, pal_hl.r.w, pal_hl.r.h);
-        try paintGlassRowHighlight(c, hl_r, 8, pal_hl.alpha);
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 1, pal_hl.alpha);
         const slice = c.scene.items.items[rows_first..];
         std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
     }
