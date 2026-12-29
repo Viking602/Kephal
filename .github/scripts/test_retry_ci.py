@@ -59,23 +59,44 @@ class RetryTest(unittest.TestCase):
         self.jobs[-1].update(conclusion="failure", runner_id=123, steps=[{"name": "Test daemon"}])
         self.check()
 
-    def test_only_an_expired_unclaimed_vm_is_requeued_on_hosted(self):
-        self.run.update(conclusion="cancelled", path=retry_ci.RELEASE, event="pull_request")
+    def vm_job(self):
+        self.run.update(conclusion="cancelled", path=retry_ci.RELEASE, event="pull_request",
+                        actor={"id": 27732503}, triggering_actor={"id": 27732503})
+        self.run["head_repository"]["id"] = self.pr["head"]["repo"]["id"] = 1464764238
         self.job.update(labels=["self-hosted", "macOS", "ARM64", "virtual-1"])
         self.jobs.append(dict(name="Release packages", conclusion="failure", runner_id=5))
         self.annotation["message"] = "Canceling since a higher priority waiting request for macos-vm-7-1 exists"
+
+    def test_only_an_expired_unclaimed_vm_is_requeued_on_hosted(self):
+        self.vm_job()
         self.check("actions/jobs/10/rerun")
         self.run["conclusion"] = "failure"
         self.check("actions/jobs/10/rerun")
         self.run["run_attempt"] = 2
         self.check()
         self.run["run_attempt"] = 1
-        self.job["runner_id"] = 21
+        self.run["triggering_actor"]["id"] = 123
         self.check()
-        self.job["runner_id"] = 0
+        self.run["triggering_actor"]["id"] = 27732503
         self.annotation["message"] = "Canceling since a higher priority waiting request for macos-vm-77-1 exists"
         self.check()
         self.annotation["message"] = "The operation was canceled."
+        self.check()
+
+    def test_vm_accepts_during_expiration_but_cannot_begin_building(self):
+        self.vm_job()
+        self.job.update(runner_id=21, steps=[dict(name="Set up job", conclusion="success")])
+        self.check("actions/jobs/10/rerun")
+        self.run["conclusion"] = self.job["conclusion"] = "failure"
+        self.check()
+        self.job["steps"].append(dict(name="Check VM start deadline", conclusion="failure"))
+        self.job["steps"].append(dict(name="Run actions/checkout@v4", conclusion="skipped"))
+        self.check("actions/jobs/10/rerun")
+        self.job["steps"][1]["conclusion"] = "success"
+        self.check()
+        self.run["conclusion"] = self.job["conclusion"] = "cancelled"
+        self.check()
+        self.job["steps"].append(dict(name="Test macOS modules", conclusion="failure"))
         self.check()
 
     def test_capacity_notice_or_cancellation_alone_does_not_trigger_a_retry(self):

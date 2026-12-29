@@ -24,6 +24,7 @@ jobs:
     name: Detect Changed Modules
     runs-on: ubuntu-latest
     outputs:
+      vm_deadline: ${{ steps.vm.outputs.deadline }}
       prefer_vm: >-
         ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
           github.triggering_actor == 'Viking602' &&
@@ -105,6 +106,10 @@ jobs:
             echo "protocol=${PROTOCOL}"
             echo "nix=${NIX}"
           } >> "$GITHUB_OUTPUT"
+
+      # The VM and the queue guard must agree when admission closes.
+      - id: vm
+        run: echo "deadline=$(($(date +%s) + 60))" >> "$GITHUB_OUTPUT"
 
   core-zig-test:
     name: Pure-Zig Daemon, Browser Engine & Shared Tests (Linux)
@@ -223,6 +228,8 @@ jobs:
     permissions:
       actions: read
     uses: ./.github/workflows/macos-queue.yml
+    with:
+      deadline: ${{ needs.changes.outputs.vm_deadline }}
 
   # On PRs, release.yml runs both suites on the runner that builds the DMGs.
   macos-check:
@@ -235,6 +242,17 @@ jobs:
     permissions:
       contents: read
     steps:
+      # A runner coming online during expiration must not start a build.
+      - name: Check VM start deadline
+        if: runner.environment == 'self-hosted'
+        env:
+          DEADLINE: ${{ needs.changes.outputs.vm_deadline }}
+        run: |
+          if (( $(date +%s) > DEADLINE )); then
+            echo "::error::VM accepted too late. Retry on a hosted Mac."
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

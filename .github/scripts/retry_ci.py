@@ -18,22 +18,40 @@ def api(path, method="GET"):
     return json.loads(data) if data.strip() else None
 
 
+def missed_vm(job, run):
+    # Only the owner's first attempt may target the private Mac.
+    if (run["run_attempt"] != 1 or run["actor"]["id"] != 27732503
+            or run["triggering_actor"]["id"] != 27732503
+            or (run["head_repository"] or {}).get("id") != 1464764238):
+        return False
+    # The VM can accept during the last poll. It must still pass the shared
+    # deadline before checkout. A started build is never a queue timeout.
+    admission = "Check VM start deadline"
+    steps = {s["name"]: s["conclusion"] for s in job["steps"] if s["conclusion"] != "skipped"}
+    if (steps.get(admission) == "success" or
+            steps.keys() - {"Set up job", "Set up runner", admission, "Complete job"}):
+        return False
+    if job["conclusion"] == "failure":
+        return (run["conclusion"] == "failure" and job["runner_id"] == 21
+                and steps.get(admission) == "failure")
+    if job["conclusion"] != "cancelled":
+        return False
+    # Never resume a user cancellation or a superseded workflow.
+    group = f"macos-vm-{run['id']}-1"
+    annotations = api(f"check-runs/{job['id']}/annotations")
+    return any(a["annotation_level"] == "failure" and
+               a["message"] == f"Canceling since a higher priority waiting request for {group} exists"
+               for a in annotations)
+
+
 def missed_runner(job, run):
     if job["conclusion"] not in ("cancelled", "failure", "timed_out"):
         return False
-    if job["runner_id"] or job["runner_name"] or job["steps"]:
+    if "virtual-1" in job.get("labels", []):
+        return missed_vm(job, run)
+    if run["conclusion"] == "cancelled" or job["runner_id"] or job["runner_name"] or job["steps"]:
         return False
     annotations = api(f"check-runs/{job['id']}/annotations")
-    if "virtual-1" in job.get("labels", []):
-        # A timeout displaces only the exact job-level concurrency group.
-        # Never resume a user cancellation or a superseded workflow.
-        group = f"macos-vm-{run['id']}-1"
-        return (run["run_attempt"] == 1 and job["conclusion"] == "cancelled"
-                and any(a["annotation_level"] == "failure" and
-                        a["message"] == f"Canceling since a higher priority waiting request for {group} exists"
-                        for a in annotations))
-    if run["conclusion"] == "cancelled":
-        return False
     return any(
         a["annotation_level"] == "failure" and a["message"].startswith(NO_RUNNER)
         for a in annotations
