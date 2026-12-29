@@ -296,7 +296,7 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 ├── third_party/             # Vendored C sources: sqlite3, zstd & qrcodegen
 ├── packaging/               # Linux (tar.gz / AppDir / pacman), macOS (.app / DMG) & Windows Setup
 ├── scripts/                 # Per-platform GUI build scripts, shader compilers & libghostty-vt fetchers
-├── design.md                # Atelier UI design language & GPU performance specification (zh-CN)
+├── design.md                # Atelier UI design language & GPU performance specification (English)
 └── docs/                    # Architecture, DAG, hooks, sandboxing & terminal pane specifications
 ```
 
