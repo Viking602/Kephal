@@ -29,6 +29,8 @@ def nightly(sha):
         ref = lookup(f"git/ref/tags/{tag}")
         if ref is None:
             return version, True
+        if ref["object"].get("type") == "tag":
+            ref = lookup(f"git/tags/{ref['object']['sha']}")
         if ref["object"]["sha"] != sha:
             continue
         release = lookup(f"releases/tags/{tag}")
@@ -70,7 +72,9 @@ def metadata(env):
 
     if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", version):
         raise ValueError("Invalid release version")
-    return dict(tag=tag, version=version, pkgver=version.replace("-", "_"),
+    name = "kephal-nightly" if tag.startswith("nightly-") else "kephal"
+    arch_file = f"{name}-{version.replace('-', '_')}-1-x86_64.pkg.tar.zst"
+    return dict(tag=tag, version=version, arch_file=arch_file,
                 prerelease=prerelease, should_build=build, should_publish=publish)
 
 

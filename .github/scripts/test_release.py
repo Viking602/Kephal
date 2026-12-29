@@ -22,7 +22,8 @@ class ReleaseTest(unittest.TestCase):
         return release.metadata(dict(GITHUB_EVENT_NAME=event, GITHUB_SHA=SHA, **env))
 
     def test_first_nightly_or_changed_commit(self):
-        self.assertEqual(self.resolve(), dict(tag=TAG, version=SHA[:7], pkgver=SHA[:7],
+        self.assertEqual(self.resolve(), dict(tag=TAG, version=SHA[:7],
+                                              arch_file="kephal-nightly-8ba0c35-1-x86_64.pkg.tar.zst",
                                               should_build=True, should_publish=True, prerelease=True))
         self.lookup.assert_called_once_with(f"git/ref/tags/{TAG}")
 
@@ -37,6 +38,12 @@ class ReleaseTest(unittest.TestCase):
         item["prerelease"] = False
         with self.assertRaises(ValueError):
             self.resolve()
+
+    def test_annotated_tag_points_to_the_same_nightly(self):
+        self.data[f"git/ref/tags/{TAG}"] = {"object": {"type": "tag", "sha": "annotated"}}
+        self.data["git/tags/annotated"] = {"object": {"sha": SHA}}
+        self.data[f"releases/tags/{TAG}"] = dict(draft=False, prerelease=True)
+        self.assertFalse(self.resolve()["should_build"])
 
     def test_collision_does_not_replace_an_unrelated_tag(self):
         self.data[f"git/ref/tags/{TAG}"] = {"object": {"sha": SHA[:7] + "0" * 33}}
@@ -58,7 +65,7 @@ class ReleaseTest(unittest.TestCase):
             result = self.resolve("push", GITHUB_REF_TYPE="tag", GITHUB_REF_NAME=tag)
             self.assertTrue(result["should_publish"])
             self.assertEqual(result["prerelease"], pre)
-            self.assertEqual(result["pkgver"], tag[1:].replace("-", "_"))
+            self.assertEqual(result["arch_file"], f"kephal-{tag[1:].replace('-', '_')}-1-x86_64.pkg.tar.zst")
         self.assertFalse(self.resolve("workflow_dispatch", INPUT_PUBLISH="true")["should_publish"])
         preview = self.resolve("workflow_dispatch", INPUT_PUBLISH="true", INPUT_VERSION="V1.2.3",
                                INPUT_PRERELEASE="true")

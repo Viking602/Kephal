@@ -81,10 +81,10 @@ jobs:
           NIX="false"
           # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
           # With pipefail that turns a successful match into a skipped job.
-          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/scripts/test-macos\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/scripts/test-macos\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
           if grep -Eq '^(protocol/|shared/|zig-tailnet/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
@@ -109,7 +109,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -141,14 +141,9 @@ jobs:
 
       - name: Test daemon
         working-directory: daemon
-        timeout-minutes: ${{ runner.os == 'macOS' && 6 || 20 }}
+        timeout-minutes: 20
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            zig build test -Dlive-tests=true --summary all
-          else
-            zig build test --test-timeout 120s --summary all
-          fi
+        run: zig build test --test-timeout 120s --summary all
 
   gui-check:
     name: Zig GUI Unit Checks (${{ matrix.os }})
@@ -158,12 +153,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ matrix.os == 'macos-latest' && inputs.run_macos_memory_benchmark && '0' || '1' }}
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -183,7 +176,7 @@ jobs:
 
       # Fast, deterministic CPU-only GUI unit test modules (full release GUI binaries are built in release.yml).
       - name: GUI unit tests (core / rich / app)
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -222,8 +215,30 @@ jobs:
           bash -n scripts/fetch-ghostty-vt.sh
           desktop-file-validate packaging/linux/kephal.desktop
 
+  # On PRs, release.yml runs both suites on the runner that builds the DMGs.
+  macos-check:
+    name: macOS ARM64 tests
+    needs: changes
+    if: github.event_name != 'pull_request' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ inputs.run_macos_memory_benchmark && '0' || '1' }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Test macOS modules
+        timeout-minutes: 15
+        env:
+          TEST_CORE: ${{ needs.changes.outputs.core }}
+          TEST_GUI: ${{ needs.changes.outputs.gui }}
+        run: bash .github/scripts/test-macos.sh
+
       - name: Compare macOS workbench memory (manual benchmark)
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.run_macos_memory_benchmark
+        if: github.event_name == 'workflow_dispatch' && inputs.run_macos_memory_benchmark
         timeout-minutes: 60
         shell: bash
         run: |
