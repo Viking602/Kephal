@@ -338,8 +338,8 @@ fn openWithSystem(a: Allocator, target: []const u8) !void {
     th.detach();
 }
 
-fn browserEngineEnvironment(a: Allocator) !std.process.Environ.Map {
-    var env = try workspace.processEnviron().createMap(a);
+fn browserEngineEnvironment(a: Allocator, inherited: std.process.Environ) !std.process.Environ.Map {
+    var env = try inherited.createMap(a);
     errdefer env.deinit();
     for ([_][]const u8{
         "CLAUDECODE",
@@ -1288,6 +1288,10 @@ pub const BrowserManager = struct {
 
     /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over local NDJSON IPC.
     pub fn ensureRunning(self: *BrowserManager) !void {
+        return self.ensureRunningWithEnv(workspace.processEnviron());
+    }
+
+    fn ensureRunningWithEnv(self: *BrowserManager, inherited: std.process.Environ) !void {
         const io0 = std.Io.Threaded.global_single_threaded.io();
         self.start_mu.lockUncancelable(io0);
         defer self.start_mu.unlock(io0);
@@ -1346,7 +1350,7 @@ pub const BrowserManager = struct {
             owned_start = 7;
         }
         for (proxy_sw) |sw| try argv.append(a, try std.fmt.allocPrint(a, "--proxy-switch={s}", .{sw}));
-        var child_env = try browserEngineEnvironment(a);
+        var child_env = try browserEngineEnvironment(a, inherited);
         defer child_env.deinit();
         var child = std.process.spawn(io, .{
             .argv = argv.items,
@@ -2671,19 +2675,14 @@ test "languageTagFor maps app languages to engine tags" {
 test "BrowserManager passes inherited runtime environment to the browser engine without agent tokens" {
     if (builtin.os.tag == .windows) return;
     const a = std.testing.allocator;
-    const EnvC = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-
-    var env = try browserEngineEnvironment(a);
+    var env = try browserEngineEnvironment(a, workspace.processEnviron());
     defer env.deinit();
     if (std.c.getenv("PATH")) |path| {
         try std.testing.expectEqualStrings(std.mem.span(path), env.get("PATH") orelse return error.MissingPath);
     }
     try std.testing.expect(env.get("KEPHAL_WORKSPACE_TOKEN") == null);
 
-    // Spawn a mock browser engine via ensureRunning() and verify it receives CEF_PATH / PATH
+    // Spawn a mock browser engine and verify it receives CEF_PATH / PATH
     // while internal agent-session tokens are stripped.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2706,24 +2705,18 @@ test "BrowserManager passes inherited runtime environment to the browser engine 
     defer a.free(engine_z);
     _ = std.c.chmod(engine_z.ptr, 0o755);
 
-    const prev_cef = if (std.c.getenv("CEF_PATH")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        if (prev_cef) |v| {
-            _ = EnvC.setenv("CEF_PATH", v.ptr, 1);
-            a.free(v);
-        } else {
-            _ = EnvC.unsetenv("CEF_PATH");
-        }
-    }
-    _ = EnvC.setenv("CEF_PATH", "/nix/store/fake-cef-158", 1);
-    _ = EnvC.setenv("KEPHAL_WORKSPACE_TOKEN", "secret-token", 1);
-    defer _ = EnvC.unsetenv("KEPHAL_WORKSPACE_TOKEN");
+    // Keep the process environment stable for other tests and shared spawn I/O.
+    const inherited: std.process.Environ = .{ .block = .{ .slice = &.{
+        "PATH=/usr/bin:/bin",
+        "CEF_PATH=/nix/store/fake-cef-158",
+        "KEPHAL_WORKSPACE_TOKEN=secret-token",
+    } } };
 
     var bm = try BrowserManager.init(a, dir_path, "");
     defer bm.deinit();
     a.free(bm.engine_bin);
     bm.engine_bin = try a.dupe(u8, engine_path);
-    try std.testing.expectError(error.BrowserEngineStartFailed, bm.ensureRunning());
+    try std.testing.expectError(error.BrowserEngineStartFailed, bm.ensureRunningWithEnv(inherited));
 
     const dumped = try tmp.dir.readFileAlloc(std.testing.io, "env.txt", a, .limited(1024));
     defer a.free(dumped);
