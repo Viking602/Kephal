@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("desktop.zig");
 const browser = @import("browser.zig");
+const provider_sync = @import("provider_sync.zig");
 const bots = @import("bot.zig");
 const rich = @import("rich");
 const shm = rich.browser_shm;
@@ -131,6 +132,7 @@ pub const Models = struct {
     tailnet: @import("tailnet.zig").Model = .{},
     relay: ?p.RelayStatus = null,
     provider_status: Str = "",
+    provider_syncs: root.settings.ProviderSync.Map = .empty,
     settings_json: ?[]u8 = null,
     settings_projection: ?std.json.Parsed(SettingsProjection) = null,
     settings_projection_dirty: bool = true,
@@ -154,7 +156,6 @@ pub const Models = struct {
     deferred_settings_save: bool = false,
     fetch_ticket: ?u64 = null,
     fetch_id: ?[]u8 = null,
-    fetch_auto_save: bool = false,
     fetched_provider: Str = "",
     fetched_models: []const p.CustomModelEntry = &.{},
     fetched_json: ?std.json.Value = null,
@@ -236,6 +237,8 @@ pub const Models = struct {
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
+        for (m.provider_syncs.keys()) |id| a.free(id);
+        m.provider_syncs.deinit(a);
         if (m.commit_hash) |h| a.free(h);
         if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
         if (m.subagent_native_run.len > 0) a.free(m.subagent_native_run);
@@ -366,6 +369,7 @@ pub fn project(d: *D) void {
     d.work.machines = m.tailnet.machines(d.c.now);
     view.relay = m.relay;
     view.provider_status = m.provider_status;
+    view.provider_syncs = &m.provider_syncs;
     view.updater = m.updater;
     view.computer = m.computer;
     if (m.computer_install) |job| {
@@ -2547,53 +2551,73 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
     projectCliLabels(d);
 }
 
-/// Fresh upstream discovery result: upstream metadata is the source of truth so
-/// re-fetching always picks up newly added/updated models and drops removed ones,
-/// while preserving only the user's local `enabled` and `agents` preferences for
-/// models that still exist upstream.
-fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value) !std.json.Value {
+/// Refresh upstream metadata, retaining local toggles, agent restrictions and
+/// extensions. On first discovery, also keep models explicitly entered in the
+/// wizard that the endpoint doesn't advertise. Retired preset rows can drop.
+pub fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value, wizard_defaults: ?[]const p.CustomModelEntry) !std.json.Value {
     if (response != .object) return error.InvalidModels;
     var models = response.object.get("models") orelse .null;
     if (models == .null) models = .{ .array = std.json.Array.init(a) };
     if (models != .array) return error.InvalidModels;
+    if (models.array.items.len == 0) return models;
     const saved = try parse(struct { settings: struct { model_providers: ?[]const struct { id: Str, models: ?[]const std.json.Value = null } = null } }, a, json orelse return models);
     for (saved.settings.model_providers orelse &.{}) |provider| {
         if (!same(id, provider.id)) continue;
-        // Build lookup of previously saved model entries so we preserve user toggles without clobbering fresh upstream metadata.
+        var original: std.StringArrayHashMapUnmanaged(std.json.Value) = .empty;
+        for (provider.models orelse &.{}) |configured| {
+            if (configured != .object) continue;
+            const key = configured.object.get("id") orelse continue;
+            if (key == .string) try original.put(a, key.string, configured);
+        }
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (models.array.items) |*row| {
-            if (row.* != .object) continue;
-            const model_id = row.object.get("id") orelse continue;
-            if (model_id != .string) continue;
-            var matched = false;
-            for (provider.models orelse &.{}) |configured| {
-                if (configured != .object) continue;
-                const key = configured.object.get("id") orelse continue;
-                if (key != .string or !same(model_id.string, key.string)) continue;
-                matched = true;
-                if (configured.object.get("enabled")) |en| if (en == .bool) {
-                    try row.object.put(a, "enabled", en);
-                };
-                if (configured.object.get("agents")) |ag| if (ag == .array and ag.array.items.len > 0) {
+            if (row.* != .object) return error.InvalidModels;
+            const key = row.object.get("id") orelse return error.InvalidModels;
+            if (key != .string or (try seen.getOrPut(a, key.string)).found_existing) return error.InvalidModels;
+            const configured = original.get(key.string) orelse {
+                try row.object.put(a, "enabled", .{ .bool = true });
+                continue;
+            };
+            var fields = configured.object.iterator();
+            while (fields.next()) |kv| {
+                const name = kv.key_ptr.*;
+                const value = kv.value_ptr.*;
+                if (same(name, "agents") and value == .array and value.array.items.len > 0) {
                     var clean = std.json.Array.init(a);
-                    for (ag.array.items) |it| {
+                    for (value.array.items) |it| {
                         if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
                         try clean.append(it);
                     }
-                    if (clean.items.len > 0) {
-                        try row.object.put(a, "agents", .{ .array = clean });
-                    } else {
-                        try row.object.put(a, "enabled", .{ .bool = false });
-                    }
-                };
-                break;
+                    if (clean.items.len > 0) try row.object.put(a, name, .{ .array = clean });
+                } else if (same(name, "enabled") or !row.object.contains(name) and !isModelField(name)) {
+                    try row.object.put(a, name, value);
+                }
             }
-            // Newly discovered upstream models default to enabled.
-            if (!matched) try row.object.put(a, "enabled", .{ .bool = true });
+            if (configured.object.get("agents")) |agents| {
+                if (agents == .array and agents.array.items.len != 0 and !row.object.contains("agents"))
+                    try row.object.put(a, "enabled", .{ .bool = false });
+            }
+        }
+        if (wizard_defaults) |defaults| {
+            for (original.keys(), original.values()) |key, entry| {
+                if (seen.contains(key)) continue;
+                for (defaults) |preset| {
+                    if (same(key, preset.id)) break;
+                } else try models.array.append(entry);
+            }
         }
         break;
     }
     return models;
 }
+
+fn isModelField(name: Str) bool {
+    inline for (@typeInfo(p.CustomModelEntry).@"struct".field_names) |field| {
+        if (same(name, field)) return true;
+    }
+    return false;
+}
+
 pub fn showUpdateHint(d: *D) void {
     d.noticeKind(.info, d.modal.local("Check GitHub Releases for the latest version.", "请前往 GitHub Releases 查看最新版本。"));
 }
@@ -2854,6 +2878,7 @@ fn consume(d: *D, node: *const Item) !void {
         d.c.requestFrame();
     }
     if (same(method, "runtime.commands")) return runtimeCommandsReply(d, node);
+    if (provider_sync.consume(d, node)) return;
     const surface_ensure = same(method, "browser.ensure") and m.browser_recovery.ticket == node.ticket;
     if (!surface_ensure and same(method, "browser.ensure") and std.mem.indexOf(u8, node.params_json, "\"force\":true") == null) return;
     if (surface_ensure) {
@@ -3223,7 +3248,6 @@ fn consume(d: *D, node: *const Item) !void {
         dag_run_get: Str,
         dag_run_list,
         settings_get,
-        save_fetched_provider: Str,
     };
     var post_commit: PostCommit = .none;
     var reveal: ?p.BrowserReveal = null;
@@ -4051,8 +4075,7 @@ fn consume(d: *D, node: *const Item) !void {
                 }
             } else {
                 if (node.ticket != m.fetch_ticket) return;
-                const auto_save = m.fetch_auto_save;
-                m.fetch_auto_save = false;
+                m.fetch_ticket = null;
                 const v = try parse(p.FetchProviderModelsResult, a, bytes);
                 if (v.@"error".len != 0) {
                     m.provider_status = v.@"error";
@@ -4060,7 +4083,7 @@ fn consume(d: *D, node: *const Item) !void {
                 } else {
                     const fetch_id = m.fetch_id orelse return;
                     const id = try a.dupe(u8, fetch_id);
-                    const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes));
+                    const raw = try discoveredModels(a, m.settings_json, id, try parse(std.json.Value, a, bytes), null);
                     const models = try std.json.parseFromValueLeaky([]const p.CustomModelEntry, a, raw, p.parse_options);
                     const status = if (zh)
                         try std.fmt.allocPrint(a, "已刷新 {d} 个模型", .{models.len})
@@ -4072,7 +4095,6 @@ fn consume(d: *D, node: *const Item) !void {
                     m.fetched_models = models;
                     m.provider_status = status;
                     d.noticeKindIcon(.success, status, .check_circle);
-                    if (auto_save) post_commit = .{ .save_fetched_provider = id };
                     break :out .fetched_models;
                 }
             }
@@ -4142,15 +4164,6 @@ fn consume(d: *D, node: *const Item) !void {
         .dag_run_get => |run_id| try d.rpc("dag.run.get", .{ .run_id = run_id }),
         .dag_run_list => try loadDagRuns(d),
         .settings_get => try d.rpc("settings.get", null),
-        .save_fetched_provider => |prov_id| {
-            for (d.modal.data.settings.model_providers orelse &.{}) |existing| {
-                if (!same(existing.id, prov_id)) continue;
-                var updated = existing;
-                updated.models = m.fetched_models;
-                @import("actions.zig").saveProvider(d, updated) catch {};
-                break;
-            }
-        },
     }
 }
 fn patch(a: std.mem.Allocator, v: p.FileDiff) !Str {
@@ -4930,6 +4943,159 @@ test "opening the side terminal waits for attach and respects later focus change
     d.c.layout.focus_trap = null;
     d.focusTerminal();
     try t.expectEqual(root.workspace.terminal_view.viewport_id, d.c.layout.focused.?);
+}
+
+const ProviderTest = struct {
+    const t = std.testing;
+    const initial =
+        \\{"settings_api":2,"settings":{"model_providers":[]}}
+    ;
+    const snapshot =
+        \\{"settings_api":2,"settings":{"model_providers":[{"id":"new","base_url":"http://localhost/v1","headers":{"X-Test":"present"},"api":"multi","models":[{"id":"kept","enabled":false,"agents":["pi"],"context_window":512},{"id":"obsolete"}]}]}}
+    ;
+    const discovered =
+        \\{"models":[{"id":"kept","context_window":8192},{"id":"latest","name":"Latest","native_endpoints":["/v1/responses"]}]}
+    ;
+    fn reply(d: *D, method: Str, ticket: u64, payload: Str) !void {
+        const raw = try std.fmt.allocPrint(d.c.temp(), "{{\"version\":1,\"request_id\":\"r\",\"result\":{s}}}", .{payload});
+        const res = try root.app.ipc_client.framing.decodeResponse(t.allocator, raw, "r");
+        defer res.deinit();
+        const item = Item{ .allocator = d.a, .ticket = ticket, .method = method, .outcome = .{ .rpc = res } };
+        try d.store.consumeCompletion(&item);
+        try consume(d, &item);
+    }
+    fn take(d: *D, method: Str) !*Item {
+        for (0..400) |_| {
+            if (d.worker.?.take()) |item| {
+                errdefer item.deinit();
+                try t.expectEqualStrings(method, item.method);
+                return item;
+            }
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return error.MissingProviderRequest;
+    }
+};
+
+test "first provider sync drops retired presets, keeps hand-added models, and preserves extensions" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const snapshot =
+        \\{"settings":{"model_providers":[{"id":"new","models":[{"id":"kept","enabled":true,"agents":["agy"],"ext":42},{"id":"hand-added","enabled":false},{"id":"obsolete"}]}]}}
+    ;
+    const models = try discoveredModels(a, snapshot, "new", try parse(std.json.Value, a, ProviderTest.discovered), &.{.{ .id = "obsolete" }});
+    try t.expectEqual(3, models.array.items.len);
+    const kept = models.array.items[0].object;
+    try t.expect(!kept.get("enabled").?.bool);
+    try t.expectEqual(42, kept.get("ext").?.integer);
+    try t.expectEqualStrings("hand-added", models.array.items[2].object.get("id").?.string);
+    try t.expect(!models.array.items[2].object.get("enabled").?.bool);
+}
+
+test "rejected provider creation leaves the wizard retryable without fetching" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.modal.new_provider = 1;
+    try ProviderTest.reply(&d, "settings.get", 0, ProviderTest.initial);
+    try @import("actions.zig").saveProvider(&d, .{ .id = "custom-1" });
+    const req = try ProviderTest.take(&d, "providers.save");
+    defer req.deinit();
+    const res = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"r","error":{"code":"invalid","message":"invalid provider"}}
+    , "r");
+    defer res.deinit();
+    try consume(&d, &.{ .allocator = d.a, .method = req.method, .ticket = req.ticket, .outcome = .{ .rpc = res } });
+    try t.expect(d.catalog.provider_syncs.get("custom-1").?.phase == .save_failed);
+    try t.expectEqual(1, d.modal.new_provider.?);
+    try t.expectEqual(req.ticket + 1, d.worker.?.next_ticket);
+}
+
+test "new provider sync uses the confirmed connection once and waits for model persistence" {
+    const t = std.testing;
+    const h = ProviderTest;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    try h.reply(&d, "settings.get", 0, h.initial);
+    try actions.saveProvider(&d, .{ .id = "new", .enabled = true });
+    try actions.saveProvider(&d, .{ .id = "new", .enabled = true });
+    const save = try h.take(&d, "providers.save");
+    defer save.deinit();
+    const job = d.catalog.provider_syncs.getPtr("new").?;
+    try t.expect(job.phase == .saving);
+    try h.reply(&d, "providers.save", save.ticket, "{\"probe\":true,\"quotas\":true}");
+    try t.expect(d.store.refresh_settings and job.phase == .reading);
+    try t.expectEqual(save.ticket + 1, d.worker.?.next_ticket);
+
+    // Emulate a settings readback with no intervening frame projection.
+    d.modal.provider = root.settings.model_studio.providerId("other", false);
+    const read = try d.submit("settings.get", null);
+    (try h.take(&d, "settings.get")).deinit();
+    try h.reply(&d, "settings.get", read, h.snapshot);
+    const request = try h.take(&d, "providers.fetch_models");
+    defer request.deinit();
+    const cfg = try parse(p.FetchProviderModelsParams, d.c.temp(), request.params_json);
+    try t.expectEqualStrings("new", cfg.provider_id);
+    try t.expectEqualStrings("http://localhost/v1", cfg.base_url);
+    try t.expectEqualStrings("present", cfg.headers.?.map.get("X-Test").?);
+    try t.expect(job.phase == .fetching);
+    try h.reply(&d, "settings.get", read, h.snapshot);
+    try actions.fetchProviderModelsEx(&d, .{ .id = "new" }, true);
+    try t.expectEqual(request.ticket + 1, d.worker.?.next_ticket);
+    try h.reply(&d, "providers.fetch_models", request.ticket, h.discovered);
+    const write_req = try h.take(&d, "providers.save");
+    defer write_req.deinit();
+    const written = try parse(p.ProviderConfig, d.c.temp(), write_req.params_json);
+    try t.expectEqualStrings("new", written.id);
+    try t.expect(std.mem.indexOf(u8, write_req.params_json, "base_url") == null);
+    const models = written.models.?;
+    try t.expectEqual(2, models.len);
+    try t.expectEqual(8192, models[0].context_window);
+    try t.expect(!models[0].enabled and models[1].enabled);
+    try t.expectEqualStrings("pi", models[0].agents.?[0]);
+    try t.expectEqualStrings("latest", models[1].id);
+    try t.expect(job.phase == .updating and !d.toast_active);
+    try h.reply(&d, "providers.save", write_req.ticket, "{}");
+    try t.expect(!d.toast_active);
+    const updated = try std.fmt.allocPrint(d.c.temp(), "{{\"settings_api\":2,\"settings\":{{\"model_providers\":[{s}]}}}}", .{write_req.params_json});
+    try h.reply(&d, "settings.get", write_req.ticket + 1, updated);
+    try t.expect(job.phase == .ready and job.count == 2 and d.toast_active);
+    try t.expectEqual(write_req.ticket + 1, d.worker.?.next_ticket);
+    try t.expectEqual(root.settings.model_studio.providerId("other", false), d.modal.provider.?);
+}
+
+test "provider sync preserves models on empty or failed fetch and ignores canceled replies" {
+    const t = std.testing;
+    const h = ProviderTest;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    try h.reply(&d, "settings.get", 0, h.snapshot);
+    const cfg = d.store.settings.?.value.settings.model_providers.?[0];
+    for ([_]Str{ "{\"models\":[]}", "{\"error\":\"offline\"}", "{\"models\":[{}]}" }) |payload| {
+        try actions.fetchProviderModelsEx(&d, cfg, true);
+        const req = try h.take(&d, "providers.fetch_models");
+        defer req.deinit();
+        try h.reply(&d, "providers.fetch_models", req.ticket, payload);
+        try t.expect(!provider_sync.busy(&d, "new"));
+        try t.expectEqualStrings(h.snapshot, d.catalog.settings_json.?);
+        try t.expectEqual(req.ticket + 1, d.worker.?.next_ticket);
+    }
+    try actions.fetchProviderModelsEx(&d, cfg, true);
+    const req = try h.take(&d, "providers.fetch_models");
+    defer req.deinit();
+    try actions.deleteProvider(&d, "new");
+    (try h.take(&d, "providers.delete")).deinit();
+    const after = d.worker.?.next_ticket;
+    try h.reply(&d, "providers.fetch_models", req.ticket, h.discovered);
+    try t.expectEqual(after, d.worker.?.next_ticket);
+    try t.expect(!d.catalog.provider_syncs.contains("new"));
 }
 
 test "empty browser panes need no engine or frame connection and late failures stay silent" {

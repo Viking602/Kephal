@@ -476,6 +476,28 @@ pub const MarketItem = struct {
     update_available: bool = false,
     compat: ?protocol.PiCompatReport = null,
 };
+/// One entry per provider, independent of the selected card or wizard.
+pub const ProviderSync = struct {
+    pub const Map = std.StringArrayHashMapUnmanaged(ProviderSync);
+    pub const Phase = enum { idle, saving, reading, fetching, updating, ready, save_failed, fetch_failed, empty };
+
+    phase: Phase = .idle,
+    ticket: ?u64 = null,
+    added: bool = false,
+    /// Static preset entries distinguish wizard defaults from hand-added models.
+    wizard_defaults: ?[]const protocol.CustomModelEntry = null,
+    count: usize = 0,
+    completed_at: f64 = 0,
+
+    pub fn saving(self: ProviderSync) bool {
+        return self.phase == .saving or self.phase == .reading;
+    }
+
+    pub fn busy(self: ProviderSync) bool {
+        return self.saving() or self.phase == .fetching or self.phase == .updating;
+    }
+};
+
 pub const SettingsData = struct {
     // Projects are in most-recent-first order. Pinned entries retain that order.
     projects: []const protocol.Project = &.{},
@@ -550,9 +572,16 @@ pub const SettingsData = struct {
     system_reduce_transparency: bool = false,
     custom_wallpapers: []const CustomWallpaper = &.{},
     provider_status: Str = "",
+    provider_syncs: ?*const ProviderSync.Map = null,
     sandbox_status: Str = "",
     sandbox_test_result: ?protocol.SandboxTestResult = null,
     proxy_status: ?protocol.ProxyStatus = null,
+
+    pub fn providerSync(data: *const SettingsData, provider_id: Str) ProviderSync {
+        const syncs = data.provider_syncs orelse return .{};
+        return syncs.get(provider_id) orelse .{};
+    }
+
     /// Refresh borrowed store projections after a store update and before painting.
     pub fn fromStore(store: *const app.AppStore) SettingsData {
         const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
@@ -663,6 +692,8 @@ pub const SettingsState = struct {
     capability_filter: usize = 0,
     provider_config_open: bool = true,
     provider_wizard_step: u8 = 0,
+    provider_wizard_defaults: []const protocol.CustomModelEntry = &.{},
+    reveal_added_provider: bool = false,
     provider_show_key: bool = false,
     provider_headers_open: bool = false,
     provider_header_rows: usize = 0,
