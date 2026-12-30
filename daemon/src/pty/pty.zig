@@ -2180,17 +2180,29 @@ pub const CliConfig = struct {
 };
 
 pub const CliTab = struct {
-    block_id: []u8,
-    parent_id: []u8,
-    project_id: []u8,
-    agent_kind: []u8,
-    title: []u8,
-    host_kind: []u8,
-    host_label: []u8,
-    shell_label: []u8,
-    shell_path: []u8,
-    cwd: []u8,
-    initial_prompt: []u8,
+    const Fields = struct {
+        block_id: []const u8,
+        parent_id: []const u8,
+        project_id: []const u8,
+        agent_kind: []const u8,
+        title: []const u8,
+        shell_label: []const u8,
+        shell_path: []const u8,
+        cwd: []const u8,
+        initial_prompt: []const u8 = "",
+    };
+
+    block_id: []u8 = &.{},
+    parent_id: []u8 = &.{},
+    project_id: []u8 = &.{},
+    agent_kind: []u8 = &.{},
+    title: []u8 = &.{},
+    host_kind: []const u8 = "builtin",
+    host_label: []const u8 = "Built-in",
+    shell_label: []u8 = &.{},
+    shell_path: []u8 = &.{},
+    cwd: []u8 = &.{},
+    initial_prompt: []u8 = &.{},
     focused: bool = false,
     session: ?*PtySession = null,
     /// Split panes of this tab. Null until the first pane RPC.
@@ -2202,17 +2214,7 @@ pub const CliTab = struct {
             s.stop(force_kill);
             s.release();
         }
-        a.free(self.block_id);
-        a.free(self.parent_id);
-        a.free(self.project_id);
-        a.free(self.agent_kind);
-        a.free(self.title);
-        a.free(self.host_kind);
-        a.free(self.host_label);
-        a.free(self.shell_label);
-        a.free(self.shell_path);
-        a.free(self.cwd);
-        a.free(self.initial_prompt);
+        inline for (@typeInfo(Fields).@"struct".field_names) |name| a.free(@field(self, name));
         a.destroy(self);
     }
 };
@@ -2448,6 +2450,20 @@ pub const PtyManager = struct {
         std.log.info("pty keeper: took back {s} ({s}, pid {d})", .{ rec.block_id, rec.agent_kind, claimed.pid });
     }
 
+    /// Reserve the slot and own every string before starting a reader. Once
+    /// the session takes the descriptors, publishing the tab cannot fail.
+    fn prepareCliTabLocked(self: *PtyManager, fields: CliTab.Fields) !*CliTab {
+        const a = self.allocator;
+        try self.cli_tabs.ensureUnusedCapacity(a, 1);
+        const tab = try a.create(CliTab);
+        tab.* = .{};
+        errdefer tab.deinit(a, false);
+        inline for (@typeInfo(CliTab.Fields).@"struct".field_names) |name| {
+            @field(tab, name) = try a.dupe(u8, @field(fields, name));
+        }
+        return tab;
+    }
+
     fn adoptCliTab(self: *PtyManager, rec: KeeperRecord, claimed: keeper.Claimed) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         try self.lockForSpawn(io);
@@ -2455,36 +2471,31 @@ pub const PtyManager = struct {
         const a = self.allocator;
         const cols: u16 = if (rec.cols > 0) rec.cols else 80;
         const rows: u16 = if (rec.rows > 0) rec.rows else 24;
-        const block_id = try a.dupe(u8, rec.block_id);
-        errdefer a.free(block_id);
-        const sess = try PtySession.adopt(a, block_id, claimed, .{
-            .cwd = rec.cwd,
+        const tab = try self.prepareCliTabLocked(.{
+            .block_id = rec.block_id,
+            .parent_id = rec.parent_id,
+            .project_id = rec.project_id,
             .agent_kind = rec.agent_kind,
             .title = rec.title,
+            .shell_label = rec.shell_label,
+            .shell_path = rec.shell_path,
+            .cwd = rec.cwd,
+        });
+        errdefer tab.deinit(a, false);
+        const sess = try PtySession.adopt(a, tab.block_id, claimed, .{
+            .cwd = tab.cwd,
+            .agent_kind = tab.agent_kind,
+            .title = tab.title,
             .cols = cols,
             .rows = rows,
             .on_exit = onCliSessionExit,
             .on_exit_ctx = self,
-            .pane_key = block_id,
+            .pane_key = tab.block_id,
             .pane_scope = "cli",
             .workers = &self.workers,
         });
-        const tab = try a.create(CliTab);
-        tab.* = .{
-            .block_id = block_id,
-            .parent_id = try a.dupe(u8, rec.parent_id),
-            .project_id = try a.dupe(u8, rec.project_id),
-            .agent_kind = try a.dupe(u8, rec.agent_kind),
-            .title = try a.dupe(u8, rec.title),
-            .host_kind = try a.dupe(u8, "builtin"),
-            .host_label = try a.dupe(u8, "Built-in"),
-            .shell_label = try a.dupe(u8, rec.shell_label),
-            .shell_path = try a.dupe(u8, rec.shell_path),
-            .cwd = try a.dupe(u8, rec.cwd),
-            .initial_prompt = try a.dupe(u8, ""),
-            .session = sess,
-        };
-        try self.cli_tabs.append(a, tab);
+        tab.session = sess;
+        self.cli_tabs.appendAssumeCapacity(tab);
         const seq = blockSeq(rec.block_id);
         if (seq >= self.next_block_seq) self.next_block_seq = seq + 1;
         // The new daemon has an empty screen: a size change makes the program
@@ -2955,7 +2966,21 @@ pub const PtyManager = struct {
         const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
         const ksock = try self.keeperSockAllocLocked(a, block_id);
         defer if (ksock) |k| a.free(k);
-        const sess = try self.spawnCliPtyLocked(block_id, .{
+        const last_copy = try a.dupe(u8, block_id);
+        errdefer a.free(last_copy);
+        const tab = try self.prepareCliTabLocked(.{
+            .block_id = block_id,
+            .parent_id = parent_id,
+            .project_id = project_id,
+            .agent_kind = agent_kind,
+            .title = title,
+            .shell_label = sh.label,
+            .shell_path = sh.path,
+            .cwd = resolved_cwd,
+            .initial_prompt = initial_prompt,
+        });
+        errdefer tab.deinit(a, false);
+        tab.session = try self.spawnCliPtyLocked(block_id, .{
             .shell_path = sh.path,
             .cwd = resolved_cwd,
             .agent_kind = agent_kind,
@@ -2972,38 +2997,15 @@ pub const PtyManager = struct {
             .keeper_exe = if (ksock != null) self.keeper_exe else "",
             .keeper_sock = ksock orelse "",
         });
-        errdefer {
-            sess.stop(true);
-            sess.release();
-        }
-
-        const tab = try a.create(CliTab);
-        errdefer a.destroy(tab);
-        tab.* = .{
-            .block_id = block_id,
-            .parent_id = try a.dupe(u8, parent_id),
-            .project_id = try a.dupe(u8, project_id),
-            .agent_kind = try a.dupe(u8, agent_kind),
-            .title = try a.dupe(u8, title),
-            .host_kind = try a.dupe(u8, "builtin"),
-            .host_label = try a.dupe(u8, "Built-in"),
-            .shell_label = try a.dupe(u8, sh.label),
-            .shell_path = try a.dupe(u8, sh.path),
-            .cwd = try a.dupe(u8, resolved_cwd),
-            .initial_prompt = try a.dupe(u8, initial_prompt),
-            .focused = true,
-            .session = sess,
-        };
 
         for (self.cli_tabs.items) |other| other.focused = false;
-        try self.cli_tabs.append(a, tab);
+        tab.focused = true;
+        self.cli_tabs.appendAssumeCapacity(tab);
         if (ksock) |k| self.saveKeeperRecord(tab, k);
 
-        const last_copy = try a.dupe(u8, block_id);
         if (self.last_spawned_block_id.len > 0) a.free(self.last_spawned_block_id);
         self.last_spawned_block_id = last_copy;
-
-        return try a.dupe(u8, block_id);
+        return block_id;
     }
 
     /// Replace the display title of a CLI tab. Returns false when the tab is gone.
@@ -4006,6 +4008,38 @@ test "Codex CLI uses its private profile on open, reopen and fresh attach" {
             if (std.mem.indexOf(u8, delta.bytes, "PRIVATE_PROFILE") != null) break;
         } else return error.MissingCodexProfile;
     }
+}
+
+test "reclaiming a CLI tab transfers keeper descriptors only after all allocations succeed" {
+    if (!keeper.supported) return error.SkipZigTest;
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var mgr: PtyManager = .{ .allocator = a };
+            defer mgr.deinit();
+            // No process is needed. An idle pipe keeps the reader waiting
+            // until shutdown detaches the tab, just like a quiet keeper.
+            const pipe = try unix_pty.wakePipe();
+            mgr.adoptCliTab(.{
+                .block_id = "vpty-7",
+                .project_id = "project",
+                .parent_id = "parent",
+                .title = "reclaimed shell",
+                .shell_path = "/bin/sh",
+                .shell_label = "sh",
+                .cwd = "/",
+                .rows = 1,
+            }, .{ .master = pipe[0], .sock = pipe[1], .pid = 0 }) catch |err| {
+                unix_pty.closePipe(pipe);
+                try std.testing.expectEqual(0, mgr.cli_tabs.items.len);
+                return err;
+            };
+            const session = mgr.retainCliSession("vpty-7") orelse return error.MissingCliSession;
+            defer session.release();
+            try std.testing.expect(session.hasKeeper());
+            try std.testing.expectEqualStrings("reclaimed shell", session.title);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "PtyManager.deinit drains a removed tab's exit callback and rejects a late attach" {
