@@ -498,7 +498,7 @@ pub fn buttonInk(p: Palette, tone: ButtonTone, disabled: bool) Color {
 
 /// Leave a gap so the ring is visible even when it matches the primary fill.
 pub fn buttonFocus(c: *C, r: Rect, radius: f32) !void {
-    const width: f32 = if (theme.system_high_contrast) 2 else 1.5;
+    const width: f32 = theme.focusRingWidth();
     const outset = 2 + width;
     try c.border(r.outset(.all(outset)), radius + outset, clear, buttonInk(c.palette, .glass, false), width);
 }

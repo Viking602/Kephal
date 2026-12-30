@@ -162,6 +162,11 @@ pub const Palette = struct {
 // Accessed only by the UI thread. Settings and workbench resolve palettes independently.
 pub threadlocal var system_high_contrast: bool = false;
 
+/// Shared DIP width for keyboard rings and focused input borders.
+pub fn focusRingWidth() f32 {
+    return if (system_high_contrast) 2 else 1.5;
+}
+
 /// A translucent tint keeps section rules visible on glass and opaque panels.
 pub fn dividerColor(p: Palette) Color {
     if (system_high_contrast) return withAlpha(p.text, 0.48);

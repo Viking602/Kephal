@@ -1776,6 +1776,10 @@ pub const UiContext = struct {
         }
         try c.scene.box(q, 0, theme.dividerColor(c.palette));
     }
+    pub fn focusRing(c: *UiContext, focused: bool, r: Rect, radius: f32) !void {
+        if (focused and c.focus_visible)
+            try c.border(r, radius, @splat(0), c.palette.focus, theme.focusRingWidth());
+    }
     pub fn border(c: *UiContext, r: Rect, radius: f32, fill: Color, ink: Color, width: f32) !void {
         if (!r.isEmpty()) try c.scene.border(c.pixels(r), radius * c.scale, fill, ink, @splat(width * c.scale), false);
     }
@@ -1941,6 +1945,31 @@ test "rail pill bounds stretch on long jumps, including mid-glide reversals and 
         c.now += 0.4;
         try std.testing.expectEqual(last, try c.elasticPill(1, last, false, 0.05, false));
     }
+}
+
+test "keyboard focus rings scale once and follow system contrast without changing the hit area" {
+    const t = std.testing;
+    const prev = theme.system_high_contrast;
+    defer theme.system_high_contrast = prev;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(240, 160, 2, 1);
+    const area = rect(4, 10, 60, 28);
+    c.focus_visible = false;
+    try c.focusRing(true, area, 14);
+    c.focus_visible = true;
+    try c.focusRing(false, area, 14);
+    try t.expectEqual(0, c.scene.items.items.len);
+    for ([_]bool{ false, true }, 0..) |high, i| {
+        theme.system_high_contrast = high;
+        try c.focusRing(true, area, 14);
+        const item = c.scene.items.items[i].i;
+        try t.expectEqual(if (high) @as(f32, 4) else 3, item.uv[0]);
+        try t.expectEqual(c.palette.focus, item.border);
+    }
+    try t.expectEqual(2, c.scene.items.items.len);
+    _ = try c.finishFrame(false);
+    try t.expectEqual(0, c.animationRate());
 }
 
 test "settled pointer target requests no frames, unfocused visible keeps rendering, and occluded motion pauses" {
