@@ -320,9 +320,10 @@ test "handoff scroll clamps before painting when action rows collapse on resize"
     const wide = try PanelTest.button(tester, "cancel", 2);
     try t.expect(state.handoffs_scroll < old_scroll);
     try t.expectEqual(narrow.bottom(), wide.bottom());
+    const resized_scroll = state.handoffs_scroll;
     try tester.trackpad(wide.x + 8, wide.y + 8, -40);
     try tester.advance(16);
-    try t.expect(state.handoffs_scroll < old_scroll - 40);
+    try t.expectApproxEqAbs(resized_scroll - 40, state.handoffs_scroll, 0.01);
     state.tasks = state.tasks[0..1];
     try tester.advance(16);
     try t.expectEqual(0, state.handoffs_scroll);
