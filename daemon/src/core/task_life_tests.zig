@@ -132,15 +132,25 @@ const Env = struct {
     source: []u8 = &.{},
     target: []u8 = &.{},
 
-    fn create(a: Allocator) !*Env {
+    fn createRoot(a: Allocator) ![:0]u8 {
         // Native workspaces reject Git ancestors. The build cache lives in
         // the source checkout on CI, so keep the daemon data outside it.
         const cwd = std.Io.Dir.cwd();
-        const scratch = @import("../test_tmp.zig").path("task-life");
+        const prefix = @import("../test_tmp.zig").path("task-life");
+        var nonce: [12]u8 = undefined;
+        try io().randomSecure(&nonce);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const scratch = try std.fmt.bufPrint(&buf, "{s}-{s}", .{ prefix, std.fmt.bytesToHex(nonce, .lower) });
         try cwd.createDir(io(), scratch, @import("../agenticfs/path.zig").private_dir);
         errdefer cwd.deleteTree(io(), scratch) catch {};
-        const root = try cwd.realPathFileAlloc(io(), scratch, a);
+        return cwd.realPathFileAlloc(io(), scratch, a);
+    }
+
+    fn create(a: Allocator) !*Env {
+        const cwd = std.Io.Dir.cwd();
+        const root = try createRoot(a);
         errdefer a.free(root);
+        errdefer cwd.deleteTree(io(), root) catch {};
         const data = try std.fs.path.join(a, &.{ root, "data" });
         defer a.free(data);
         try cwd.createDirPath(io(), data);
@@ -167,10 +177,12 @@ const Env = struct {
         d.settings_json = settings;
 
         const env = try a.create(Env);
+        errdefer a.destroy(env);
         env.* = .{ .a = a, .root = root, .front = front, .back = back, .d = d, .subs = subs };
         d.turn_runner_hook = Runner.turn;
         d.turn_runner_hook_ctx = &env.runner;
         env.source = try env.session(front, "Front");
+        errdefer a.free(env.source);
         env.target = try env.session(back, "Back");
         return env;
     }
@@ -282,6 +294,20 @@ fn intField(p: std.json.Parsed(std.json.Value), key: []const u8) i64 {
 }
 
 const check_cmd = "grep -qx 'integration ready' fixture.txt";
+
+test "task fixture roots remain independent when an earlier fixture is still present" {
+    const t = std.testing;
+    const cwd = std.Io.Dir.cwd();
+    const first = try Env.createRoot(t.allocator);
+    defer t.allocator.free(first);
+    defer cwd.deleteTree(io(), first) catch {};
+    const second = try Env.createRoot(t.allocator);
+    defer t.allocator.free(second);
+    defer cwd.deleteTree(io(), second) catch {};
+    try t.expect(!std.mem.eql(u8, first, second));
+    try cwd.access(io(), first, .{});
+    try cwd.access(io(), second, .{});
+}
 
 test "handoff task runs queued -> implementing -> verifying -> ready -> accepted" {
     try verifyHandoff(true);
