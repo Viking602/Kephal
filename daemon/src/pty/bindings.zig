@@ -20,6 +20,13 @@ pub fn deinit(routes: *Routes, a: A) void {
     routes.map.deinit(a);
 }
 
+pub fn forget(routes: *Routes, thread: Str) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    routes.mu.lockUncancelable(io);
+    defer routes.mu.unlock(io);
+    _ = routes.map.remove(fs.hash(thread));
+}
+
 pub fn terminalId(thread: Str, workspace: Str, cwd: Str, epoch: u64) [prefix.len + 32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_]Str{ thread, workspace, cwd }) |part| {

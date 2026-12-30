@@ -256,6 +256,18 @@ test "agenticFS daemon real split shells survive switching and an unsafe suspens
     _ = try app.call("terminal.stop", "", .{ .ThreadID = "thread", .WorkspaceToken = token });
     const moved = field(try app.call("agenticfs.switch", "back", .{ .ThreadID = "thread", .WorkspaceToken = token }), "current");
     _ = try app.call("terminal.stop", "", .{ .ThreadID = "thread", .WorkspaceToken = field(moved, "WorkspaceToken").string });
+
+    // Leave two live groups (including an inactive split) on the thread.
+    const current_b = field(moved, "WorkspaceToken").string;
+    _ = try app.call("terminal.attach", "", .{ .ThreadID = "thread", .WorkspaceToken = current_b });
+    _ = try app.call("terminal.split", "", .{ .ThreadID = "thread", .WorkspaceToken = current_b, .Vertical = true });
+    const selected = field(try app.call("agenticfs.switch", "again", .{ .ThreadID = "thread", .WorkspaceToken = current_b }), "current");
+    const current_a = field(selected, "WorkspaceToken").string;
+    _ = try app.call("terminal.attach", "", .{ .ThreadID = "thread", .WorkspaceToken = current_a });
+    _ = try app.call("thread.delete", "delete", .{ .ThreadID = "thread" });
+    try t.expect(!app.d.pty.bindings.current("thread", current_a));
+    try t.expect(app.d.pty.retainThreadSession(field(selected, "TerminalID").string) == null);
+    try t.expect(app.d.pty.retainThreadSession(field(moved, "TerminalID").string) == null);
 }
 
 test "agenticFS daemon accepting a reviewed change revalidates the exact candidate and does not publish it" {

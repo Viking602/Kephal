@@ -3762,7 +3762,7 @@ pub const Daemon = struct {
             if (self.thread_leases.contains(p.value.ThreadID)) return error.ThreadRunning;
             try self.store.deleteThread(p.value.ThreadID);
             @import("../cua/driver_mcp.zig").closeSession(p.value.ThreadID);
-            _ = self.pty.closeSession(p.value.ThreadID);
+            self.pty.closeThreadTerminals(p.value.ThreadID);
             deleteThreadLockFile(a, self.data_dir, p.value.ThreadID);
             const seq = try self.store.emitEvent("ThreadDeleted", "host", p.value.ThreadID, "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());

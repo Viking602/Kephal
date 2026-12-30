@@ -370,6 +370,9 @@ test "sendInputAlloc encodes text, paste and named keys like Go" {
 pub const PtySession = struct {
     allocator: Allocator,
     id: []u8,
+    // Managed terminal IDs change across workspace switches. The owner
+    // follows the primary pane and is only accessed under PtyManager.mu.
+    thread_owner: ?[64]u8 = null,
     cwd: []u8,
     title: []u8,
     master_fd: if (is_windows) ?*anyopaque else std.c.fd_t,
@@ -2727,10 +2730,31 @@ pub const PtyManager = struct {
     }
 
     pub fn closeSession(self: *PtyManager, id: []const u8) bool {
+        return self.closeOne(id, null);
+    }
+
+    /// Thread deletion also retires inactive workspaces and their split panes.
+    pub fn closeThreadTerminals(self: *PtyManager, thread_id: []const u8) void {
+        self.bindings.forget(thread_id);
+        _ = self.closeSession(thread_id);
+        const owner = @import("../agenticfs/path.zig").hash(thread_id);
+        while (self.closeOne("", owner)) {}
+    }
+
+    fn closeOne(self: *PtyManager, id: []const u8, owner: ?[64]u8) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
-        const removed = self.sessions.fetchRemove(id);
-        const group = self.thread_groups.fetchRemove(id);
+        const key = if (owner) |wanted| blk: {
+            var it = self.sessions.valueIterator();
+            while (it.next()) |item| {
+                const actual = item.*.thread_owner orelse continue;
+                if (std.mem.eql(u8, &actual, &wanted)) break :blk item.*.id;
+            }
+            self.mu.unlock(io);
+            return false;
+        } else id;
+        const removed = self.sessions.fetchRemove(key);
+        const group = self.thread_groups.fetchRemove(key);
         self.mu.unlock(io);
         // terminal.stop stops all panes (docs/terminal-panes.md rule 10).
         if (group) |kv| kv.value.destroy(self.allocator, false);
@@ -2842,11 +2866,12 @@ pub const PtyManager = struct {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
-        try self.requireDirectoryLocked(cwd);
+        const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
+        try self.requireDirectoryLocked(resolved_cwd);
         if (self.sessions.get(thread_id)) |existing| {
             if (!existing.exited.load(.acquire) and !existing.closed.load(.acquire)) {
                 // A live shell cannot be moved by passing a different cwd to attach.
-                if (!std.mem.eql(u8, existing.cwd, cwd)) return error.TerminalWorkspaceChanged;
+                if (!std.mem.eql(u8, existing.cwd, resolved_cwd)) return error.TerminalWorkspaceChanged;
                 if (cols > 0 and rows > 0) existing.resize(cols, rows) catch {};
                 return;
             }
@@ -2862,7 +2887,7 @@ pub const PtyManager = struct {
         defer sh.deinit(self.allocator);
         const sess = try PtySession.spawnEx(self.allocator, thread_id, .{
             .shell_path = sh.path,
-            .cwd = cwd,
+            .cwd = resolved_cwd,
             .agent_kind = "shell",
             .custom_args = sh.custom_args,
             .title = sh.label,
@@ -2874,6 +2899,7 @@ pub const PtyManager = struct {
             .pane_key = caller_thread,
             .owner_live_threads = &self.live_threads,
         });
+        sess.thread_owner = @import("../agenticfs/path.zig").hash(caller_thread);
         errdefer {
             sess.stop(true);
             sess.release();
@@ -3212,6 +3238,7 @@ pub const PtyManager = struct {
                 const old = entry.value_ptr.*;
                 if (old == want) return;
                 want.retain();
+                want.thread_owner = old.thread_owner;
                 entry.key_ptr.* = want.id;
                 entry.value_ptr.* = want;
                 old.release();
@@ -3716,6 +3743,11 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     const global_sess = mgr.retainThreadSession("__global__").?;
     defer global_sess.release();
     try std.testing.expect(global_sess.cwd.len > 0);
+    try mgr.attachThreadTerminal("__global__", "__global__", "", 90, 26, true);
+    const reattached = mgr.retainThreadSession("__global__").?;
+    try std.testing.expect(reattached == global_sess);
+    reattached.release();
+    try std.testing.expectError(error.TerminalWorkspaceChanged, mgr.attachThreadTerminal("__global__", "__global__", "/other", 90, 26, true));
     try std.testing.expect(mgr.closeSession("__global__"));
     try expectSoleOwner(io, global_sess, true);
 }
