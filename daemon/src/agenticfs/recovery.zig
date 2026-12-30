@@ -224,6 +224,51 @@ pub fn separateIndex(w: Workspace, base: afs.git.Base) bool {
     return base.protection == .native and base.source.commit.len != 0 and !fs.eq(w.root, w.index_root);
 }
 
+const WindowsExport = struct {
+    const win = std.os.windows;
+    const File = std.Io.File;
+    extern "kernel32" fn ReOpenFile(handle: win.HANDLE, access: u32, share: u32, flags: u32) callconv(.winapi) win.HANDLE;
+
+    // Zig 0.17.1 reports .default_file for File.Stat.permissions on Windows.
+    fn permissions(file: File) !File.Permissions {
+        var status: win.IO_STATUS_BLOCK = undefined;
+        var info: win.FILE.BASIC_INFORMATION = undefined;
+        if (win.ntdll.NtQueryInformationFile(file.handle, &status, &info, @sizeOf(win.FILE.BASIC_INFORMATION), .Basic) != .SUCCESS)
+            return error.UnavailableFileAttributes;
+        return @fromBackingInt(@as(u32, @bitCast(info.FileAttributes)));
+    }
+
+    fn reopen(file: File, access: u32) !File {
+        const handle = ReOpenFile(file.handle, access, 7, 0); // share read, write and delete
+        if (handle == win.INVALID_HANDLE_VALUE) return error.AccessDenied;
+        return .{ .handle = handle, .flags = .{ .nonblocking = false } };
+    }
+
+    // Git marks loose objects and packs read-only. Windows needs a write
+    // handle to flush. Reopen the pinned file, never a replacement by name.
+    fn sync(file: File) !void {
+        const stat = try file.stat(io());
+        const original = try permissions(file);
+        var attrs = original.toAttributes();
+        if (stat.kind != .file or stat.nlink != 1 or attrs.REPARSE_POINT) return error.UnsafeAgenticHardlink;
+        if (attrs.READONLY) {
+            const metadata = try reopen(file, 0x100); // FILE_WRITE_ATTRIBUTES
+            defer metadata.close(io());
+            attrs.READONLY = false;
+            if (@as(u32, @bitCast(attrs)) == 0) attrs.NORMAL = true;
+            try metadata.setPermissions(io(), @fromBackingInt(@intCast(@as(u32, @bitCast(attrs)))));
+            errdefer metadata.setPermissions(io(), original) catch {};
+            const writer = try reopen(file, 0x40000000); // GENERIC_WRITE
+            defer writer.close(io());
+            try metadata.setPermissions(io(), original);
+            return writer.sync(io());
+        }
+        const writer = try reopen(file, 0x40000000);
+        defer writer.close(io());
+        try writer.sync(io());
+    }
+};
+
 // A Git export can become the only copy after release. checkout-index and
 // the private repository have their own writers. Flush them before publishing
 // the export receipt, without following links into the user's filesystem.
@@ -238,15 +283,38 @@ fn syncGitExport(parent: Dir, name: Str, depth: usize) anyerror!void {
             const file = try dir.openFile(io(), entry.name, .{
                 .follow_symlinks = false,
                 .allow_directory = false,
-                .mode = if (fs.windows) .read_write else .read_only,
             });
             defer file.close(io());
-            try file.sync(io());
+            if (fs.windows) try WindowsExport.sync(file) else try file.sync(io());
         },
         .sym_link => {}, // The containing directory persists the link itself.
         else => return error.UnsupportedAgenticFile,
     };
     try afs.files.syncDir(dir);
+}
+
+test "agenticFS Windows export sync preserves read-only Git object attributes" {
+    if (!fs.windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const original = blk: {
+        const file = try tmp.dir.createFile(io(), "object", .{ .read = true });
+        defer file.close(io());
+        try file.writeStreamingAll(io(), "fixture");
+        var attrs = (try WindowsExport.permissions(file)).toAttributes();
+        attrs.READONLY = true;
+        attrs.NORMAL = false;
+        const expected: std.Io.File.Permissions = @fromBackingInt(@as(u32, @bitCast(attrs)));
+        try file.setPermissions(io(), expected);
+        try std.testing.expectEqual(expected, try WindowsExport.permissions(file));
+        break :blk expected;
+    };
+    try tmp.dir.writeFile(io(), .{ .sub_path = "index", .data = "staged" });
+    try syncGitExport(tmp.dir, ".", 0);
+    const after = try tmp.dir.openFile(io(), "object", .{ .follow_symlinks = false });
+    defer after.close(io());
+    try std.testing.expectEqual(original, try WindowsExport.permissions(after));
+    try std.testing.expectEqual(7, (try after.stat(io())).size);
 }
 
 /// Explicit source + index export. Native work and staged snapshots share

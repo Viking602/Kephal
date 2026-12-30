@@ -432,6 +432,7 @@ pub const Project = struct {
 test {
     _ = @import("tests.zig");
     _ = @import("text_merge.zig");
+    _ = recovery;
 }
 
 /// A live directory is authoritative. Use the same undo journal as merge,

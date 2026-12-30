@@ -157,9 +157,10 @@ pub fn parent(root: Str, path: Str, mode: enum { read, modify, create }) !Dir {
     errdefer dir.close(io());
     while (it.next()) |part| {
         if (creating) {
-            if (dir.createDir(io(), part, .default_dir)) |_| {
-                try @import("files.zig").syncDir(dir);
-            } else |err| if (err != error.PathAlreadyExists) return err;
+            dir.createDir(io(), part, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+            // A previous attempt may have created the directory but failed
+            // to sync its parent. Existence alone is not a durability receipt.
+            try @import("files.zig").syncDir(dir);
         }
         const next = try dir.openDir(io(), part, .{ .follow_symlinks = false, .iterate = syncable and (creating or it.peek() == null) });
         dir.close(io());
