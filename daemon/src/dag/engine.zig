@@ -794,7 +794,12 @@ pub const Engine = struct {
             const ra = r.arena.allocator();
             for (idx) |i| {
                 const attempt = r.nodes[i].attempts;
-                r.extra[i].output_rel = std.fmt.allocPrint(ra, "{s}/{d}.log", .{ safeName(ra, r.g.ids[i]), attempt }) catch "";
+                // The graph order is fixed by the run snapshot. A distinct
+                // filename avoids collisions with normalized shell node IDs.
+                r.extra[i].output_rel = switch (r.g.exec[i]) {
+                    .agent, .judge => std.fmt.allocPrint(ra, ".agent-{d}-{d}.log", .{ i, attempt }) catch "",
+                    .shell, .human => std.fmt.allocPrint(ra, "{s}/{d}.log", .{ safeName(ra, r.g.ids[i]), attempt }) catch "",
+                };
                 r.extra[i].run_ref = "";
                 dagstore.insertAttempt(st, r.id, r.g.ids[i], attempt, r.nodes[i].iterations, r.extra[i].output_rel, now) catch {};
                 if (r.g.exec[i] == .human) {
@@ -1304,6 +1309,11 @@ fn workerMain(j: *Job) void {
         },
         .human => unreachable,
     };
+    if (j.exec != .shell) switch (outcome) {
+        .failed, .timeout_cancelled => |msg| writeAgentLog(j, msg),
+        .interrupted => |x| writeAgentLog(j, x.msg),
+        .ok, .cancelled => {},
+    };
     eng.onJobDone(j, outcome, thread_id, agent_run);
     j.arena.deinit();
     eng.allocator.destroy(j);
@@ -1465,6 +1475,18 @@ test "single-output Jev judge requires affirmative probability and configured co
     try std.testing.expect(!jevMayProceed(0.5, 0));
     try std.testing.expect(!jevMayProceed(0.7, 0.8));
     try std.testing.expect(jevMayProceed(0.8, 0.8));
+}
+
+/// Write the error of a failed agent or judge attempt to its node log. The
+/// node thread holds the transcript, but a turn that fails before the CLI
+/// starts has no transcript. The run result and `kephal flow logs` point to
+/// this file.
+fn writeAgentLog(j: *Job, msg: []const u8) void {
+    const io = gio();
+    // start() owns the run directory. A worker finishing after run.delete
+    // must never recreate it or replace a file that is already there.
+    const line = std.fmt.allocPrint(j.arena.allocator(), "{s}\n", .{msg}) catch return;
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.log_path, .data = line, .flags = .{ .exclusive = true } }) catch {};
 }
 
 fn watchdog(j: *Job, deadline_ms: i64) void {
@@ -1630,18 +1652,21 @@ fn ensureHeadlessProject(eng: *Engine) !void {
     try st.upsertProject(headless_project, path, json);
 }
 
-fn markThreadRole(eng: *Engine, thread_id: []const u8) void {
+/// Both the executor (thread JSON) and file RPCs (worktree column) must use
+/// the run directory, including for legacy "__dag_headless__" projects.
+fn bindRunDirectory(eng: *Engine, thread_id: []const u8, cwd: []const u8) !void {
+    if (cwd.len == 0) return;
     const st = eng.store();
     const a = eng.allocator;
-    const raw = (st.getThreadJsonAlloc(thread_id) catch return) orelse return;
+    const raw = (try st.getThreadJsonAlloc(thread_id)) orelse return error.NotFound;
     defer st.allocator.free(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return;
-    parsed.value.object.put(parsed.arena.allocator(), "Role", .{ .string = "dag-node" }) catch return;
-    const out = std.json.Stringify.valueAlloc(a, parsed.value, .{}) catch return;
+    if (parsed.value != .object) return error.InvalidState;
+    try parsed.value.object.put(parsed.arena.allocator(), "Worktree", .{ .string = cwd });
+    const out = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
     defer a.free(out);
-    st.updateThreadJson(thread_id, out) catch {};
+    try st.updateWorkspaceThread(thread_id, cwd, out);
 }
 
 fn rpcId(a: Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
@@ -1669,7 +1694,17 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
         defer d.actor_mu.unlock(io);
         ensureHeadlessProject(eng) catch |e| return errRes(a, "headless project", e);
     }
-    const tparams = std.json.Stringify.valueAlloc(a, .{ .ProjectID = project, .Title = req.title, .Runtime = req.runtime, .Model = req.model, .Effort = req.effort }, .{}) catch |e| return errRes(a, "params", e);
+    // The DAG already selected a shared run directory. Inheriting the project's
+    // isolation default would allocate a separate checkout for every node.
+    const tparams = std.json.Stringify.valueAlloc(a, .{
+        .ProjectID = project,
+        .Title = req.title,
+        .Runtime = req.runtime,
+        .Model = req.model,
+        .Effort = req.effort,
+        .Role = "dag-node",
+        .WorkspaceMode = "local",
+    }, .{}) catch |e| return errRes(a, "params", e);
     defer a.free(tparams);
     const thread_id = rpcId(a, d, "thread.create", tparams) catch |e| return errRes(a, "thread.create", e);
     // The job arena copy outlives res.thread_id, which workerMain frees before onJobDone.
@@ -1677,7 +1712,11 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
     {
         d.actor_mu.lockUncancelable(io);
         defer d.actor_mu.unlock(io);
-        markThreadRole(eng, thread_id);
+        bindRunDirectory(eng, thread_id, req.cwd) catch |e| {
+            var r = errRes(a, "DAG working directory", e);
+            r.thread_id = thread_id;
+            return r;
+        };
         job.agent_thread_id = bound_thread;
     }
     const sparams = std.json.Stringify.valueAlloc(a, .{ .ThreadID = thread_id, .Text = req.prompt }, .{}) catch |e| {

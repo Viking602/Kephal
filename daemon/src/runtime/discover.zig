@@ -2624,6 +2624,10 @@ fn probeRuntimeAlloc(
     };
     errdefer res.deinit(a);
     if (command.canceled(cancel)) return error.Canceled;
+    // A CLI that is slow to print its version still runs (a wrapper such as
+    // ccp starts a proxy first): the status probe keeps it available with an
+    // unknown version. Install checks (verifyExecutableAlloc) need a version.
+    if (res.timed_out) res.available = true;
     res.launch_json = launchPreviewAlloc(a, spec, settings, path);
     if (res.available) {
         if (latest_th == null and probe_network) latest_job.run();
@@ -3076,27 +3080,37 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
                 continue;
             }
         }
-        // If a previously verified executable at the exact same path suffered only a
-        // transient `--version` timeout, keep the cached entry rather than falsely marking
-        // an installed CLI as "not installed" and purging it from probe_cache.json.
-        if (!jobs[i].result.available and jobs[i].result.timed_out and jobs[i].result.path.len > 0) {
-            if (prev_entry) |entry| if (entry == .object) {
-                const prev_avail = if (entry.object.get("Available")) |v| (v == .bool and v.bool) else false;
-                const prev_path = jsonStrField(entry.object, "Path");
-                if (prev_avail and prev_path.len > 0 and eqlPath(prev_path, jobs[i].result.path)) {
-                    const raw = try std.json.Stringify.valueAlloc(a, entry, .{});
-                    defer a.free(raw);
-                    try rb.fieldRaw(a, &f, spec.id, raw);
-                    continue;
-                }
-            };
+        const result = &jobs[i].result;
+        if (try reuseTimedOutVersion(a, result, prev_entry)) |cached_entry| {
+            const raw = try std.json.Stringify.valueAlloc(a, cached_entry, .{});
+            defer a.free(raw);
+            try rb.fieldRaw(a, &f, spec.id, raw);
+            continue;
         }
-        const info = try infoJsonAlloc(a, spec, &jobs[i].result, prev_entry);
+        const info = try infoJsonAlloc(a, spec, result, prev_entry);
         defer a.free(info);
         try rb.fieldRaw(a, &f, spec.id, info);
     }
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
+}
+
+/// OpenCode requires a verified version before running any other probes.
+/// Other runtimes can have fresh account, quota and model data even when
+/// the version check timed out. Only reuse the version in that case.
+fn reuseTimedOutVersion(a: Allocator, result: *ProbeResult, previous: ?std.json.Value) !?std.json.Value {
+    if (!result.timed_out or result.path.len == 0) return null;
+    const entry = previous orelse return null;
+    if (entry != .object) return null;
+    const available = entry.object.get("Available") orelse return null;
+    if (available != .bool or !available.bool or !eqlPath(jsonStrField(entry.object, "Path"), result.path)) return null;
+    if (!result.available) return entry;
+    const version = jsonStrField(entry.object, "Version");
+    if (version.len > 0 and result.version.len == 0) {
+        result.version = try a.dupe(u8, version);
+        result.update_available = version_check.isNewerVersion(version, result.latest_version);
+    }
+    return null;
 }
 
 /// Fast in-memory catalog update once an install or upgrade has already
@@ -3379,6 +3393,85 @@ test "AGY discovery verifies the CLI and finishes usage before starting ACP" {
     try testing.expect(result.available);
     try testing.expect(result.quota != null);
     try testing.expect(std.mem.indexOf(u8, result.models_json, "gemini-4-neon") != null);
+}
+
+test "probe keeps a runtime available when --version is slower than the timeout" {
+    // A wrapper script (for example ccp) starts a proxy before the CLI
+    // prints its version. The CLI runs, so the status probe keeps it
+    // available with an unknown version. An install check still needs a
+    // version, so verifyExecutableAlloc alone stays unavailable.
+    if (is_windows) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const d = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(d);
+    const path = try std.fs.path.join(a, &.{ d, "claude" });
+    defer a.free(path);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = "#!/bin/sh\nsleep 3\necho '2.1.337 (Claude Code)'\n",
+        .flags = .{ .permissions = .executable_file },
+    });
+    // The script needs `sleep` from the host PATH (NixOS has no /bin/sleep).
+    var penv = try Env.initProcess(a);
+    defer penv.deinit();
+    const search = try std.fmt.allocPrint(a, "{s}:{s}", .{ d, penv.get("PATH") orelse "" });
+    defer a.free(search);
+    var env = Env.initEmpty(a);
+    defer env.deinit();
+    try env.map.put("PATH", search);
+
+    var verify = try verifyExecutableAlloc(a, path, 300, &env.map);
+    defer verify.deinit(a);
+    try testing.expect(!verify.available);
+    try testing.expectEqualStrings("", verify.version);
+
+    var r = try probeRuntimeAlloc(a, findSpec("claude").?, path, &.{d}, &env.map, null, "", 300, false, false, null);
+    defer r.deinit(a);
+    try testing.expect(r.available);
+    try testing.expectEqualStrings(path, r.path);
+    try testing.expectEqualStrings("", r.version);
+    try testing.expect(r.timed_out);
+}
+
+test "probe keeps a runtime's verified version without replaying stale models" {
+    const a = testing.allocator;
+    // A logged-out account would hide these models for either value of
+    // account_changed, so use an explicitly usable account in both cases.
+    var r: ProbeResult = .{
+        .path = try a.dupe(u8, "claude"),
+        .available = true,
+        .timed_out = true,
+        .account = .{ .logged_in = true },
+        .account_changed = true,
+    };
+    defer r.deinit(a);
+    r.latest_version = try a.dupe(u8, "2.2.0");
+    const cached_json =
+        \\{"Path":"claude","Available":true,"Version":"2.1.337","Models":[{"id":"old"}]}
+    ;
+    var cached = try std.json.parseFromSlice(std.json.Value, a, cached_json, .{});
+    defer cached.deinit();
+    try testing.expect(try reuseTimedOutVersion(a, &r, cached.value) == null);
+    const info = try infoJsonAlloc(a, findSpec("claude").?, &r, cached.value);
+    defer a.free(info);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, info, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("2.1.337", jsonStrField(parsed.value.object, "Version"));
+    try testing.expect(parsed.value.object.get("UpdateAvailable").?.bool);
+    try testing.expect(!parsed.value.object.contains("Models"));
+
+    // The same valid cached model remains visible for an unchanged account.
+    r.account_changed = false;
+    const same = try infoJsonAlloc(a, findSpec("claude").?, &r, cached.value);
+    defer a.free(same);
+    var control = try std.json.parseFromSlice(std.json.Value, a, same, .{});
+    defer control.deinit();
+    const models = control.value.object.get("Models") orelse return error.MissingCachedModels;
+    try testing.expectEqual(1, models.array.items.len);
+    try testing.expectEqualStrings("old", jsonStrField(models.array.items[0].object, "id"));
 }
 
 test "infoJson recomputes UpdateAvailable against cached LatestVersion when version changes" {

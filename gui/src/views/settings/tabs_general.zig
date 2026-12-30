@@ -1197,7 +1197,7 @@ fn agents(p: *Pane) !void {
             cx += st_w + 8;
         }
 
-        if (rt.Available and !rt.UpdateAvailable and !busy and rt.LatestVersion.len > 0 and cx + 60 < max_x) {
+        if (rt.Available and ver.len > 0 and !rt.UpdateAvailable and !busy and rt.LatestVersion.len > 0 and cx + 60 < max_x) {
             try c.icon(.check, rect(cx, inner.y + 5.5, 11, 11), pal.text_subtle);
             cx += 14;
             const utd_str = s.local("Up to date", "已是最新");

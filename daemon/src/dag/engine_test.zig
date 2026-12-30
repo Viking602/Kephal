@@ -1238,3 +1238,157 @@ test "DAG Jev judge node requires configured provider + opt-in toggle and routes
         io().sleep(.fromMilliseconds(10), .awake) catch {};
     } else return error.JevWorkerNotCancelled;
 }
+
+/// Set the runtime probe map of the daemon. The executor resolves the
+/// runtime executable from it (resolveRuntimeExeAlloc).
+fn setProbe(e: Env, json: []const u8) !void {
+    e.d.actor_mu.lockUncancelable(io());
+    defer e.d.actor_mu.unlock(io());
+    const copy = try e.d.allocator.dupe(u8, json);
+    e.d.allocator.free(e.d.probe_json);
+    e.d.probe_json = copy;
+}
+
+/// The data of `dag.run.log` for one node.
+fn nodeLog(e: Env, run_id: []const u8, node_id: []const u8) ![]u8 {
+    const raw = try e.callf("dag.run.log", "{{\"run_id\":\"{s}\",\"node_id\":\"{s}\"}}", .{ run_id, node_id });
+    defer a.free(raw);
+    const L = struct { data: []const u8 = "" };
+    const p = try std.json.parseFromSlice(L, a, raw, .{ .ignore_unknown_fields = true });
+    defer p.deinit();
+    return a.dupe(u8, p.value.data);
+}
+
+test "dag: a claude agent node runs in the run cwd, and a failed start names the cause in the node log" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(&tmp);
+    defer a.free(root);
+    const e = try Env.open(root);
+    defer e.close();
+    try setSettings(e, "{\"sandbox\":{\"backend\":\"none\"}}");
+    // A data dir that the Go daemon wrote: the headless project path is the
+    // placeholder "__dag_headless__", not a directory.
+    {
+        e.d.actor_mu.lockUncancelable(io());
+        defer e.d.actor_mu.unlock(io());
+        try e.d.store.upsertProject(engine.headless_project, engine.headless_project, "{\"ID\":\"__dag_headless__\",\"Name\":\"DAG Headless\",\"Path\":\"__dag_headless__\",\"Archived\":true}");
+    }
+    try tmp.dir.createDirPath(io(), "work");
+    try tmp.dir.createDirPath(io(), "bin");
+    const work = try std.fs.path.join(a, &.{ root, "work" });
+    defer a.free(work);
+    try e.saveWorkflow(
+        \\{"id":"ask","nodes":[{"id":"ask","kind":"agent","runner":"claude","sandbox":"host","prompt":"say OK","outputs":["done"]}],"edges":[]}
+    );
+
+    // 1. A fake claude records its working directory, reads the prompt and
+    // exits without an answer. The turn runs in the run cwd.
+    const cwd_file = try std.fs.path.join(a, &.{ root, "turn_cwd" });
+    defer a.free(cwd_file);
+    const fake = try std.fs.path.join(a, &.{ root, "bin", "claude" });
+    defer a.free(fake);
+    const script = try std.fmt.allocPrint(a, "#!/bin/sh\npwd -P > '{s}'\nread -r line\nexit 3\n", .{cwd_file});
+    defer a.free(script);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = fake, .data = script, .flags = .{ .permissions = .executable_file } });
+    const probe = try std.fmt.allocPrint(a, "{{\"claude\":{{\"Path\":\"{s}\",\"Available\":true}}}}", .{fake});
+    defer a.free(probe);
+    try setProbe(e, probe);
+    {
+        const s0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"ask\",\"cwd\":\"{s}\"}}", .{work}));
+        defer s0.deinit();
+        const s1 = try e.wait(s0.run().id, 30);
+        defer s1.deinit();
+        try std.testing.expectEqualStrings("failed", s1.run().state);
+        const got = try tmp.dir.readFileAlloc(io(), "turn_cwd", a, .limited(4096));
+        defer a.free(got);
+        try std.testing.expectEqualStrings(work, std.mem.trim(u8, got, " \r\n"));
+    }
+
+    // 2. The executable exists, but its interpreter does not. The run error
+    // and the node log name the interpreter, not a missing executable.
+    const broken = try std.fs.path.join(a, &.{ root, "bin", "claude-broken" });
+    defer a.free(broken);
+    try std.Io.Dir.cwd().writeFile(io(), .{ .sub_path = broken, .data = "#!/nonexistent/kephal-sh\n", .flags = .{ .permissions = .executable_file } });
+    const probe2 = try std.fmt.allocPrint(a, "{{\"claude\":{{\"Path\":\"{s}\",\"Available\":true}}}}", .{broken});
+    defer a.free(probe2);
+    try setProbe(e, probe2);
+    {
+        const s0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"ask\",\"cwd\":\"{s}\"}}", .{work}));
+        defer s0.deinit();
+        const s1 = try e.wait(s0.run().id, 30);
+        defer s1.deinit();
+        try std.testing.expectEqualStrings("failed", s1.run().state);
+        try std.testing.expect(std.mem.indexOf(u8, s1.run().@"error", "interpreter") != null);
+        const log = try nodeLog(e, s0.run().id, "ask");
+        defer a.free(log);
+        try std.testing.expect(std.mem.indexOf(u8, log, "interpreter") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, broken) != null);
+    }
+
+    // These two IDs normalize to the same shell directory. A failed agent
+    // must not replace the previous shell output.
+    try e.saveWorkflow(
+        \\{"id":"logs","nodes":[{"id":"a_b","kind":"shell","prompt":"echo shell-output","outputs":["next"]},
+        \\ {"id":"a/b","kind":"agent","runner":"claude","sandbox":"host","prompt":"say OK","outputs":["done"]}],
+        \\ "edges":[{"from":"a_b","fromPort":"next","to":"a/b"}]}
+    );
+    {
+        const s0 = try e.start("logs");
+        defer s0.deinit();
+        const s1 = try e.wait(s0.run().id, 30);
+        defer s1.deinit();
+        const shell = try nodeLog(e, s0.run().id, "a_b");
+        defer a.free(shell);
+        const agent = try nodeLog(e, s0.run().id, "a/b");
+        defer a.free(agent);
+        try std.testing.expectEqualStrings("shell-output", std.mem.trim(u8, shell, " \r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, agent, "interpreter") != null);
+    }
+
+    // 3. The run cwd does not exist. The error names the directory.
+    const gone = try std.fs.path.join(a, &.{ root, "gone" });
+    defer a.free(gone);
+    try setProbe(e, probe);
+    {
+        const s0 = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"ask\",\"cwd\":\"{s}\"}}", .{gone}));
+        defer s0.deinit();
+        const s1 = try e.wait(s0.run().id, 30);
+        defer s1.deinit();
+        try std.testing.expectEqualStrings("failed", s1.run().state);
+        const log = try nodeLog(e, s0.run().id, "ask");
+        defer a.free(log);
+        try std.testing.expect(std.mem.indexOf(u8, log, "working directory") != null);
+        try std.testing.expect(std.mem.indexOf(u8, log, gone) != null);
+    }
+
+    // An isolated project normally creates an AgenticFS checkout. A DAG
+    // already selected its directory and shares it across all node kinds.
+    try tmp.dir.createDirPath(io(), "project");
+    try tmp.dir.writeFile(io(), .{ .sub_path = "project/file", .data = "project" });
+    const project = try std.fs.path.join(a, &.{ root, "project" });
+    defer a.free(project);
+    {
+        const json = try std.json.Stringify.valueAlloc(a, .{ .ID = "isolated", .Path = project, .WorkspaceMode = "isolated" }, .{});
+        defer a.free(json);
+        e.d.actor_mu.lockUncancelable(io());
+        defer e.d.actor_mu.unlock(io());
+        try e.d.store.upsertProject("isolated", project, json);
+    }
+    a.free(try e.call("agenticfs.configure", "{\"enabled\":true}"));
+    try tmp.dir.deleteFile(io(), "turn_cwd");
+    const start = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"ask\",\"project_id\":\"isolated\",\"cwd\":\"{s}\"}}", .{work}));
+    defer start.deinit();
+    const done = try e.wait(start.run().id, 30);
+    defer done.deinit();
+    const actual = try tmp.dir.readFileAlloc(io(), "turn_cwd", a, .limited(4096));
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(work, std.mem.trim(u8, actual, " \r\n"));
+    const thread_id = done.parsed.value.attempts.?[0].thread_id;
+    e.d.actor_mu.lockUncancelable(io());
+    defer e.d.actor_mu.unlock(io());
+    const dir = (try e.d.store.resolveWorkspaceDirAlloc("isolated", thread_id)).?;
+    defer e.d.store.allocator.free(dir);
+    try std.testing.expectEqualStrings(work, dir);
+}
