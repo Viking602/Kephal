@@ -85,6 +85,7 @@ pub fn invocation(scratch: A, args: []const Str) !Invocation {
         "-c",                           "core.fsmonitor=false", "-c",                           "core.autocrlf=false", "-c",                     "core.untrackedCache=false", "-c",
         "fetch.writeCommitGraph=false", "-c",                   "commit.gpgSign=false",         "-c",                  "user.name=Kephal",       "-c",                        "user.email=agenticfs@localhost",
     });
+    if (fs.windows) try argv.appendSlice(scratch, &.{ "-c", "core.longpaths=true" });
     try argv.appendSlice(scratch, args);
     return .{ .argv = argv.items, .env = env };
 }
@@ -165,6 +166,15 @@ pub const Identity = struct {
     tree: Str = "",
     branch: Str = "",
 
+    pub fn checkBorrowedRoot(self: Identity, a: A) !void {
+        if (self.inode != try fs.inode(self.path) or self.common_inode != try fs.inode(self.common_dir))
+            return error.AgenticBaseUnavailable;
+        // Git for Windows prints forward slashes. Compare the same canonical
+        // representation recorded by identify(), including linked worktrees.
+        const reported = try cmd(a, self.path, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" });
+        if (!eq(try fs.canonical(a, reported), self.common_dir)) return error.AgenticBaseUnavailable;
+    }
+
     pub fn sameCheckout(x: Identity, y: Identity) bool {
         return x.inode == y.inode and x.git_inode == y.git_inode and x.common_inode == y.common_inode and
             eq(x.path, y.path) and eq(x.git_dir, y.git_dir) and eq(x.common_dir, y.common_dir) and eq(x.format, y.format) and
@@ -214,9 +224,7 @@ pub const Base = struct {
         if (self.protection == .files or self.protection == .native) return;
         const path = try self.repo(db);
         if (self.protection == .borrow) {
-            if (self.source.inode != try fs.inode(path) or self.source.common_inode != try fs.inode(self.source.common_dir) or
-                !eq(try cmd(db.a, path, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" }), self.source.common_dir))
-                return error.AgenticBaseUnavailable;
+            try self.source.checkBorrowedRoot(db.a);
             const symbolic = try run(db.a, path, &.{ "symbolic-ref", "-q", self.ref });
             if (symbolic.exit_code != 1) return error.AgenticBaseUnavailable;
         }
@@ -247,7 +255,10 @@ pub fn initRepo(a: A, path: Str, format: Str, bare: bool) !void {
 pub fn fetch(a: A, path: Str, source: Str, oid: Str, ref: Str) !void {
     if (!std.fs.path.isAbsolute(source) or !oidValid(oid)) return error.InvalidProjectRoot;
     const spec = try fmt(a, "{s}:{s}", .{ oid, ref });
-    _ = try cmd(a, path, &.{ "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--depth=1", "--", source, spec });
+    // A local fetch strips the caller's -c settings from its upload-pack
+    // process. The source object path can exceed MAX_PATH as well.
+    const upload = if (fs.windows) "--upload-pack=git -c core.longpaths=true upload-pack" else "--upload-pack=git-upload-pack";
+    _ = try cmd(a, path, &.{ "fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance", "--depth=1", upload, "--", source, spec });
 }
 
 const pack = @import("pack.zig");
@@ -267,7 +278,7 @@ pub fn prepareListed(db: Db, base: Base, plan: ?pack.Plan) !void {
         _ = try cmd(a, src.path, &.{ "update-ref", "--no-deref", base.ref, src.commit, zero[0..src.commit.len] });
     } else {
         if (try fs.exists(destination)) return error.UnknownBaseOwner;
-        const stage = try fmt(a, "{s}.preparing-{s}", .{ destination, try fs.newId(a) });
+        const stage = try fs.stagingPath(a, destination);
         defer Dir.cwd().deleteTree(io(), stage) catch {};
         try initRepo(a, stage, src.format, true);
         _ = try cmd(a, stage, &.{ "config", "core.fsync", "all" });

@@ -28,16 +28,8 @@ pub fn acquire(db: Db, path: Str) !Writer {
     errdefer dir.close(io());
     const key = fs.leaseKey(path);
     const name = try std.mem.concat(db.a, u8, &.{ &key, ".lock" });
-    const lock = dir.openFile(io(), name, .{ .mode = .read_write, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| blk: {
-        if (err != error.FileNotFound) return error.WorkspaceBusy;
-        break :blk dir.createFile(io(), name, .{ .exclusive = true, .lock = .exclusive, .permissions = fs.private_file }) catch |create_err| {
-            if (create_err == error.PathAlreadyExists) return error.WorkspaceBusy;
-            return create_err;
-        };
-    };
+    const lock = try fs.acquireLock(dir, name, .writer);
     errdefer lock.close(io());
-    const stat = try lock.stat(io());
-    if (stat.kind != .file or stat.nlink != 1) return error.InvalidProjectRoot;
     const marker = try db.a.dupe(u8, &key);
     const self = Writer{ .dir = dir, .lock = lock, .marker = marker };
     if (dir.openFile(io(), marker, .{ .follow_symlinks = false, .allow_directory = false })) |fd| {

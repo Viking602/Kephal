@@ -33,6 +33,41 @@ test "agenticFS rollback and reopen keep the last full-synchronous root and dedu
     try t.expectEqual(1, (try db.keys("blob")).len);
 }
 
+test "agenticFS inventory leaves missing storage untouched and reopens a released owner" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = temp.path("afs-inventory");
+    try Dir.cwd().createDir(io(), root, fs.private_dir);
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    try t.expectError(error.FileNotFound, Db.tryExisting(a, root));
+    try t.expect(!try fs.exists(try fs.join(a, root, "owner.lock")));
+    try t.expect(!try fs.exists(try fs.join(a, root, "agenticfs.sqlite")));
+    {
+        const db = try Db.open(a, root);
+        defer db.close();
+        try db.put("root", "current", "saved");
+    }
+    const inventory = try Db.tryExisting(a, root);
+    defer inventory.close();
+    try t.expectEqualStrings("saved", (try inventory.get(Str, "root", "current")).?);
+}
+
+test "agenticFS staging uses short unique siblings outside the published namespace" {
+    const destination = try fs.join(t.allocator, "bases", &fs.hash("long id"));
+    defer t.allocator.free(destination);
+    const first = try fs.stagingPath(t.allocator, destination);
+    defer t.allocator.free(first);
+    const second = try fs.stagingPath(t.allocator, destination);
+    defer t.allocator.free(second);
+    try t.expect(!fs.eq(first, second));
+    for ([_]Str{ first, second }) |stage| {
+        try t.expectEqualStrings("bases", std.fs.path.dirname(stage).?);
+        try t.expect(stage.len < destination.len);
+        try t.expect(std.fs.path.basename(stage)[0] == '.');
+    }
+}
+
 test "agenticFS portable names and links" {
     for ([_]Str{ ".git/config", "a/.GiT/hooks", "GIT~1", "../test", "a//b", "b.", "COM1.txt", "C:\\data", "/etc", "a/./b", "a/b\u{0301}" }) |path|
         try t.expectError(error.InvalidAgenticPath, fs.validate(path));

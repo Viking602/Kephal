@@ -80,6 +80,47 @@ pub fn newId(a: A) !Str {
     return a.dupe(u8, &std.fmt.bytesToHex(bytes, .lower));
 }
 
+/// Keep temporary siblings out of the published ID namespace. Appending a
+/// nonce to a 64-byte ID can exceed the Windows working directory limit
+/// before Git has a chance to apply core.longpaths.
+pub fn stagingPath(a: A, destination: Str) !Str {
+    const parent_dir = std.fs.path.dirname(destination) orelse return error.InvalidProjectRoot;
+    var nonce: [16]u8 = undefined;
+    try io().randomSecure(&nonce);
+    return join(a, parent_dir, &(".preparing-".* ++ std.fmt.bytesToHex(nonce, .lower)));
+}
+
+/// A project owner can wait. Inventory must neither wait nor create a lock,
+/// and a writer holding a different project must report contention immediately.
+pub fn acquireLock(dir: Dir, name: Str, mode: enum { owner, inventory, writer }) !std.Io.File {
+    const file = while (true) {
+        break dir.openFile(io(), name, .{
+            .mode = .read_write,
+            .follow_symlinks = false,
+            .lock = .exclusive,
+            .lock_nonblocking = mode != .owner,
+        }) catch |err| {
+            if (mode == .inventory) return err;
+            if (err != error.FileNotFound) return if (mode == .writer) error.WorkspaceBusy else err;
+            break dir.createFile(io(), name, .{
+                .read = true, // Windows needs read access for stat on a new handle.
+                .exclusive = true,
+                .lock = .exclusive,
+                .lock_nonblocking = mode == .writer,
+                .permissions = private_file,
+            }) catch |create_err| {
+                if (create_err != error.PathAlreadyExists) return create_err;
+                if (mode == .writer) return error.WorkspaceBusy;
+                continue;
+            };
+        };
+    };
+    errdefer file.close(io());
+    const st = try file.stat(io());
+    if (st.kind != .file or st.nlink != 1) return error.InvalidProjectRoot;
+    return file;
+}
+
 pub fn exists(path: Str) !bool {
     _ = Dir.cwd().statFile(io(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
