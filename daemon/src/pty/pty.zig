@@ -421,6 +421,7 @@ pub const PtySession = struct {
     // A single input or VT reply may take several writes. Shutdown must
     // remain able to wake a blocked writer without acquiring this lock.
     write_mu: std.Io.Mutex = .init,
+    replies: ReplyWriter = .{},
     win_hpc: if (is_windows) ?win_pty.HPCON else void = if (is_windows) null else {},
     win_in_write: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
     win_out_read: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
@@ -1357,7 +1358,7 @@ pub const PtySession = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
         var win_filtered: [8192 + 16]u8 = undefined;
-        var replies: ReplyWriter = .{ .session = self };
+        var vt_responder: VtQueryResponder = .{};
         var conpty_osc_filter: ConPtyOsc133AFilter = .{};
         if (is_windows) self.win_started.waitUncancelable(io);
         while (if (is_windows) true else !self.closed.load(.acquire)) {
@@ -1378,11 +1379,11 @@ pub const PtySession = struct {
             self.ring.append(chunk);
             self.loc.feedOutput(chunk);
             self.paste_mode.feed(chunk);
+            vt_responder.feed(chunk, self, ReplyWriter.enqueueLocked);
             self.total_bytes += chunk.len;
             self.seq += 1;
             self.cv.broadcast(io);
             self.mu.unlock(io);
-            replies.feed(chunk);
             if (self.on_output) |cb| {
                 self.callback_mu.lockUncancelable(io);
                 defer self.callback_mu.unlock(io);
@@ -1398,7 +1399,7 @@ pub const PtySession = struct {
         }
         // The master has been retired or the ConPTY output pipe reached
         // EOF. Join the writer before notifying anyone that the reader exited.
-        replies.deinit();
+        ReplyWriter.finish(self);
         self.mu.lockUncancelable(io);
         self.exited.store(true, .release);
         self.seq += 1;
@@ -1421,63 +1422,89 @@ pub const PtySession = struct {
         return self.paste_mode.on;
     }
 
-    // The child can be busy writing output while a paste fills its input.
-    // Always drain output, even when a query arrives behind that paste.
-    // Only sessions that ask for a response need a writer. The reader owns
-    // and joins it, so it cannot outlive the reader's session reference.
+    // The reader queues complete replies before publishing output. Both the
+    // helper and a new input writer take the pending batch under write_mu,
+    // so later keystrokes cannot pass replies and replies cannot split a paste.
     const ReplyWriter = struct {
         const Reply = VtQueryResponder.Reply;
+        const Batch = [16 * 1024]Reply;
 
-        session: *PtySession,
-        scanner: VtQueryResponder = .{},
+        // Guard the batch and wakeups with the same mutex as the output ring.
+        pending: Batch = undefined,
+        len: usize = 0,
+        ready: std.Io.Condition = .init,
+        stopping: bool = false,
         thread: ?std.Thread = null,
-        slots: [16 * 1024]Reply = undefined,
-        queue: std.Io.Queue(Reply) = undefined,
 
-        fn feed(self: *ReplyWriter, chunk: []const u8) void {
-            self.scanner.feed(chunk, self, enqueue);
+        fn enqueueLocked(session: *PtySession, reply: Reply) void {
+            const self = &session.replies;
+            if (self.thread == null)
+                self.thread = std.Thread.spawn(shared.worker_thread, run, .{session}) catch return;
+            // A non-reading child can send queries indefinitely. Drop whole
+            // excess replies and keep draining its output.
+            if (self.len == self.pending.len) return;
+            self.pending[self.len] = reply;
+            self.len += 1;
+            if (self.len == 1) self.ready.signal(std.Io.Threaded.global_single_threaded.io());
         }
 
-        fn enqueue(self: *ReplyWriter, reply: Reply) void {
-            if (self.thread == null) {
-                self.queue = .init(&self.slots);
-                self.thread = std.Thread.spawn(shared.worker_thread, run, .{self}) catch return;
-            }
-            // A child may issue queries forever without consuming replies.
-            // With min=0 a full queue drops a whole answer without waiting.
-            const io = std.Io.Threaded.global_single_threaded.io();
-            _ = self.queue.putUncancelable(io, &.{reply}, 0) catch return;
+        fn takeLocked(self: *ReplyWriter, batch: *Batch) []const Reply {
+            const result = batch[0..self.len];
+            @memcpy(result, self.pending[0..self.len]);
+            self.len = 0;
+            return result;
         }
 
-        fn run(self: *ReplyWriter) void {
+        fn run(session: *PtySession) void {
             const io = std.Io.Threaded.global_single_threaded.io();
+            const self = &session.replies;
             while (true) {
-                const reply = self.queue.getOneUncancelable(io) catch return;
-                self.session.writeBytes(reply.bytes(), .reply) catch return;
+                session.mu.lockUncancelable(io);
+                while (self.len == 0 and !self.stopping) self.ready.waitUncancelable(io, &session.mu);
+                const stopping = self.stopping;
+                session.mu.unlock(io);
+                if (stopping) return;
+                session.flushAndWrite(null) catch |err| if (err == error.Closed) return;
             }
         }
 
-        fn deinit(self: *ReplyWriter) void {
+        fn finish(session: *PtySession) void {
+            const self = &session.replies;
             const thread = self.thread orelse return;
-            self.queue.close(std.Io.Threaded.global_single_threaded.io());
+            const io = std.Io.Threaded.global_single_threaded.io();
+            session.mu.lockUncancelable(io);
+            self.stopping = true;
+            self.ready.signal(io);
+            session.mu.unlock(io);
             thread.join();
         }
     };
 
     pub fn write(self: *PtySession, data: []const u8) !void {
-        return self.writeBytes(data, .input);
+        return self.flushAndWrite(data);
     }
 
-    fn writeBytes(self: *PtySession, data: []const u8, source: enum { input, reply }) !void {
+    fn flushAndWrite(self: *PtySession, input: ?[]const u8) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.write_mu.lockUncancelable(io);
         defer self.write_mu.unlock(io);
         if (self.closed.load(.acquire) or self.exited.load(.acquire) or self.detached.load(.acquire)) return error.Closed;
-        if (source == .input) {
-            self.mu.lockUncancelable(io);
-            self.loc.noteInput(data);
-            self.mu.unlock(io);
-        }
+        // Take a single snapshot. Queries that arrive while we write belong
+        // after this input and must not starve it or block the reader.
+        var batch: ReplyWriter.Batch = undefined;
+        self.mu.lockUncancelable(io);
+        const replies = self.replies.takeLocked(&batch);
+        self.mu.unlock(io);
+        for (replies) |reply| try self.writeRaw(reply.bytes());
+
+        const data = input orelse return;
+        self.mu.lockUncancelable(io);
+        self.loc.noteInput(data);
+        self.mu.unlock(io);
+        try self.writeRaw(data);
+    }
+
+    fn writeRaw(self: *PtySession, data: []const u8) !void {
         if (!is_windows) return self.writeUnix(data);
         const h = self.win_in_write orelse return error.Closed;
         var pos: usize = 0;
@@ -4084,34 +4111,44 @@ test "ConPTY stop interrupts a pending input write while the pipe is still open"
     try t.expect(pending.interrupted);
 }
 
-test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
+test "Issue #25: live PTY answers the fish-style DA1 query before subsequent input" {
     if (is_windows) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    // Put PTY into raw/-echo mode, emit DA1 (\033[c), and print the received reply bytes in hex.
-    const sess = try PtySession.spawnEx(a, "da1-live", .{
+    const t = std.testing;
+    const Client = struct {
+        ready: std.Io.Event = .unset,
+        session: *PtySession = undefined,
+
+        fn onOutput(ctx: *anyopaque, _: []const u8, data: []const u8) void {
+            if (std.mem.indexOfScalar(u8, data, '!') == null) return;
+            const client: *@This() = @ptrCast(@alignCast(ctx));
+            client.ready.waitUncancelable(std.testing.io);
+            client.session.write("K") catch {};
+        }
+    };
+    var client: Client = .{};
+    var workers: PtyWorkers = .{};
+    const sess = try PtySession.spawnEx(t.allocator, "da1-live", .{
         .shell_path = "/bin/sh",
-        .args = &.{ "-c", "stty -echo raw; printf '\\033[c'; dd bs=1 count=9 2>/dev/null | od -An -tx1; exit 0" },
-        .cols = 80,
-        .rows = 24,
+        .login_shell = false,
+        .cwd = "/tmp",
+        // The marker follows the query. Its output callback types a key
+        // immediately, even if the reply thread has not yet been scheduled.
+        .args = &.{ "-c", "stty -echo raw; printf '\\033[c!'; dd bs=1 count=10 2>/dev/null; printf END" },
+        .on_output = Client.onOutput,
+        .on_output_ctx = &client,
+        .workers = &workers,
     });
     defer {
         sess.stop(true);
-        var wait_refs: usize = 0;
-        while (wait_refs < 200 and sess.ref_count.load(.acquire) > 1) : (wait_refs += 1) {
-            io.sleep(.fromMilliseconds(10), .awake) catch break;
-        }
         sess.release();
+        workers.wait();
     }
-    var tries: usize = 0;
-    while (tries < 200 and !sess.exited.load(.acquire)) : (tries += 1) {
-        io.sleep(.fromMilliseconds(15), .awake) catch break;
-    }
-    try std.testing.expect(sess.exited.load(.acquire));
-    const out = try sess.replayAlloc(a);
-    defer a.free(out);
-    // "\x1b[?62;22c" in hex bytes = "1b 5b 3f 36 32 3b 32 32 63"
-    try std.testing.expect(std.mem.indexOf(u8, out, "1b") != null and std.mem.indexOf(u8, out, "3f") != null and std.mem.indexOf(u8, out, "63") != null);
+    client.session = sess;
+    client.ready.set(t.io);
+    try expectSoleOwner(t.io, sess, true);
+    const out = try sess.replayAlloc(t.allocator);
+    defer t.allocator.free(out);
+    try t.expectEqualStrings("\x1b[c!\x1b[?62;22cKEND", out);
 }
 
 test "ConPtyOsc133AFilter strips OSC 133;A across split chunks while keeping other OSCs intact" {
