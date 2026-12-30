@@ -997,7 +997,9 @@ const Turn = struct {
         const notice = try @import("skills.zig").dimNotice(self.ar, opts.skill_plan);
         if (opts.session_id.len > 0) {
             if (self.attach(opts.session_id)) {
-                if (!try self.staleSkills(opts, notice)) {
+                // Compaction belongs to the attached conversation. Resolve
+                // changed skill selections on its next model turn.
+                if (isCompact(opts.prompt) or !try self.staleSkills(opts, notice)) {
                     self.syncPermissions(preset);
                     if (sel) |model| self.syncModel(model, effort, tier, startup) catch |err| {
                         // The stored model or proxy token may belong to an older
@@ -1391,6 +1393,11 @@ const McpLease = struct {
     }
 };
 
+fn isCompact(input: []const u8) bool {
+    const prompt = std.mem.trim(u8, input, " \t\r\n");
+    return std.mem.eql(u8, prompt, "/compact") or std.mem.startsWith(u8, prompt, "/compact ");
+}
+
 /// Runs one turn on an open RPC connection. Emits session_bound, deltas, tools,
 /// usage and then completed or failed. A cancelled run returns without a result.
 pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.TurnSink, hooks: Hooks) void {
@@ -1409,9 +1416,9 @@ pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.Tu
     };
     sink.emit(.{ .kind = .session_bound, .id = t.session_id });
     if (hooks.cancelled(hooks.ctx)) return;
+    if (isCompact(opts.prompt)) return t.runCompact();
     const prompt = std.mem.trim(u8, t.skill_handoff_prompt orelse opts.prompt, " \t\r\n");
     if (prompt.len == 0) return t.fail("empty user input");
-    if (std.mem.eql(u8, prompt, "/compact") or std.mem.startsWith(u8, prompt, "/compact ")) return t.runCompact();
     t.attachMcp(opts);
     defer t.detachMcp();
     t.submit(prompt) catch |err| {
@@ -1932,6 +1939,35 @@ test "dim /compact prompt compacts the session instead of starting a turn" {
     // Compaction runs without a submit and without an MCP lease.
     try std.testing.expect(std.mem.indexOf(u8, log, "session.submit") == null);
     try std.testing.expect(std.mem.indexOf(u8, log, "mcp_temporary") == null);
+}
+
+test "dim /compact keeps the attached session after skill switches change" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketpairFailed;
+    var fake: ScriptDim = .{ .fd = sv[1] };
+    const th = try std.Thread.spawn(.{}, ScriptDim.run, .{&fake});
+    var rec: ScriptRecorder = .{ .a = a };
+    defer rec.deinit();
+    {
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
+        defer client.deinit();
+        runWithClient(a, &client, .{
+            .session_id = "saved",
+            .prompt = " /compact keep build results ",
+            .cwd = "/repo",
+            .thread_id = "th1",
+            .skill_plan = .{ .restricted = true, .fingerprint = 7 },
+        }, .{ .ctx = &rec, .emit_fn = ScriptRecorder.emit }, .{ .ctx = &rec, .cancelled = ScriptRecorder.cancelled });
+    }
+    th.join();
+    _ = std.c.close(sv[1]);
+    const log = fake.log[0..fake.log_len];
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.attach\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.context.compact\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.create") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.submit") == null);
 }
 
 test "dim steer that Dim runs after the turn ended continues in a new turn" {
