@@ -898,10 +898,10 @@ test "ACP usage_update extracts Gemini usageMetadata and _meta cache counters" {
 
 /// The ACP `mcpServers` array for session/new: the three Kephal MCP bridges as stdio servers.
 /// The grant goes in the server environment, not in argv, so it does not show in a process list.
-pub fn mcpServersJsonAlloc(a: Allocator, self_exe: []const u8, data_dir: []const u8, thread_id: []const u8, grant: []const u8) ![]u8 {
+pub fn mcpServersJsonAlloc(a: Allocator, self_exe: []const u8, data_dir: []const u8, thread_id: []const u8, grant: []const u8, binding: []const u8) ![]u8 {
     const EnvVar = struct { name: []const u8, value: []const u8 };
     const Server = struct { name: []const u8, command: []const u8, args: []const []const u8, env: []const EnvVar };
-    const env = [_]EnvVar{.{ .name = "KEPHAL_WORKSPACE_TOKEN", .value = grant }};
+    const env = [_]EnvVar{ .{ .name = "KEPHAL_WORKSPACE_TOKEN", .value = grant }, .{ .name = "KEPHAL_WORKSPACE_BINDING", .value = binding } };
     const servers = [_]Server{
         .{ .name = "kephal", .command = self_exe, .args = &.{ "mcp", "--data-dir", data_dir, "--thread-id", thread_id }, .env = &env },
         .{ .name = "kephal_browser", .command = self_exe, .args = &.{ "browser-mcp", "--data-dir", data_dir, "--thread-id", thread_id }, .env = &env },

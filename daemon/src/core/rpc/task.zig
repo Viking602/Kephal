@@ -95,7 +95,10 @@ pub fn saveTaskLocked(d: *Daemon, a: Allocator, task: std.json.Value, run_id: []
 // -- task.accept ---------------------------------------------------------------
 
 /// What phase 1 of task.accept read under actor_mu.
+const agentic_task = @import("agenticfs_task.zig");
+const afs = @import("../../agenticfs/mod.zig");
 const AcceptPlan = struct {
+    workspace: ?agentic_task.Plan,
     evidence_id: []u8,
     worktree: []u8,
     base_commit: []u8,
@@ -121,10 +124,12 @@ fn taskAccept(ctx: *const rpc.Ctx) ![]u8 {
     const id = std.mem.trim(u8, p.value.ID, " \t\r\n");
     if (id.len == 0) return error.InvalidParams;
 
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
     var plan = blk: {
         d.actor_mu.lockUncancelable(io());
         defer d.actor_mu.unlock(io());
-        break :blk try prepareAcceptLocked(d, a, id);
+        break :blk try prepareAcceptLocked(d, a, arena.allocator(), id);
     };
     defer plan.deinit(a);
 
@@ -140,10 +145,21 @@ fn taskAccept(ctx: *const rpc.Ctx) ![]u8 {
     const ev_snap = ev.value.object.get("Snapshot") orelse return error.InvalidEvidence;
     if (ev_snap != .object) return error.InvalidEvidence;
 
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const current = try captureSnapshot(arena.allocator(), plan.worktree, plan.base_commit);
-    const stale = !sameSnapshot(current, plan.base_commit, ev_snap.object);
+    const current = if (plan.workspace) |managed|
+        try captureForThread(arena.allocator(), d, managed.worker, managed.token, plan.worktree, plan.base_commit, null)
+    else
+        try captureSnapshot(arena.allocator(), plan.worktree, plan.base_commit);
+    var stale = !sameSnapshot(current, plan.base_commit, ev_snap.object);
+    const validated = if (!stale and plan.workspace != null)
+        try agentic_task.validate(arena.allocator(), d, plan.workspace.?, ev.value.object, current.files)
+    else
+        null;
+    defer if (validated) |result| result.guard.close();
+    if (validated != null) {
+        const managed = plan.workspace.?;
+        const after = try captureForThread(arena.allocator(), d, managed.worker, managed.token, plan.worktree, plan.base_commit, validated.?.guard);
+        stale = !sameSnapshot(after, plan.base_commit, ev_snap.object);
+    }
 
     // Phase 3 under actor_mu: the task must still be ready with this evidence.
     d.actor_mu.lockUncancelable(io());
@@ -153,6 +169,15 @@ fn taskAccept(ctx: *const rpc.Ctx) ![]u8 {
     const task = rowObject(row);
     if (!std.mem.eql(u8, getStr(task.*, "State"), "ready") or !std.mem.eql(u8, getStr(task.*, "EvidenceID"), plan.evidence_id)) return error.Conflict;
     const t = row.arena.allocator();
+    if (plan.workspace) |managed| try managed.recheckLocked(d, task.*);
+    if (validated) |result| {
+        try result.record(t, task);
+        result.candidate.ready() catch |err| {
+            try task.put(t, "State", .{ .string = "blocked" });
+            try task.put(t, "Detail", .{ .string = @errorName(err) });
+            return saveTaskLocked(d, a, row.value.array.items[0], "");
+        };
+    }
     if (stale) {
         try task.put(t, "State", .{ .string = "blocked" });
         try task.put(t, "Detail", .{ .string = "The verified worktree snapshot changed. Verification is stale." });
@@ -163,7 +188,7 @@ fn taskAccept(ctx: *const rpc.Ctx) ![]u8 {
     return saveTaskLocked(d, a, row.value.array.items[0], "");
 }
 
-fn prepareAcceptLocked(d: *Daemon, a: Allocator, id: []const u8) !AcceptPlan {
+fn prepareAcceptLocked(d: *Daemon, a: Allocator, scratch: Allocator, id: []const u8) !AcceptPlan {
     const st = &d.store;
     const row = (try loadRow(a, st, "SELECT data FROM tasks WHERE id=?", id)) orelse return error.NotFound;
     defer row.deinit();
@@ -198,7 +223,7 @@ fn prepareAcceptLocked(d: *Daemon, a: Allocator, id: []const u8) !AcceptPlan {
     errdefer a.free(ev_id);
     const wt = try a.dupe(u8, getStr(thread, "Worktree"));
     errdefer a.free(wt);
-    return .{ .evidence_id = ev_id, .worktree = wt, .base_commit = try a.dupe(u8, getStr(thread, "BaseCommit")), .artifact = art_json };
+    return .{ .workspace = try agentic_task.Plan.init(scratch, task, thread), .evidence_id = ev_id, .worktree = wt, .base_commit = try a.dupe(u8, getStr(thread, "BaseCommit")), .artifact = art_json };
 }
 
 /// Body of an artifact. A Zig artifact row holds the body in "Content". A Go
@@ -280,6 +305,56 @@ fn git(a: Allocator, dir: []const u8, args: []const []const u8) !workspace.Comma
     try argv.appendSlice(a, &.{ "git", "-c", "core.quotepath=false", "-C", dir });
     try argv.appendSlice(a, args);
     return workspace.runCommand(a, "", argv.items);
+}
+
+/// Check native evidence against the authorized live tree, including file
+/// modes and deletions. Acceptance already holds a project guard on recheck.
+pub fn captureForThread(arena: Allocator, d: *Daemon, thread: []const u8, token: []const u8, path: []const u8, commit: []const u8, held: ?afs.Project) !Snapshot {
+    if (token.len == 0) return captureSnapshot(arena, path, commit);
+    const host = @import("../agentic.zig");
+    const ctx = try host.Context.load(arena, d, thread);
+    if (!afs.fs.eq(ctx.token, token) or !afs.fs.eq(ctx.path, path)) return error.StaleWorkspaceBinding;
+    if (!afs.fs.eq(ctx.mode, "agenticfs")) return captureSnapshot(arena, path, commit);
+    const p = held orelse try ctx.open(arena, d);
+    defer if (held == null) p.close();
+    const b = try ctx.expected(p, token);
+    const w = try p.get(b.workspace_id);
+    if (!afs.fs.eq(path, try afs.checkout.checkedPath(p, w))) return error.WorkspaceIdentityChanged;
+    if (w.format != .native_v2) return captureSnapshot(arena, path, commit);
+    try afs.journal.checkAvailable(p.db, w.id);
+    const base = try p.baseOf(w);
+    try p.db.begin();
+    defer p.db.rollback();
+    const state = try afs.files.capture(p.db, base, path, .{ .previous = w.root, .index_root = w.index_root });
+    var files: std.ArrayList(SnapshotFile) = .empty;
+    var patch: std.ArrayList(u8) = .empty;
+    for (try afs.journal.diff(p.db, w.fork_root, state.root)) |item| {
+        if (!visible(item.path) or afs.tree.restricted(item.path)) continue;
+        try files.append(arena, .{
+            .path = item.path,
+            .status = if (item.before == null) "A" else if (item.after == null) "D" else "M",
+            .digest = if (item.after) |e| e.blob else "",
+        });
+        if (patch.items.len >= git_output_limit) continue;
+        try patch.print(arena, "--- {s}\n+++ {s}\n", .{ item.path, item.path });
+        var work = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer work.deinit();
+        for ([_]?afs.tree.Entry{ item.before, item.after }, [_]u8{ '-', '+' }) |version, sign| {
+            const e = version orelse continue;
+            const bytes = try e.read(p.db.withAllocator(work.allocator()), base);
+            if (bytes.len > git_output_limit -| patch.items.len or std.mem.indexOfScalar(u8, bytes, 0) != null or !std.unicode.utf8ValidateSlice(bytes)) {
+                try patch.print(arena, "{c} [content omitted, SHA-256 {s}]\n", .{ sign, e.blob });
+                continue;
+            }
+            var lines = std.mem.splitScalar(u8, bytes, '\n');
+            while (lines.next()) |line| {
+                if (patch.items.len >= git_output_limit) break;
+                if (lines.peek() == null and line.len == 0) break;
+                try patch.print(arena, "{c}{s}\n", .{ sign, line });
+            }
+        }
+    }
+    return .{ .head = state.root, .files = files.items, .patch = patch.items };
 }
 
 /// Captures the worktree changes against base_commit. Use an arena: the

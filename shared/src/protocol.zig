@@ -521,6 +521,99 @@ pub const ProjectIcon = struct {
     color: String = "",
 };
 
+/// Versioned, additive projection used by the workspace selector. Detailed
+/// candidate inputs and write journals remain owned by the daemon.
+pub const WorkspaceProjection = struct {
+    WorkspaceID: String,
+    WorkspaceName: String,
+    WorkspaceMode: String,
+    WorkspaceState: String,
+    WorkspaceToken: String,
+    WorkspaceRevision: u64,
+    WorkspaceRoot: String,
+    WorkspaceFormat: String = "",
+    WorkspaceInode: u64,
+    TerminalID: String,
+    Worktree: String,
+    Branch: String,
+    BaseCommit: String,
+    BuildCache: String,
+    BindingSeq: u64,
+    LeaseEpoch: u64,
+};
+
+pub const WorkspaceSelection = struct {
+    workspace_id: String,
+    name: String,
+    backend: String,
+    source_root: String = "",
+    entered: bool,
+    pending_next_turn: bool,
+    current: ?WorkspaceProjection = null,
+    instruction: String = "",
+};
+
+/// A project remembers a preference for isolation, never a backend override.
+/// Explicit per-operation modes and existing thread identities remain intact.
+pub fn projectWorkspaceMode(value: String) String {
+    const mode = std.mem.trim(u8, value, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(mode, "worktree") or std.ascii.eqlIgnoreCase(mode, "agenticfs") or
+        std.ascii.eqlIgnoreCase(mode, "isolated")) return "isolated";
+    if (std.ascii.eqlIgnoreCase(mode, "direct") or std.ascii.eqlIgnoreCase(mode, "local")) return "local";
+    return mode;
+}
+
+/// One switch for this Kephal data directory, independent of project policies.
+pub const AgenticFSControl = struct {
+    enabled: bool = false,
+    revision: u64 = 0,
+};
+
+pub const AgenticFSStatus = struct {
+    control: AgenticFSControl = .{},
+    current: ?WorkspaceProjection = null,
+    policy: struct { native_clone: bool = true, chunk_large_files: bool = false, revision: u64 = 0, protection: String = "native", idle_cache_bytes: u64 = 0, reserve_bytes: u64 = 0, max_base_bytes: u64 = 0 } = .{},
+    recovery: ?[]const String = null,
+    base_ids: ?[]const String = null,
+    checkpoint_ids: ?[]const String = null,
+    candidate_ids: ?[]const String = null,
+    pending_cleanup: ?[]const String = null,
+    free_bytes: ?u64 = null,
+    protocol: u32 = 1,
+    workspace_token: String = "",
+    workspaces: ?[]const WorkspaceInfo = null,
+    cache: struct { idle_bytes: u64 = 0, resident_bytes: u64 = 0, idle_budget: u64 = 0, unmeasured_active: usize = 0 } = .{},
+    latest_preview: ?struct {
+        id: String = "",
+        source_id: String = "",
+        target_id: String = "",
+        destination: String = "origin",
+        include_parent: bool = false,
+        partial: bool = false,
+        revision: u64 = 0,
+        source_validation: String = "not_run",
+        clean: bool = false,
+        candidate_validation: String = "not_run",
+        validation_blocked: bool = false,
+        stale: bool = false,
+        changes: usize = 0,
+        conflicts: usize = 0,
+        applied: bool = false,
+    } = null,
+};
+
+pub const WorkspaceInfo = struct {
+    format: String = "git_v1",
+    id: String,
+    name: String,
+    parent_id: String = "",
+    state: String = "",
+    revision: u64 = 0,
+    retained_reason: String = "",
+    cloned_files: usize = 0,
+    kept_sources: bool = false,
+};
+
 pub const Project = struct {
     ID: String = "",
     Name: String = "",
@@ -567,6 +660,18 @@ pub const Thread = struct {
     Model: String = "",
     ProviderID: String = "",
     Worktree: String = "",
+    WorkspaceID: String = "",
+    WorkspaceName: String = "",
+    WorkspaceState: String = "",
+    WorkspaceToken: String = "",
+    WorkspaceRoot: String = "",
+    WorkspaceFormat: String = "",
+    WorkspaceRevision: u64 = 0,
+    LeaseEpoch: u64 = 0,
+    BindingSeq: u64 = 0,
+    TerminalID: String = "",
+    WorkspaceInode: u64 = 0,
+    BuildCache: String = "",
     Branch: String = "",
     BaseCommit: String = "",
     Draft: String = "",
@@ -727,6 +832,12 @@ pub const Task = struct {
     SourceThreadID: String = "",
     TargetThreadID: String = "",
     WorkerThreadID: String = "",
+    CandidateID: String = "",
+    CandidateRoot: String = "",
+    TargetRoot: String = "",
+    SourceValidation: String = "",
+    MergeClean: bool = false,
+    CandidateValidation: String = "",
     Title: String = "",
     State: String = "",
     Ordinal: i64 = 0,

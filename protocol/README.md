@@ -81,6 +81,75 @@ Other range clients can still supply `MinSeq` to center a backward range on a ta
 
 The side panel can issue a read-only [native Codex child request](rpc-fixtures/history_codex_child.json) with the child provider ID in `ThreadID` and the parent Kephal run in `CodexParentRunID`. The daemon reads up to 8 MiB for the session header, verifies the parent binding in the isolated Codex profile and skips inherited history. It returns up to 240 recent messages and tool calls from the final 8 MiB of child records. While the selected child is active, the desktop echoes `CodexBytes` as `CodexKnownBytes`. An unchanged file returns the same byte count without `Entries`. When no matching local record is available, the panel can still display inline information from the parent.
 
+## agenticFS
+
+The [agenticFS fixture](rpc-fixtures/agenticfs.json) covers all 15
+`agenticfs.*` methods, the selected thread and project, an example selection,
+status and task evidence. The daemon parses the fixture with strict schemas
+in `src/core/rpc/agenticfs.zig`. Shared response projections live in
+`shared/src/protocol.zig` and the GUI imports them. A projection intentionally
+omits some daemon-only details. Readers check `protocol == 1`.
+
+| Methods under `agenticfs.` | Request and lifetime |
+| --- | --- |
+| `status` | With no project, returns the global `control` object. A project or thread adds storage policy, recovery IDs, historical validation and the current binding. |
+| `configure` | Send `enabled` alone with optional `control_revision` to change the global switch. A separate request with `ProjectID` or `ThreadID` sets storage options with optional `policy_revision`. Large-file chunking defaults to off. Old manifests remain readable. |
+| `new`, `switch`, `activate` | Default creation honors the global switch. Explicit `mode="agenticfs"` requires it on. `control_revision` guards a decision made in a prior settings view. `enter=false` leaves the selection alone. A live agent must stop using its previous directory on `pending_next_turn`. Activation publishes a new lease if needed. |
+| `files`, `checkpoint`, `export` | File edits use the observed revision and each path's digest. Explicit `new_files` are relative source paths. Checkpoints pin the index and working roots. Native exports return a plain directory in `path` and, if the imported Git index differs, a companion `index_path`. Legacy exports retain their private Git repository. |
+| `cache`, `suspend`, `maintain` | The host partitions private tool profiles. A normal suspension checkpoints and retains the directory. Only the host may assert `exclusive`, name private files, keep sources on suspension, collect grants, manage the global budget or release storage. |
+| `preview`, `verify`, `apply`, `recover` | Native main-directory previews can be provisional (`partial=true`). Verification captures the complete source, target and merged roots. Check both validations and conflict status. The daemon rechecks the inputs before writing. Application and conditional recovery require explicit confirmation. |
+
+The switch defaults to off for each Kephal data directory. It applies to all
+existing and future projects. `settings.get` projects the same `agenticfs`
+object as `agenticfs.status.control` with `enabled` and `revision`. Standard
+settings saves preserve this read-only projection. A global configure reply
+includes `scope="global"`, `control` and `preserved=true`. A replay returns the
+latest state. Host settings require no project. A thread-bound caller remains
+subject to the binding and permission checks even for global changes.
+Disabling preserves all existing workspaces and routes new automatic isolation
+to Git worktrees. Project storage options cannot override this switch.
+
+A project without an explicit storage policy uses `protection="native"`.
+`WorkspaceFormat="native_v2"` identifies a branch backed by immutable content
+and a plain working directory. `git_v1` preserves existing checkouts. The
+explicit `copy` and `borrow` policies create Git-backed workspaces. For a plain
+folder or an unborn Git repository, supply `import_files` on the first `new`.
+The approved paths are remembered for that source identity. The Git adapter
+reads HEAD by default and only includes working edits on explicit request.
+
+`preview.target` defaults to `origin`, which resolves to the parent or the
+main project directory. `main` goes directly to the project directory. An
+explicit `include_parent=true` can include inherited changes only on a child
+with `target="main"`. The default rejects a path that depends on unmerged
+parent content with `ParentChangesRequired`. The candidate records the
+resolved destination, common root and progress revision. Resolve conflicts
+by candidate ID without overriding its scope or destination. A provisional
+preview covers the affected paths only. `verify` expands it to the complete
+approved inputs and checks that the reviewed patch is unchanged. `apply`
+requires confirmation. With explicit `require_validation=false` an unverified
+clean projection may be applied subject to write-set and failure checks.
+The apply receipt includes `verified` for the two successful validation runs.
+
+Requests reject unknown keys and fields for other methods. Omit `paths` in
+`preview` for the full source delta or supply a nonempty list of exact changed
+paths. Use `files` with `action="inspect"`, `candidate_id` and `path` for a
+frozen comparison. To resolve conflicts, send the old `candidate_id` with
+`resolutions` to `preview`. This issues a fresh candidate under the same scope.
+Only a successful rerun of a failed command clears that check on the same
+inputs. Even if the most recent command passed, `validation_blocked` in the
+candidate and `status.latest_preview` prevents publication while other failed
+checks remain.
+
+Thread mutations carry the observed `WorkspaceToken` from status or the
+thread projection. Repeat a lost request with the same operation ID and
+arguments. Successful creation and selection receipts can also be looked up
+using the current binding. Replaying a receipt never selects an old workspace.
+A stale token or revision requires a refresh. Never replay a mutation blindly
+on a broken transport. A running agent's MCP bridge pins the caller's identity
+and token. Interactive users can reach the host-only operations through the
+workspace CLI. See [terminal routing](../docs/terminal-panes.md#conversation-and-directory-identity)
+and the [usage guide](../docs/agenticfs.md).
+
 ## Golden Fixtures (`protocol/rpc-fixtures/`)
 
 Golden JSON payloads in `protocol/rpc-fixtures/` serve as contract tests verified by `shared`, `daemon`, and `gui` unit suites so daemon serialization and GUI deserialization structs never drift out of sync.

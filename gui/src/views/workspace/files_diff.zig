@@ -442,6 +442,7 @@ pub const State = struct {
     editor: Editor,
     path: []const u8 = "",
     digest: []const u8 = "",
+    workspace_revision: u64 = 0,
     baseline: []const u8 = "",
     binary: bool = false,
     preview_page: ?struct { index: u64, count: u64, hex: bool } = null,
@@ -696,6 +697,7 @@ pub const State = struct {
         self.path = name;
         self.file_list_visible = false;
         self.digest = digest;
+        self.workspace_revision = file.WorkspaceRevision;
         self.baseline = baseline;
         self.editor = editor;
         self.binary = file.Binary;
@@ -930,6 +932,7 @@ pub const State = struct {
         self.allocator.free(self.digest);
         self.baseline = baseline;
         self.digest = digest;
+        self.workspace_revision = saved.WorkspaceRevision;
         return true;
     }
     fn hasLoadedChildren(self: *const State, dir: []const u8) bool {

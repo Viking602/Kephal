@@ -121,6 +121,15 @@ pub const WorkspaceFolder = struct {
     Path: String = "",
 };
 
+/// Versioned, additive projection used by the workspace selector. Detailed
+/// candidate inputs and write journals remain owned by the daemon.
+pub const projectWorkspaceMode = wire.projectWorkspaceMode;
+pub const AgenticFSControl = wire.AgenticFSControl;
+pub const AgenticFSStatus = wire.AgenticFSStatus;
+pub const WorkspaceInfo = wire.WorkspaceInfo;
+pub const WorkspaceSelection = wire.WorkspaceSelection;
+pub const WorkspaceProjection = wire.WorkspaceProjection;
+
 pub const Project = struct {
     ID: String = "",
     Kind: String = "",
@@ -162,6 +171,18 @@ pub const Thread = struct {
     Model: String = "",
     ProviderID: String = "",
     Worktree: String = "",
+    WorkspaceID: String = "",
+    WorkspaceName: String = "",
+    WorkspaceState: String = "",
+    WorkspaceToken: String = "",
+    WorkspaceRoot: String = "",
+    WorkspaceFormat: String = "",
+    WorkspaceRevision: u64 = 0,
+    LeaseEpoch: u64 = 0,
+    BindingSeq: u64 = 0,
+    TerminalID: String = "",
+    WorkspaceInode: u64 = 0,
+    BuildCache: String = "",
     Branch: String = "",
     BaseCommit: String = "",
     Draft: String = "",
@@ -337,6 +358,12 @@ pub const Task = struct {
     CheckRunID: String = "",
     SnapshotID: String = "",
     EvidenceID: String = "",
+    CandidateID: String = "",
+    CandidateRoot: String = "",
+    TargetRoot: String = "",
+    SourceValidation: String = "",
+    MergeClean: bool = false,
+    CandidateValidation: String = "",
     ReviewerThreadID: String = "",
     ReviewRunID: String = "",
     ReviewID: String = "",
@@ -724,6 +751,8 @@ pub const EventsParams = struct {
 };
 
 pub const SettingsState = struct {
+    /// Absent on earlier daemons. Never included in settings.save payloads.
+    agenticfs: ?AgenticFSControl = null,
     settings: Settings = .{},
     settings_api: u32 = 1,
     previews: ?Map(LaunchPreview) = null,
@@ -735,14 +764,27 @@ pub const SettingsState = struct {
 
 pub const SettingsChange = wire.SettingsChange;
 
+test "agenticFS legacy project backends become isolation, existing threads keep their mode" {
+    const t = std.testing;
+    for ([_]String{ "worktree", "AgenticFS", "isolated" }) |mode|
+        try t.expectEqualStrings("isolated", projectWorkspaceMode(mode));
+    try t.expectEqualStrings("", projectWorkspaceMode(""));
+    try t.expectEqualStrings("local", projectWorkspaceMode("direct"));
+    const existing = try parse(Thread, t.allocator, "{\"WorkspaceMode\":\"worktree\"}");
+    defer existing.deinit();
+    try t.expectEqualStrings("worktree", existing.value.WorkspaceMode);
+}
+
 test "settings protocol defaults to legacy saves and decodes v2 change receipts" {
     const a = std.testing.allocator;
     const legacy = try parse(SettingsState, a, "{\"settings\":{}}");
     defer legacy.deinit();
     try std.testing.expectEqual(1, legacy.value.settings_api);
-    const current = try parse(SettingsState, a, "{\"settings_api\":2,\"settings\":{\"runtimes\":{\"pi\":{\"model\":\"x\"}}}}");
+    try std.testing.expect(legacy.value.agenticfs == null);
+    const current = try parse(SettingsState, a, "{\"settings_api\":2,\"agenticfs\":{\"enabled\":true,\"revision\":3},\"settings\":{\"runtimes\":{\"pi\":{\"model\":\"x\"}}}}");
     defer current.deinit();
     try std.testing.expectEqual(2, current.value.settings_api);
+    try std.testing.expectEqual(AgenticFSControl{ .enabled = true, .revision = 3 }, current.value.agenticfs.?);
     try std.testing.expectEqualStrings("x", current.value.settings.runtimes.?.map.get("pi").?.model);
     const ack = try parse(SettingsChange, a, "{\"probe\":true,\"quotas\":false}");
     defer ack.deinit();
@@ -1012,6 +1054,7 @@ pub const DeleteThreadParams = struct {
 };
 
 pub const TextParams = struct {
+    WorkspaceToken: ?String = null,
     RunID: String = "",
     ThreadID: String = "",
     Text: String = "",
@@ -1587,6 +1630,7 @@ pub const FileParams = struct {
 };
 
 pub const File = struct {
+    WorkspaceRevision: u64 = 0,
     Path: String = "",
     Text: String = "",
     Digest: String = "",

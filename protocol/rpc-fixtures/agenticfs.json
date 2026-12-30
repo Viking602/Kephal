@@ -1,0 +1,282 @@
+{
+  "project": {
+    "ID": "project-1"
+  },
+  "thread": {
+    "ID": "thread-1",
+    "ProjectID": "project-1",
+    "WorkspaceID": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "WorkspaceName": "缓存验证",
+    "WorkspaceMode": "agenticfs",
+    "WorkspaceFormat": "native_v2",
+    "WorkspaceState": "snapshot",
+    "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "WorkspaceRevision": 2,
+    "WorkspaceRoot": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "WorkspaceInode": 0,
+    "TerminalID": "__afs_dddddddddddddddddddddddddddddddd",
+    "Worktree": "",
+    "Branch": "agenticfs",
+    "BaseCommit": "1111111111111111111111111111111111111111",
+    "BuildCache": "",
+    "BindingSeq": 3,
+    "LeaseEpoch": 0
+  },
+  "status": {
+    "protocol": 1,
+    "control": {
+      "enabled": true,
+      "revision": 1
+    },
+    "policy": {
+      "native_clone": true,
+      "chunk_large_files": true,
+      "revision": 1,
+      "protection": "native",
+      "idle_cache_bytes": 2147483648,
+      "reserve_bytes": 268435456,
+      "max_base_bytes": 1073741824
+    },
+    "workspace_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "current": {
+      "WorkspaceID": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "WorkspaceName": "缓存验证",
+      "WorkspaceMode": "agenticfs",
+      "WorkspaceFormat": "native_v2",
+      "WorkspaceState": "snapshot",
+      "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "WorkspaceRevision": 2,
+      "WorkspaceRoot": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "WorkspaceInode": 0,
+      "TerminalID": "__afs_dddddddddddddddddddddddddddddddd",
+      "Worktree": "",
+      "Branch": "agenticfs",
+      "BaseCommit": "1111111111111111111111111111111111111111",
+      "BuildCache": "",
+      "BindingSeq": 3,
+      "LeaseEpoch": 0
+    },
+    "workspaces": [
+      {
+        "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "name": "缓存验证",
+        "parent_id": "",
+        "format": "native_v2",
+        "state": "snapshot",
+        "revision": 2,
+        "cloned_files": 0,
+        "kept_sources": false,
+        "retained_reason": ""
+      }
+    ],
+    "latest_preview": {
+      "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "source_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "target_id": "",
+      "destination": "main",
+      "include_parent": false,
+      "partial": false,
+      "revision": 2,
+      "source_validation": "passed",
+      "clean": true,
+      "candidate_validation": "failed",
+      "validation_blocked": true,
+      "stale": false,
+      "changes": 1,
+      "conflicts": 0,
+      "applied": false
+    },
+    "recovery": [],
+    "pending_cleanup": [],
+    "checkpoint_ids": [],
+    "base_ids": ["ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"],
+    "candidate_ids": ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],
+    "cache": {
+      "idle_bytes": 0,
+      "resident_bytes": 0,
+      "unmeasured_active": 0,
+      "idle_budget": 2147483648
+    },
+    "free_bytes": 32212254720
+  },
+  "selection": {
+    "workspace_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "name": "缓存验证",
+    "backend": "agenticfs",
+    "source_root": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "entered": false,
+    "pending_next_turn": true,
+    "current": {
+      "WorkspaceID": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "WorkspaceName": "缓存验证",
+      "WorkspaceMode": "agenticfs",
+      "WorkspaceFormat": "native_v2",
+      "WorkspaceState": "snapshot",
+      "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "WorkspaceRevision": 2,
+      "WorkspaceRoot": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "WorkspaceInode": 0,
+      "TerminalID": "__afs_dddddddddddddddddddddddddddddddd",
+      "Worktree": "",
+      "Branch": "agenticfs",
+      "BaseCommit": "1111111111111111111111111111111111111111",
+      "BuildCache": "",
+      "BindingSeq": 3,
+      "LeaseEpoch": 0
+    },
+    "instruction": "Stop using the old cwd. Continue in this conversation on the next turn."
+  },
+  "task": {
+    "ID": "task-1",
+    "CandidateID": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "CandidateRoot": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "TargetRoot": "2222222222222222222222222222222222222222222222222222222222222222",
+    "SourceValidation": "passed",
+    "MergeClean": true,
+    "CandidateValidation": "failed"
+  },
+  "requests": [
+    {
+      "method": "agenticfs.new",
+      "params": {
+        "ThreadID": "thread-1"
+      }
+    },
+    {
+      "method": "agenticfs.status",
+      "params": {
+        "ThreadID": "thread-1"
+      }
+    },
+    {
+      "method": "agenticfs.configure",
+      "params": {
+        "enabled": true,
+        "control_revision": 0
+      }
+    },
+    {
+      "method": "agenticfs.switch",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "workspace_id": "previous"
+      }
+    },
+    {
+      "method": "agenticfs.maintain",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "collect": false,
+        "release": {"kind": "candidate", "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+      }
+    },
+    {
+      "method": "agenticfs.checkpoint",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "name": "before-refactor"
+      }
+    },
+    {
+      "method": "agenticfs.activate",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    {
+      "method": "agenticfs.files",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "action": "edit",
+        "revision": 2,
+        "changes": [
+          {
+            "action": "write",
+            "path": "README.md",
+            "expected_digest": "",
+            "content": "example"
+          }
+        ]
+      }
+    },
+    {
+      "method": "agenticfs.suspend",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "exclusive": true,
+        "private_files": [".env.local"],
+        "keep_sources": true
+      }
+    },
+    {
+      "method": "agenticfs.export",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "new_files": []
+      }
+    },
+    {
+      "method": "agenticfs.preview",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "target": "main",
+        "include_parent": false,
+        "paths": ["src/example.zig"],
+        "require_validation": true
+      }
+    },
+    {
+      "method": "agenticfs.verify",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "candidate_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "argv": [
+          "zig",
+          "build",
+          "test"
+        ]
+      }
+    },
+    {
+      "method": "agenticfs.apply",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "candidate_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "confirm": true
+      }
+    },
+    {
+      "method": "agenticfs.recover",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "journal_id": "journal-1",
+        "confirm": true
+      }
+    },
+    {
+      "method": "agenticfs.cache",
+      "params": {
+        "ThreadID": "thread-1",
+        "WorkspaceToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "profile": {
+          "tool": "zig",
+          "version": "0.17.1",
+          "target": "native",
+          "mode": "debug",
+          "inputs": "lockfile-digest"
+        }
+      }
+    }
+  ]
+}

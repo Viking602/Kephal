@@ -449,9 +449,9 @@ fn defaults(p: *Pane, pr: pcol.Project) !void {
         try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .DefaultServiceTier = tiers[i] } });
     const ws = try defaultField(p, l.column(pair, 1, 2, 16), s.tr(.workspace_mode));
     if (git.isRepository(pr)) {
-        const modes = [_]m.Str{ "", "worktree", "local" };
-        const names = [_]m.Str{ s.local("Auto", "自动"), s.local("Worktree", "工作树"), s.local("Local", "本地目录") };
-        const mode = if (m.equal(pr.WorkspaceMode, "direct")) "local" else pr.WorkspaceMode;
+        const modes = [_]m.Str{ "", "isolated", "local" };
+        const names = [_]m.Str{ s.local("Auto", "自动"), s.local("Isolated", "隔离"), s.local("Local", "本地目录") };
+        const mode = m.protocol.projectWorkspaceMode(pr.WorkspaceMode);
         if (try p.segmentAt(w.childId(key, 29), ws, &names, l.selected(&modes, mode))) |i|
             try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .WorkspaceMode = modes[i] } });
     } else {

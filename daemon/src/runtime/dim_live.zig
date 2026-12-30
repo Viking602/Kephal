@@ -1044,9 +1044,9 @@ const Turn = struct {
         std.Io.Threaded.global_single_threaded.io().randomSecure(&grant_raw) catch @memset(&grant_raw, 0x5A);
         const grant = std.fmt.bytesToHex(grant_raw, .lower);
         const binding = core.newUuidV4();
-        const Env = struct { KEPHAL_WORKSPACE_TOKEN: []const u8 };
+        const Env = struct { KEPHAL_WORKSPACE_TOKEN: []const u8, KEPHAL_WORKSPACE_BINDING: []const u8 };
         const Server = struct { command: []const u8, args: []const []const u8, env: Env };
-        const env: Env = .{ .KEPHAL_WORKSPACE_TOKEN = &grant };
+        const env: Env = .{ .KEPHAL_WORKSPACE_TOKEN = &grant, .KEPHAL_WORKSPACE_BINDING = if (opts.env) |v| v.get("KEPHAL_WORKSPACE_BINDING") orelse "" else "" };
         const args_main = [_][]const u8{ "mcp", "--data-dir", opts.data_dir, "--thread-id", opts.thread_id };
         const args_browser = [_][]const u8{ "browser-mcp", "--data-dir", opts.data_dir, "--thread-id", opts.thread_id };
         const args_computer = [_][]const u8{ "computer-mcp", "--data-dir", opts.data_dir, "--thread-id", opts.thread_id };

@@ -8632,8 +8632,8 @@ fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
         }
     };
 
-    // 3 starter cards directly below the composer card + below-card workspace/branch strip.
-    const starter_y = dock.bottom() + 8 + 24 + 18;
+    // The workspace row is inside the dock.
+    const starter_y = dock.bottom() + 18;
     if (installerHeight(f) == 0 and nebulaPalette(f.c.palette)) {
         const stagger_age: ?f64 = if (f.s.compose.dock_transition) |tr|
             (if (tr.to_new_session and !tr.project_only) c.now - tr.start else null)

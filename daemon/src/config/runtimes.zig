@@ -53,6 +53,8 @@ pub fn normalizeWorkspaceMode(mode: []const u8) ?[]const u8 {
     if (s.len == 0) return "";
     if (std.ascii.eqlIgnoreCase(s, "local")) return "local";
     if (std.ascii.eqlIgnoreCase(s, "worktree")) return "worktree";
+    if (std.ascii.eqlIgnoreCase(s, "agenticfs")) return "agenticfs";
+    if (std.ascii.eqlIgnoreCase(s, "isolated")) return "isolated";
     return null;
 }
 
@@ -64,7 +66,7 @@ pub fn resolve(arena: std.mem.Allocator, state_json: Str, project: std.json.Valu
     const rt = try std.ascii.allocLowerString(arena, chosen);
     var cfg = try lookup(arena, state_json, rt);
     cfg.runtime = rt;
-    const workspace = normalizeWorkspaceMode(string(project, "WorkspaceMode")) orelse "";
+    const workspace = @import("shared").protocol.projectWorkspaceMode(normalizeWorkspaceMode(string(project, "WorkspaceMode")) orelse "");
     cfg.workspace_mode = if (workspace.len == 0) "local" else workspace;
     cfg.effort = normalizeEffortLevel(cfg.effort) orelse "";
     cfg.service_tier = normalizeServiceTier(cfg.service_tier) orelse "";

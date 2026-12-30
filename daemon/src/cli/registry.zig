@@ -31,6 +31,7 @@ const files = .{
     @import("hook_shim.zig"),
     @import("guard_desktop_input.zig"),
     @import("ctl.zig"),
+    @import("workspace.zig"),
     @import("relay.zig"),
     @import("tailnet.zig"),
     @import("history.zig"),

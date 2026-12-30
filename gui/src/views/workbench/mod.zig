@@ -185,6 +185,7 @@ pub const WorkbenchAction = union(enum) {
     set_service_tier: struct { thread_id: []const u8 = "", tier: []const u8 },
     set_orchestrator: struct { thread_id: []const u8 = "", config: p.OrchestratorConfig },
     set_workspace_mode: []const u8,
+    workspace_action: struct { kind: enum { status, create, worktree, select, preview, preview_main, retain, activate }, id: []const u8 = "" },
     save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
     edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
     /// An empty entry selects the full session. With text, fork before the
@@ -484,6 +485,7 @@ pub const WorkbenchState = struct {
     branches_loading: bool = false,
     branches_error: []const u8 = "",
     workspace_mode: []const u8 = "local",
+    workspace_status: p.AgenticFSStatus = .{},
     dragging_files: bool = false,
     needs_reconcile: bool = false,
     session_telemetry: SessionTelemetry = .{},
@@ -1702,6 +1704,73 @@ test "session header follows the current theme and distinguishes blocking approv
             f.snap = .{ .Runs = &.{.{ .ThreadID = "t", .ID = "r", .State = "failed" }} };
             try draw(&f, c.palette.danger, 0.18);
         }
+    }
+}
+
+test "scrolled replies show through the glass without moving the workspace selector" {
+    const a = std.testing.allocator;
+    const View = struct {
+        fn draw(c: *C, area: R) !void {
+            const f = Frame.get(c);
+            _ = try paintChecked(c, f.s, f.store, area);
+        }
+    };
+    for ([_]bool{ false, true }) |dark| {
+        var store = try Store.init(a, "glass");
+        defer store.deinit();
+        store.connected = true;
+        try store.select("p", "t");
+        const reply = comptime blk: {
+            var body: []const u8 = "";
+            for (0..24) |_| body = body ++ "Scrolling underneath the composer must preserve both text contrast and glass transparency.\\n\\n";
+            break :blk body;
+        };
+        const snapshot =
+            \\{"Projects":[{"ID":"p","Name":"Project","Branch":"main"}],"Threads":[{"ID":"t","ProjectID":"p","Runtime":"codex"}],
+            \\"Timeline":[{"Seq":1,"Kind":"assistant","ID":"a","Text":"
+        ;
+        try store.applySnapshot(try p.parse(p.Snapshot, a, snapshot ++ reply ++ "\"}]}"), "t");
+        store.settings = try p.parse(p.SettingsState, a,
+            \\{"agenticfs":{"enabled":true,"revision":1}}
+        );
+        const t = try ui.tester.Tester.init(a, 740, 560, true);
+        defer t.deinit();
+        var work = try WorkbenchState.init(a);
+        defer work.deinit();
+        var f = Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+        t.setView(View.draw, &f);
+        t.ctx.palette = ui.theme.palette(.spring_missive, dark);
+        t.ctx.scheduler.reduce_motion = true;
+        try t.frame();
+        try t.advance(500);
+        const selector = work.compose.worktree_rect;
+        const dock = work.compose.dock_rect;
+        const before = try t.readbackBGRA(a);
+        defer a.free(before);
+        try t.trackpad(dock.x + dock.w / 2, dock.y - 100, -260);
+        try t.advance(16);
+        try std.testing.expect(!work.timeline.list.following_bottom);
+        try std.testing.expectEqual(dock, work.compose.dock_rect);
+        try std.testing.expectEqual(selector, work.compose.worktree_rect);
+        const after = try t.readbackBGRA(a);
+        defer a.free(after);
+        // Sample the glass between the selector and branch, away from their labels.
+        const x: usize = @intFromFloat(dock.x + dock.w / 2 - 60);
+        const y: usize = @intFromFloat(selector.y + 4);
+        var changed: usize = 0;
+        for (y..y + 20) |row| {
+            for (x..x + 120) |col| {
+                const i = (row * t.width + col) * 4 + 1;
+                if (@abs(@as(i16, before[i]) - after[i]) > 2) changed += 1;
+            }
+        }
+        try std.testing.expect(changed > 120);
+        const px = selector.x + selector.w / 2;
+        const py = selector.y + selector.h / 2;
+        try std.testing.expectEqual(id("composer.worktree"), t.hitIdAt(px, py).?);
+        try t.click(px, py);
+        try t.advance(16);
+        try std.testing.expect(work.compose.worktree_open);
     }
 }
 

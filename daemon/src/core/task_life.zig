@@ -355,18 +355,21 @@ pub fn createLocked(d: *Daemon, a: Allocator, command_id: []const u8, p: Delegat
     const project_id = str(target, "ProjectID");
     const project = try loadProject(ar, d, project_id);
     const base_commit = str(target, "BaseCommit");
-    // Cross-project delegation requires a Git repository with an initial commit.
-    if (str(project, "GitRoot").len == 0 or str(project, "BaseCommit").len == 0 or base_commit.len == 0) return error.InvalidParams;
+    // Native workers can fork a pinned, authorized folder without a commit.
+    if (!eql(str(target, "WorkspaceFormat"), "native_v2") and
+        (str(project, "GitRoot").len == 0 or str(project, "BaseCommit").len == 0 or base_commit.len == 0)) return error.InvalidParams;
     // Claude supervision requires a Codex worker.
     if (p.Review and !eql(runtimeOf(target), "codex")) return error.InvalidParams;
 
     var now_buf: [32]u8 = undefined;
     const now = isoNow(&now_buf);
 
-    // Worker session: a git worktree of the target project.
+    // Isolated workers use the same global backend selection as ordinary threads.
     var wid_buf: [24]u8 = undefined;
     const worker_id = derivedId(&wid_buf, "worker/", command_id);
-    var prepared = try workspace.prepareThreadWorkspaceAlloc(a, d.data_dir, str(project, "Path"), str(project, "GitRoot"), str(project, "Branch"), base_commit, "worktree", worker_id);
+    const target_token = str(target, "WorkspaceToken");
+    const allocation = try @import("agentic.zig").prepareLocked(d, a, ar, project, worker_id, target_id, "isolated", base_commit, if (eql(str(target, "WorkspaceMode"), "agenticfs")) target_token else null);
+    var prepared = allocation.ws;
     defer prepared.deinit(a);
     {
         var rb: RawBuilder = .{};
@@ -384,11 +387,13 @@ pub fn createLocked(d: *Daemon, a: Allocator, command_id: []const u8, p: Delegat
         if (str(target, "PermissionMode").len > 0) try rb.fieldString(a, &f, "PermissionMode", str(target, "PermissionMode"));
         if (str(target, "Effort").len > 0) try rb.fieldString(a, &f, "Effort", str(target, "Effort"));
         try rb.fieldString(a, &f, "WorkspaceMode", prepared.workspace_mode);
+        try allocation.fields(&rb, a, &f);
         try rb.fieldString(a, &f, "TaskID", id);
         try rb.fieldString(a, &f, "StorageTier", "warm");
         try rb.fieldString(a, &f, "LastActiveAt", now);
         try rb.endObject(a);
         try saveThreadLocked(d, worker_id, project_id, prepared.worktree, now, rb.bytes());
+        try allocation.publishLocked(d, worker_id);
     }
 
     // Reviewer session: Claude in an empty directory, read-only.
@@ -431,6 +436,7 @@ pub fn createLocked(d: *Daemon, a: Allocator, command_id: []const u8, p: Delegat
     try t.put(ar, "Check", .{ .string = check });
     try t.put(ar, "SourceThreadID", .{ .string = source_id });
     try t.put(ar, "TargetThreadID", .{ .string = target_id });
+    if (allocation.view != null) try t.put(ar, "TargetWorkspaceToken", .{ .string = str(target, "WorkspaceToken") });
     try t.put(ar, "WorkerThreadID", .{ .string = worker_id });
     inline for (.{ "WorkerRunID", "CheckRunID", "SnapshotID", "EvidenceID" }) |k| try t.put(ar, k, .{ .string = "" });
     try t.put(ar, "ReviewerThreadID", .{ .string = reviewer_id });
@@ -691,6 +697,7 @@ const JobSpec = struct {
     thread_id: []const u8,
     task_id: []const u8,
     input: []const u8,
+    workspace_token: []const u8 = "",
     /// Working directory of the process.
     cwd: []const u8,
     /// Check: base commit of the worker worktree (cwd).
@@ -700,6 +707,8 @@ const JobSpec = struct {
     provider_id: []const u8 = "",
     worker_worktree: []const u8 = "",
     worker_base: []const u8 = "",
+    worker_thread: []const u8 = "",
+    worker_token: []const u8 = "",
     snapshot_id: []const u8 = "",
     evidence_id: []const u8 = "",
     frozen_snapshot: []const u8 = "",
@@ -727,6 +736,7 @@ fn startCheckLocked(d: *Daemon, ar: Allocator, t: ObjectMap) ![24]u8 {
         .task_id = str(t, "ID"),
         .input = str(t, "Check"),
         .cwd = str(worker, "Worktree"),
+        .workspace_token = str(worker, "WorkspaceToken"),
         .base_commit = str(worker, "BaseCommit"),
     });
 }
@@ -746,7 +756,7 @@ pub fn runCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: 
     defer arena.deinit();
     const t = try loadThread(arena.allocator(), d, thread_id);
     const spec = try threadCheckSpec(t, command);
-    if (try d.advanceThreadQueueLocked(thread_id) == .busy) return queueCheckLocked(d, a, thread_id, command);
+    if (try d.advanceThreadQueueLocked(thread_id) == .busy) return queueCheckLocked(d, a, thread_id, command, spec.workspace_token);
     const run_id = try startJobLocked(d, spec);
     const raw = (try d.store.getRunJsonAlloc(&run_id)) orelse return error.NotFound;
     defer d.store.allocator.free(raw);
@@ -766,19 +776,20 @@ pub fn startQueuedCheckLocked(d: *Daemon, thread_id: []const u8, run_id: []const
 
 fn threadCheckSpec(t: ObjectMap, command: []const u8) !JobSpec {
     if (str(t, "TaskID").len > 0) return error.Conflict;
-    if (str(t, "Worktree").len == 0) return error.WorkspaceNotFound;
+    if (str(t, "Worktree").len == 0 and !eql(str(t, "WorkspaceMode"), "agenticfs")) return error.WorkspaceNotFound;
     return .{
         .kind = .check,
         .thread_id = str(t, "ID"),
         .task_id = "",
         .input = command,
         .cwd = str(t, "Worktree"),
+        .workspace_token = str(t, "WorkspaceToken"),
         .base_commit = str(t, "BaseCommit"),
     };
 }
 
 /// Writes a queued check run (Go store enqueue with Kind "check").
-fn queueCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: []const u8) ![]u8 {
+fn queueCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: []const u8, token: []const u8) ![]u8 {
     const run_id = randomHex(12);
     var now_buf: [32]u8 = undefined;
     const now = isoNow(&now_buf);
@@ -790,6 +801,7 @@ fn queueCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: []
     try rb.fieldString(da, &f, "ID", &run_id);
     try rb.fieldString(da, &f, "ThreadID", thread_id);
     try rb.fieldString(da, &f, "Kind", "check");
+    if (token.len > 0) try rb.fieldString(da, &f, "WorkspaceToken", token);
     try rb.fieldString(da, &f, "Input", command);
     try rb.fieldString(da, &f, "State", "queued");
     try rb.fieldInt(da, &f, "Epoch", 0);
@@ -817,6 +829,8 @@ fn startReviewLocked(d: *Daemon, ar: Allocator, t: ObjectMap) ![24]u8 {
         .provider_id = str(reviewer, "ProviderID"),
         .worker_worktree = str(worker, "Worktree"),
         .worker_base = str(worker, "BaseCommit"),
+        .worker_thread = str(worker, "ID"),
+        .worker_token = str(worker, "WorkspaceToken"),
         .snapshot_id = str(t, "SnapshotID"),
         .evidence_id = str(t, "EvidenceID"),
         .frozen_snapshot = frozen,
@@ -881,6 +895,7 @@ fn dropLeaseLocked(d: *Daemon, thread_id: []const u8) void {
 /// Starts a check or review run in thread spec.thread_id: a thread lease, a
 /// run row, the input entry and a worker thread. Caller holds actor_mu.
 fn startJobLocked(d: *Daemon, spec: JobSpec) ![24]u8 {
+    try d.pty.requireDirectory(spec.cwd);
     const a = d.allocator;
     if (d.thread_leases.contains(spec.thread_id)) return error.ThreadRunning;
     if (d.store.getActiveRunJsonForThreadAlloc(spec.thread_id) catch null) |raw| {
@@ -936,6 +951,8 @@ fn startJobLocked(d: *Daemon, spec: JobSpec) ![24]u8 {
         errdefer a.free(key);
         var lease: ThreadLease = .{ .run_id = try a.dupe(u8, run_id), .writer_id = &.{}, .epoch = job.epoch, .has_live_worker = true };
         errdefer lease.deinit(a);
+        lease.workspace_path = @import("../agenticfs/path.zig").leaseKey(spec.cwd);
+        if (spec.workspace_token.len == 64) lease.workspace_binding = spec.workspace_token[0..64].*;
         lease.writer_id = try a.dupe(u8, &job.writer_id);
         try d.thread_leases.put(a, key, lease);
     }
@@ -1160,8 +1177,16 @@ fn runProcess(ar: Allocator, d: *Daemon, run_id: []const u8, argv: []const []con
 /// the worktree, and capture the snapshot again. The check passes when the
 /// command exits with 0 and the snapshot did not change.
 fn runCheck(ar: Allocator, d: *Daemon, job: *Job) Outcome {
-    const spec = job.spec;
-    const before = task_rpc.captureSnapshot(ar, spec.cwd, spec.base_commit) catch |e|
+    var spec = job.spec;
+    const managed = if (spec.workspace_token.len > 0) @import("agentic.zig").checkDirectory(d, ar, spec.thread_id, &job.run_id, spec.workspace_token) catch |err|
+        return failed(ar, "Could not activate the workspace for verification ({s}).", .{@errorName(err)}) else null;
+    if (managed) |info| {
+        spec.cwd = info.Worktree;
+        spec.workspace_token = info.WorkspaceToken;
+    }
+    if (!d.pty.bindings.current(spec.thread_id, spec.workspace_token))
+        return failed(ar, "The workspace changed before verification.", .{});
+    const before = task_rpc.captureForThread(ar, d, spec.thread_id, spec.workspace_token, spec.cwd, spec.base_commit, null) catch |e|
         return failed(ar, "Could not capture the workspace before verification: {s}", .{@errorName(e)});
     const before_json = task_rpc.snapshotJsonAlloc(ar, before, spec.base_commit) catch |e|
         return failed(ar, "Could not capture the workspace before verification: {s}", .{@errorName(e)});
@@ -1169,25 +1194,31 @@ fn runCheck(ar: Allocator, d: *Daemon, job: *Job) Outcome {
     const argv = dag_engine.shellArgv(ar, spec.input) catch |e| return failed(ar, "Could not start the verification command: {s}", .{@errorName(e)});
     var env = workspace.processEnviron().createMap(d.allocator) catch |e| return failed(ar, "Could not start the verification command: {s}", .{@errorName(e)});
     defer env.deinit();
+    if (managed) |info| {
+        @import("../agenticfs/git.zig").stripOverrides(&env);
+        env.put("KEPHAL_WORKSPACE_BINDING", info.WorkspaceToken) catch return failed(ar, "Cannot set the workspace environment.", .{});
+        if (info.BuildCache.len > 0) env.put("KEPHAL_BUILD_CACHE", info.BuildCache) catch return failed(ar, "Cannot set the build cache.", .{});
+    }
     const res = runProcess(ar, d, &job.run_id, argv, spec.cwd, "", &env, check_timeout_ms) catch |e|
         return failed(ar, "Could not start the verification command: {s}", .{@errorName(e)});
     const joined = std.mem.concat(ar, u8, &.{ res.stdout, res.stderr }) catch "";
     const output = validUtf8(ar, if (joined.len > check_output_tail) joined[joined.len - check_output_tail ..] else joined);
     if (res.cancelled) return .{ .state = "cancelled", .detail = "The verification process was stopped.", .snapshot = before_json, .output = output };
 
-    const after = task_rpc.captureSnapshot(ar, spec.cwd, spec.base_commit) catch |e|
+    const after = task_rpc.captureForThread(ar, d, spec.thread_id, spec.workspace_token, spec.cwd, spec.base_commit, null) catch |e|
         return failed(ar, "Could not capture the workspace after verification: {s}", .{@errorName(e)});
     const after_json = task_rpc.snapshotJsonAlloc(ar, after, spec.base_commit) catch |e|
         return failed(ar, "Could not capture the workspace after verification: {s}", .{@errorName(e)});
     const baseline = workspace.sha256Hex(before_json);
     const final = workspace.sha256Hex(after_json);
-    const passed = res.exit_code == 0 and eql(&baseline, &final);
+    const passed = res.exit_code == 0 and eql(&baseline, &final) and d.pty.bindings.current(spec.thread_id, spec.workspace_token);
 
     var rb: RawBuilder = .{};
     var f = true;
     const evidence = blk: {
         rb.beginObject(ar) catch break :blk "";
         rb.fieldString(ar, &f, "Command", spec.input) catch break :blk "";
+        if (managed != null) rb.fieldString(ar, &f, "WorkspaceToken", spec.workspace_token) catch break :blk "";
         rb.fieldString(ar, &f, "BaselineDigest", &baseline) catch break :blk "";
         rb.fieldString(ar, &f, "FinalDigest", &final) catch break :blk "";
         rb.fieldInt(ar, &f, "ExitCode", res.exit_code) catch break :blk "";
@@ -1338,7 +1369,7 @@ fn runReview(ar: Allocator, d: *Daemon, job: *Job) Outcome {
     };
 
     const frozen = std.json.parseFromSliceLeaky(std.json.Value, ar, spec.frozen_snapshot, .{}) catch .null;
-    const current = task_rpc.captureSnapshot(ar, spec.worker_worktree, spec.worker_base) catch |e|
+    const current = task_rpc.captureForThread(ar, d, spec.worker_thread, spec.worker_token, spec.worker_worktree, spec.worker_base, null) catch |e|
         return failed(ar, "Could not capture the worker snapshot: {s}", .{@errorName(e)});
     if (frozen != .object or !task_rpc.sameSnapshot(current, spec.worker_base, frozen.object)) {
         var out = failed(ar, "The worker snapshot changed while Claude was reviewing it", .{});

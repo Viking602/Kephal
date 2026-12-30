@@ -632,7 +632,10 @@ pub const AppStore = struct {
     fn workspaceDir(snap: *const p.Snapshot, thread: []const u8, root: []const u8) ?[]const u8 {
         if (thread.len == 0) return root;
         for (snap.Threads orelse &.{}) |th| {
-            if (same(th.ID, thread)) return if (th.Worktree.len != 0) th.Worktree else root;
+            if (same(th.ID, thread)) {
+                if (th.Worktree.len != 0) return th.Worktree;
+                return if (same(th.WorkspaceMode, "agenticfs")) null else root;
+            }
         }
         return null;
     }

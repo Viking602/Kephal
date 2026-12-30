@@ -160,7 +160,9 @@ fn activeProject(d: *D) ?p.Project {
 fn workspaceRoot(d: *D) !Str {
     const snap = (d.store.snapshot orelse return error.NoActiveProject).value;
     for (snap.Threads orelse &.{}) |thread| {
-        if (same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
+        if (!same(thread.ID, d.store.active_thread)) continue;
+        if (thread.Worktree.len != 0) return thread.Worktree;
+        if (same(thread.WorkspaceMode, "agenticfs")) return error.WorkspaceNeedsActivation;
     }
     if (activeProject(d)) |project| {
         if (project.Path.len != 0) return project.Path;
@@ -918,7 +920,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {
                         if (same(proj.ID, target)) {
-                            d.work.workspace_mode = try d.own(proj.WorkspaceMode);
+                            d.work.workspace_mode = try d.own(p.projectWorkspaceMode(proj.WorkspaceMode));
                             break;
                         }
                     }
@@ -1215,9 +1217,28 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 };
             }
         },
+        .workspace_action => |v| {
+            const thread = d.store.active_thread;
+            if (thread.len == 0) return;
+            switch (v.kind) {
+                .status => try d.rpc("agenticfs.status", .{ .ThreadID = thread }),
+                .create => {
+                    const settings = d.store.settings orelse return;
+                    const control = settings.value.agenticfs orelse return;
+                    if (!control.enabled) return;
+                    try d.rpc("agenticfs.new", .{ .ThreadID = thread, .mode = "agenticfs", .control_revision = control.revision });
+                },
+                .worktree => try d.rpc("agenticfs.new", .{ .ThreadID = thread, .mode = "worktree" }),
+                .select => try d.rpc("agenticfs.switch", .{ .ThreadID = thread, .workspace_id = v.id }),
+                .activate => _ = try d.agentic.activate(d),
+                .preview_main => try d.rpc("agenticfs.preview", .{ .ThreadID = thread, .target = "main", .require_validation = true }),
+                .preview => try d.rpc("agenticfs.preview", .{ .ThreadID = thread, .require_validation = true }),
+                .retain => try d.rpc("agenticfs.suspend", .{ .ThreadID = thread }),
+            }
+        },
         .set_workspace_mode => |mode| {
             d.work.workspace_mode = try d.own(mode);
-            if (d.store.active_project.len > 0) try d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = d.store.active_project, .WorkspaceMode = mode });
+            if (d.store.active_project.len > 0) try d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = d.store.active_project, .WorkspaceMode = p.projectWorkspaceMode(mode) });
         },
         .save_draft => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
@@ -1971,6 +1992,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .project_update => |v| return d.rpc("project.update", v),
+        .set_agenticfs => |v| return d.rpc("agenticfs.configure", .{ .enabled = v.enabled, .control_revision = v.revision }),
         .project_pin => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Pinned = v.enabled }),
         .project_archive => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Archived = v.enabled }),
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
@@ -2227,7 +2249,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .save_file => |v| {
             const files = &d.pane.files;
             if (files.save_ticket != null) return;
-            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest });
+            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest, .WorkspaceRevision = files.workspace_revision });
             files.switch_after_save = v.switch_after;
             d.c.requestFrame();
         },

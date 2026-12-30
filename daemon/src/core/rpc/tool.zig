@@ -847,6 +847,7 @@ fn subagentStart(ctx: *const rpc.Ctx) ![]u8 {
     const d = ctx.daemon;
     const P = struct {
         ThreadID: []const u8 = "",
+        WorkspaceToken: []const u8 = "",
         agent: []const u8 = "",
         model: []const u8 = "",
         effort: []const u8 = "",
@@ -873,6 +874,9 @@ fn subagentStart(ctx: *const rpc.Ctx) ![]u8 {
         const parent = (try loadObject(a, try d.store.getThreadJsonAlloc(p.value.ThreadID))) orelse return error.NotFound;
         defer parent.deinit();
         const po = parent.value.object;
+        const token = getStr(po, "WorkspaceToken");
+        if (!std.mem.eql(u8, token, p.value.WorkspaceToken) or !d.pty.bindings.current(p.value.ThreadID, token))
+            return error.StaleWorkspaceBinding;
 
         const title = if (std.mem.trim(u8, p.value.title, " \t\r\n").len > 0)
             try a.dupe(u8, std.mem.trim(u8, p.value.title, " \t\r\n"))
@@ -886,6 +890,10 @@ fn subagentStart(ctx: *const rpc.Ctx) ![]u8 {
         try tp.beginObject(a);
         try tp.fieldString(a, &f, "ProjectID", getStr(po, "ProjectID"));
         try tp.fieldString(a, &f, "ParentThreadID", p.value.ThreadID);
+        if (std.mem.eql(u8, getStr(po, "WorkspaceMode"), "agenticfs")) {
+            try tp.fieldString(a, &f, "WorkspaceMode", "isolated");
+            try tp.fieldString(a, &f, "ParentWorkspaceToken", token);
+        }
         try tp.fieldString(a, &f, "Role", if (p.value.read_only) "subagent-readonly" else "subagent");
         try tp.fieldString(a, &f, "Title", title);
         try tp.fieldString(a, &f, "Runtime", agent);
@@ -930,6 +938,10 @@ fn sendToThreadLocked(d: *Daemon, a: Allocator, thread_id: []const u8, text: []c
     var f = true;
     try sp.beginObject(a);
     try sp.fieldString(a, &f, "ThreadID", thread_id);
+    const child = (try loadObject(a, try d.store.getThreadJsonAlloc(thread_id))) orelse return error.NotFound;
+    defer child.deinit();
+    const token = getStr(child.value.object, "WorkspaceToken");
+    if (token.len > 0) try sp.fieldString(a, &f, "WorkspaceToken", token);
     try sp.fieldString(a, &f, "Text", text);
     try sp.endObject(a);
     const run_json = try coreCallLocked(d, a, "run.send", sp.bytes());
@@ -965,11 +977,12 @@ fn subagentStatus(ctx: *const rpc.Ctx) ![]u8 {
 /// Send another prompt to the child session. It queues when the child still runs.
 fn subagentFollowup(ctx: *const rpc.Ctx) ![]u8 {
     const a = ctx.a;
-    const P = struct { ThreadID: []const u8 = "", id: []const u8 = "", prompt: []const u8 = "" };
+    const P = struct { ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "", id: []const u8 = "", prompt: []const u8 = "" };
     const p = try ctx.parse(P);
     defer p.deinit();
     try requireThread(p.value.ThreadID);
     if (ctx.daemon.isBotRunLocked(p.value.ThreadID)) return error.Forbidden;
+    if (!ctx.daemon.pty.bindings.current(p.value.ThreadID, p.value.WorkspaceToken)) return error.StaleWorkspaceBinding;
     const prompt = std.mem.trim(u8, p.value.prompt, " \t\r\n");
     if (prompt.len == 0) return error.InvalidParams;
     const rec = ctx.subs.collab.findSubagent(p.value.ThreadID, p.value.id) orelse return error.NotFound;

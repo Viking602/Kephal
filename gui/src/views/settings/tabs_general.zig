@@ -1780,6 +1780,20 @@ fn storage(p: *Pane) !void {
     const c = f.c;
     const data = &s.data;
 
+    if (data.agenticfs) |control| {
+        try p.section(s.local("Workspaces", "工作区"));
+        const field = try p.flatRow(
+            "AgenticFS",
+            s.local("Use snapshots for new isolated workspaces in all projects. Turn off to use Git worktrees. Existing workspaces stay available.", "所有项目的新隔离工作区都使用快照。关闭后新建工作区使用 Git 工作树，已有工作区仍可使用。"),
+            w.ControlMetrics.switch_w,
+            24,
+            false,
+        );
+        if (try p.toggleAtEnabled(id("storage.agenticfs"), field, control.enabled, data.connected)) |enabled|
+            try f.emit(.{ .set_agenticfs = .{ .enabled = enabled, .revision = control.revision } });
+        try p.endSection();
+    }
+
     // Storage & Environment summary
     try p.section(s.local("Storage & environment", "存储与运行环境"));
     var ready_agents: usize = 0;
@@ -1811,7 +1825,7 @@ fn storage(p: *Pane) !void {
     const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
     const reveal_w = try l.buttonWidth(c, reveal_lbl, .folder_open);
     const wrap_actions = p.body.w < copy_w + 8 + reveal_w;
-    const dir_row = try p.flatRow(s.tr(.data_directory), s.local("Stores SQLite state, isolated Git worktrees, logs, and settings.", "保存 SQLite 数据、独立 Git 工作树、日志和设置。"), @min(p.body.w, 280 + copy_w + reveal_w + 16), if (wrap_actions) 62 else 28, true);
+    const dir_row = try p.flatRow(s.tr(.data_directory), s.local("Stores databases, workspaces, logs, and settings.", "保存数据库、工作区、日志和设置。"), @min(p.body.w, 280 + copy_w + reveal_w + 16), if (wrap_actions) 62 else 28, true);
     if (!wrap_actions) try c.labelStyled(dir_row.inset(.{ .right = copy_w + reveal_w + 16 }), dir_display, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
     if (!dir_row.intersect(p.view).isEmpty()) {
         if (try l.glassButton(c, id("storage.copy_dir"), rect(if (wrap_actions) dir_row.right() - copy_w else dir_row.right() - copy_w - reveal_w - 8, dir_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) {
