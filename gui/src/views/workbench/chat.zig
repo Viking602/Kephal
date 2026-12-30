@@ -684,6 +684,12 @@ const SessionHeights = struct {
     fn keyFor(f: *const b.Frame) ?u64 {
         const s = &f.s.timeline;
         if (f.store.timeline.len == 0 or f.thread.LastActiveAt.len == 0 or !b.same(f.thread.ID, f.store.active_thread)) return null;
+        // Thread switches discard these choices. Only the default layout
+        // describes the same rows when a partial tail is shown again.
+        if (s.expanded.count() != 0 or s.step_choice.count() != 0 or s.turn_folds.count() != 0 or
+            s.inspected.count() != 0 or s.plan_expanded.count() != 0 or s.changes_expanded.count() != 0 or
+            s.diff_files_expanded.count() != 0 or s.live_collapsed.count() != 0 or s.hooks_expanded.count() != 0)
+            return null;
         const last = f.store.timeline[f.store.timeline.len - 1];
         var h = std.hash.Wyhash.init(s.layout_sig);
         h.update(f.thread.ID);
@@ -5071,6 +5077,12 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
     const saved = SessionHeights.keyFor(&f).?;
     try std.testing.expect(s.session_heights.get(saved) != null);
+    for ([_]*Set{ &s.expanded, &s.plan_expanded, &s.changes_expanded, &s.diff_files_expanded, &s.hooks_expanded, &s.live_collapsed }) |choices| {
+        try choices.put(a, turn, {});
+        try std.testing.expect(SessionHeights.keyFor(&f) == null);
+        try std.testing.expect(choices.remove(turn));
+        try std.testing.expectEqual(saved, SessionHeights.keyFor(&f).?);
+    }
     f.thread.Epoch += 1;
     try std.testing.expect(s.session_heights.get(SessionHeights.keyFor(&f).?) == null);
     f.thread.Epoch -= 1;
@@ -11014,8 +11026,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         if (active_anchor) |anchor| anchor.restore(&s.list);
         b.chat_navigator.resolvePendingJump(f);
         const idle_history = total != 0 and !s.history_slot and !has_docked_asks and !has_recovery and !s.show_now and
-            q_rows == 0 and f.run == null and !f.s.bot_active and f.s.machines.host == null and
-            s.expanded.count() == 0 and s.step_choice.count() == 0 and s.turn_folds.count() == 0;
+            q_rows == 0 and f.run == null and !f.s.bot_active and f.s.machines.host == null;
         var full_height: ?f64 = null;
         if (idle_history and f.store.has_older and s.list.following_bottom and s.list.totalHeight() < r.h) {
             if (SessionHeights.keyFor(f)) |key| full_height = s.session_heights.get(key);
