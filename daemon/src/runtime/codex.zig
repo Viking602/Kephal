@@ -373,6 +373,17 @@ pub const CodexAdapter = struct {
             const kind = getStr(item, "type");
             if (iid.len == 0) return;
 
+            if (std.mem.eql(u8, kind, "contextCompaction")) {
+                // The two notifications share an item ID. Update one timeline
+                // event without counting compaction as a tool or a message.
+                sink.emit(.{
+                    .kind = .event,
+                    .id = iid,
+                    .title = "compaction",
+                    .status = if (done) "completed" else "inProgress",
+                });
+                return;
+            }
             if (std.mem.eql(u8, kind, "agentMessage")) {
                 const async_payload = buildAsyncAgentQuestionsAlloc(a, iid, item) catch null;
                 defer if (async_payload) |p| a.free(p);
@@ -905,6 +916,36 @@ test "Codex ignores child and stale notifications but keeps parent activity unti
     , sink, &tracker);
     try std.testing.expectEqual(.completed, rec.last);
     try std.testing.expectEqual(3, rec.events);
+}
+
+test "Codex context compaction updates a single event on the owning turn" {
+    var adapter = try CodexAdapter.init(std.testing.allocator, "codex");
+    defer adapter.deinit();
+    var tracker = TurnUsage{ .thread_id = "parent", .resumed = true };
+    tracker.started("turn");
+    const Recorder = struct {
+        count: usize = 0,
+        valid: bool = true,
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.valid = self.valid and ev.kind == .event and std.mem.eql(u8, ev.id, "ctx-1") and
+                std.mem.eql(u8, ev.title, "compaction") and
+                std.mem.eql(u8, ev.status, if (self.count == 0) "inProgress" else "completed");
+            self.count += 1;
+        }
+    };
+    var rec = Recorder{};
+    const sink = core.TurnSink{ .ctx = &rec, .emit_fn = Recorder.emit };
+    const events =
+        \\{"method":"item/started","params":{"threadId":"parent","turnId":"turn","item":{"type":"contextCompaction","id":"ctx-1"}}}
+        \\{"method":"item/completed","params":{"threadId":"child","turnId":"turn","item":{"type":"contextCompaction","id":"ctx-1"}}}
+        \\{"method":"item/completed","params":{"threadId":"parent","turnId":"older","item":{"type":"contextCompaction","id":"ctx-1"}}}
+        \\{"method":"item/completed","params":{"threadId":"parent","turnId":"turn","item":{"type":"contextCompaction","id":"ctx-1"}}}
+    ;
+    var lines = std.mem.tokenizeScalar(u8, events, '\n');
+    while (lines.next()) |line| try adapter.handleNotificationLine(line, sink, &tracker);
+    try std.testing.expectEqual(2, rec.count);
+    try std.testing.expect(rec.valid);
 }
 
 test "Codex collaboration keeps the receiver, prompt and wait result across tool boundaries" {

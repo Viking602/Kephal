@@ -31,12 +31,14 @@ const files = .{
     @import("hook_shim.zig"),
     @import("guard_desktop_input.zig"),
     @import("ctl.zig"),
+    @import("workspace.zig"),
     @import("relay.zig"),
     @import("tailnet.zig"),
     @import("history.zig"),
     @import("flow.zig"),
     @import("dag.zig"),
     @import("node.zig"),
+    @import("fingerprint.zig"),
 };
 
 pub const commands: []const Command = &collect();

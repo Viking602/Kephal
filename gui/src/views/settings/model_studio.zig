@@ -2385,6 +2385,9 @@ const ModelCardSlot = struct {
     del_in: w.Interaction = .{},
     en_r: w.Rect = .{},
     en_in: w.Interaction = .{},
+    fp_r: w.Rect = .{},
+    fp_in: w.Interaction = .{},
+    can_fingerprint: bool = false,
     star_r: w.Rect = .{},
     star_in: w.Interaction = .{},
     effort_r: w.Rect = .{},
@@ -2393,13 +2396,16 @@ const ModelCardSlot = struct {
     hovered: bool = false,
 };
 
-fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Rect, rel_r: w.Rect) !ModelCardSlot {
+fn prepareModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem, card_r: w.Rect, rel_r: w.Rect) !ModelCardSlot {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const model = item.model;
     const mid = item.mid;
     const editable = item.from_custom and item.model_index != null;
+    const card_prov: Provider = if (item.from_custom) (prov.customProvider() orelse prov) else prov;
+    const is_codex_builtin = !item.from_custom and prov.builtin and m.equal(prov.config.id, "codex") and (if (prov.runtime) |rt| (if (rt.Account) |acc| acc.logged_in else false) else false);
+    const can_fingerprint = (editable and !pcol.isJevApi(card_prov.config.api) and !model.is_group) or is_codex_builtin;
     const can_select = item.available and model.enabled;
     const in_view = !card_r.intersect(p.view).isEmpty();
     var slot = ModelCardSlot{
@@ -2409,6 +2415,7 @@ fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Re
         .in_view = in_view,
         .can_select = can_select,
         .editable = editable,
+        .can_fingerprint = can_fingerprint,
     };
     if (!in_view) return slot;
 
@@ -2429,6 +2436,12 @@ fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Re
         ctrl_right = slot.en_r.x - 4;
     }
 
+    if (can_fingerprint) {
+        slot.fp_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
+        slot.fp_in = try c.control(w.childId(mid, 6), slot.fp_r, true);
+        ctrl_right = slot.fp_r.x - 4;
+    }
+
     // Favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
     slot.star_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
     slot.star_in = try c.control(w.childId(mid, 0), slot.star_r, true);
@@ -2443,7 +2456,7 @@ fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Re
         slot.effort_txt = effort_txt;
     }
 
-    slot.hovered = slot.card_in.hovered or slot.star_in.hovered or slot.effort_in.hovered or slot.en_in.hovered or slot.del_in.hovered;
+    slot.hovered = slot.card_in.hovered or slot.star_in.hovered or slot.fp_in.hovered or slot.effort_in.hovered or slot.en_in.hovered or slot.del_in.hovered;
     return slot;
 }
 
@@ -2549,8 +2562,36 @@ fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: 
         }
     }
 
+    if (slot.can_fingerprint) {
+        const show_fp = slot.hovered or slot.fp_in.hovered or slot.fp_in.focused;
+        if (show_fp) {
+            _ = try l.hoverGlassTween(c, w.childId(mid, 779), slot.fp_r, 6, slot.fp_in.hovered or slot.fp_in.pressed);
+            try c.icon(
+                .radar,
+                rect(slot.fp_r.x + 3.5, slot.fp_r.y + 3.5, 13, 13),
+                if (slot.fp_in.hovered or slot.fp_in.focused) pal.accent else alpha(pal.icon_muted, 0.72),
+            );
+        }
+        if (slot.fp_in.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, slot.fp_r, s.local("Model fingerprint detection", "模型指纹检测")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (slot.fp_in.clicked) {
+            const is_codex = !item.from_custom and prov.builtin and m.equal(prov.config.id, "codex");
+            const pid = if (is_codex) "codex_oauth" else card_prov.config.id;
+            s.setFingerprintTarget(pid, model.key, item.effort, is_codex);
+            s.fingerprint_open = true;
+            try f.emit(.{ .provider_fingerprint_start = .{
+                .provider = if (is_codex) .{ .id = "codex_oauth" } else card_prov.config,
+                .model = model.key,
+                .effort = item.effort,
+                .codex_oauth = is_codex,
+            } });
+        }
+    }
+
     const show_star = item.fav or slot.hovered or slot.star_in.hovered or slot.star_in.focused;
-    var top_right_x = if (show_star or slot.editable) slot.star_r.x - 4 else inner_right;
+    var top_right_x = if (show_star or slot.editable or slot.can_fingerprint) slot.star_r.x - 4 else inner_right;
     if (show_star) {
         _ = try l.hoverGlassTween(c, w.childId(mid, 778), slot.star_r, 6, slot.star_in.hovered or slot.star_in.pressed);
         try c.icon(
@@ -3030,7 +3071,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
                 grid_doc_bottom = @max(grid_doc_bottom, rel_r.bottom());
             }
             const card_target = if (item.from_custom) custom_target else builtin_target;
-            slots[mi] = try prepareModelCard(p, card_target, item, card_r, rel_r);
+            slots[mi] = try prepareModelCard(p, prov, card_target, item, card_r, rel_r);
             if (item.selected and item.model.enabled and selected_idx == null) selected_idx = mi;
             if (slots[mi].can_select and slots[mi].card_in.pressed) pressed_idx = mi;
         }

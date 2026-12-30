@@ -161,27 +161,59 @@ fn fadeStreamingTail(scene: *b.ui.scene.Scene, first: usize, limit_px: f32, scal
 // Full row heights stay cached. Only the list and the paint clip see the edge.
 const ReplyIntro = struct {
     edge: usize,
+    end: usize,
     source: ?u64,
     visible_prose: f32,
     opacity: f32,
 
-    fn layout(f: *b.Frame, start: usize, total: usize, hist_off: usize) ?ReplyIntro {
+    // The incoming group owns the running indicator and its click target,
+    // even while the only fully visible header belongs to the previous step.
+    fn incomingTool(s: *const State, key: u64) ?Segment {
+        const intro = s.reply_intro orelse return null;
+        if (intro.source != key) return null;
+        const tail = s.segments.getLast();
+        return if (tail.live and tail.kind == .tools) tail else null;
+    }
+
+    fn layout(f: *b.Frame, tail_start: usize, total: usize, hist_off: usize) ?ReplyIntro {
         const s = &f.s.timeline;
         const c = f.c;
-        if (total < 2 or s.arrival_times.count() == 0 or !canAnimate(f, .stream)) return null;
+        if (total < 2 or (s.arrival_times.count() == 0 and s.turn_folds.count() == 0) or !canAnimate(f, .stream)) return null;
+        // More than one handoff can be in flight. Include adjacent moving
+        // steps even after they leave the small Markdown measurement cache.
+        var start = @max(tail_start, 1);
+        while (start > 1) {
+            const prev = s.segments.items[start - 1];
+            if (prev.parent_turn != s.live_turn_key or
+                (!s.turn_folds.contains(prev.key) and !s.arrival_times.contains(prev.key))) break;
+            start -= 1;
+        }
         var hidden: f32 = 0;
         var source: ?u64 = null;
         var opacity: f32 = 1;
-        for (@max(start, 1)..total) |i| {
+        for (start..total) |i| {
             const g = s.segments.items[i];
-            const thinking = g.kind == .reasoning and g.live;
+            const prev = s.segments.items[i - 1];
+            // A fast follow-up can supersede a reasoning row before its first
+            // line is visible. Keep the reveal edge until the entrance finishes.
+            const thinking = g.kind == .reasoning and (g.live or (g.superseded and g.parent_turn == s.live_turn_key));
             const footer = s.showingReplyFooter(g);
             if (!thinking and !footer and !betweenSteps(s, g)) continue;
+            // Reasoning has no separate status footer to give to a new tool.
+            // A visible step opens that slot while closing its body. A step
+            // delivered together with the tool shares its entrance instead.
+            const to_tools = thinking and i + 1 < total and s.segments.items[i + 1].kind == .tools;
+            const closing = if (to_tools) s.turn_folds.get(g.key) else null;
+            if (closing) |tf| {
+                if (tf.keepTail()) {
+                    hidden += @round(activity_slot * tf.progress() * c.scale) / c.scale;
+                    if (source == null) source = g.key;
+                }
+            }
             const at = s.arrival_times.get(g.key) orelse continue;
             const e = f.store.timeline[g.start];
             if (!thinking and (!g.omit_avatar or !b.same(e.Kind, "assistant"))) continue;
             if (e.Attachments) |files| if (files.len != 0) continue;
-            const prev = s.segments.items[i - 1];
             const step = prev.kind == .tools or prev.kind == .reasoning;
             const fold = if (step) s.turn_folds.get(prev.key) else null;
             const duration: f64 = if (thinking) 0.24 else 0.18;
@@ -195,13 +227,14 @@ const ReplyIntro = struct {
             }
             const full = s.row_heights.get(g.key) orelse continue;
             const prose = full - semanticGap(f, s, i, total) - @as(f32, if (footer) activity_height else 0);
-            // The standalone status already owns its slot. A previous tool
-            // heading stays behind, so the incoming footer needs its own slot.
-            const growth = if (thinking)
-                (if (step) full else @max(0, full - activity_slot))
-            else if (step) prose + activity_slot else @max(0, prose);
+            // A standalone status already owns its slot. A step heading stays behind.
+            const extent = if (thinking)
+                full + @as(f32, if (to_tools and closing == null) activity_slot else 0)
+            else
+                prose + activity_slot;
+            const growth = if (step) extent else @max(0, extent - activity_slot);
             hidden += @round(growth * (1 - u) * c.scale) / c.scale;
-            if (step and source == null) source = prev.key;
+            if (step and (source == null or source == g.key)) source = prev.key;
             if (footer) opacity = u;
         }
         if (hidden <= 0) return null;
@@ -211,13 +244,17 @@ const ReplyIntro = struct {
             edge -= 1;
             const g = s.segments.items[edge];
             const height = s.row_heights.get(g.key) orelse return null;
-            const visible = @max(0, height - hidden);
-            s.list.updateItemHeight(edge + hist_off, visible);
             if (hidden <= height) {
+                // Commit only after finding the boundary. A missing measurement
+                // must never leave zero-height rows behind for the next frame.
+                const visible = height - hidden;
+                s.list.updateItemHeight(edge + hist_off, visible);
+                for (edge + 1..total) |i| s.list.updateItemHeight(i + hist_off, 0);
                 const fits = edge + 1 == total and visible >= activity_slot;
                 const prose = if (s.reply_wrap) |wrap| wrap.visible(c.scale) else height - activity_slot;
                 return .{
                     .edge = edge,
+                    .end = total,
                     .source = if (fits) null else source,
                     .visible_prose = @max(0, prose - hidden),
                     .opacity = opacity,
@@ -643,6 +680,7 @@ pub const State = struct {
     /// never shrinks maxScroll() into the viewport or collapses what is in view.
     deferred_folds: Set = .empty,
     show_now: bool = false,
+    compacting: bool = false,
     queued_runs: std.ArrayList(usize) = .empty,
     queued_revision: ?u64 = null,
     queue_collapsed: bool = false,
@@ -1961,6 +1999,9 @@ pub fn isVisibleDiagnostic(e: b.p.Entry) bool {
 }
 
 pub fn hiddenEntry(e: b.p.Entry) bool {
+    // The live divider owns this status. Keep provider summaries and errors
+    // with actual content, but never render an empty event as a chat message.
+    if (b.telemetry.isCompactionEvent(e)) return b.same(e.Status, "inProgress") or e.Text.len == 0;
     // Native activity reports update the original child row.
     if (tools.nameIs(e.Title, "subAgentActivity")) switch (e.agentEvent()) {
         .control, .status => return true,
@@ -2101,7 +2142,9 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
             first_body_time orelse
             input_started_us;
         try s.segments.append(a, header);
-        if (body.len > 0) {
+        // During compaction the last step no longer owns the activity strip.
+        // Give the divider its own row even after tools or reasoning.
+        if (body.len > 0 and !s.compacting) {
             const tail = &body[body.len - 1];
             const last = entries[tail.end - 1];
             const blocking_approval = hasBlockingApproval(f);
@@ -2110,10 +2153,8 @@ fn appendTurn(f: *b.Frame, rows: []Segment, run_id: []const u8, live: bool, run_
                 blocking_approval or
                 s.live_agents.running > 0 or
                 s.latest_tool != null;
-            // Codex completes each reasoning summary item (`Status = "completed"`,
-            // `EndedAt != ""`) while the turn is still thinking. Keep the tail
-            // reasoning header live so "思考中" and [Esc] 中断 stay at the top
-            // instead of spawning a duplicate standalone status row below it.
+            // Codex can complete a reasoning summary while still thinking.
+            // Keep its header live to avoid a duplicate status row below it.
             tail.live = tail.kind == .tools or
                 (tail.kind == .reasoning and (!waiting_elsewhere or (Status.from(last, true) == .running and timestamp(last.EndedAt) == null))) or
                 (b.same(last.Kind, "assistant") and Status.from(last, true) == .running and timestamp(last.EndedAt) == null);
@@ -2809,23 +2850,6 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
     return height + bottom_pad;
 }
 
-fn stop(f: *b.Frame, r: b.R) !void {
-    if (f.s.machines.host) |host| if (!host.control or !f.s.machines.ready) return;
-    const hit = try f.c.control(b.id("trace.stop"), r, true);
-    try paintStop(f, r, hit);
-    if (hit.clicked) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } });
-}
-
-fn paintStop(f: *b.Frame, r: b.R, hit: w.Interaction) !void {
-    const c = f.c;
-    if (hit.hovered or hit.focused) try c.box(r, 7, b.ui.theme.withAlpha(c.palette.fail_accent, 0.09));
-    const cap = rect(r.x + 6, r.y + (r.h - 16) / 2, try escWidth(c), 16);
-    const ink = if (hit.hovered) c.palette.fail_accent else c.palette.text_subtle;
-    try c.border(cap, 4, b.ui.theme.surfaceFor(c.palette, .keycap), c.palette.border, 1 / c.scale);
-    try c.labelStyled(cap, "Esc", .{ .px = 9.5, .mono = true, .weight = b.weight(540), .color = ink, .align_x = .center });
-    try c.labelWeight(rect(cap.right() + 4, r.y, r.right() - cap.right() - 10, r.h), f.s.tr("Interrupt", "中断"), 11.5, .medium, ink, false);
-}
-
 const Activity = struct {
     phase: b.ui.kubai_motion.Phase,
     verb: []const u8,
@@ -2891,15 +2915,6 @@ fn tailActivity(f: *b.Frame) !Activity {
     return .{ .phase = .thinking, .verb = f.s.tr("Thinking", "思考中") };
 }
 
-fn escWidth(c: *b.C) !f32 {
-    const metrics = try c.text.measure("Esc", .{ .px = 9.5 * c.scale, .weight = b.weight(540), .mono = true }, 0);
-    return 9 + metrics.width / c.scale;
-}
-
-fn stopWidth(f: *b.Frame) !f32 {
-    return 16 + try escWidth(f.c) + try b.textWidth(f.c, f.s.tr("Interrupt", "中断"), 11.5, .medium);
-}
-
 fn meta(f: *b.Frame, x: *f32, head: b.R, label: []const u8, ink: w.Color) !void {
     const room = head.right() - x.*;
     if (room < 18 or label.len == 0) return;
@@ -2953,12 +2968,9 @@ fn subagentChip(f: *b.Frame, key: u64, area: b.R, summary: AgentSummary, run_id:
     return rect(area.x, area.y, @max(0, pill.x - 6 - area.x), area.h);
 }
 
-fn liveActions(f: *b.Frame, head: b.R) !b.R {
-    const sw = try stopWidth(f);
-    try stop(f, rect(head.right() - sw - 6, head.y + (head.h - 22) / 2, sw, 22));
-    const area = rect(head.x, head.y, @max(0, head.w - sw - 10), head.h);
-    const s = &f.s.timeline;
-    return subagentChip(f, b.keyId(b.id("trace.subagents"), f.run.?.ID), area, s.live_agents, f.run.?.ID);
+fn liveSubagentChip(f: *b.Frame, area: b.R) !b.R {
+    const run_id = f.run.?.ID;
+    return subagentChip(f, b.keyId(b.id("trace.subagents"), run_id), area, f.s.timeline.live_agents, run_id);
 }
 
 const TextMorph = struct { current: []u8, previous: ?[]u8 = null, changed: f64 = 0 };
@@ -3035,7 +3047,6 @@ const ReplyFinish = struct {
     const travel = 17;
     const Pose = struct {
         outgoing: f32 = 0,
-        stop_opacity: f32 = 0,
         incoming: f32 = 1,
         receipt_from: f32 = 6,
 
@@ -3054,20 +3065,17 @@ const ReplyFinish = struct {
         const m = &s.reply_finish.?;
         const c = f.c;
         if (m.stopped == null) m.stopped = c.now;
-        // The interrupt action is gone immediately. Keep only the visual
-        // status until the last paced glyph finishes revealing.
-        const interrupt = 1 - progress(c.now, m.stopped.?, 0.14);
         // A short answer can complete while its first line is still unfolding.
         const entering = if (s.arrival_times.get(g.key)) |at| c.now - at < 0.18 else false;
         if (!revealing and !entering and m.settled == null) m.settled = c.now;
         if (m.settled == null) {
-            if (interrupt > 0 or entering) c.animate();
-            return .{ .outgoing = 1, .stop_opacity = interrupt, .incoming = 0, .receipt_from = activity_height };
+            if (entering) c.animate();
+            return .{ .outgoing = 1, .incoming = 0, .receipt_from = activity_height };
         }
         const start = m.settled.?;
         const u = progress(c.now, start, duration);
         // Usage can arrive in a later snapshot. Grow from the current height
-        // without replaying the spinner or resurrecting the interrupt button.
+        // without replaying the spinner.
         if (has_usage and m.receipt == null) m.receipt = c.now;
         const receipt_at = m.receipt orelse start;
         const incoming = progress(c.now, receipt_at, duration);
@@ -3075,17 +3083,33 @@ const ReplyFinish = struct {
         if (incoming >= 1 and has_usage) s.reply_finish = null;
         return .{
             .outgoing = 1 - u,
-            .stop_opacity = interrupt,
             .incoming = incoming,
             .receipt_from = activity_height - (activity_height - 6) * progress(receipt_at, start, duration),
         };
     }
 };
 
+fn compactionDivider(f: *b.Frame, area: b.R) !void {
+    const c = f.c;
+    const text = b.telemetry.compactionLabel(f);
+    const width = @min(area.w, 2 + try b.tnumWidth(c, text, 12.5, .medium));
+    const label = rect(area.x + (area.w - width) / 2, area.y, width, area.h);
+    const line = (area.w - width) / 2 - 12;
+    if (line > 0) {
+        const y = area.y + area.h / 2;
+        try c.divider(rect(area.x, y, line, 1));
+        try c.divider(rect(label.right() + 12, y, line, 1));
+    }
+    const moving = !c.scheduler.reduce_motion and !b.ui.theme.system_high_contrast and b.isAnimatingRun(f, f.run);
+    if (!moving) return c.labelWeight(area, text, 12.5, .medium, c.palette.text, true);
+    try b.live_shimmer.paintShimmerLabel(f, label, text, 12.5, .medium, c.palette.text, c.palette.run_accent, true);
+}
+
 fn liveStatus(f: *b.Frame, head: b.R, standalone: bool, reply_key: ?u64) !void {
     const c = f.c;
     const key = b.keyId(b.id("trace.now.label"), f.run.?.ID);
     if (standalone) try c.region(b.keyId(b.id("trace.now"), f.run.?.ID), head, false, .default);
+    if (f.s.timeline.compacting) return compactionDivider(f, try liveSubagentChip(f, head));
     const item = try tailActivity(f);
     const waiting = item.phase == .approval or item.phase == .confirm or !b.isAnimatingRun(f, f.run);
     if (reply_key) |id| {
@@ -3094,7 +3118,7 @@ fn liveStatus(f: *b.Frame, head: b.R, standalone: bool, reply_key: ?u64) !void {
         else
             null;
     }
-    const area = try liveActions(f, head.inset(.{ .left = if (waiting) 10 else 0 }));
+    const area = try liveSubagentChip(f, head.inset(.{ .left = if (waiting) 10 else 0 }));
     if (waiting) try c.box(rect(head.x, head.y, 2, head.h), 0, c.palette.wait_accent);
     try paintStatusLabel(f, key, area, item, waiting);
 }
@@ -3117,20 +3141,13 @@ fn paintStatusLabel(f: *b.Frame, key: u64, area: b.R, item: Activity, waiting: b
 fn paintOutgoingReply(f: *b.Frame, head: b.R, pose: ReplyFinish.Pose, has_usage: bool) !void {
     const c = f.c;
     const m = f.s.timeline.reply_finish orelse return;
-    const sw = try stopWidth(f);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
-    try paintStatusLabel(f, m.label, rect(head.x, head.y, @max(0, head.w - sw - 10), head.h), replying(f), false);
+    try paintStatusLabel(f, m.label, head, replying(f), false);
     // Keep the two baselines a line apart. Without usage, the shrinking
     // row already moves the text, so fade in place.
     const rise = if (has_usage) ReplyFinish.travel * pose.incoming else 0;
     c.scene.applyPoseAndOpacity(first, clip, 0, -rise * c.scale, 1, 1, 0, 0, pose.outgoing);
-    if (pose.stop_opacity > 0) {
-        const action = c.scene.items.items.len;
-        const action_clip = c.scene.clips.items.len;
-        try paintStop(f, rect(head.right() - sw - 6, head.y + 2, sw, 22), .{});
-        c.scene.applyPoseAndOpacity(action, action_clip, 0, 0, 1, 1, 0, 0, pose.stop_opacity);
-    }
 }
 
 const ToolArrival = struct {
@@ -3473,15 +3490,17 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
             }
         }
     }
-    try c.divider(rect(r.x, r.y + 31, r.w, 1));
+    // Avoid two consecutive rules when the compaction strip follows the timer.
+    if (!g.live or !f.s.timeline.compacting or (g.expandable and !f.s.timeline.live_collapsed.contains(g.key)))
+        try c.divider(rect(r.x, r.y + 31, r.w, 1));
 }
 
-fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
+fn toolHeader(f: *b.Frame, g: Segment, r: b.R) !void {
     const c = f.c;
     const s = &f.s.timeline;
     const strip = rect(r.x, r.y, r.w, activity_height);
     const active = g.live or (s.reply_intro != null and s.reply_intro.?.source == g.key);
-    var head = if (active) try liveActions(f, strip.inset(.{ .left = 4 })) else strip;
+    var head = if (active) try liveSubagentChip(f, strip.inset(.{ .left = 4 })) else strip;
     if (g.subagents.total > 0 and (!active or g.subagents.total != s.live_agents.total)) {
         const seg_run = if (g.start < f.store.timeline.len) f.store.timeline[g.start].RunID else "";
         head = try subagentChip(f, b.keyId(g.key, "subagents"), head, g.subagents, seg_run);
@@ -3515,15 +3534,23 @@ fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
         x += @min(bar.right() - x, 15 + try b.textWidth(c, item.detail, 11.5, .regular));
     }
     try b.live_shimmer.paintChevron(c, rect(x + 2, r.y + 7, 12, 12), progress);
-    if (!open and progress <= 0.001) return head.h;
-    const body = rect(r.x, head.bottom(), r.w, 0);
+}
+
+fn toolSegment(f: *b.Frame, g: Segment, r: b.R) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    try toolHeader(f, ReplyIntro.incomingTool(s, g.key) orelse g, r);
+    const open = stepOpen(f, g);
+    const progress = s.turnFoldProgress(g.key, open);
+    if (!open and progress <= 0.001) return activity_height;
+    const body = rect(r.x, r.y + activity_height, r.w, 0);
     const reveal = try ToolReveal.begin(c, body, progress);
     defer reveal.end(c);
     const extra = try steps(f, g, body, open);
     // Cache only the extra space taken by call lists and output. Live row heights
     // change every frame, including before the bottom anchor is measured.
     try s.disclosure_heights.put(f.s.allocator, g.key, extra);
-    return head.h + reveal.height(c, toolRowsHeight(f, g) + extra);
+    return activity_height + reveal.height(c, toolRowsHeight(f, g) + extra);
 }
 
 // Measure the real output once, then clip the recorded draw commands to the
@@ -4812,6 +4839,7 @@ const ChatTestView = struct {
     fn draw(c: *b.C, area: b.R) !void {
         const f = b.Frame.get(c);
         f.snap = f.store.snapshot.?.value;
+        f.measured_telemetry = null;
         f.run = null;
         try b.sidebar.prepare(f);
         try f.s.compose.bind(f);
@@ -4823,6 +4851,15 @@ const ChatTestView = struct {
             if (hit.id == key and !hit.rect.intersect(hit.clip).isEmpty()) return true;
         }
         return false;
+    }
+
+    fn activityEmblems(t: *b.ui.tester.Tester) !usize {
+        const ring = try t.ctx.icons.motionMask(.kephal_loop_left, 17 * t.scale);
+        var count: usize = 0;
+        for (t.ctx.scene.items.items) |item| {
+            if (std.meta.eql(item.i.uv, ring)) count += 1;
+        }
+        return count;
     }
 
     fn click(t: *b.ui.tester.Tester, key: u64) !void {
@@ -5331,6 +5368,86 @@ test "settled Markdown binds current bytes, handles same-size replacement and re
     try t.expect(s.doc_bytes < text.len);
 }
 
+test "context compaction owns one live divider and gauge until completion or interruption" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "compaction");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    const tester = try b.ui.tester.Tester.init(a, 900, 600, true);
+    defer tester.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    work.language = .zh_CN;
+    const Host = struct {
+        state: *b.WorkbenchState,
+        store: *b.Store,
+        fn paint(c: *b.C, r: b.R) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            _ = try b.paintChecked(c, h.state, h.store, r);
+        }
+    };
+    var host = Host{ .state = &work, .store = &store };
+    tester.setView(Host.paint, &host);
+    const start =
+        \\{"Projects":[{"ID":"p","Name":"Project"}],"Threads":[{"ID":"a","ProjectID":"p","Runtime":"codex"},{"ID":"b","ProjectID":"p"}],
+        \\"Runs":[{"ThreadID":"a","Runtime":"codex","ID":"r","State":
+    ;
+    const input =
+        \\}],"Timeline":[{"Seq":1,"ID":"q","Kind":"input","RunID":"r","Text":"Review"},
+    ;
+    const event =
+        \\{"Seq":3,"ID":"ctx","Kind":"event","RunID":"r","Title":"compaction","Status":
+    ;
+    const active = start ++ "\"running\"" ++ input;
+    const live = event ++ "\"inProgress\"}]}";
+    const stale =
+        \\{"Seq":3,"ID":"old","Kind":"event","RunID":"old","Title":"compaction","Status":"inProgress"}]}
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, active ++ stale), "a");
+    try tester.frame();
+    try t.expect(!work.timeline.compacting);
+    try t.expectEqual(.idle, work.context_fx.kind);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, active ++ live), "a");
+    try tester.advance(50);
+    try tester.advance(50);
+    const s = &work.timeline;
+    try t.expect(s.compacting and s.show_now);
+    try t.expectEqual(2, s.segments.items.len); // Input and timer, no empty event bubble.
+    try t.expectEqual(.compacting_live, work.context_fx.kind);
+    try t.expect(work.context_fx.elapsed > 0);
+    try t.expect(!ChatTestView.visible(tester, b.id("trace.stop")));
+    try t.expect(ChatTestView.visible(tester, b.keyId(b.id("trace.now"), "r")));
+
+    const tool =
+        \\{"Seq":2,"ID":"cmd","Kind":"tool","RunID":"r","Title":"Shell","Status":"completed"},
+    ;
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, active ++ tool ++ live), "a");
+    try tester.advance(50);
+    try t.expect(s.compacting and s.show_now and !s.segments.items[2].live);
+    try t.expectEqual(1, work.telemetry_cache.stats.tool_calls);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, active ++ tool ++ event ++ "\"completed\"}]}"), "a");
+    try tester.advance(50);
+    try t.expect(!s.compacting and !s.show_now and s.segments.items[2].live);
+    try t.expectEqual(1, work.telemetry_cache.stats.compact_count);
+    try t.expectEqual(.compacted, work.context_fx.kind);
+
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, active ++ live), "a");
+    try tester.advance(50);
+    try t.expect(s.compacting);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\"cancelling\"" ++ input ++ live), "a");
+    try tester.advance(50);
+    try t.expect(!s.compacting);
+    try t.expectEqual(.idle, work.context_fx.kind);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, active ++ live), "a");
+    try tester.advance(50);
+    try store.select("p", "b");
+    try tester.advance(50);
+    try t.expect(!s.compacting and !s.show_now);
+    try t.expectEqual(.idle, work.context_fx.kind);
+}
+
 test "progress stays live until the turn ends and never claims a reply receipt" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
@@ -5360,7 +5477,7 @@ test "progress stays live until the turn ends and never claims a reply receipt" 
     try std.testing.expect(s.segments.items[2].activity_footer and !s.segments.items[2].live);
     try std.testing.expect((try tailActivity(&f)).phase == .thinking);
     try std.testing.expect(s.reply_finish == null and s.usage.count() == 0);
-    try std.testing.expect(ChatTestView.visible(t, b.id("trace.stop")));
+    try std.testing.expect(ChatTestView.visible(t, b.keyId(b.id("trace.now"), "r")));
 
     const answer =
         \\,{"Seq":4,"ID":"answer","RunID":"r","Kind":"assistant","Phase":"final_answer","Text":"Both passed.","Status":
@@ -5547,7 +5664,7 @@ test "execution stays visible after tools and a steer while retry follows the se
     const activity = try tailActivity(&f);
     try t.expectEqualStrings("执行中", activity.verb);
     try t.expectEqual(.tool_shell, activity.phase);
-    try t.expect(ChatTestView.visible(tester, b.id("trace.stop")));
+    try t.expect(ChatTestView.visible(tester, b.keyId(b.id("trace.now"), "r")));
     work.now_unix += 120;
     try tester.advance(120_000);
     try t.expectEqualStrings("执行中", (try tailActivity(&f)).verb);
@@ -5573,7 +5690,7 @@ test "execution stays visible after tools and a steer while retry follows the se
     ) }, "a");
     try tester.advance(16);
     try t.expectEqualStrings("正在重连 (1/5)", (try tailActivity(&f)).verb);
-    try t.expect(ChatTestView.visible(tester, b.id("trace.stop")));
+    try t.expect(ChatTestView.visible(tester, b.keyId(b.id("trace.now"), "r")));
     try store.applySnapshotV2(.{ .runs = try b.p.parse(?[]const b.p.Run, a,
         \\[{"ThreadID":"a","ID":"r","State":"running","Retry":{}}]
     ) }, "a");
@@ -5602,7 +5719,7 @@ test "execution stays visible after tools and a steer while retry follows the se
     try store.applySnapshotV2(.{ .runs = try b.p.parse(?[]const b.p.Run, a, "[]") }, "b");
     try tester.advance(16);
     try t.expect(f.run == null and !work.timeline.show_now);
-    try t.expect(!ChatTestView.visible(tester, b.id("trace.stop")));
+    try t.expect(!ChatTestView.visible(tester, b.keyId(b.id("trace.now"), "other")));
 }
 
 test "tool bursts keep the execution label and animate each new call once" {
@@ -5938,18 +6055,12 @@ test "a tool handing off to incomplete Markdown shows one normal reply emblem an
     const s = &work.timeline;
     for (0..24) |_| {
         try host.advance(16);
-        try t.expect(ChatTestView.visible(host, b.id("trace.stop")));
+        try t.expectEqual(1, try ChatTestView.activityEmblems(host));
     }
     const g = s.segments.items[s.segments.items.len - 1];
     try t.expect(g.live and g.activity_footer and g.omit_avatar);
     try t.expectEqual(0, s.streams.get(g.key).?.shown);
     try t.expectEqual(@as(f32, activity_slot), s.row_heights.get(g.key).?);
-    const ring = try host.ctx.icons.motionMask(.kephal_loop_left, 17 * host.scale);
-    var rings: usize = 0;
-    for (host.ctx.scene.items.items) |item| {
-        if (std.meta.eql(item.i.uv, ring)) rings += 1;
-    }
-    try t.expectEqual(1, rings);
 
     // Completing the bold span grows the body from the status line.
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, reply ++ "**\"}]}"), "a");
@@ -5958,7 +6069,7 @@ test "a tool handing off to incomplete Markdown shows one normal reply emblem an
         try host.advance(16);
         const height = s.row_heights.get(g.key).?;
         try t.expect(height >= previous);
-        try t.expect(ChatTestView.visible(host, b.id("trace.stop")));
+        try t.expectEqual(1, try ChatTestView.activityEmblems(host));
         previous = height;
     }
     try t.expect(previous > activity_slot);
@@ -5996,16 +6107,17 @@ test "reply completion keeps the footer until the last glyph and eases the list 
     const key = entryKey("a", store.timeline[1]);
     const copy_id = w.childId(key, b.id("message.copy"));
     const before = s.row_heights.get(key).?;
-    try std.testing.expect(s.list.scroll_y > 0 and ChatTestView.visible(t, b.id("trace.stop")));
-    // Completing a text entry does not finish a run. Only the run ending
-    // should remove the live controls and begin the handoff.
+    try std.testing.expect(s.list.scroll_y > 0);
+    try std.testing.expectEqual(1, try ChatTestView.activityEmblems(t));
+    // Only the run ending should begin the transition to the receipt.
+    const status_id = b.keyId(b.id("trace.now"), "r");
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, start ++ "\"State\":\"running\"}]," ++ text ++ end ++ usage), "a");
     try t.advance(17);
-    try std.testing.expect(ChatTestView.visible(t, b.id("trace.stop")) and !ChatTestView.visible(t, copy_id));
+    try std.testing.expect(ChatTestView.visible(t, status_id) and !ChatTestView.visible(t, copy_id));
     try std.testing.expectEqual(before, s.row_heights.get(key).?);
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, done ++ end ++ "]}"), "a");
     try t.advance(8);
-    try std.testing.expect(t.frameRequested() and !ChatTestView.visible(t, b.id("trace.stop")) and !ChatTestView.visible(t, copy_id));
+    try std.testing.expect(t.frameRequested() and !ChatTestView.visible(t, status_id) and !ChatTestView.visible(t, copy_id));
     try std.testing.expectEqual(before, s.row_heights.get(key).?);
     var previous = before;
     var height_steps: usize = 0;
@@ -6053,7 +6165,7 @@ test "reply completion keeps the footer until the last glyph and eases the list 
     try std.testing.expect(s.reply_finish != null);
     try store.select("p", "b");
     try t.advance(16);
-    try std.testing.expect(s.reply_finish == null and !ChatTestView.visible(t, b.id("trace.stop")));
+    try std.testing.expect(s.reply_finish == null and !ChatTestView.visible(t, status_id));
     try store.select("p", "a");
     t.ctx.scheduler.reduce_motion = true;
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, live), "a");
@@ -6205,7 +6317,9 @@ test "live and settled replies share turn branding and both subagent chips open 
     try std.testing.expectEqual(16, (try View.region(t, turnKey("thread", "run"))).y);
     try std.testing.expectEqualStrings("claude", assistantRuntime(&frame, "Assistant"));
     try std.testing.expectEqualStrings("codex", assistantRuntime(&frame, "OpenAI"));
-    _ = try View.region(t, b.keyId(b.id("trace.now"), "run"));
+    const status = try View.region(t, b.keyId(b.id("trace.now"), "run"));
+    const chip = try View.region(t, b.keyId(b.id("trace.subagents"), "run"));
+    try std.testing.expectApproxEqAbs(status.right(), chip.right(), 0.01);
     try std.testing.expect(s.live_agents.total == 1 and s.live_agents.running == 1);
     try std.testing.expectEqualStrings("Verifier · Step 3", (try tailActivity(&frame)).detail);
     for (s.segments.items) |g| if (g.kind == .entry) try std.testing.expect(g.omit_avatar);
@@ -6408,9 +6522,10 @@ fn paintReasoning(f: *b.Frame, g: Segment, r: b.R) !f32 {
     const c = f.c;
     const s = &f.s.timeline;
     const strip = rect(r.x, r.y, r.w, 24);
+    const incoming = ReplyIntro.incomingTool(s, g.key);
     const handoff = s.reply_intro != null and s.reply_intro.?.source == g.key;
-    const head = if (g.live or handoff) try liveActions(f, strip) else strip;
-    const hit = try c.control(g.key, head, true);
+    const head = if (incoming == null and (g.live or handoff)) try liveSubagentChip(f, strip) else strip;
+    const hit = if (incoming == null) try c.control(g.key, head, true) else w.Interaction{};
     if (hit.clicked) try chooseStep(f, g);
     const open = stepOpen(f, g);
     // prepare() steps the fold tween, so the paint and the tail measure read the same value.
@@ -6472,9 +6587,8 @@ const ReasoningProse = struct {
     }
 };
 
-fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !f32 {
+fn reasoningHeader(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !void {
     const c = f.c;
-    const s = &f.s.timeline;
     const status = if (g.live and child == null) try runTransition(f) else null;
     const label = if (status) |item| item.verb else if (g.live) f.s.tr("Thinking…", "思考中") else if (g.duration_us >= 1000000) try timeLabel(f, @divTrunc(g.duration_us, 1000000), "Thought for", "思考了") else f.s.tr("Thought", "已思考");
     const caption = if (g.notes > 1 and status == null) try std.fmt.allocPrint(c.temp(), "{s} · {d} {s}", .{ label, g.notes, f.s.tr("notes", "段") }) else label;
@@ -6507,6 +6621,16 @@ fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction,
         const opacity = std.math.clamp((1 - progress) * 1.45, 0, 1);
         const preview_shift = progress * 4;
         try c.label(rect(chevron.right() + 6 + preview_shift, r.y, @max(0, head.right() - chevron.right() - 8 - preview_shift), 24), title, 12, b.ui.theme.withAlpha(c.palette.text_subtle, c.palette.text_subtle[3] * opacity), false);
+    }
+}
+
+fn reasoningBody(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interaction, open: bool, progress: f32, child: ?b.p.Entry) !f32 {
+    const c = f.c;
+    const s = &f.s.timeline;
+    if (ReplyIntro.incomingTool(s, g.key)) |incoming| {
+        try toolHeader(f, incoming, r);
+    } else {
+        try reasoningHeader(f, g, r, head, hit, open, progress, child);
     }
     if (progress <= 0.001) return head.h;
     const src = if (child) |entry| try normalizeReasoningMarkdown(c.temp(), entry.Text) else try reasoningSource(f, g);
@@ -8106,7 +8230,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
             h = try paintRecoveryBar(f, key, r, e.RunID, e.Runtime, e.Status, e.Text);
         } else if (segment.kind == .reasoning) {
             // paintReasoning animates the body separately from its action strip.
-            if (segment.live and intro != null) arrival_key = null;
+            if (intro != null) arrival_key = null;
             const blocks_before = c.selection.state.blocks.items.len;
             const regions_before = c.layer.regions.items.len;
             h = try paintReasoning(f, segment, r);
@@ -8169,8 +8293,7 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 r.y -= anchor;
             }
             if (has_live_footer) {
-                // Only prose arrives. Never transform the status or move its
-                // pixels away from the interrupt control's hit rectangle.
+                // Animate the prose while keeping the live status anchored.
                 arrival_key = null;
                 if (intro) |opening| {
                     c.scene.applyPoseAndOpacity(row_first_item, row_first_clip, 0, 0, 1, 1, 0, 0, opening.opacity);
@@ -8194,8 +8317,8 @@ fn row(c: *b.C, index: usize, row_rect: b.R) !void {
                 h += finish.height(footer_h);
                 const copy_id = w.childId(key, b.id("message.copy"));
                 const copy_rect = rect(r.right() - 24, footer_y - 1, 24, 24);
-                // Do not let a click intended for the fading stop action branch a thread.
-                const interactive = finish.stop_opacity == 0;
+                // Keep the receipt actions inactive while the status is fading.
+                const interactive = finish.outgoing == 0;
                 const copy: w.Interaction = if (interactive) try c.control(copy_id, copy_rect, true) else .{};
                 if (copy.clicked) try f.emit(.{ .copy_text = b.fallback(e.Text, e.Title) });
                 const branch_rect = rect(copy_rect.x - 26, copy_rect.y, 24, 24);
@@ -8632,8 +8755,8 @@ fn welcomeNewSession(f: *b.Frame, pane: b.R) !void {
         }
     };
 
-    // 3 starter cards directly below the composer card + below-card workspace/branch strip.
-    const starter_y = dock.bottom() + 8 + 24 + 18;
+    // The workspace row is inside the dock.
+    const starter_y = dock.bottom() + 18;
     if (installerHeight(f) == 0 and nebulaPalette(f.c.palette)) {
         const stagger_age: ?f64 = if (f.s.compose.dock_transition) |tr|
             (if (tr.to_new_session and !tr.project_only) c.now - tr.start else null)
@@ -8872,6 +8995,7 @@ pub fn prepare(f: *b.Frame) !?Anchor {
     }
     var history_anchor: ?Anchor = null;
     const active_key = if (f.run) |run| turnKey(f.store.active_thread, run.ID) else null;
+    const compacting = active_key != null and !f.s.bot_active and (try b.computeSessionTelemetry(f)).compacting;
     // Re-arm only from a visible reply in this frame. Loading a conversation,
     // background runs and a later tool step must not replay an old footer.
     if (s.reply_finish != null and (active_key != null or !motionAllowed(f))) s.reply_finish = null;
@@ -8918,7 +9042,8 @@ pub fn prepare(f: *b.Frame) !?Anchor {
             }
         }
     }
-    if (s.revision != f.store.dirty_chat) {
+    if (s.revision != f.store.dirty_chat or s.compacting != compacting) {
+        s.compacting = compacting;
         s.approvals.clearRetainingCapacity();
         const all_approvals = f.snap.Approvals orelse &.{};
         for (all_approvals, 0..) |a, i| {
@@ -10335,8 +10460,8 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
 
     if (s.reply_intro) |intro| {
         // Restore the measured heights before applying a new moving edge.
-        var i = @max(intro.edge, total -| s.measured_tail.len);
-        while (i < total and i - intro.edge < s.measured_tail.len) : (i += 1) {
+        var i = intro.edge;
+        while (i < @min(intro.end, total)) : (i += 1) {
             if (s.row_heights.get(s.segments.items[i].key)) |height| s.list.updateItemHeight(i + hist_off, height);
         }
         s.reply_intro = null;
@@ -12213,7 +12338,7 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
 
     const s = &work.timeline;
     const q_cancel = b.keyId(b.keyId(b.id("queued.run"), "q1"), "cancel");
-    const stop_id = b.id("trace.stop");
+    const status_id = b.keyId(b.id("trace.now"), "r1");
     const hitY = struct {
         fn get(tst: *b.ui.tester.Tester, id: u64) ?f32 {
             for (tst.ctx.layout.hitRegions()) |hit| {
@@ -12224,11 +12349,10 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
     }.get;
 
     // 1. assistant commentary -> first tool group with a queued bubble below:
-    //    totalHeight and scroll_y must never dip on Frame 0, and `[Esc] 中断` must stay
-    //    continuously painted without a 1-frame vanish/flash.
+    //    The status must stay visible without a dip in height or scroll position.
     const before_h = s.list.totalHeight();
     const before_scroll = s.list.scroll_y;
-    const before_stop_y = hitY(tester, stop_id) orelse return error.MissingStop;
+    const before_status_y = hitY(tester, status_id) orelse return error.MissingStatus;
     const before_queue_y = hitY(tester, q_cancel) orelse return error.MissingQueue;
 
     const t1 =
@@ -12241,8 +12365,8 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
         try tester.advance(16);
         try t.expect(s.list.totalHeight() >= prev_h - 0.01);
         try t.expect(s.list.scroll_y >= prev_scroll - 0.01);
-        const sy = hitY(tester, stop_id) orelse return error.StopBlinkedOut;
-        if (fi == 0) try t.expectApproxEqAbs(before_stop_y, sy, 1.0);
+        const sy = hitY(tester, s.segments.getLast().key) orelse return error.MissingToolHeader;
+        if (fi == 0) try t.expectApproxEqAbs(before_status_y, sy, 1.0);
         try t.expectApproxEqAbs(before_queue_y, hitY(tester, q_cancel) orelse return error.MissingQueue, 0.5);
         try t.expectEqual(@as(usize, 0), s.measurements.items.len);
         try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
@@ -12263,7 +12387,7 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
     for (0..8) |_| {
         try tester.advance(16);
         try t.expect(s.list.totalHeight() >= prev_h - 0.01);
-        try t.expect(hitY(tester, stop_id) != null);
+        try t.expect(hitY(tester, s.segments.getLast().key) != null);
         try t.expectEqual(@as(usize, 0), s.measurements.items.len);
         try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
         prev_h = s.list.totalHeight();
@@ -12317,7 +12441,7 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
     for (0..30) |_| try tester.advance(16);
     try t.expect(!s.list.following_bottom);
     const nudged_scroll = s.list.scroll_y;
-    const nudged_stop_y = hitY(tester, stop_id) orelse return error.MissingStop;
+    const nudged_header_y = hitY(tester, s.segments.getLast().key) orelse return error.MissingToolHeader;
     const t5 = t4b ++
         \\,{"Seq":104,"ID":"sh1","RunID":"r1","Kind":"tool","Title":"shell","Text":"echo ok","Status":"inProgress","StartedAt":"2026-12-26T11:34:16Z"}
     ;
@@ -12325,12 +12449,12 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
     for (0..6) |_| {
         try tester.advance(16);
         try t.expectApproxEqAbs(nudged_scroll, s.list.scroll_y, 0.01);
-        try t.expectApproxEqAbs(nudged_stop_y, hitY(tester, stop_id) orelse return error.MissingStop, 0.5);
+        try t.expectApproxEqAbs(nudged_header_y, hitY(tester, s.segments.getLast().key) orelse return error.MissingToolHeader, 0.5);
         try t.expectEqual(@as(usize, 0), s.measurements.items.len);
         try t.expectApproxEqAbs(@as(f32, 0), s.paint_offset, 0.01);
     }
 
-    // 5. reasoning -> .tools handoff also keeps `[Esc] 中断` visible on Frame 0.
+    // 5. The first tool header must be visible immediately after reasoning.
     s.list.setStickToBottom(true);
     try tester.advance(16);
     const t6 = t5 ++
@@ -12345,9 +12469,93 @@ test "tool and CUA handoffs keep live status visible and heights monotonic witho
     try store.applySnapshot(try buildSnap(a, 9, t7), "t1");
     for (0..4) |_| {
         try tester.advance(16);
-        try t.expect(hitY(tester, stop_id) != null);
+        try t.expect(hitY(tester, s.segments.getLast().key) != null);
         try t.expectEqual(@as(usize, 0), s.measurements.items.len);
     }
+
+    // 6. A burst can interrupt the reveal of the preceding reasoning row,
+    // then push it outside the last three measured rows before it settles.
+    const tools_open = t7 ++
+        \\,{"Seq":107,"ID":"run2","RunID":"r1","Kind":"tool","Title":"shell","Text":"ls","Status":"completed"}
+        \\,{"Seq":108,"ID":"run3","RunID":"r1","Kind":"tool","Title":"edit","Text":"file.zig","Status":"completed"}
+        \\,{"Seq":109,"ID":"run4","RunID":"r1","Kind":"tool","Title":"shell","Text":"test","Status":"completed"}
+    ;
+    const thinking = tools_open ++
+        \\,{"Seq":110,"ID":"thought1","RunID":"r1","Kind":"reasoning","Text":"检查工作区和输入框的位置。","Status":"completed"}
+    ;
+    const next_tool = thinking ++
+        \\,{"Seq":111,"ID":"run5","RunID":"r1","Kind":"tool","Title":"shell","Text":"test","Status":"completed"}
+    ;
+    const second_thought = next_tool ++
+        \\,{"Seq":112,"ID":"thought2","RunID":"r1","Kind":"reasoning","Text":"核对窗口大小。","Status":"completed"}
+    ;
+    const second_tool = second_thought ++
+        \\,{"Seq":113,"ID":"run6","RunID":"r1","Kind":"tool","Title":"edit","Text":"test","Status":"completed"}
+    ;
+    const commentary = second_tool ++
+        \\,{"Seq":114,"ID":"update","RunID":"r1","Kind":"assistant","Phase":"commentary","Text":"已经确认。","Status":"completed"}
+    ;
+    const settled_thought = commentary ++
+        \\,{"Seq":115,"ID":"thought3","RunID":"r1","Kind":"reasoning","Text":"检查完整内容。","Status":"completed"}
+    ;
+    const final_tool = settled_thought ++
+        \\,{"Seq":116,"ID":"run7","RunID":"r1","Kind":"tool","Title":"read","Text":"test","Status":"completed"}
+    ;
+    const batched = final_tool ++
+        \\,{"Seq":117,"ID":"thought4","RunID":"r1","Kind":"reasoning","Text":"检查结果。","Status":"completed"}
+        \\,{"Seq":118,"ID":"run8","RunID":"r1","Kind":"tool","Title":"shell","Text":"test","Status":"inProgress"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 10, tools_open), "t1");
+    for (0..32) |_| try tester.advance(16);
+    // Track the last settled commentary above the two outgoing steps.
+    const marker = s.segments.items.len - 4;
+    try t.expect(b.same(store.timeline[s.segments.items[marker].start].Kind, "assistant"));
+    const marker_y = s.list.rowOffset(marker) - s.list.scroll_y;
+    try t.expect(marker_y > 0 and marker_y < s.list.viewport_h);
+    var y = marker_y;
+    const events = [_]struct { data: []const u8, frames: usize }{
+        .{ .data = thinking, .frames = 4 },
+        .{ .data = next_tool, .frames = 3 },
+        .{ .data = second_thought, .frames = 2 },
+        .{ .data = second_tool, .frames = 2 },
+        .{ .data = commentary, .frames = 27 },
+        .{ .data = settled_thought, .frames = 31 },
+        .{ .data = final_tool, .frames = 30 },
+        .{ .data = batched, .frames = 30 },
+    };
+    for (events, 11..) |event, cutoff| {
+        try store.applySnapshot(try buildSnap(a, @intCast(cutoff), event.data), "t1");
+        for (0..event.frames) |frame| {
+            try tester.advance(16);
+            const tail = s.segments.getLast();
+            const next_y = s.list.rowOffset(marker) - s.list.scroll_y;
+            // No single frame should displace the text by half a tool row.
+            try t.expect(@abs(next_y - y) < 14);
+            try t.expectApproxEqAbs(before_queue_y, hitY(tester, q_cancel) orelse return error.MissingQueue, 0.5);
+            try t.expectEqual(0, s.measurements.items.len);
+            if (tail.kind == .tools) {
+                try t.expect(hitY(tester, tail.key) != null);
+                if (frame == 0) try t.expect(s.reply_intro != null and s.turn_folds.count() != 0);
+            }
+            y = next_y;
+        }
+    }
+    try t.expect(s.reply_intro == null and s.turn_folds.count() == 0);
+    try t.expect(s.list.following_bottom and s.list.scroll_y == s.list.maxScroll());
+
+    // Reduced motion must publish the final geometry in the arrival frame.
+    tester.ctx.scheduler.reduce_motion = true;
+    const instant = batched ++
+        \\,{"Seq":119,"ID":"thought5","RunID":"r1","Kind":"reasoning","Text":"结束检查。","Status":"completed"}
+        \\,{"Seq":120,"ID":"run9","RunID":"r1","Kind":"tool","Title":"read","Text":"file.zig","Status":"inProgress"}
+    ;
+    try store.applySnapshot(try buildSnap(a, 19, instant), "t1");
+    try tester.advance(16);
+    const snapped = s.list.scroll_y;
+    try t.expect(s.reply_intro == null and hitY(tester, s.segments.getLast().key) != null);
+    try tester.advance(16);
+    try t.expectEqual(snapped, s.list.scroll_y);
+    try t.expectEqual(0, s.turn_folds.count());
 }
 
 test "only session changes and their first uncached page snap, including a switch during a send" {

@@ -59,7 +59,7 @@ Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-pr
 可从 [GitHub Releases](https://github.com/Viking602/Kephal/releases) 直接下载各平台预构建安装包：
 
 - **Windows（x64）**：`Kephal-Setup-windows-amd64.exe`（纯 Zig 单文件安装包，内置 CEF 158 浏览器引擎）
-- **macOS（Apple Silicon & Intel）**：已签名并公证的 `Kephal-darwin-arm64.dmg` / `Kephal-darwin-amd64.dmg`
+- **macOS（Apple Silicon，ARM64）**：已签名并公证的 `Kephal-darwin-arm64.dmg`
 - **Linux（Wayland / XDG — x86_64 & arm64）**：`kephal-linux-amd64.tar.gz` / `kephal-linux-arm64.tar.gz`
 - **Arch Linux / Omarchy（x86_64）**：`kephal-<pkgver>-1-x86_64.pkg.tar.zst`
 
@@ -67,13 +67,15 @@ Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-pr
 
 [发布工作流](.github/workflows/release.yml) 每天 UTC 00:00 检查 `main`。若当前提交尚未发布过夜间版，就以短提交 ID 作为版本号，按 `nightly-<短提交 ID>` 标签发布 GitHub 预发布版。相同提交已发布时，跳过全部打包任务。应用内更新器按语义版本比较，请在 [GitHub Releases](https://github.com/Viking602/Kephal/releases) 下载夜间版。
 
-合入 `main` 的每个 PR 都必须通过 **Release packages** 检查。它对预合并结果构建并验证同样的 8 个安装包。一台 ARM64 macOS 虚拟机完成测试，并依次构建 Apple Silicon 和 Intel 两个 DMG。PR 中的 macOS 包使用临时签名，发布时使用 Apple Developer ID 签名并公证。Linux 运行器用 Zig 交叉编译 Windows x64 程序和测试，在 Wine 下运行兼容的测试，并验证安装包解压和 DLL 加载。依赖 Windows 原生网络、系统服务或安装界面的测试需要在 Windows 上运行。
+合入 `main` 的每个 PR 都必须通过 **Release packages** 检查。每次预合并都会构建并验证 Linux 和 Windows 安装包。PR 和合并队列通过 [macOS 改动检测](.github/scripts/macos_changes.py) 识别原生代码、共享文件中的 Mac 专用逻辑、构建配置和打包改动。文档和普通业务改动跳过 Mac。无法比较代码时会保留 Mac 检查。需要时由 Apple Silicon Mac 完成测试，并构建一个临时签名的 ARM64 DMG。正式发布使用 Apple Developer ID 签名并公证。
 
-仓库所有者的 `main` 夜间构建、版本标签推送和在 `main` 上手动触发的 Release 都使用 ARM64 虚拟机 `virtual-1` 构建两个 macOS DMG。签名任务在虚拟机忙碌或离线时排队等待，所有者重跑时仍使用同一台虚拟机。每个任务使用临时钥匙串签名，结束时清理钥匙串和公证密钥。
+Linux 运行器用 Zig 交叉编译 Windows x64 程序和测试，在 Wine 下运行兼容的测试，并验证安装包解压和 DLL 加载。依赖 Windows 原生网络、系统服务或安装界面的测试需要在 Windows 上运行。
 
-仓库所有者在本仓库提交并触发的 PR，以及本人触发的 `main` 常规 CI，首次运行优先使用虚拟机。若监测 60 秒后任务仍未被领取，等本轮其他任务结束，重试工作流会改用 GitHub 托管的 `macos-15`。编译或测试失败会保留错误。其他贡献者、合并队列和内存基准测试直接使用托管机器。
+仓库所有者的 `main` 夜间构建、版本标签推送和在 `main` 上手动触发的 Release 都直接使用 [`namespace-profile-vk-mac`](https://namespace.so/docs/solutions/github-actions)，所有者重跑时也使用同一配置。运行器构建 ARM64 DMG，使用临时钥匙串签名并提交 Apple 公证。任务结束时清理钥匙串和公证密钥。
 
-虚拟机在任务步骤执行前会[校验触发人身份](.github/scripts/runner-owner-only.sh)。将可信脚本安装到工作目录外，在 runner 的 `.env` 中将 `ACTIONS_RUNNER_HOOK_JOB_STARTED` 设为其绝对路径，再重启 runner。策略变更时需要同步更新已安装的脚本。定时任务仅允许 `main` 上的 Release 工作流。虚拟机应与个人凭据和其他机器隔离。
+PR 和 `main` 常规 CI 优先申请 GitHub 托管的 `macos-15`，推送到 `main` 时沿用相同的改动检测。对于仓库所有者本人提交并触发的同仓库 PR，以及本人触发的 `main` 常规 CI，Mac 任务排队满 5 分钟后，监控任务连续两次确认仍未分配机器才会取消排队。若排队超时或 GitHub 明确报告分配失败，本轮工作流结束后会自动使用 `namespace-profile-vk-mac` 重试一次。
+
+手动重跑检查、其他贡献者、合并队列和内存基准测试只用 GitHub 托管机器。编译失败、测试失败和手动取消都不会触发回退。
 
 ### 环境要求
 
@@ -109,12 +111,12 @@ Copy-Item daemon\zig-out\bin\kephal.exe bin\kephal.exe
 
 静默安装支持 `/S` 或 `-silent`（可选 `-dir <目录>`、`-no-launch`、`-no-shortcuts`，或使用 `-extract-only -dir <目录>` 生成便携版，执行前请先关闭运行中的旧版进程）。
 
-#### macOS
+#### macOS（仅支持 Apple Silicon）
 
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-bash packaging/macos/package-macos.sh  # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg（内置 CEF 158 浏览器引擎）
+bash packaging/macos/package-macos.sh  # -> bin/Kephal.app + dist/Kephal-darwin-arm64.dmg（内置 CEF 158 浏览器引擎）
 # 加上 --dev 可构建 Kephal Dev，加上 --no-dmg 仅生成 .app 包
 ```
 

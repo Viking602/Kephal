@@ -119,6 +119,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         s.confirm_delete = null;
         s.project_confirm_delete = null;
         s.clearProviderConfirmDelete();
+        s.fingerprint_open = false;
         try frame.emit(.close_settings);
     }
     const shutdown_r = layout.centered(viewport, @min(420, viewport.w - 24), 162);
@@ -158,6 +159,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         .content = providerDeleteDialog,
     });
     if (provider_res.dismissed or !provider_delete_open) s.clearProviderConfirmDelete();
+    try m.fingerprint_modal.paintModal(c, viewport, s);
     return frame.actions.items;
 }
 fn paintConfirmHeader(c: *w.UiContext, inner: w.Rect, icon: w.IconId, badge_col: w.Color, title: m.Str) !void {
@@ -1222,4 +1224,52 @@ test "settings left rail supports vertical press-and-drag Liquid Glass lens scru
     try t.expectEqual(m.SettingsTab.agents, host.state.tab);
     try t.expect(!ui.liquid.inFlight(tester.ctx, m.id("settings.rail.pill")));
     try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+}
+
+test "agenticFS switch is global, clickable with no project and absent for a legacy daemon" {
+    const t = std.testing;
+    const Host = struct {
+        state: m.SettingsState,
+        clicks: usize = 0,
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            for (try paintSettingsModal(c, view, &self.state)) |action| switch (action) {
+                .set_agenticfs => |change| {
+                    const previous = self.state.data.agenticfs.?;
+                    try t.expectEqual(previous.revision, change.revision);
+                    try t.expect(previous.enabled != change.enabled);
+                    self.clicks += 1;
+                    self.state.data.agenticfs = .{ .enabled = change.enabled, .revision = previous.revision + 1 };
+                },
+                .project_update => return error.UnexpectedProjectMutation,
+                else => {},
+            };
+        }
+        fn region(c: *w.UiContext) ?w.Rect {
+            for (c.layout.regions.items) |reg| if (reg.id == m.id("storage.agenticfs")) return reg.rect;
+            return null;
+        }
+    };
+    for ([_][2]u32{ .{ 740, 560 }, .{ 1180, 820 } }) |size| {
+        const tester = try ui.tester.Tester.init(t.allocator, size[0], size[1], false);
+        defer tester.deinit();
+        tester.ctx.scheduler.reduce_motion = true;
+        var host = Host{ .state = m.SettingsState.init(t.allocator) };
+        defer host.state.deinit();
+        host.state.data.connected = true;
+        host.state.show(.data_storage);
+        tester.setView(Host.draw, &host);
+        try tester.frame();
+        try t.expect(Host.region(tester.ctx) == null);
+        host.state.data.agenticfs = .{};
+        for ([_]bool{ true, false }) |enabled| {
+            try tester.frame();
+            const r = Host.region(tester.ctx) orelse return error.MissingAgenticFSSwitch;
+            try t.expect(r.x >= 0 and r.y >= 0 and r.right() <= @as(f32, @floatFromInt(size[0])) and r.bottom() <= @as(f32, @floatFromInt(size[1])));
+            try tester.click(r.x + r.w / 2, r.y + r.h / 2);
+            try tester.frame();
+            try t.expectEqual(enabled, host.state.data.agenticfs.?.enabled);
+        }
+        try t.expectEqual(2, host.clicks);
+    }
 }

@@ -1,0 +1,88 @@
+{
+  "start": {
+    "provider_id": "custom-openai",
+    "api": "openai-responses",
+    "base_url": "https://api.example.com/v1",
+    "auth_mode": "api_key",
+    "api_key": "sk-test",
+    "model": "gpt-5.4",
+    "effort": "low",
+    "service_tier": "default",
+    "count": 3,
+    "strict": false,
+    "no_stream": false
+  },
+  "job": {
+    "job_id": "fp_0123456789abcdef"
+  },
+  "status": {
+    "job_id": "fp_0123456789abcdef",
+    "phase": "done",
+    "provider_id": "custom-openai",
+    "model": "gpt-5.4",
+    "api": "responses",
+    "built_at": "2026-12-30T05:56:00.421Z",
+    "reference_models": 90,
+    "downloaded_bytes": 8065922,
+    "total_bytes": 8065922,
+    "samples": [
+      {
+        "index": 0,
+        "state": "complete",
+        "count": 304,
+        "expected_count": 304,
+        "first_byte_ms": 412,
+        "response_model": "gpt-5.4-2026-04-01",
+        "error": ""
+      },
+      {
+        "index": 1,
+        "state": "truncated",
+        "count": 298,
+        "expected_count": 298,
+        "first_byte_ms": 389,
+        "response_model": "gpt-5.4-2026-04-01",
+        "error": ""
+      },
+      {
+        "index": 2,
+        "state": "complete",
+        "count": 315,
+        "expected_count": 315,
+        "first_byte_ms": 405,
+        "response_model": "gpt-5.4-2026-04-01",
+        "error": ""
+      }
+    ],
+    "decision": "scored",
+    "prediction": "gpt-5.4",
+    "prediction_name": "gpt-5.4",
+    "family_prediction": "gpt",
+    "family_prediction_name": "GPT",
+    "ranking_score": 3.412,
+    "probability": 0.942,
+    "probability_status": "reference_calibrated",
+    "used_outputs": 3,
+    "evidence_label": "Calibrated ranking",
+    "evidence_reason": "Confidence is a closed-set probability within the reference bank.",
+    "candidates": [
+      {
+        "model": "gpt-5.4",
+        "display_name": "gpt-5.4",
+        "family": "gpt",
+        "family_name": "GPT",
+        "score": 3.412,
+        "probability": 0.942
+      },
+      {
+        "model": "gpt-5.3",
+        "display_name": "gpt-5.3",
+        "family": "gpt",
+        "family_name": "GPT",
+        "score": 2.011,
+        "probability": 0.041
+      }
+    ],
+    "error": ""
+  }
+}

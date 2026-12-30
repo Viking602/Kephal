@@ -24,8 +24,8 @@ jobs:
     name: Detect Changed Modules
     runs-on: ubuntu-latest
     outputs:
-      vm_deadline: ${{ steps.vm.outputs.deadline }}
-      prefer_vm: >-
+      macos_required: ${{ steps.mac.outputs.macos_required }}
+      namespace_eligible: >-
         ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
           github.triggering_actor == 'Viking602' &&
           github.ref == 'refs/heads/main' && !inputs.run_macos_memory_benchmark &&
@@ -107,9 +107,11 @@ jobs:
             echo "nix=${NIX}"
           } >> "$GITHUB_OUTPUT"
 
-      # The VM and the queue guard must agree when admission closes.
-      - id: vm
-        run: echo "deadline=$(($(date +%s) + 60))" >> "$GITHUB_OUTPUT"
+      # Release handles the single Mac job for PRs.
+      - name: Check for macOS changes
+        if: github.event_name != 'pull_request'
+        id: mac
+        run: python3 .github/scripts/macos_changes.py
 
   core-zig-test:
     name: Pure-Zig Daemon, Browser Engine & Shared Tests (Linux)
@@ -223,36 +225,30 @@ jobs:
   macos-queue:
     needs: changes
     if: >-
-      github.run_attempt == 1 && needs.changes.outputs.prefer_vm == 'true' &&
+      github.run_attempt == 1 && needs.changes.outputs.namespace_eligible == 'true' &&
+      needs.changes.outputs.macos_required == 'true' &&
       (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
     permissions:
       actions: read
     uses: ./.github/workflows/macos-queue.yml
-    with:
-      deadline: ${{ needs.changes.outputs.vm_deadline }}
 
-  # On PRs, release.yml runs both suites on the runner that builds the DMGs.
+  # On PRs, release.yml runs both suites on the runner that builds the ARM64 DMG.
   macos-check:
     name: macOS ARM64 tests
     needs: changes
-    if: github.event_name != 'pull_request' && (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
-    # Re-evaluate run_attempt here. A single-job retry reuses the original metadata.
-    runs-on: ${{ fromJSON(github.run_attempt == 1 && needs.changes.outputs.prefer_vm == 'true' && '["self-hosted","macOS","ARM64","virtual-1"]' || '["macos-15"]') }}
-    concurrency: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
+    if: >-
+      github.event_name != 'pull_request' && needs.changes.outputs.macos_required == 'true' &&
+      (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
+    # A job retry reuses the original metadata. Only the allocation retry bot
+    # may switch the owner's job to Namespace. Manual reruns stay hosted.
+    runs-on: >-
+      ${{ needs.changes.outputs.namespace_eligible == 'true' &&
+          github.run_attempt == 2 && github.triggering_actor == 'github-actions[bot]' &&
+          'namespace-profile-vk-mac' || 'macos-15' }}
+    concurrency: macos-hosted-${{ github.run_id }}-${{ github.run_attempt }}
     permissions:
       contents: read
     steps:
-      # A runner coming online during expiration must not start a build.
-      - name: Check VM start deadline
-        if: runner.environment == 'self-hosted'
-        env:
-          DEADLINE: ${{ needs.changes.outputs.vm_deadline }}
-        run: |
-          if (( $(date +%s) > DEADLINE )); then
-            echo "::error::VM accepted too late. Retry on a hosted Mac."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           persist-credentials: false

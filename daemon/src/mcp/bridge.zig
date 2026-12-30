@@ -24,7 +24,10 @@ pub const Mode = enum {
 };
 
 const workspace_instructions =
-    \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools:
+    \\Kephal workspace, cross-agent subagent delegation & interactive user-prompt tools
+    \\- When the user asks for a new workspace (for example, “创建一个新的工作区”), call workspace_new({}) once. Kephal’s global switch selects agenticFS or a native worktree. Only change it when the user explicitly requests a change for all projects. Discussion alone never creates a workspace. Use workspace_status for details. On a pending switch stop issuing commands in the old process and tell the user the new binding applies to the next turn.
+    \\- Follow the project's build instructions. Choose native cache options per tool, target and dependency inputs. KEPHAL_BUILD_CACHE is an exclusive disposable directory when present. Use workspace_cache for separate profiles when helpful. Keep outputs private. Never change global settings, clear user caches or skip requested tests. Report only verified reuse and actual test execution.
+    \\- On a merge request use workspace_preview, workspace_verify for the requested checks, then workspace_apply only with authorization. Treat source checks, conflicts and candidate checks independently.
     \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
     \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, subagent_cancel, and subagent_close for cross-agent delegation. Proactively close finished subagents with subagent_close (or your runtime's native close_agent / manage_subagents kill tool) immediately after integrating their results so idle subagents never accumulate or trigger concurrent-agent limit errors.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
@@ -159,6 +162,8 @@ pub const Bridge = struct {
     data_dir: []const u8,
     token: []const u8,
     thread_id: []const u8,
+    workspace_token: []const u8 = "",
+    bridge_id: []const u8 = "",
     v2_client: ?shared.transport.V2Client = null,
     prefer_v2: bool = true,
     /// DAG node context of this session, loaded on first use (workspace mode only).
@@ -213,12 +218,18 @@ pub const Bridge = struct {
         const dc = self.dagContext();
         if (std.mem.eql(u8, name, "dag_node_result")) return dc.bound;
         if (!dc.bound) return true;
+        if (std.mem.startsWith(u8, name, "workspace_")) return false;
         if (std.mem.eql(u8, name, "ask_user")) return dc.allow_ask_user;
         for (subagent_tool_names) |n| if (std.mem.eql(u8, name, n)) return dc.allow_subagents;
         return true;
     }
 
+    fn workspaceError(self: *Bridge, code: []const u8, message: []const u8) ![]u8 {
+        return std.json.Stringify.valueAlloc(self.allocator, .{ .ok = false, .errorCode = code, .message = message }, .{});
+    }
+
     fn callDaemon(self: *Bridge, method: []const u8, params_json: []const u8, timeout_ms: u32) ![]u8 {
+        const workspace = std.mem.startsWith(u8, method, "agenticfs.");
         if (self.prefer_v2) {
             if (self.v2_client == null) {
                 self.v2_client = shared.transport.V2Client.connect(self.allocator, self.data_dir) catch null;
@@ -227,11 +238,18 @@ pub const Bridge = struct {
                 if (c.call(method, "", params_json, timeout_ms)) |reply| {
                     defer reply.deinit(self.allocator);
                     if (!reply.is_error) return self.allocator.dupe(u8, reply.body);
+                    if (workspace) {
+                        const remote = try shared.frame.V2Error.decode(reply.body);
+                        return self.workspaceError(remote.code, remote.message);
+                    }
                     return error.RemoteRpcError;
                 } else |_| {
                     c.close();
                     self.v2_client = null;
                     // The daemon may already have dispatched the action before the reply was lost.
+                    if ((workspace and !std.mem.eql(u8, method, "agenticfs.status")) or
+                        std.mem.eql(u8, method, "tool.subagent_start") or std.mem.eql(u8, method, "tool.subagent_followup"))
+                        return self.workspaceError("ACTION_OUTCOME_UNKNOWN", "Lost the daemon reply. Check workspace_status or subagent_status before continuing.");
                     const browser_call = std.mem.eql(u8, method, "browser.call_tool");
                     if (browser_call or std.mem.eql(u8, method, "computer.call_tool")) {
                         const Call = struct { name: []const u8 };
@@ -252,7 +270,10 @@ pub const Bridge = struct {
         }
         const parsed = try shared.transport.callV1(self.allocator, self.data_dir, method, "", params_json, timeout_ms);
         defer parsed.deinit();
-        if (parsed.value.@"error" != null) return error.RemoteRpcError;
+        if (parsed.value.@"error") |remote| {
+            if (workspace) return self.workspaceError(remote.code, remote.message);
+            return error.RemoteRpcError;
+        }
         return self.allocator.dupe(u8, parsed.value.result.bytes);
     }
 
@@ -436,6 +457,15 @@ pub const Bridge = struct {
                 try pbuf.beginObject(self.allocator);
                 try pbuf.fieldString(self.allocator, &pf, "Token", self.token);
                 if (self.thread_id.len > 0) try pbuf.fieldString(self.allocator, &pf, "ThreadID", self.thread_id);
+                const workspace_call = std.mem.startsWith(u8, spec.?.ipc_method, "agenticfs.");
+                const delegation = std.mem.eql(u8, spec.?.ipc_method, "tool.subagent_start") or std.mem.eql(u8, spec.?.ipc_method, "tool.subagent_followup");
+                if (workspace_call or delegation) try pbuf.fieldString(self.allocator, &pf, "WorkspaceToken", self.workspace_token);
+                if (workspace_call) {
+                    const op = try @import("../agenticfs/path.zig").signature(self.allocator, .{ self.bridge_id, self.thread_id, id_val });
+                    defer self.allocator.free(op);
+                    try pbuf.fieldString(self.allocator, &pf, "RequestID", op);
+                    try pbuf.fieldBool(self.allocator, &pf, "FromAgent", true);
+                }
                 const browser_index = self.mode == .browser and std.mem.eql(u8, tool_name, "list_tools");
                 const browser_wait = std.mem.eql(u8, spec.?.ipc_method, "browser.call_tool") and isBrowserWait(params_obj.?);
                 if (browser_index) try pbuf.fieldBool(self.allocator, &pf, "compact", true);
@@ -453,6 +483,8 @@ pub const Bridge = struct {
                             while (it.next()) |kv| {
                                 // Keep bridge-owned fields out of the caller's arguments.
                                 if (std.mem.eql(u8, kv.key_ptr.*, "Token") or std.mem.eql(u8, kv.key_ptr.*, "ThreadID")) continue;
+                                if ((workspace_call or delegation) and std.mem.eql(u8, kv.key_ptr.*, "WorkspaceToken")) continue;
+                                if (workspace_call and (std.mem.eql(u8, kv.key_ptr.*, "RequestID") or std.mem.eql(u8, kv.key_ptr.*, "ProjectID") or std.mem.eql(u8, kv.key_ptr.*, "FromAgent") or std.mem.eql(u8, kv.key_ptr.*, "exclusive"))) continue;
                                 if (browser_index and std.mem.eql(u8, kv.key_ptr.*, "compact")) continue;
                                 if (self.mode == .browser and std.mem.eql(u8, kv.key_ptr.*, "WaitSlice")) continue;
                                 if (is_ask and std.mem.eql(u8, kv.key_ptr.*, "AskID")) continue;
@@ -479,7 +511,7 @@ pub const Bridge = struct {
                     try rb.fieldKey(self.allocator, &first, "result");
                     var rf = true;
                     try rb.beginObject(self.allocator);
-                    if ((self.mode == .computer or self.mode == .browser) and responseIsToolError(body)) {
+                    if (responseIsToolError(body)) {
                         try rb.fieldBool(self.allocator, &rf, "isError", true);
                     }
                     try rb.fieldKey(self.allocator, &rf, "content");
@@ -627,10 +659,12 @@ const StdioWorker = struct {
 
 pub fn serveStdio(a: Allocator, mode: Mode, data_dir: []const u8, token: []const u8, thread_id: []const u8) !void {
     if (token.len < 40 or token.len > 128) return error.MissingSessionGrant;
+    const workspace_token = if (std.c.getenv("KEPHAL_WORKSPACE_BINDING")) |v| std.mem.span(v) else "";
+    const bridge_id = randomAskId() orelse return error.MissingSessionGrant;
     var workers: [handoff_worker + 1]StdioWorker = undefined;
     var writer_mu: std.Io.Mutex = .init;
     for (&workers) |*worker| worker.* = .{
-        .bridge = .{ .allocator = a, .mode = mode, .data_dir = data_dir, .token = token, .thread_id = thread_id },
+        .bridge = .{ .allocator = a, .mode = mode, .data_dir = data_dir, .token = token, .thread_id = thread_id, .workspace_token = workspace_token, .bridge_id = &bridge_id },
         .queue = .{ .a = a },
     };
     const cancel = if (mode == .browser) &workers[handoff_worker].bridge else &workers[0].bridge;
@@ -964,6 +998,7 @@ test "MCP bridge handles initialize, ping, tools/list, and tools/call over persi
         try std.testing.expect(std.mem.indexOf(u8, list_resp, "Valid output ports: pass, fail.") != null);
         try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"ask_user\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"delegate_task\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"workspace_new\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"subagent_wait\"") == null);
 
         const hidden_resp = (try bridge.handleJsonRpcLine("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"delegate_task\",\"arguments\":{}}}")).?;

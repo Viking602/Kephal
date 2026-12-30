@@ -63,7 +63,7 @@ pub const Env = struct {
         errdefer environ.deinit();
         try environ.put("PATH", bin_dir);
         try environ.put("HOME", home_dir);
-        for ([_][]const u8{ "KEPHAL_DATA_DIR", "KEPHAL_DEV", "KEPHAL_CHANNEL", "KEPHAL_THREAD_ID", "KEPHAL_WORKSPACE_TOKEN" }) |k| _ = environ.swapRemove(k);
+        for ([_][]const u8{ "KEPHAL_DATA_DIR", "KEPHAL_DEV", "KEPHAL_CHANNEL", "KEPHAL_THREAD_ID", "KEPHAL_WORKSPACE_BINDING", "KEPHAL_BUILD_CACHE", "KEPHAL_WORKSPACE_TOKEN" }) |k| _ = environ.swapRemove(k);
         const threaded = try a.create(std.Io.Threaded);
         threaded.* = std.Io.Threaded.init(a, .{});
         return .{ .a = a, .exe = exe, .root = root, .data_dir = data_dir, .bin_dir = bin_dir, .environ = environ, .threaded = threaded };
@@ -377,4 +377,8 @@ test "e2e: DAG shell nodes get the environment from before the launcher wrapper"
     const got = try std.Io.Dir.cwd().readFileAlloc(io(), out, env.a, .limited(4096));
     defer env.a.free(got);
     try std.testing.expectEqualStrings("unset|/host/gio|unset", got);
+}
+
+test {
+    _ = @import("workspace_e2e_test.zig");
 }

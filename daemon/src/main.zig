@@ -450,6 +450,8 @@ test {
     _ = http;
     _ = @import("net/proxy.zig");
     _ = @import("test_tmp.zig");
+    _ = @import("agenticfs/mod.zig");
+    _ = @import("core/rpc/agenticfs_tests.zig");
     _ = store_archive;
     _ = store_db;
     _ = pty;

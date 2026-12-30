@@ -16,6 +16,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
+/// Preserve legacy keys byte-for-byte. A binding change, including A→B→A,
+/// cannot borrow a process holding an earlier cwd or MCP authorization.
+pub fn bindKey(a: Allocator, raw: []u8, token: []const u8) ![]u8 {
+    if (token.len == 0) return raw;
+    defer a.free(raw);
+    return std.mem.concat(a, u8, &.{ raw, "\x00workspace=", token });
+}
+
 pub const max_idle_ms: i64 = 5 * 60 * 1000; // 5 minutes
 // Claude's process and MCP bridges belong to a single thread. Keep them for
 // quick follow-ups, then resume the saved session on demand.

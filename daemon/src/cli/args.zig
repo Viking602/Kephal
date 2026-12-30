@@ -772,7 +772,7 @@ pub fn spawnDaemon(a: std.mem.Allocator, self_exe: []const u8, data_dir: []const
 
     var environ = try (std.process.Environ{ .block = if (builtin.os.tag == .windows) .global else .{ .slice = std.mem.span(std.c.environ) } }).createMap(a);
     defer environ.deinit();
-    for ([_][]const u8{ "CLAUDECODE", "CODEX_THREAD_ID", "KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID", "OSC7577_TOKEN" }) |key| _ = environ.swapRemove(key);
+    for ([_][]const u8{ "CLAUDECODE", "CODEX_THREAD_ID", "KEPHAL_WORKSPACE_BINDING", "KEPHAL_BUILD_CACHE", "KEPHAL_WORKSPACE_TOKEN", "KEPHAL_THREAD_ID", "OSC7577_TOKEN" }) |key| _ = environ.swapRemove(key);
     const pipes = CliPipes.isolate();
     defer pipes.restore();
     _ = try std.process.spawn(tio, .{

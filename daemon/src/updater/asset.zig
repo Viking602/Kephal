@@ -251,7 +251,6 @@ const release_assets = [_]Asset{
     .{ .name = "Kephal-Setup-windows-amd64.exe", .url = "https://x/setup" },
     .{ .name = "Kephal-Dev-Setup-windows-amd64.exe", .url = "https://x/dev-setup" },
     .{ .name = "Kephal-darwin-arm64.dmg", .url = "https://x/mac-arm" },
-    .{ .name = "Kephal-darwin-amd64.dmg", .url = "https://x/mac-x64" },
     .{ .name = "kephal-linux-amd64.tar.gz", .url = "https://x/linux-x64" },
     .{ .name = "kephal-linux-arm64.tar.gz", .url = "https://x/linux-arm", .digest = "sha256:ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789" },
 };
@@ -265,7 +264,7 @@ test "select picks the release asset for each platform and channel" {
     try t.expectEqualStrings("kephal-linux-amd64.tar.gz", pick("linux", "amd64", false));
     try t.expectEqualStrings("kephal-linux-arm64.tar.gz", pick("linux", "arm64", false));
     try t.expectEqualStrings("Kephal-darwin-arm64.dmg", pick("darwin", "arm64", false));
-    try t.expectEqualStrings("Kephal-darwin-amd64.dmg", pick("darwin", "amd64", false));
+    try t.expect(select(&release_assets, "darwin", "amd64", false) == null);
     try t.expectEqualStrings("Kephal-Setup-windows-amd64.exe", pick("windows", "amd64", false));
     try t.expectEqualStrings("Kephal-Dev-Setup-windows-amd64.exe", pick("windows", "amd64", true));
     try t.expectEqualStrings("", pick("windows", "arm64", false));

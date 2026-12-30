@@ -31,6 +31,33 @@ The daemon and the GUI both implement this document. Change it only together.
 9. Every layout change (split, close, exit removal, focus, ratio) increments `layout_rev`.
 10. `terminal.stop`, a terminal restart and `cli.reopen` stop all panes. A new start has one pane (ID 1).
 
+## Conversation and directory identity
+
+A thread that has switched workspaces carries an opaque `WorkspaceToken`.
+For this thread every `terminal.*` request, including stream setup, must
+supply both `ThreadID` and that token. This applies after a switch back to
+a native worktree or the local project too. A never-bound thread still uses
+its original request format. CLI tabs still use `block_id`.
+
+- `ThreadID` identifies the conversation. `WorkspaceID` identifies its logical
+  workspace. Each assignment of a working directory has a `LeaseEpoch`.
+- `TerminalID` selects the daemon's PTY group for a particular thread, workspace,
+  path and lease. Clients cannot pass it as a thread ID. Pane IDs and layout
+  revisions are scoped to this group. The shell's `KEPHAL_PANE_ID` continues
+  to use the logical thread ID for DAG attribution.
+- `BindingSeq` advances when the thread changes its selection. The opaque
+  token combines the binding with its lease. Clients copy it from a fresh
+  thread projection. A → B → A can recover A's live panes while rejecting
+  all old input, resize, split and stop requests with `StaleWorkspaceBinding`.
+- The GUI closes the previous stream and drops replies for obsolete bindings.
+  The daemon rejects an attach to a live group with a different working
+  directory. For a snapshot the GUI activates the checkout before attaching.
+  A running PTY, keeper or managed writer prevents exclusive suspension.
+  Switching away alone leaves prior shells in their original directory.
+
+See the [workspace wire contract](../protocol/README.md#agenticfs) and
+[操作与恢复](agenticfs.md) for recovery and retention.
+
 ## JSON shapes
 
 Layout node (Go JSON tags; zero fields are left out):

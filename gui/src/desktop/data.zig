@@ -7,6 +7,7 @@ const bots = @import("bot.zig");
 const rich = @import("rich");
 const shm = rich.browser_shm;
 const D = root.Desktop;
+const agentic = @import("agenticfs.zig");
 const Str = root.Str;
 const p = root.app.protocol;
 const same = root.wb.same;
@@ -54,6 +55,7 @@ const Slot = enum {
     auth_jobs,
     install_status,
     provider_oauth,
+    provider_fingerprint,
     pi_compat,
     skill_content,
     branches,
@@ -68,6 +70,7 @@ const Slot = enum {
     quota_err,
     storage_maintain,
     subagent_timeline,
+    agentic_status,
 };
 /// The runtime.commands catalog of the GUI slash menu (Go
 /// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
@@ -181,6 +184,7 @@ pub const Models = struct {
     probe_ticket: u64 = 0,
     missing_models_probe: ?u64 = null,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
+    fingerprint: ?p.ProviderFingerprintStatus = null,
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
     skill_editor_key: Str = "",
@@ -381,6 +385,7 @@ pub fn project(d: *D) void {
     view.auth_jobs = m.auth_jobs;
     view.install_status = m.install_status;
     view.provider_oauth = m.provider_oauth;
+    view.fingerprint = m.fingerprint;
     view.magpie_status = m.magpie_status;
     view.magpie_base_url = m.magpie_base_url;
     view.fetched_models = m.fetched_models;
@@ -1010,7 +1015,12 @@ pub fn loadTab(d: *D, tab: root.settings.SettingsTab) !void {
             try requestAuthStatus(d);
             try d.rpc("runtime.install.status", null);
         },
-        .data_storage => try d.rpc("storage.stats", null),
+        .data_storage => {
+            // The bootstrap snapshot can predate a CLI or MCP toggle. Always
+            // read the live control when opening this pane or reconnecting.
+            try d.rpc("settings.get", null);
+            try d.rpc("storage.stats", null);
+        },
         .usage => {
             try d.rpc("usage.stats", null);
             if (d.catalog.runtimes.len == 0) {
@@ -1063,6 +1073,14 @@ fn loadDagRuns(d: *D) !void {
 }
 pub fn requestBranches(d: *D, project_id: Str, thread_id: Str) !void {
     const m = &d.catalog;
+    const workspace_view = agentic.view(d, thread_id);
+    if (workspace_view.snapshot or workspace_view.native) {
+        m.branches_dirty = false;
+        m.branches_loading = false;
+        m.branches = &.{};
+        m.branch_head = null;
+        return;
+    }
     m.branch_ticket = try d.submit("git.branches", .{ .ThreadID = thread_id, .ProjectID = project_id });
     m.branches_loading = true;
     m.branches_dirty = false;
@@ -1160,6 +1178,8 @@ fn projectBrowserTabs(d: *D, tabs: []const shm.BrowserTabRecord) !void {
 }
 
 pub fn scopeChanged(d: *D, same_workspace: bool, project_changed: bool) !void {
+    try d.agentic.remember(d);
+    d.work.workspace_status = .{};
     if (project_changed) browser.stop(d);
     if (!same_workspace) d.catalog.worktree_scope_start = d.scope_start;
     try projectBrowserTabs(d, d.catalog.browser_tabs);
@@ -1345,6 +1365,8 @@ pub fn stopTerminal(d: *D) void {
     d.pane.terminal.close();
     d.a.free(d.terminal_target);
     d.terminal_target = "";
+    d.a.free(d.terminal_binding);
+    d.terminal_binding = "";
     d.terminal_is_cli = false;
 }
 
@@ -1450,11 +1472,14 @@ pub fn syncTerminal(d: *D) !void {
     if (cli != null and d.catalog.cli_status_pending_ticket != null) return;
     const target = cli orelse sessionTerminalTarget(d);
     if (target.len == 0) return stopTerminal(d);
-    if (!same(d.terminal_target, target) or d.terminal_is_cli != (cli != null)) {
+    const token = if (cli != null) "" else agentic.view(d, target).token;
+    if (!same(d.terminal_target, target) or d.terminal_is_cli != (cli != null) or !same(token, d.terminal_binding)) {
         if (d.terminal_target.len != 0) stopTerminal(d);
         d.terminal_target = try d.a.dupe(u8, target);
+        d.terminal_binding = try d.a.dupe(u8, token);
         d.terminal_is_cli = cli != null;
     }
+    if (cli == null and try d.agentic.activate(d)) return;
     if (d.terminal_ready or d.catalog.pending_terminal) return;
     const size = terminalSize(d);
     if (d.pane.terminal.last_cols == 0 and d.size.w > 0) {
@@ -1502,7 +1527,7 @@ fn loadPaneImpl(d: *D, same_workspace: bool) !void {
             try d.rpc("changes", target);
             d.refresh_change_summary = false;
         },
-        .git_log => try d.rpc("git.log", .{ .ProjectID = target.ProjectID, .ThreadID = target.ThreadID, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true }),
+        .git_log => if (!agentic.view(d, target.ThreadID).native and !try d.agentic.activate(d)) try d.rpc("git.log", .{ .ProjectID = target.ProjectID, .ThreadID = target.ThreadID, .Dir = d.pane.git.activeRepoDir(), .IncludeBranches = true }),
         .github => {
             // Don't enqueue both lists on every workspace event, especially
             // while reading a detail. The tab switch also asks for its list.
@@ -1624,11 +1649,12 @@ fn subscribeTerminal(d: *D) !void {
     const json = if (d.terminal_is_cli)
         try std.json.Stringify.valueAlloc(d.a, .{ .block_id = d.terminal_target, .attachment = &d.attachment, .after = d.terminal_seq }, .{})
     else
-        try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment, .after = d.terminal_seq }, .{});
+        try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .WorkspaceToken = d.terminal_binding, .Attachment = &d.attachment, .after = d.terminal_seq }, .{});
     defer d.a.free(json);
     _ = try d.terminal_worker.?.subscribe(if (d.terminal_is_cli) "cli.pty.stream" else "terminal.stream", json);
 }
 pub fn drainTerminal(d: *D) !void {
+    if (!d.terminal_is_cli and !same(d.terminal_binding, agentic.view(d, d.terminal_target).token)) stopTerminal(d);
     drainPaneStreams(d);
     browser.drain(d);
     const q = d.terminal_worker orelse return;
@@ -1728,7 +1754,7 @@ pub fn syncPaneStreams(d: *D) !void {
         const json = if (d.terminal_is_cli)
             try std.json.Stringify.valueAlloc(d.a, .{ .block_id = d.terminal_target, .attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{})
         else
-            try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .Attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{});
+            try std.json.Stringify.valueAlloc(d.a, .{ .ThreadID = d.terminal_target, .WorkspaceToken = d.terminal_binding, .Attachment = &d.attachment, .after = @as(i64, 0), .pane = node.pane }, .{});
         defer d.a.free(json);
         _ = try worker.subscribe(if (d.terminal_is_cli) "cli.pty.stream" else "terminal.stream", json);
         try d.terminal_pane_streams.append(d.a, .{ .pane = node.pane, .worker = worker });
@@ -2074,6 +2100,7 @@ pub fn drainStore(d: *D, queue: *root.app.worker.AsyncWorker) !usize {
     const revision = d.store.dirty_any;
     const budget_ns: i96 = if (d.quit) 0 else 6 * std.time.ns_per_ms;
     const count = try d.store.drainAsyncResultsBudget(queue, budget_ns);
+    if (revision != d.store.dirty_any) try d.agentic.sync(d);
     if (d.catalog.catalog_refresh and d.store.connected and !d.store.refresh_catalog) quotaSubmitted(d);
     if (d.restart_phase == .reconnecting) {
         const pid = if (d.store.daemon) |info| info.value.PID else 0;
@@ -2325,6 +2352,7 @@ fn threadCreated(d: *D, node: *const Item, bytes: Str, message: ?root.Message) !
         }
         var body = msg.params;
         body.ThreadID = thread.ID;
+        body.WorkspaceToken = if (thread.WorkspaceToken.len > 0) thread.WorkspaceToken else null;
         // send() itself restores the newly created thread's draft on failure.
         if (d.send(thread.ProjectID, body, false)) |_| {
             if (create and !d.modal.data.settings.title_generator.disabled and std.mem.trim(u8, body.Text, " \t\r\n").len > 0) {
@@ -2669,7 +2697,10 @@ fn fileSaved(d: *D, node: *const Item) !void {
         return;
     };
     if (result.response.value.@"error") |err| {
-        if (same(err.message, "DigestMismatch")) {
+        if (same(err.message, "StaleWorkspaceRevision")) {
+            d.notice(d.work.tr("Workspace changed. Your edits are still here. Reopen the file before saving.", "工作区已变化，编辑内容已保留。请重新打开文件并核对后再保存。"));
+            d.store.refresh_snapshot = true;
+        } else if (same(err.message, "DigestMismatch")) {
             d.notice(d.work.tr("The file changed on disk. Your edits are still here.", "磁盘上的文件已变化，保存失败，已保留编辑内容。"));
         } else {
             var buf: [384]u8 = undefined;
@@ -2706,6 +2737,7 @@ fn consume(d: *D, node: *const Item) !void {
             var auth_finished = false;
             var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
+            var fingerprint_job: Str = "";
             for (batch.value orelse &.{}) |ev| {
                 if (same(ev.kind, "BotChanged") or std.mem.startsWith(u8, ev.kind, "Project") or
                     (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
@@ -2754,6 +2786,12 @@ fn consume(d: *D, node: *const Item) !void {
                     if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
                     try d.rpc("providers.oauth.status", null);
                 }
+                if (same(ev.kind, "ProviderFingerprintUpdated")) {
+                    if (ev.thread_id.len > 0) fingerprint_job = ev.thread_id;
+                }
+            }
+            if (fingerprint_job.len > 0 and (d.modal.fingerprint_open or (d.catalog.fingerprint != null and same(d.catalog.fingerprint.?.job_id, fingerprint_job)))) {
+                try d.rpc("providers.fingerprint.status", p.ProviderFingerprintJobParams{ .job_id = fingerprint_job });
             }
             if (bot_dirty) try bots.refresh(d);
             if (auth_dirty) try requestAuthStatus(d);
@@ -2804,6 +2842,26 @@ fn consume(d: *D, node: *const Item) !void {
         .rpc => {},
     }
     const method = node.method;
+    if (!agentic.currentReply(d, method, node.params_json)) {
+        // A binding delta may beat the RPC reply that caused it. Only
+        // display the pending-turn notice for that exact *new* binding.
+        if (same(method, "agenticfs.new") or same(method, "agenticfs.switch")) {
+            if (node.outcome.rpc) |reply| {
+                if (reply.response.value.@"error" != null) return;
+                const change = try p.parse(p.WorkspaceSelection, d.a, reply.response.value.result.bytes);
+                defer change.deinit();
+                const selected = change.value.current orelse return;
+                if (change.value.pending_next_turn and same(selected.WorkspaceToken, agentic.view(d, d.store.active_thread).token))
+                    d.notice(d.work.tr("The next turn will use the selected workspace.", "下一轮将使用所选工作区。"));
+            } else |_| {}
+        }
+        return;
+    }
+    if (same(method, "agenticfs.activate") and node.ticket == d.agentic.activation) {
+        if (node.outcome.rpc) |reply| {
+            if (reply.response.value.@"error" != null) d.agentic.activation = null;
+        } else |_| d.agentic.activation = null;
+    }
     if (same(method, "file.save")) return fileSaved(d, node);
     const document = if (same(method, "file")) d.file_request else null;
     if (same(method, "file")) {
@@ -2813,6 +2871,9 @@ fn consume(d: *D, node: *const Item) !void {
     if (std.mem.startsWith(u8, method, "tailnet.")) return @import("tailnet.zig").complete(d, node);
     if (std.mem.startsWith(u8, method, "bot.")) return bots.complete(d, node);
     const m = &d.catalog;
+    // Always reload the authoritative global setting, including after a
+    // stale-revision rejection or a lost reply. It has no project snapshot.
+    if (same(method, "agenticfs.configure")) d.store.refresh_settings = true;
     const settings_patch = same(method, "settings.patch") or same(method, "runtimes.save") or
         same(method, "providers.save") or same(method, "providers.delete");
     const project_patch = same(method, "project.settings.save") or same(method, "project.settings.reset");
@@ -2931,6 +2992,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
+        }
+        if (same(method, "providers.fingerprint.start")) {
+            m.fingerprint = .{ .phase = "failed", .@"error" = @errorName(err) };
         }
         if (is_manual_quota) {
             manual_quota_done = true;
@@ -3171,6 +3235,43 @@ fn consume(d: *D, node: *const Item) !void {
     var arena = std.heap.ArenaAllocator.init(d.a);
     defer arena.deinit();
     const a = arena.allocator();
+    if (same(method, "agenticfs.status")) {
+        const req = try parse(struct { ThreadID: Str = "" }, a, node.params_json);
+        if (!same(req.ThreadID, d.store.active_thread) or node.ticket < d.scope_start) return;
+        const status = try parse(p.AgenticFSStatus, a, bytes);
+        if (status.protocol != 1) return error.UnsupportedWorkspaceProtocol;
+        if (!same(status.workspace_token, agentic.view(d, req.ThreadID).token)) {
+            d.store.refresh_snapshot = true;
+            return;
+        }
+        const dest = &m.arenas[@backingInt(Slot.agentic_status)];
+        if (dest.*) |*old| old.deinit();
+        dest.* = arena;
+        arena = .init(d.a);
+        d.work.workspace_status = status;
+        d.c.requestFrame();
+        return;
+    }
+    if (same(method, "agenticfs.configure")) {
+        d.c.requestFrame();
+        return;
+    }
+    if (std.mem.startsWith(u8, method, "agenticfs.")) {
+        if (same(method, "agenticfs.preview")) {
+            const merge_result = try parse(struct { clean: bool, changes: []const Str, conflicts: []const Str }, a, bytes);
+            const msg = if (merge_result.clean)
+                try std.fmt.allocPrint(a, "{s} · {d} {s}", .{ d.work.tr("Preview", "预览"), merge_result.changes.len, d.work.tr("files, no conflicts. Validation pending.", "个文件，无冲突，等待验证。") })
+            else
+                try std.fmt.allocPrint(a, "{s} · {d} {s}", .{ d.work.tr("Preview", "预览"), merge_result.conflicts.len, d.work.tr("conflicts. Target unchanged.", "个冲突，目标保持不变。") });
+            d.notice(msg);
+        } else if (same(method, "agenticfs.new") or same(method, "agenticfs.switch")) {
+            const change = try parse(p.WorkspaceSelection, a, bytes);
+            if (change.pending_next_turn) d.notice(d.work.tr("The next turn will use the selected workspace.", "下一轮将使用所选工作区。"));
+        }
+        d.store.refresh_snapshot = true;
+        d.c.requestFrame();
+        return;
+    }
     if (same(method, "thread.delete")) {
         const params = try parse(p.DeleteThreadParams, a, node.params_json);
         try d.store.dropThread(params.ThreadID);
@@ -3324,6 +3425,11 @@ fn consume(d: *D, node: *const Item) !void {
             }
             try d.rpc("providers.oauth.status", .{});
             return;
+        }
+        if (same(method, "providers.fingerprint.start") or same(method, "providers.fingerprint.status") or same(method, "providers.fingerprint.cancel")) {
+            const v = try parse(p.ProviderFingerprintStatus, a, bytes);
+            m.fingerprint = v;
+            break :out .provider_fingerprint;
         }
         if (same(method, "providers.detect_magpie")) {
             const v = try parse(struct { found: bool = false, base_url: Str = "", version: Str = "", @"error": Str = "" }, a, bytes);
@@ -5646,4 +5752,109 @@ test "late thread creation still sends the first message, preserving the new sel
     try t.expectEqualStrings("new", sent.params.ThreadID);
     try t.expectEqualStrings("alpha", sent.project);
     try t.expectEqualStrings("belongs to alpha", sent.params.Text);
+}
+
+test "agenticFS in-thread A to B to A parks unsaved files and rejects previous terminal completions" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    try d.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"p","Path":"/original"}],"Threads":[{"ID":"t","ProjectID":"p","WorkspaceMode":"agenticfs","WorkspaceToken":"bind-1","WorkspaceID":"A","WorkspaceRevision":7}]}
+    ), "t");
+    try d.agentic.sync(&d);
+    try t.expectEqualStrings("", d.activeWorkspaceRoot());
+    try t.expectEqual(null, d.store.workspacePath("p", "t"));
+    const files = &d.pane.files;
+    try files.loadDocument(.{ .Path = "a.zig", .Digest = "d1", .Text = "initial", .WorkspaceRevision = 7 });
+    try files.editor.setText("A draft");
+    const req =
+        \\{"ThreadID":"t","Path":"a.zig"}
+    ;
+    const bound = (try agentic.params(&d, "file.delete", req)).?;
+    defer d.a.free(bound);
+    try t.expect(std.mem.indexOf(u8, bound, "\"WorkspaceRevision\":7") != null);
+    d.terminal_target = try d.a.dupe(u8, "t");
+    d.terminal_binding = try d.a.dupe(u8, "bind-1");
+    const old = (try agentic.params(&d, "terminal.input", req)).?;
+    defer d.a.free(old);
+    try t.expect(agentic.currentReply(&d, "terminal.attach", old));
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"p","Path":"/original"}],"Threads":[{"ID":"t","ProjectID":"p","WorkspaceMode":"agenticfs","WorkspaceToken":"bind-2","WorkspaceID":"B","WorkspaceRevision":1}]}
+    ), "t");
+    try t.expectError(error.StaleWorkspaceBinding, agentic.params(&d, "terminal.input", req));
+    try d.agentic.sync(&d);
+    try t.expectEqualStrings("", files.path);
+    try t.expectEqualStrings("", d.terminal_binding);
+    try files.loadDocument(.{ .Path = "a.zig", .Digest = "d2", .Text = "different", .WorkspaceRevision = 1 });
+    try files.editor.setText("B draft");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"p","Path":"/original"}],"Threads":[{"ID":"t","ProjectID":"p","WorkspaceMode":"agenticfs","WorkspaceToken":"bind-3","WorkspaceID":"A","WorkspaceRevision":10,"Worktree":"/isolated"}]}
+    ), "t");
+    try d.agentic.sync(&d);
+    try t.expectEqualStrings("A draft", files.editor.text());
+    try t.expectEqualStrings("d1", files.digest);
+    try t.expectEqual(7, files.workspace_revision);
+    try t.expectEqualStrings("/isolated", d.activeWorkspaceRoot());
+    try t.expect(!agentic.currentReply(&d, "terminal.attach", old));
+    try t.expect(!agentic.currentReply(&d, "file.delete", bound));
+}
+
+test "agenticFS settings action sends only the global switch and refreshes the current control" {
+    const t = std.testing;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+
+    try ProviderTest.reply(&d, "settings.get", 0,
+        \\{"settings_api":2,"settings":{},"agenticfs":{"enabled":false,"revision":2}}
+    );
+    const before = root.settings.SettingsData.fromStore(&d.store);
+    try t.expectEqual(@as(usize, 0), before.projects.len);
+    try t.expect(!before.agenticfs.?.enabled);
+    try actions.settingsAction(&d, .{ .set_agenticfs = .{ .enabled = true, .revision = before.agenticfs.?.revision } });
+    const update = try ProviderTest.take(&d, "agenticfs.configure");
+    defer update.deinit();
+    // Strict decode rejects project, thread, binding and storage-policy keys.
+    const req = try std.json.parseFromSlice(struct { enabled: bool, control_revision: u64 }, t.allocator, update.params_json, .{});
+    defer req.deinit();
+    try t.expect(req.value.enabled and req.value.control_revision == 2);
+    d.store.refresh_settings = false;
+    try ProviderTest.reply(&d, update.method, update.ticket,
+        \\{"scope":"global","control":{"enabled":true,"revision":3},"preserved":true}
+    );
+    try t.expect(d.store.refresh_settings);
+    try ProviderTest.reply(&d, "settings.get", update.ticket + 1,
+        \\{"settings_api":2,"settings":{},"agenticfs":{"enabled":true,"revision":3}}
+    );
+    const after = root.settings.SettingsData.fromStore(&d.store);
+    try t.expect(after.agenticfs.?.enabled and after.agenticfs.?.revision == 3);
+    try d.store.select("p", "t");
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a,
+        \\{"Projects":[{"ID":"p","Path":"/checkout"}],"Threads":[{"ID":"t","ProjectID":"p","Worktree":"/checkout"}]}
+    ), "t");
+    try actions.workAction(&d, .{ .workspace_action = .{ .kind = .create } });
+    const create = try ProviderTest.take(&d, "agenticfs.new");
+    defer create.deinit();
+    const choice = try std.json.parseFromSlice(struct { ThreadID: Str, mode: Str, control_revision: u64 }, t.allocator, create.params_json, .{});
+    defer choice.deinit();
+    try t.expectEqualStrings("t", choice.value.ThreadID);
+    try t.expectEqualStrings("agenticfs", choice.value.mode);
+    try t.expectEqual(3, choice.value.control_revision);
+
+    // A CLI change does not carry any project or thread identity.
+    d.store.refresh_settings = false;
+    d.store.applyEvent(.{ .seq = d.store.event_cursor + 1, .kind = "SettingsUpdated", .source = "agenticfs" });
+    try t.expect(d.store.refresh_settings);
+    try ProviderTest.reply(&d, "settings.get", create.ticket + 1,
+        \\{"settings_api":2,"settings":{},"agenticfs":{"enabled":false,"revision":4}}
+    );
+    const off = root.settings.SettingsData.fromStore(&d.store);
+    try t.expect(!off.agenticfs.?.enabled and off.agenticfs.?.revision == 4);
+    const ticket = d.worker.?.next_ticket;
+    try actions.workAction(&d, .{ .workspace_action = .{ .kind = .create } });
+    try t.expectEqual(ticket, d.worker.?.next_ticket);
+    try loadTab(&d, .data_storage);
+    try t.expectEqual(ticket + 2, d.worker.?.next_ticket);
 }

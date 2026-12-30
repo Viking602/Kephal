@@ -11,6 +11,7 @@ pub const model_name = app.model_name;
 pub const runtime_ops = @import("runtime_ops.zig");
 pub const model_studio = @import("model_studio.zig");
 pub const model_picker = @import("model_picker.zig");
+pub const fingerprint_modal = @import("fingerprint_modal.zig");
 pub const controls = @import("controls.zig");
 pub const Language = app.i18n.Language;
 pub const Theme = ui.theme.Preset;
@@ -319,6 +320,14 @@ pub const TailnetView = struct {
     }
 };
 
+pub const ProviderFingerprintRequest = struct {
+    provider: protocol.ProviderConfig,
+    model: Str,
+    effort: Str = "",
+    count: usize = 3,
+    strict: bool = false,
+    codex_oauth: bool = false,
+};
 pub const SettingsAction = union(enum) {
     close_settings,
     select_tab: SettingsTab,
@@ -386,6 +395,7 @@ pub const SettingsAction = union(enum) {
     project_clone_repo: ProjectCloneRepoParams,
     project_browse_parent: u64,
     project_update: protocol.ProjectUpdateParams,
+    set_agenticfs: struct { enabled: bool, revision: u64 },
     project_pin: Toggle,
     project_archive: Toggle,
     project_remove: Str,
@@ -447,6 +457,8 @@ pub const SettingsAction = union(enum) {
     provider_oauth_logout: Str,
     provider_test_connection: protocol.ProviderConfig,
     provider_fetch_models: protocol.ProviderConfig,
+    provider_fingerprint_start: ProviderFingerprintRequest,
+    provider_fingerprint_cancel: Str,
     provider_save: protocol.ProviderConfig,
     provider_delete: Str,
     select_model_default: ModelChoice,
@@ -504,6 +516,7 @@ pub const SettingsData = struct {
     threads: []const protocol.Thread = &.{},
     runtimes: []const protocol.RuntimeInfo = &.{},
     settings: protocol.Settings = .{},
+    agenticfs: ?protocol.AgenticFSControl = null,
     data_dir: Str = "",
     connected: bool = false,
     active_project: Str = "",
@@ -552,6 +565,7 @@ pub const SettingsData = struct {
     auth_jobs: []const protocol.AuthJob = &.{},
     install_status: ?protocol.InstallStatusResponse = null,
     provider_oauth: []const protocol.ProviderOAuthStatus = &.{},
+    fingerprint: ?protocol.ProviderFingerprintStatus = null,
     magpie_status: Str = "",
     magpie_base_url: Str = "",
     fetched_models: []const protocol.CustomModelEntry = &.{},
@@ -593,6 +607,7 @@ pub const SettingsData = struct {
             .projects = snap.Projects orelse &.{},
             .threads = snap.Threads orelse &.{},
             .settings = if (store.settings) |v| v.value.settings else .{},
+            .agenticfs = if (store.settings) |v| v.value.agenticfs else null,
             .data_dir = if (store.settings) |v| v.value.data_dir else "",
             .proxy_status = if (store.settings) |v| v.value.proxy_status else null,
             .usage_stats = if (store.usage) |v| v.value else null,
@@ -805,6 +820,14 @@ pub const SettingsState = struct {
     provider_confirm_delete_id_len: usize = 0,
     provider_confirm_delete_name: [128]u8 = @splat(0),
     provider_confirm_delete_name_len: usize = 0,
+    fingerprint_open: bool = false,
+    fingerprint_provider_id: [128]u8 = @splat(0),
+    fingerprint_provider_id_len: usize = 0,
+    fingerprint_model: [256]u8 = @splat(0),
+    fingerprint_model_len: usize = 0,
+    fingerprint_effort: [32]u8 = @splat(0),
+    fingerprint_effort_len: usize = 0,
+    fingerprint_codex_oauth: bool = false,
     menu: ?u64 = null,
     confirm_restart: bool = false,
     confirm_shutdown: bool = false,
@@ -872,6 +895,27 @@ pub const SettingsState = struct {
 
     pub fn providerConfirmDeleteName(s: *const SettingsState) Str {
         return s.provider_confirm_delete_name[0..s.provider_confirm_delete_name_len];
+    }
+    pub fn setFingerprintTarget(s: *SettingsState, provider_id: Str, model: Str, effort: Str, codex_oauth: bool) void {
+        const plen = @min(provider_id.len, s.fingerprint_provider_id.len);
+        @memcpy(s.fingerprint_provider_id[0..plen], provider_id[0..plen]);
+        s.fingerprint_provider_id_len = plen;
+        const mlen = @min(model.len, s.fingerprint_model.len);
+        @memcpy(s.fingerprint_model[0..mlen], model[0..mlen]);
+        s.fingerprint_model_len = mlen;
+        const elen = @min(effort.len, s.fingerprint_effort.len);
+        @memcpy(s.fingerprint_effort[0..elen], effort[0..elen]);
+        s.fingerprint_effort_len = elen;
+        s.fingerprint_codex_oauth = codex_oauth;
+    }
+    pub fn fingerprintProviderId(s: *const SettingsState) Str {
+        return s.fingerprint_provider_id[0..s.fingerprint_provider_id_len];
+    }
+    pub fn fingerprintModel(s: *const SettingsState) Str {
+        return s.fingerprint_model[0..s.fingerprint_model_len];
+    }
+    pub fn fingerprintEffort(s: *const SettingsState) Str {
+        return s.fingerprint_effort[0..s.fingerprint_effort_len];
     }
 
     pub const OwnedWsFolder = struct { alias: []u8, path: []u8 };
@@ -1108,4 +1152,5 @@ test {
     _ = @import("appearance_previews.zig");
     _ = model_studio;
     _ = model_picker;
+    _ = fingerprint_modal;
 }

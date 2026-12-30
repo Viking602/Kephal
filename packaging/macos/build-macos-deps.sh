@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build libpng, FreeType and HarfBuzz for arm64 or amd64 without depending on
-# Homebrew bottles (which are no longer published for x86_64 macOS 15+).
+# Build pinned ARM64 text dependencies without relying on Homebrew bottles.
 
-TARGET_ARCH=""
+TARGET_ARCH="arm64"
 PREFIX=""
 
 while [[ $# -gt 0 ]]; do
@@ -18,28 +17,21 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "Usage: $0 --arch <arm64|amd64> --prefix <dir>" >&2
+      echo "Usage: $0 [--arch arm64] --prefix <dir>" >&2
       exit 2
       ;;
   esac
 done
 
-if [[ -z "$TARGET_ARCH" || -z "$PREFIX" ]]; then
-  echo "Usage: $0 --arch <arm64|amd64> --prefix <dir>" >&2
+if [[ -z "$PREFIX" ]]; then
+  echo "Usage: $0 [--arch arm64] --prefix <dir>" >&2
   exit 2
 fi
 
 case "$TARGET_ARCH" in
-  arm64|aarch64)
-    TARGET_ARCH="arm64"
-    MACOS_ARCH="arm64"
-    ;;
-  amd64|x86_64)
-    TARGET_ARCH="amd64"
-    MACOS_ARCH="x86_64"
-    ;;
+  arm64|aarch64) TARGET_ARCH="arm64" ;;
   *)
-    echo "Unsupported macOS arch: $TARGET_ARCH" >&2
+    echo "Unsupported macOS architecture: $TARGET_ARCH. Kephal requires ARM64 (Apple Silicon)." >&2
     exit 1
     ;;
 esac
@@ -74,13 +66,13 @@ COMMON_CMAKE_FLAGS=(
   "-DCMAKE_INSTALL_PREFIX=${PREFIX}"
   "-DCMAKE_PREFIX_PATH=${PREFIX}"
   "-DCMAKE_IGNORE_PREFIX_PATH=/opt/homebrew;/usr/local"
-  "-DCMAKE_OSX_ARCHITECTURES=${MACOS_ARCH}"
+  "-DCMAKE_OSX_ARCHITECTURES=${TARGET_ARCH}"
   "-DCMAKE_OSX_DEPLOYMENT_TARGET=${DEPLOY_TARGET}"
   -DCMAKE_MACOSX_RPATH=OFF
   "-DCMAKE_INSTALL_NAME_DIR=${PREFIX}/lib"
 )
 
-echo "==> Building libpng ${LIBPNG_VER} (${MACOS_ARCH})..."
+echo "==> Building libpng ${LIBPNG_VER} (${TARGET_ARCH})..."
 curl -fsSL --retry 3 "https://github.com/pnggroup/libpng/archive/refs/tags/v${LIBPNG_VER}.tar.gz" \
   | tar -xz -C "$WORK"
 cmake -S "$WORK/libpng-${LIBPNG_VER}" -B "$WORK/build-png" \
@@ -93,7 +85,7 @@ cmake -S "$WORK/libpng-${LIBPNG_VER}" -B "$WORK/build-png" \
 cmake --build "$WORK/build-png" -j "$JOBS"
 cmake --install "$WORK/build-png"
 
-echo "==> Building FreeType ${FREETYPE_VER} (${MACOS_ARCH})..."
+echo "==> Building FreeType ${FREETYPE_VER} (${TARGET_ARCH})..."
 curl -fsSL --retry 3 "https://github.com/freetype/freetype/archive/refs/tags/${FREETYPE_TAG}.tar.gz" \
   | tar -xz -C "$WORK"
 cmake -S "$WORK/freetype-${FREETYPE_TAG}" -B "$WORK/build-ft" \
@@ -106,7 +98,7 @@ cmake -S "$WORK/freetype-${FREETYPE_TAG}" -B "$WORK/build-ft" \
 cmake --build "$WORK/build-ft" -j "$JOBS"
 cmake --install "$WORK/build-ft"
 
-echo "==> Building HarfBuzz ${HARFBUZZ_VER} (${MACOS_ARCH})..."
+echo "==> Building HarfBuzz ${HARFBUZZ_VER} (${TARGET_ARCH})..."
 curl -fsSL --retry 3 "https://github.com/harfbuzz/harfbuzz/releases/download/${HARFBUZZ_VER}/harfbuzz-${HARFBUZZ_VER}.tar.xz" \
   | tar -xJ -C "$WORK"
 cmake -S "$WORK/harfbuzz-${HARFBUZZ_VER}" -B "$WORK/build-hb" \

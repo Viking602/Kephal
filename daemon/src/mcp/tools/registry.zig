@@ -23,6 +23,7 @@ pub const ToolSpec = struct {
 /// Add one line per new tool file.
 const files = .{
     @import("flow.zig"),
+    @import("agenticfs.zig"),
 };
 
 pub const workspace = collect("workspace_tools");

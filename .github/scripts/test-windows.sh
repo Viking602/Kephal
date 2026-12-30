@@ -12,6 +12,7 @@ if [[ "$TEST_CORE" == true ]]; then
     (cd "$module" && zig build check -Dtarget=x86_64-windows-gnu --summary all)
   done
   (cd daemon && zig build test-unit -Dtest-filter=updater "${args[@]}")
+  (cd daemon && zig build test-unit -Dtest-filter="agenticFS Windows export" "${args[@]}")
 fi
 if [[ "$TEST_GUI" == true ]]; then
   ghostty="$(sh scripts/fetch-ghostty-vt.sh --platform windows-amd64)"

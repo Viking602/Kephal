@@ -1,4 +1,4 @@
-"""Retry CI only for missed hosted assignments or an expired virtual-1 queue."""
+"""Retry CI only for missed hosted assignments, including the Mac queue deadline."""
 
 import json
 import os
@@ -18,44 +18,36 @@ def api(path, method="GET"):
     return json.loads(data) if data.strip() else None
 
 
-def missed_vm(job, run):
-    # Only the owner's first attempt may target the private Mac.
-    if (run["run_attempt"] != 1 or run["actor"]["id"] != 27732503
-            or run["triggering_actor"]["id"] != 27732503
-            or (run["head_repository"] or {}).get("id") != 1464764238):
-        return False
-    # The VM can accept during the last poll. It must still pass the shared
-    # deadline before checkout. A started build is never a queue timeout.
-    admission = "Check VM start deadline"
-    steps = {s["name"]: s["conclusion"] for s in job["steps"] if s["conclusion"] != "skipped"}
-    if (steps.get(admission) == "success" or
-            steps.keys() - {"Set up job", "Set up runner", admission, "Complete job"}):
-        return False
-    if job["conclusion"] == "failure":
-        # Re-registering a VM changes its numeric ID. Match the same label
-        # used by runs-on, with proof that a runner reached the deadline step.
-        return (run["conclusion"] == "failure" and bool(job["runner_id"])
-                and steps.get(admission) == "failure")
-    if job["conclusion"] != "cancelled":
-        return False
-    # Never resume a user cancellation or a superseded workflow.
-    group = f"macos-vm-{run['id']}-1"
-    annotations = api(f"check-runs/{job['id']}/annotations")
-    return any(a["annotation_level"] == "failure" and
-               a["message"] == f"Canceling since a higher priority waiting request for {group} exists"
-               for a in annotations)
-
-
 def missed_runner(job, run):
     if job["conclusion"] not in ("cancelled", "failure", "timed_out"):
         return False
-    if "virtual-1" in job.get("labels", []):
-        return missed_vm(job, run)
-    if run["conclusion"] == "cancelled" or job["runner_id"] or job["runner_name"] or job["steps"]:
+    labels = job.get("labels", [])
+    # Only GitHub-hosted allocation failures can trigger a retry.
+    if "self-hosted" in labels or "namespace-profile-vk-mac" in labels:
         return False
+    # Only a matching queue cancellation can requeue an owner Mac. A runner
+    # may have started setup between the last poll and cancellation. Never
+    # retry if it reached checkout or any later step.
+    expired = (
+        "macos-15" in labels and job["conclusion"] == "cancelled"
+        and run["run_attempt"] == 1 and run["actor"]["id"] == 27732503
+        and run["triggering_actor"]["id"] == 27732503
+        and (run["head_repository"] or {}).get("id") == 1464764238
+        and all(step["name"] in ("Set up job", "Set up runner", "Complete job")
+                or step.get("conclusion") == "skipped" for step in job["steps"])
+    )
+    unassigned = (run["conclusion"] != "cancelled" and not job["runner_id"]
+                  and not job["runner_name"] and not job["steps"])
+    if not (expired or unassigned):
+        return False
+    group = f"macos-hosted-{run['id']}-1"
+    cancellation = f"Canceling since a higher priority waiting request for {group} exists"
     annotations = api(f"check-runs/{job['id']}/annotations")
     return any(
-        a["annotation_level"] == "failure" and a["message"].startswith(NO_RUNNER)
+        a["annotation_level"] == "failure" and (
+            (expired and a["message"] == cancellation) or
+            (unassigned and a["message"].startswith(NO_RUNNER))
+        )
         for a in annotations
     )
 
@@ -102,7 +94,7 @@ def still_current(run):
         refs = api(f"git/matching-refs/{branch}")
         if not any(r["ref"] == f"refs/{branch}" and r["object"]["sha"] == run["head_sha"] for r in refs):
             return False
-    elif run["event"] in ("push", "schedule") and run["head_branch"] == "main":
+    elif run["event"] in ("push", "schedule", "workflow_dispatch") and run["head_branch"] == "main":
         if api("git/ref/heads/main")["object"]["sha"] != run["head_sha"]:
             return False
     else:
@@ -152,6 +144,12 @@ def retry(event):
                                               and j.get("runner_id") and j["conclusion"] == "failure")]
     if len(jobs) != result["total_count"] or not blocked or not all(missed_runner(j, run) for j in blocked):
         return "Skipping automatic retry. Every failed job must have missed its runner."
+
+    if run["event"] == "workflow_dispatch" and not (
+        run["path"] == ".github/workflows/ci.yml" and len(blocked) == 1
+        and "macos-15" in blocked[0].get("labels", [])
+    ):
+        return "Only a missed Mac assignment in manual CI can be requeued."
 
     if not still_current(run):
         return "This CI attempt is no longer current."

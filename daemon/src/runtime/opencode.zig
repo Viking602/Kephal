@@ -144,6 +144,7 @@ pub fn localMcpPostBodyAlloc(
     data_dir: []const u8,
     thread_id: []const u8,
     grant: []const u8,
+    binding: []const u8,
 ) ![]u8 {
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
@@ -167,6 +168,7 @@ pub fn localMcpPostBodyAlloc(
     var ef = true;
     try rb.beginObject(a);
     try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_TOKEN", grant);
+    if (binding.len > 0) try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_BINDING", binding);
     try rb.endObject(a);
     try rb.endObject(a);
     try rb.endObject(a);
@@ -202,7 +204,7 @@ test "opencode serve port parsing and HTTP request builders" {
     try std.testing.expectEqual(@as(?u16, 65403), parseServePort("opencode server listening on http://127.0.0.1:65403\r\n"));
     try std.testing.expectEqual(@as(?u16, null), parseServePort("random log line"));
     const a = std.testing.allocator;
-    const mcp_body = try localMcpPostBodyAlloc(a, "/bin/kephal", "mcp", "/data", "t1", "tok");
+    const mcp_body = try localMcpPostBodyAlloc(a, "/bin/kephal", "mcp", "/data", "t1", "tok", "");
     defer a.free(mcp_body);
     try std.testing.expect(std.mem.indexOf(u8, mcp_body, "\"type\":\"local\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, mcp_body, "\"KEPHAL_WORKSPACE_TOKEN\":\"tok\"") != null);

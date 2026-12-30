@@ -188,6 +188,8 @@ pub const Desktop = struct {
     terminal_worker: ?*app.worker.AsyncWorker = null,
     terminal_ready: bool = false,
     terminal_target: Str = "",
+    terminal_binding: Str = "",
+    agentic: @import("agenticfs.zig").State = .{},
     terminal_is_cli: bool = false,
     terminal_attach_ticket: ?u64 = null,
     /// Follow one user-initiated open through spawn, status and attach.
@@ -489,6 +491,7 @@ pub const Desktop = struct {
         d.studio.deinit();
         d.bots.deinit();
         d.project_drafts.deinit(d.a);
+        d.agentic.deinit(d.a);
         d.pane.deinit();
         if (d.c.renderer) |renderer| d.work.deinitImages(renderer);
         d.work.deinit();
@@ -557,7 +560,7 @@ pub const Desktop = struct {
     pub fn activeWorkspaceRoot(d: *const Desktop) Str {
         const snap = (d.store.snapshot orelse return "").value;
         for (snap.Threads orelse &.{}) |thread| {
-            if (wb.same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
+            if (wb.same(thread.ID, d.store.active_thread) and (thread.Worktree.len != 0 or wb.same(thread.WorkspaceMode, "agenticfs"))) return thread.Worktree;
         }
         for (snap.Projects orelse &.{}) |pr| {
             if (wb.same(pr.ID, d.store.active_project) and pr.Path.len != 0) return pr.Path;
@@ -959,7 +962,9 @@ pub const Desktop = struct {
         var id: [64]u8 = undefined;
         d.request_id += 1;
         const cmd = try std.fmt.bufPrint(&id, "{s}-{d}", .{ d.attachment, d.request_id });
-        return q.submit(method, cmd, json, timeout_ms);
+        const bound = try @import("agenticfs.zig").params(d, method, json);
+        defer if (bound) |bytes| d.a.free(bytes);
+        return q.submit(method, cmd, bound orelse json, timeout_ms);
     }
     pub fn projectName(d: *const Desktop, project_id: Str) Str {
         if (d.store.snapshot) |snap| {

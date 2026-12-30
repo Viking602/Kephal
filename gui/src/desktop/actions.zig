@@ -160,7 +160,9 @@ fn activeProject(d: *D) ?p.Project {
 fn workspaceRoot(d: *D) !Str {
     const snap = (d.store.snapshot orelse return error.NoActiveProject).value;
     for (snap.Threads orelse &.{}) |thread| {
-        if (same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
+        if (!same(thread.ID, d.store.active_thread)) continue;
+        if (thread.Worktree.len != 0) return thread.Worktree;
+        if (same(thread.WorkspaceMode, "agenticfs")) return error.WorkspaceNeedsActivation;
     }
     if (activeProject(d)) |project| {
         if (project.Path.len != 0) return project.Path;
@@ -918,7 +920,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {
                         if (same(proj.ID, target)) {
-                            d.work.workspace_mode = try d.own(proj.WorkspaceMode);
+                            d.work.workspace_mode = try d.own(p.projectWorkspaceMode(proj.WorkspaceMode));
                             break;
                         }
                     }
@@ -1215,9 +1217,28 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 };
             }
         },
+        .workspace_action => |v| {
+            const thread = d.store.active_thread;
+            if (thread.len == 0) return;
+            switch (v.kind) {
+                .status => try d.rpc("agenticfs.status", .{ .ThreadID = thread }),
+                .create => {
+                    const settings = d.store.settings orelse return;
+                    const control = settings.value.agenticfs orelse return;
+                    if (!control.enabled) return;
+                    try d.rpc("agenticfs.new", .{ .ThreadID = thread, .mode = "agenticfs", .control_revision = control.revision });
+                },
+                .worktree => try d.rpc("agenticfs.new", .{ .ThreadID = thread, .mode = "worktree" }),
+                .select => try d.rpc("agenticfs.switch", .{ .ThreadID = thread, .workspace_id = v.id }),
+                .activate => _ = try d.agentic.activate(d),
+                .preview_main => try d.rpc("agenticfs.preview", .{ .ThreadID = thread, .target = "main", .require_validation = true }),
+                .preview => try d.rpc("agenticfs.preview", .{ .ThreadID = thread, .require_validation = true }),
+                .retain => try d.rpc("agenticfs.suspend", .{ .ThreadID = thread }),
+            }
+        },
         .set_workspace_mode => |mode| {
             d.work.workspace_mode = try d.own(mode);
-            if (d.store.active_project.len > 0) try d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = d.store.active_project, .WorkspaceMode = mode });
+            if (d.store.active_project.len > 0) try d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = d.store.active_project, .WorkspaceMode = p.projectWorkspaceMode(mode) });
         },
         .save_draft => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
@@ -1589,6 +1610,34 @@ pub fn testProviderConnection(d: *D, cfg: p.ProviderConfig, test_model: Str) !vo
     });
 }
 
+pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintRequest) !void {
+    const cfg = req.provider;
+    var native_endpoints: ?[]const Str = null;
+    if (cfg.models) |models| {
+        for (models) |m_entry| {
+            if (same(m_entry.id, req.model)) {
+                native_endpoints = m_entry.native_endpoints;
+                break;
+            }
+        }
+    }
+    d.catalog.fingerprint = .{ .phase = "loading_data" };
+    try d.rpc("providers.fingerprint.start", p.ProviderFingerprintStartParams{
+        .provider_id = if (req.codex_oauth) "codex_oauth" else cfg.id,
+        .api = if (req.codex_oauth) "openai-responses" else cfg.api,
+        .base_url = if (req.codex_oauth) "" else cfg.base_url,
+        .protocol_urls = if (req.codex_oauth) null else cfg.protocol_urls,
+        .auth_mode = if (req.codex_oauth) "" else effectiveProviderAuthMode(d, cfg),
+        .api_key = if (req.codex_oauth) "" else cfg.api_key,
+        .headers = if (req.codex_oauth) null else cfg.headers,
+        .model = req.model,
+        .native_endpoints = native_endpoints,
+        .effort = req.effort,
+        .count = if (req.count == 0) 3 else req.count,
+        .strict = req.strict,
+    });
+}
+
 pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
     try fetchProviderModelsEx(d, cfg, false);
 }
@@ -1943,6 +1992,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .project_update => |v| return d.rpc("project.update", v),
+        .set_agenticfs => |v| return d.rpc("agenticfs.configure", .{ .enabled = v.enabled, .control_revision = v.revision }),
         .project_pin => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Pinned = v.enabled }),
         .project_archive => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Archived = v.enabled }),
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
@@ -2071,6 +2121,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .provider_oauth_start => |v| return d.rpc("providers.oauth.start", .{ .provider_id = v.provider_id, .base_url = v.base_url }),
         .provider_oauth_cancel => |id| return d.rpc("providers.oauth.cancel", .{ .provider_id = id }),
         .provider_oauth_logout => |id| return d.rpc("providers.oauth.logout", .{ .provider_id = id }),
+        .provider_fingerprint_start => |req| return startProviderFingerprint(d, req),
+        .provider_fingerprint_cancel => |job_id| return d.rpc("providers.fingerprint.cancel", p.ProviderFingerprintJobParams{ .job_id = job_id }),
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);
@@ -2197,7 +2249,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .save_file => |v| {
             const files = &d.pane.files;
             if (files.save_ticket != null) return;
-            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest });
+            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest, .WorkspaceRevision = files.workspace_revision });
             files.switch_after_save = v.switch_after;
             d.c.requestFrame();
         },
