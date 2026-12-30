@@ -203,7 +203,7 @@ fn quota(c: *g.C, r: Rect, provider: Provider, index: usize, s: *studio.StudioSt
     if (plan_w > 0 and name_w + plan_w + 6 <= r.w - 78) {
         try g.pill(c, rect(r.x + 37 + name_w + 6, r.y + 9, plan_w, 18), provider.plan, c.palette.text_muted, 10);
     }
-    if (try g.iconButton(c, g.itemId(g.id("hud.provider"), provider.id), rect(r.right() - 35, r.y + 5, 26, 25), .external_link, tr(lang, "Provider settings", "提供方设置"))) {
+    if (try g.iconButton(c, g.itemId(g.id("hud.provider"), provider.id), rect(r.right() - 36, r.y + 5, 28, 28), .external_link, tr(lang, "Provider settings", "提供方设置"))) {
         s.emit(.{ .hud_open_settings_tab = provider.settings_tab });
     }
     var single: [1]p.QuotaBucket = undefined;
@@ -243,7 +243,7 @@ fn quota(c: *g.C, r: Rect, provider: Provider, index: usize, s: *studio.StudioSt
             .warning => c.palette.warning,
             else => c.palette.success,
         };
-        try c.labelStyled(rect(r.right() - 12 - pct_w, by, pct_w, 18), pct_str, .{ .px = 12, .weight = .semibold, .align_x = .right, .color = ink });
+        try c.labelStyled(rect(r.right() - 12 - pct_w, by, pct_w, 18), pct_str, .{ .px = 12, .weight = .semibold, .align_x = .right, .color = ink, .tnum = true });
         const bar = rect(r.x + 12, by + 20, r.w - 24, if (s.hud.compact_quotas) 3 else 6);
         const fraction = @as(f32, @floatCast(rem / 100)) * growth;
         try g.w.progressBar(c, bar, fraction, tone);
@@ -260,7 +260,7 @@ fn quota(c: *g.C, r: Rect, provider: Provider, index: usize, s: *studio.StudioSt
             by += 30;
             continue;
         }
-        try c.label(rect(r.x + 12, by + 29, r.w - 24, 17), try countdown(c, lang, bucket.resets_at, now), 11, c.palette.text_muted, false);
+        try c.labelStyled(rect(r.x + 12, by + 29, r.w - 24, 17), try countdown(c, lang, bucket.resets_at, now), .{ .px = 11, .color = c.palette.text_muted, .tnum = true, .ellipsis = true });
         by += 48;
     }
 }
@@ -331,9 +331,9 @@ fn usageChart(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const range = if (std.mem.eql(u8, current.first, current.last)) current.first else try std.fmt.allocPrint(c.temp(), "{s} – {s}", .{ current.first, current.last });
         const tip_w = @min(260, plot.w);
         const q = rect(std.math.clamp(c.pointer.x + 10, plot.x, plot.right() - tip_w), plot.y + 2, tip_w, 43);
-        try c.border(q, 7, c.palette.panel_opaque, c.palette.border_strong, 1);
-        try c.label(rect(q.x + 8, q.y + 1, q.w - 16, 20), range, 11, c.palette.text_muted, false);
-        try c.label(rect(q.x + 8, q.y + 20, q.w - 16, 20), try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ current.tokens, tr(lang, "tokens", "词元") }), 13, c.palette.text, false);
+        try c.border(q, 8, c.palette.panel_opaque, c.palette.border_strong, 1);
+        try c.labelStyled(rect(q.x + 8, q.y + 1, q.w - 16, 20), range, .{ .px = 11, .color = c.palette.text_muted, .tnum = true, .ellipsis = true });
+        try c.labelStyled(rect(q.x + 8, q.y + 20, q.w - 16, 20), try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ current.tokens, tr(lang, "tokens", "词元") }), .{ .px = 13, .color = c.palette.text, .tnum = true, .ellipsis = true });
     }
 }
 
@@ -483,11 +483,13 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const lang = s.language;
     const settings_w: f32 = if (lang == .zh_CN) 96 else 109;
     const refresh_w: f32 = if (lang == .zh_CN) 96 else 121;
-    const heading = rect(r.x + 15, r.y + 8, @max(60, r.w - settings_w - refresh_w - 50), 35);
+    const refresh_r = rect(r.right() - refresh_w - 14, r.y + 10, refresh_w, 28);
+    const settings_r = rect(refresh_r.x - 8 - settings_w, r.y + 10, settings_w, 28);
+    const heading = rect(r.x + 15, r.y + 10, @max(60, settings_r.x - (r.x + 15) - 12), 28);
     try c.icon(.gauge, rect(heading.x, heading.y + (heading.h - 18) / 2, 18, 18), c.palette.accent);
     try c.labelWeight(heading.inset(.{ .left = 25 }), tr(lang, "Quota cockpit", "配额仪表盘"), 13.5, .semibold, c.palette.text, false);
-    if ((try g.w.button(c, g.id("hud.settings"), rect(r.right() - refresh_w - settings_w - 22, r.y + 10.5, settings_w, 28), .{ .label = tr(lang, "Usage settings", "用量设置"), .variant = .subtle })).clicked) s.emit(.{ .hud_open_settings_tab = 4 });
-    if ((try g.w.button(c, g.id("hud.refresh"), rect(r.right() - refresh_w - 14, r.y + 10.5, refresh_w, 28), .{ .leading = .refresh, .label = tr(lang, "Refresh quotas", "刷新配额"), .variant = .secondary })).clicked) s.emit(.hud_refresh_quotas);
+    if ((try g.w.button(c, g.id("hud.settings"), settings_r, .{ .label = tr(lang, "Usage settings", "用量设置"), .variant = .subtle })).clicked) s.emit(.{ .hud_open_settings_tab = 4 });
+    if ((try g.w.button(c, g.id("hud.refresh"), refresh_r, .{ .leading = .refresh, .label = tr(lang, "Refresh quotas", "刷新配额"), .variant = .secondary })).clicked) s.emit(.hud_refresh_quotas);
 
     const viewport = rect(r.x + 12, r.y + 52, r.w - 24, @max(0, r.h - 58));
     const owner = g.id("hud.scroll");
@@ -598,7 +600,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try g.panel(c, q);
         try c.icon(icon, rect(q.x + 12, q.y + 10, 16, 16), c.palette.icon_muted);
         try c.labelWeight(rect(q.x + 35, q.y + 6, q.w - 44, 22), label, 12.5, .medium, c.palette.text_muted, false);
-        try c.label(rect(q.x + 13, q.y + 30, q.w - 24, 30), try compact(c, n), 23, c.palette.text, false);
+        try c.labelStyled(rect(q.x + 13, q.y + 30, q.w - 24, 30), try compact(c, n), .{ .px = 23, .color = c.palette.text, .tnum = true, .ellipsis = true });
         if (i == 0 and n > 0 and !q.intersect(viewport).isEmpty()) {
             const phase: f32 = 0.5;
             const pt = g.Point{ .x = q.right() - 20, .y = q.y + 48 };
@@ -610,7 +612,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
                 try std.fmt.allocPrint(c.temp(), "{s} ${d:.2}", .{ tr(lang, "Est.", "预估"), usd })
             else
                 tr(lang, "Est. cost unavailable", "暂无费用预估");
-            try c.label(rect(q.x + 13, q.bottom() - 16, q.w - 22, 15), cost, 10.5, c.palette.text_muted, false);
+            try c.labelStyled(rect(q.x + 13, q.bottom() - 16, q.w - 22, 15), cost, .{ .px = 10.5, .color = c.palette.text_muted, .tnum = true, .ellipsis = true });
         }
     }
     y += kpi_height;
@@ -670,12 +672,12 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try g.panel(c, q);
         try c.icon(pc.icon, rect(q.x + 12, q.y + 9, 15, 15), c.palette.accent);
         try c.labelWeight(rect(q.x + 32, q.y + 6, q.w - 40, 20), pc.title, 12.5, .medium, c.palette.text_muted, false);
-        try c.labelWeight(rect(q.x + 12, q.y + 26, q.w - 24, 24), pc.val, 18, .semibold, c.palette.text, false);
+        try c.labelStyled(rect(q.x + 12, q.y + 26, q.w - 24, 24), pc.val, .{ .px = 18, .weight = .semibold, .color = c.palette.text, .tnum = true, .ellipsis = true });
         if (pc.bar) |frac| {
-            try c.label(rect(q.x + 12, q.bottom() - 22, q.w - 24, 13), pc.sub, 10, c.palette.text_muted, false);
+            try c.labelStyled(rect(q.x + 12, q.bottom() - 22, q.w - 24, 13), pc.sub, .{ .px = 10, .color = c.palette.text_muted, .tnum = true, .ellipsis = true });
             try g.w.progressBar(c, rect(q.x + 12, q.bottom() - 8, q.w - 24, 4), frac, .success);
         } else {
-            try c.label(rect(q.x + 12, q.bottom() - 18, q.w - 24, 15), pc.sub, 10.5, c.palette.text_muted, false);
+            try c.labelStyled(rect(q.x + 12, q.bottom() - 18, q.w - 24, 15), pc.sub, .{ .px = 10.5, .color = c.palette.text_muted, .tnum = true, .ellipsis = true });
         }
     }
     y += perf_height;
@@ -722,6 +724,6 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         else
             tr(lang, "No latency sample", "无延迟采样");
         const status = if (health.available) tr(lang, "Online", "在线") else tr(lang, "Offline", "离线");
-        try c.label(rect(q.x + 13, q.y + 28, q.w - 26, 20), try std.fmt.allocPrint(c.temp(), "{s}  ·  {s}", .{ status, latency }), 12, c.palette.text_muted, false);
+        try c.labelStyled(rect(q.x + 13, q.y + 28, q.w - 26, 20), try std.fmt.allocPrint(c.temp(), "{s}  ·  {s}", .{ status, latency }), .{ .px = 12, .color = c.palette.text_muted, .tnum = true, .ellipsis = true });
     }
 }

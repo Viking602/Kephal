@@ -1567,7 +1567,7 @@ fn paintAddNodePalette(c: *g.C, r: Rect) !void {
         for (d.node_plugins, 0..) |plug, i| {
             const row = rect(inner.x, y, inner.w, 34);
             const hit = try c.control(g.w.childId(g.id("dag.plugin"), i), row, true);
-            if (hit.hovered) try c.box(row, 6, g.w.glassHoverBg(c.palette));
+            if (hit.hovered) try c.box(row, 8, g.w.glassHoverBg(c.palette));
             try c.labelWeight(rect(row.x + 8, row.y + 2, row.w - 16, 17), g.fallback(plug.name, plug.id), 12.5, .medium, c.palette.text, false);
             try c.label(rect(row.x + 8, row.y + 18, row.w - 16, 14), g.fallback(plug.category, plug.runner.kind), 10.5, c.palette.text_muted, false);
             if (hit.clicked) {
@@ -1590,7 +1590,7 @@ fn paintAddNodePalette(c: *g.C, r: Rect) !void {
             if (item.require_jev and !d.jev_dag_enabled) continue;
             const row = rect(inner.x, y, inner.w, 32);
             const hit = try c.control(g.w.childId(g.id("dag.defnode"), i), row, true);
-            if (hit.hovered) try c.box(row, 6, g.w.glassHoverBg(c.palette));
+            if (hit.hovered) try c.box(row, 8, g.w.glassHoverBg(c.palette));
             try c.icon(item.icon, rect(row.x + 8, row.y + 8, 16, 16), c.palette.accent);
             try c.label(rect(row.x + 30, row.y, row.w - 36, row.h), tr(lang, item.en, item.zh), 12.5, c.palette.text, false);
             if (hit.clicked) {
@@ -1785,9 +1785,13 @@ fn pluginSchema(c: *g.C, r: Rect, s: *studio.StudioState, readonly: bool) !void 
 }
 fn pluginActions(c: *g.C, header: Rect, s: *studio.StudioState, plug: p.NodePlugin) !void {
     const d = &s.dag;
-    const test_button = try g.w.iconButton(c, g.id("dag.plugin.test"), rect(header.right() - 121, header.y + 7, 26, 27), .play, .{ .tooltip = tr(s.language, "Test", "试跑"), .disabled = d.plugin_command == null });
-    const save = try g.w.button(c, g.id("dag.plugin.save"), rect(header.right() - 91, header.y + 7, 56, 27), .{ .label = tr(s.language, "Save", "保存"), .variant = .primary, .disabled = plug.builtin or d.save_plugin == null });
-    const del = try g.w.iconButton(c, g.id("dag.plugin.delete"), rect(header.right() - 32, header.y + 7, 26, 27), .trash, .{ .tooltip = tr(s.language, "Delete", "删除"), .disabled = plug.builtin or d.plugin_command == null });
+    const gap: f32 = g.w.ControlMetrics.glass_gap;
+    const del_r = rect(header.right() - 8 - 28, header.y + 7, 28, 28);
+    const save_r = rect(del_r.x - gap - 58, header.y + 7, 58, 28);
+    const test_r = rect(save_r.x - gap - 28, header.y + 7, 28, 28);
+    const test_button = try g.w.iconButton(c, g.id("dag.plugin.test"), test_r, .play, .{ .tooltip = tr(s.language, "Test", "试跑"), .disabled = d.plugin_command == null });
+    const save = try g.w.button(c, g.id("dag.plugin.save"), save_r, .{ .label = tr(s.language, "Save", "保存"), .variant = .primary, .disabled = plug.builtin or d.save_plugin == null });
+    const del = try g.w.iconButton(c, g.id("dag.plugin.delete"), del_r, .trash, .{ .tooltip = tr(s.language, "Delete", "删除"), .disabled = plug.builtin or d.plugin_command == null });
     if (save.clicked or test_button.clicked) if (try pluginDraft(d, c)) |draft| {
         if (save.clicked) d.save_plugin.?(s.action_context, draft) else d.plugin_command.?(s.action_context, .test_run, draft);
     };
@@ -1827,7 +1831,7 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             const hit = try c.control(key, row, true);
             if (hit.clicked) clicked = plug;
             const is_sel = d.plugin_selection == key;
-            if (is_sel or hit.hovered) try g.w.paintGlassRowHighlight(c, row, 7, if (is_sel) 1 else 0, 1);
+            if (is_sel or hit.hovered) try g.w.paintGlassRowHighlight(c, row, 8, if (is_sel) 1 else 0, 1);
             try c.labelWeight(row.inset(.symmetric(8, 0)), g.fallback(plug.name, plug.id), 12, .medium, c.palette.text, false);
             y += 38;
         }
@@ -1851,7 +1855,7 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const wide = r.w >= 920;
     const form_w = main.w / 2;
     if (!wide) {
-        d.plugin_section = try g.pageSegments(c, g.id("dag.plugin.sections"), rect(main.x + 8, main.y + 6, @min(147, @max(0, main.w - 135)), 29), .{ tr(s.language, "Schema", "参数配置"), tr(s.language, "Code", "脚本源码") }, null, d.plugin_section);
+        d.plugin_section = try g.pageSegments(c, g.id("dag.plugin.sections"), rect(main.x + 8, main.y + 6.5, @min(147, @max(0, main.w - 154)), 29), .{ tr(s.language, "Schema", "参数配置"), tr(s.language, "Code", "脚本源码") }, null, d.plugin_section);
         try pluginActions(c, main, s, plug);
     }
     const body = main.inset(.{ .top = if (wide) @as(f32, 0) else 42 });
@@ -1859,7 +1863,7 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     if (!wide and d.plugin_section == 0) return;
     const code = body.inset(.{ .left = if (wide) form_w else 0 });
     try c.divider(rect(code.x, code.y, 1, code.h));
-    const mode = try g.pageSegments(c, g.id("dag.plugin.mode"), rect(code.x + 10, code.y + 6, if (wide) @min(171, @max(0, code.w - 143)) else @min(171, code.w - 20), 29), .{ tr(s.language, "Script", "脚本"), "node.json" }, null, d.plugin_code_mode);
+    const mode = try g.pageSegments(c, g.id("dag.plugin.mode"), rect(code.x + 10, code.y + 6.5, if (wide) @min(171, @max(0, code.w - 158)) else @min(171, code.w - 20), 29), .{ tr(s.language, "Script", "脚本"), "node.json" }, null, d.plugin_code_mode);
     if (mode != d.plugin_code_mode) if (try pluginDraft(d, c)) |draft| {
         if (mode == 1) try d.plugin_json.setText(try std.json.Stringify.valueAlloc(c.temp(), draft, .{ .whitespace = .indent_2 })) else try loadPluginForm(d, c, draft);
         d.plugin_code_mode = mode;
@@ -1919,26 +1923,26 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             lbl.* = g.fallback(wf.name, wf.id);
             if (eq(u8, wf.id, d.workflow.id)) cur_wf = i;
         }
-        const pick = try g.w.dropdown(c, g.id("dag.wf.select"), rect(lx, r.y + 10, wf_w, 30), wf_labels, cur_wf, &d.wf_menu_open);
+        const pick = try g.w.dropdown(c, g.id("dag.wf.select"), rect(lx, r.y + 8, wf_w, 30), wf_labels, cur_wf, &d.wf_menu_open);
         if (pick.changed and pick.index < d.workflows.len) s.emit(.{ .dag_select_workflow = d.workflows[pick.index].id });
-        lx += wf_w + 4;
-        if (lx + 60 < rx) {
-            if (try g.iconButton(c, g.id("dag.wf.new"), rect(lx, r.y + 11, icon_s, icon_s), .plus, tr(lang, "New workflow", "新建工作流"))) {
+        lx += wf_w + 8;
+        if (lx + 64 < rx) {
+            if (try g.iconButton(c, g.id("dag.wf.new"), rect(lx, r.y + 9, icon_s, icon_s), .plus, tr(lang, "New workflow", "新建工作流"))) {
                 s.emit(.{ .dag_create_workflow = tr(lang, "New workflow", "新建工作流") });
             }
-            lx += icon_s + 2;
+            lx += icon_s + 8;
             const is_builtin = cur_wf < d.workflows.len and d.workflows[cur_wf].builtin;
-            if ((try g.w.iconButton(c, g.id("dag.wf.del"), rect(lx, r.y + 11, icon_s, icon_s), .trash, .{ .disabled = is_builtin, .tooltip = tr(lang, "Delete workflow", "删除工作流") })).clicked and !is_builtin) {
+            if ((try g.w.iconButton(c, g.id("dag.wf.del"), rect(lx, r.y + 9, icon_s, icon_s), .trash, .{ .disabled = is_builtin, .tooltip = tr(lang, "Delete workflow", "删除工作流") })).clicked and !is_builtin) {
                 s.emit(.{ .dag_delete_workflow = d.workflow.id });
             }
-            lx += icon_s + 6;
+            lx += icon_s + 8;
         }
     } else {
         const title_w = @max(80, rx - lx - (if (d.run_history.len > 0) @as(f32, 136) else 0));
-        const heading = rect(lx, r.y + 8, title_w, 34);
+        const heading = rect(lx, r.y + 8, title_w, 30);
         try c.icon(.workflow_dag, rect(heading.x, heading.y + (heading.h - 18) / 2, 18, 18), c.palette.accent);
         try c.labelWeight(heading.inset(.{ .left = 25 }), g.fallback(d.workflow.name, tr(lang, "Workflow studio", "工作流编辑器")), 13.5, .semibold, c.palette.text, false);
-        lx += title_w + 6;
+        lx += title_w + 8;
     }
 
     if (d.run_history.len > 0 and rx - lx >= 110) {
@@ -1950,7 +1954,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             lbl.* = try std.fmt.allocPrint(c.temp(), "{s}{s} ({s})", .{ if (asks) "! " else "", rec.id[0..@min(10, rec.id.len)], rec.state });
             if (eq(u8, rec.id, d.run_id)) cur_r = i;
         }
-        const rpick = try g.w.dropdown(c, g.id("dag.run.history"), rect(lx, r.y + 10, rh_w, 30), r_labels, cur_r, &d.run_menu_open);
+        const rpick = try g.w.dropdown(c, g.id("dag.run.history"), rect(lx, r.y + 8, rh_w, 30), r_labels, cur_r, &d.run_menu_open);
         if (rpick.changed and rpick.index < d.run_history.len) s.emit(.{ .dag_select_run = d.run_history[rpick.index].id });
     }
 
@@ -1962,7 +1966,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
         const clip = try g.Clip.begin(c, v, canvas_id);
         defer clip.end(c);
         try c.region(canvas_id, v, true, .grab);
-        try c.box(v, 10, g.theme.surfaceFor(c.palette, .inset));
+        try c.box(v, 12, g.theme.surfaceFor(c.palette, .inset));
         var step = 24 * d.zoom;
         while (step < 16) step *= 2;
         while (step > 48) step *= 0.5;
@@ -2053,7 +2057,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
             const vr = rect(v.x + 14, v.y + 56, @min(460, v.w - 28), b_h);
             const bg = if (d.validation.ok) c.palette.success_surface else c.palette.danger_surface;
             const bd = if (d.validation.ok) c.palette.success else c.palette.danger;
-            try c.border(vr, 9, bg, g.theme.withAlpha(bd, 0.5), 1);
+            try c.border(vr, 8, bg, g.theme.withAlpha(bd, 0.5), 1);
             const hdr = if (d.validation.ok)
                 tr(lang, "Workflow is valid", "工作流校验通过")
             else
