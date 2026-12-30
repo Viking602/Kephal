@@ -289,6 +289,17 @@ const TimelinePreview = struct {
     revision: CachedTimeline.Revision,
     ticket: u64,
     page: ?worker.PreviewPage = null,
+    live_retry: enum { waiting, ready, spent } = .waiting,
+
+    // A run can be visible before its first entry is committed. Remember
+    // updates racing the read too, but never poll on each streamed token.
+    fn noteEntry(preview: *TimelinePreview, ev: p.DaemonEvent) void {
+        if (preview.revision != .live or preview.page != null or preview.live_retry != .waiting) return;
+        const live = preview.revision.live;
+        if (!same(ev.thread_id, preview.thread) or (ev.run_id.len != 0 and !same(ev.run_id, live.run_id))) return;
+        if (ev.execution_epoch != 0 and live.epoch != 0 and ev.execution_epoch != live.epoch) return;
+        preview.live_retry = .ready;
+    }
 
     fn deinit(preview: TimelinePreview, a: Allocator) void {
         a.free(preview.project);
@@ -650,7 +661,8 @@ pub const AppStore = struct {
         for (&self.recent_timelines) |*slot| self.discardTimeline(slot);
         for (self.previews.items) |preview| preview.deinit(self.allocator);
         self.previews.clearAndFree(self.allocator);
-        self.pending_preview = null;
+        // Invalidating rows does not cancel the worker. Keep its ticket
+        // until finishPreview drains it so the query lane stays bounded.
         self.restored_idle = null;
         self.preview_after = 1;
     }
@@ -751,7 +763,14 @@ pub const AppStore = struct {
             for (self.recent_timelines) |slot| {
                 if (slot) |saved| if (same(saved.active_thread, thread.ID)) continue :next;
             }
-            for (self.previews.items) |preview| if (same(preview.thread, thread.ID)) continue :next;
+            for (self.previews.items) |*preview| {
+                if (!same(preview.thread, thread.ID)) continue;
+                if (preview.page != null or preview.live_retry != .ready) continue :next;
+                preview.live_retry = .spent;
+                preview.ticket = queue.previewTimeline(preview.thread) catch return;
+                self.pending_preview = preview.ticket;
+                return;
+            }
             const rev: CachedTimeline.Revision = for (self.active_runs) |run| {
                 if (same(run.ThreadID, thread.ID) and run.ID.len != 0)
                     break .{ .live = .{ .run_id = run.ID, .epoch = run.Epoch } };
@@ -789,8 +808,8 @@ pub const AppStore = struct {
     fn finishPreview(self: *AppStore, item: *worker.Completion) void {
         if (self.pending_preview != item.ticket) return;
         self.pending_preview = null;
-        // Keep a miss until eviction/invalidation. Empty, oversized or failed
-        // reads must not start another request on every idle wake.
+        // Retain a miss so idle wakes cannot repeatedly request a page.
+        // Only a matching entry can enable one retry during a live run.
         if (item.decoded != .preview) return;
         const page = item.decoded.preview;
         const entries = page.timeline.value.?;
@@ -1369,6 +1388,9 @@ pub const AppStore = struct {
         const run_boundary = same(ev.kind, "RunFinished") or same(ev.kind, "RunStarted") or
             same(ev.kind, "RunPromoted") or same(ev.kind, "ThreadDeleted");
         self.invalidatePreview(ev.thread_id, if (run_boundary) ev.seq else null);
+        if (same(ev.kind, "EntryUpdated")) {
+            for (self.previews.items) |*preview| preview.noteEntry(ev);
+        }
         if (gap) {
             self.clearRecentTimelines();
             self.preview_after = ev.seq;
@@ -1816,12 +1838,80 @@ test "sidebar speculation ignores invalidated and late pages and never loops on 
             6 => try store.select("p", "t"),
             else => unreachable,
         }
+        if (case == 3 or case == 4) {
+            try t.expectEqual(item.ticket, store.pending_preview);
+            try t.expectEqual(0, store.previews.items.len);
+        }
+        if (case == 3) {
+            // The new snapshot can arrive before the discarded page.
+            store.refresh_snapshot = false;
+            try store.applySnapshotV2(.{ .cutoff_seq = 8 }, "");
+            const before = queue.next_ticket;
+            store.warmTimelines(queue, store.dirty_sidebar, &.{0});
+            try t.expectEqual(before, queue.next_ticket);
+        }
         store.finishPreview(item);
+        try t.expect(store.pending_preview == null);
         const after = queue.next_ticket;
         for (0..20) |_| store.warmTimelines(queue, rev, &.{0});
         try t.expectEqual(after, queue.next_ticket);
         try store.select("p", "t");
         try t.expect(store.timeline_pending and store.timeline.len == 0 and store.refresh_snapshot);
+    }
+}
+
+test "a matching entry gives a missed live preview one retry even when it races the reply" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const queue = try worker.AsyncWorker.createRpcOnly(a, .{ .io = t.io, .data_dir = dir }, null, null);
+    defer queue.destroy();
+    const catalog =
+        \\{"Threads":[{"ID":"t","ProjectID":"p"}],"Runs":[{"ThreadID":"t","ID":"r","State":"running","Epoch":3}]}
+    ;
+    const current =
+        \\{"Entries":[{"ID":"msg","RunID":"r","Seq":2}]}
+    ;
+    const Case = enum { previous_run, empty_in_flight, hit_in_flight, repeated_miss };
+    for (std.enums.values(Case)) |case| {
+        var store = try AppStore.init(a, "");
+        defer store.deinit();
+        store.connected = true;
+        store.refresh_snapshot = false;
+        try store.applySnapshot(try p.parse(p.Snapshot, a, catalog), "");
+        store.warmTimelines(queue, store.dirty_sidebar, &.{0});
+        queue.flushPending();
+        const first = queue.take().?;
+        defer first.deinit();
+        const start = queue.next_ticket;
+        if (case == .previous_run) first.decoded = .{ .preview = try worker.PreviewPage.decode(a,
+            \\{"Entries":[{"ID":"old","RunID":"previous","Seq":1}]}
+        ) };
+        if (case == .hit_in_flight) first.decoded = .{ .preview = try worker.PreviewPage.decode(a, current) };
+        const racing = case == .empty_in_flight or case == .hit_in_flight;
+        if (!racing) store.finishPreview(first);
+        for ([_][]const u8{ "other", "r", "r" }, 1..) |run, seq| {
+            store.applyEvent(.{ .seq = @intCast(seq), .kind = "EntryUpdated", .thread_id = "t", .run_id = run, .execution_epoch = 3 });
+            if (seq == 2 and racing) store.finishPreview(first);
+            store.refresh_snapshot = false;
+            try store.applySnapshotV2(.{ .cutoff_seq = @intCast(seq) }, "");
+            for (0..20) |_| store.warmTimelines(queue, store.dirty_sidebar, &.{0});
+            const retry = seq >= 2 and case != .hit_in_flight;
+            try t.expectEqual(start + @as(u64, @intFromBool(retry)), queue.next_ticket);
+            if (seq == 2 and retry) {
+                queue.flushPending();
+                const second = queue.take().?;
+                defer second.deinit();
+                if (case != .repeated_miss) second.decoded = .{ .preview = try worker.PreviewPage.decode(a, current) };
+                store.finishPreview(second);
+            }
+        }
+        try store.select("p", "t");
+        try t.expectEqual(case == .repeated_miss, store.timeline_pending);
+        if (case != .repeated_miss) try t.expectEqualStrings("msg", store.timeline[0].ID);
     }
 }
 
