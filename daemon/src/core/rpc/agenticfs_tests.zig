@@ -473,6 +473,27 @@ test "agenticFS switching during an agent turn leaves its running lease pinned u
     try t.expectEqualStrings("initial", (try afs.files.read(a, src, "file.txt")).?.bytes);
 }
 
+test "agenticFS recovers an unreadable startup switch on a revision-zero enable" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const obstacle = "agenticfs/control/agenticfs.sqlite";
+    try tmp.dir.createDirPath(t.io, obstacle);
+    const app = try TestApp.start(a, data);
+    defer app.close();
+    const before = try app.call("settings.get", "", struct {}{});
+    try t.expect(!field(field(before, "agenticfs"), "enabled").bool);
+    try tmp.dir.deleteDir(t.io, obstacle);
+    const recovered = try app.call("agenticfs.configure", "repair-control", .{ .enabled = true, .control_revision = 0 });
+    try t.expect(field(field(recovered, "control"), "enabled").bool);
+    try t.expectEqual(0, field(field(recovered, "control"), "revision").integer);
+    const after = try app.call("settings.get", "", struct {}{});
+    try t.expect(field(field(after, "agenticfs"), "enabled").bool);
+}
+
 test "agenticFS global control works before opening a project and governs old and new projects across restarts" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

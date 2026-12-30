@@ -121,6 +121,7 @@ pub const Daemon = struct {
     /// Read under actor_mu. New allocations also verify this durable revision
     /// just before publication, outside the actor.
     agenticfs: shared.protocol.AgenticFSControl = .{},
+    agenticfs_control_unavailable: bool = false,
     version: []const u8,
     build_id: []u8,
     self_exe: []u8,

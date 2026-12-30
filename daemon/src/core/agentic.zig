@@ -233,8 +233,11 @@ pub fn setControl(d: *Daemon, a: A, enabled: bool, expected: ?u64, request_id: S
     };
     d.actor_mu.lockUncancelable(io());
     defer d.actor_mu.unlock(io());
-    if (state.revision > d.agenticfs.revision) {
+    // The fail-closed startup value is not a durable revision. A successful
+    // no-op enable may recover it without advancing the default revision.
+    if (state.revision > d.agenticfs.revision or d.agenticfs_control_unavailable) {
         d.agenticfs = state;
+        d.agenticfs_control_unavailable = false;
         _ = try d.store.emitEvent("SettingsUpdated", "agenticfs", "", "", 0, null);
         d.event_cv.broadcast(io());
     }
@@ -259,8 +262,10 @@ pub fn reconcile(d: *Daemon) !void {
     const managed = try std.json.parseFromSliceLeaky([]const struct { id: Str }, a, guarded, .{});
     for (managed) |thread| try d.pty.bindings.fence(d.allocator, thread.id, "");
     // A damaged switch must not prevent recovery of existing workspaces.
+    d.agenticfs_control_unavailable = false;
     d.agenticfs = afs.feature.read(a, d.data_dir) catch |err| blk: {
         std.log.warn("agenticFS control unavailable ({s}), disabling new allocations", .{@errorName(err)});
+        d.agenticfs_control_unavailable = true;
         break :blk .{ .enabled = false };
     };
     if (!try fs.exists(try fs.join(a, d.data_dir, "agenticfs/projects"))) return;
