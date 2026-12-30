@@ -540,10 +540,40 @@ pub const PtySession = struct {
         });
     }
 
+    // Prepare every allocation before a child is launched or a keeper hands
+    // over its descriptors. A prepared session can already be released.
+    fn prepare(a: Allocator, id: []const u8, opts: SpawnOptions, cwd: []const u8, default_title: []const u8, cols: u16, rows: u16) !*PtySession {
+        const self = try a.create(PtySession);
+        errdefer a.destroy(self);
+        const id_copy = try a.dupe(u8, id);
+        errdefer a.free(id_copy);
+        const cwd_copy = try a.dupe(u8, cwd);
+        errdefer a.free(cwd_copy);
+        const title = try a.dupe(u8, if (opts.title.len > 0) opts.title else default_title);
+        errdefer a.free(title);
+        self.* = .{
+            .allocator = a,
+            .id = id_copy,
+            .cwd = cwd_copy,
+            .title = title,
+            .master_fd = if (is_windows) null else -1,
+            .child_pid = 0,
+            .cols = cols,
+            .rows = rows,
+            .ring = try RingBuffer.init(a, default_ring_bytes),
+            .loc = location.LocationTracker.init(title, cwd_copy),
+            .on_output = opts.on_output,
+            .on_output_ctx = opts.on_output_ctx,
+            .on_exit = opts.on_exit,
+            .on_exit_ctx = opts.on_exit_ctx,
+            .pane_id = opts.pane_id,
+        };
+        self.recordResizeMarkLocked(0, cols, rows);
+        return self;
+    }
+
     pub fn spawnEx(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
         if (is_windows) return spawnExWindows(a, id, opts);
-        const wake_pipe = try unix_pty.wakePipe();
-        errdefer unix_pty.closePipe(wake_pipe);
         var master: c_int = -1;
         var slave: c_int = -1;
         var ws: WinSize = .{
@@ -552,7 +582,7 @@ pub const PtySession = struct {
         };
         if (unix_pty.openpty(&master, &slave, null, null, &ws) != 0) return error.OpenPtyFailed;
         errdefer {
-            _ = std.c.close(master);
+            if (master >= 0) _ = std.c.close(master);
             if (slave >= 0) _ = std.c.close(slave);
         }
 
@@ -617,6 +647,10 @@ pub const PtySession = struct {
         defer if (keeper_exe_z) |k| a.free(k);
         const keeper_sock_z: ?[:0]u8 = if (keeper_exe_z != null) try a.dupeSentinel(u8, opts.keeper_sock, 0) else null;
         defer if (keeper_sock_z) |k| a.free(k);
+        const self = try prepare(a, id, opts, resolved_cwd, std.fs.path.basename(shell_str), ws.ws_col, ws.ws_row);
+        errdefer self.release();
+        self.wake_pipe = try unix_pty.wakePipe();
+
         var keeper_pid: std.c.pid_t = 0;
         const pid: std.c.pid_t = pid: {
             const kz = keeper_exe_z orelse break :pid std.c.fork();
@@ -723,41 +757,14 @@ pub const PtySession = struct {
         _ = std.c.close(slave);
         slave = -1;
 
-        const self = try a.create(PtySession);
-        errdefer a.destroy(self);
-        const id_copy = try a.dupe(u8, id);
-        errdefer a.free(id_copy);
-        const cwd_copy = try a.dupe(u8, resolved_cwd);
-        errdefer a.free(cwd_copy);
-        const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
-        const title_copy = try a.dupe(u8, title_src);
-        errdefer a.free(title_copy);
-        var ring = try RingBuffer.init(a, default_ring_bytes);
-        errdefer ring.deinit(a);
-
-        self.* = .{
-            .allocator = a,
-            .id = id_copy,
-            .cwd = cwd_copy,
-            .title = title_copy,
-            .master_fd = master,
-            .wake_pipe = wake_pipe,
-            .child_pid = pid,
-            .keeper_pid = keeper_pid,
-            .cols = ws.ws_col,
-            .rows = ws.ws_row,
-            .ring = ring,
-            .loc = location.LocationTracker.init(title_copy, cwd_copy),
-            .on_output = opts.on_output,
-            .on_output_ctx = opts.on_output_ctx,
-            .on_exit = opts.on_exit,
-            .on_exit_ctx = opts.on_exit_ctx,
-            .pane_id = opts.pane_id,
-        };
-        self.recordResizeMarkLocked(0, ws.ws_col, ws.ws_row);
-
+        self.master_fd = master;
+        self.child_pid = pid;
+        self.keeper_pid = keeper_pid;
         const t = self.spawnWorker(opts.workers, readLoop) catch |err| {
-            _ = unix_pty.kill(-pid, 9);
+            // No reader took ownership of waitpid or the master.
+            self.stop(true);
+            self.finishUnix();
+            master = -1;
             return err;
         };
         t.detach();
@@ -775,38 +782,14 @@ pub const PtySession = struct {
     /// the PTY master and the pid come from keeper.claim, nothing is forked.
     pub fn adopt(a: Allocator, id: []const u8, claimed: keeper.Claimed, opts: SpawnOptions) !*PtySession {
         if (is_windows) return error.Unsupported;
-        const wake_pipe = try unix_pty.wakePipe();
-        errdefer unix_pty.closePipe(wake_pipe);
-        const self = try a.create(PtySession);
-        errdefer a.destroy(self);
-        const id_copy = try a.dupe(u8, id);
-        errdefer a.free(id_copy);
-        const cwd_copy = try a.dupe(u8, opts.cwd);
-        errdefer a.free(cwd_copy);
-        const title_copy = try a.dupe(u8, if (opts.title.len > 0) opts.title else "Terminal");
-        errdefer a.free(title_copy);
-        var ring = try RingBuffer.init(a, default_ring_bytes);
-        errdefer ring.deinit(a);
-        self.* = .{
-            .allocator = a,
-            .id = id_copy,
-            .cwd = cwd_copy,
-            .title = title_copy,
-            .master_fd = claimed.master,
-            .wake_pipe = wake_pipe,
-            .child_pid = claimed.pid,
-            .keeper_sock = claimed.sock,
-            .cols = opts.cols,
-            .rows = opts.rows,
-            .ring = ring,
-            .loc = location.LocationTracker.init(title_copy, cwd_copy),
-            .on_output = opts.on_output,
-            .on_output_ctx = opts.on_output_ctx,
-            .on_exit = opts.on_exit,
-            .on_exit_ctx = opts.on_exit_ctx,
-            .pane_id = opts.pane_id,
-        };
-        self.recordResizeMarkLocked(0, opts.cols, opts.rows);
+        const self = try prepare(a, id, opts, opts.cwd, "Terminal", opts.cols, opts.rows);
+        errdefer self.release();
+        self.wake_pipe = try unix_pty.wakePipe();
+        self.master_fd = claimed.master;
+        self.child_pid = claimed.pid;
+        self.keeper_sock = claimed.sock;
+        // On failure the caller still owns both descriptors from claim().
+        errdefer self.keeper_sock = -1;
         const t = try self.spawnWorker(opts.workers, readLoop);
         t.detach();
         return self;
@@ -838,6 +821,8 @@ pub const PtySession = struct {
         const cwd_w: ?[:0]u16 = if (resolved_cwd.len > 0) try std.unicode.wtf8ToWtf16LeAllocZ(a, resolved_cwd) else null;
         defer if (cwd_w) |c| a.free(c);
 
+        const self = try prepare(a, id, opts, resolved_cwd, std.fs.path.basename(shell_str), cols, rows);
+        errdefer self.release();
         var pty_in_read: ?win_pty.HANDLE = null;
         var pty_in_write: ?win_pty.HANDLE = null;
         var pty_out_read: ?win_pty.HANDLE = null;
@@ -932,59 +917,15 @@ pub const PtySession = struct {
             &pi,
         ) == 0) return error.ForkFailed;
         if (pi.hThread) |th| _ = win_pty.CloseHandle(th);
-        errdefer if (pi.hProcess) |ph| {
-            _ = win_pty.TerminateProcess(ph, 1);
-            _ = win_pty.CloseHandle(ph);
-        };
 
-        const self = owned: {
-            const session = try a.create(PtySession);
-            errdefer a.destroy(session);
-            const id_copy = try a.dupe(u8, id);
-            errdefer a.free(id_copy);
-            const cwd_copy = try a.dupe(u8, resolved_cwd);
-            errdefer a.free(cwd_copy);
-            const title_src = if (opts.title.len > 0) opts.title else std.fs.path.basename(shell_str);
-            const title_copy = try a.dupe(u8, title_src);
-            errdefer a.free(title_copy);
-            var ring = try RingBuffer.init(a, default_ring_bytes);
-            errdefer ring.deinit(a);
-
-            // Ownership of hpc, pty_in_write, pty_out_read, pi.hProcess transfers into PtySession.
-            const owned_hpc = hpc.?;
-            const owned_in_write = pty_in_write.?;
-            const owned_out_read = pty_out_read.?;
-            const owned_proc = pi.hProcess.?;
-            hpc = null;
-            pty_in_write = null;
-            pty_out_read = null;
-            pi.hProcess = null;
-
-            session.* = .{
-                .allocator = a,
-                .id = id_copy,
-                .cwd = cwd_copy,
-                .title = title_copy,
-                .master_fd = null,
-                .child_pid = pi.dwProcessId,
-                .win_hpc = owned_hpc,
-                .win_in_write = owned_in_write,
-                .win_out_read = owned_out_read,
-                .win_proc = owned_proc,
-                .cols = cols,
-                .rows = rows,
-                .ring = ring,
-                .loc = location.LocationTracker.init(title_copy, cwd_copy),
-                .on_output = opts.on_output,
-                .on_output_ctx = opts.on_output_ctx,
-                .on_exit = opts.on_exit,
-                .on_exit_ctx = opts.on_exit_ctx,
-                .pane_id = opts.pane_id,
-            };
-            session.recordResizeMarkLocked(0, cols, rows);
-            break :owned session;
-        };
-        errdefer self.release();
+        self.child_pid = pi.dwProcessId;
+        self.win_proc = pi.hProcess;
+        self.win_hpc = hpc;
+        self.win_in_write = pty_in_write;
+        self.win_out_read = pty_out_read;
+        hpc = null;
+        pty_in_write = null;
+        pty_out_read = null;
 
         // No callback may run until both workers own their references. If
         // watcher startup fails, release the reader only to drain and join it
@@ -1696,7 +1637,8 @@ fn appendUniqueUnixDir(a: Allocator, list: *std.ArrayList([]u8), dir: []const u8
     for (list.items) |existing| {
         if (std.mem.eql(u8, existing, norm)) return;
     }
-    try list.append(a, try a.dupe(u8, norm));
+    try list.ensureUnusedCapacity(a, 1);
+    list.appendAssumeCapacity(try a.dupe(u8, norm));
 }
 
 fn buildUnixPathEntriesAlloc(a: Allocator, existing: []const u8, home: []const u8, user: []const u8) ![][]u8 {
@@ -2159,13 +2101,15 @@ pub const CliConfig = struct {
     program_resume: ?bool = null,
 
     pub fn initDefault(a: Allocator) !CliConfig {
+        const host = try a.dupe(u8, "builtin");
+        errdefer a.free(host);
         return .{
-            .host = try a.dupe(u8, "builtin"),
+            .host = host,
             .shell = try a.dupe(u8, "auto"),
-            .custom_host_path = try a.dupe(u8, ""),
-            .custom_host_args = try a.dupe(u8, ""),
-            .custom_shell_path = try a.dupe(u8, ""),
-            .custom_shell_args = try a.dupe(u8, ""),
+            .custom_host_path = &.{},
+            .custom_host_args = &.{},
+            .custom_shell_path = &.{},
+            .custom_shell_args = &.{},
         };
     }
 
@@ -2255,13 +2199,16 @@ fn findCandidatePathAlloc(a: Allocator, cand: ShellCandidate) ![]u8 {
 
 const ResolvedShell = struct {
     path: []u8,
-    label: []u8,
-    custom_args: []u8,
+    label: []const u8,
+    // Borrowed from the configuration while the manager lock is held.
+    custom_args: []const u8,
+
+    fn init(path: []u8, args: []const u8) ResolvedShell {
+        return .{ .path = path, .label = std.fs.path.basename(path), .custom_args = args };
+    }
 
     fn deinit(self: ResolvedShell, a: Allocator) void {
         a.free(self.path);
-        a.free(self.label);
-        a.free(self.custom_args);
     }
 };
 
@@ -2657,35 +2604,17 @@ pub const PtyManager = struct {
     fn resolvedShellLocked(self: *PtyManager, a: Allocator) !ResolvedShell {
         const cfg = try self.ensureConfigLocked();
         if (std.ascii.eqlIgnoreCase(cfg.shell, "custom") and cfg.custom_shell_path.len > 0) {
-            return .{
-                .path = try a.dupe(u8, cfg.custom_shell_path),
-                .label = try a.dupe(u8, std.fs.path.basename(cfg.custom_shell_path)),
-                .custom_args = try a.dupe(u8, cfg.custom_shell_args),
-            };
+            return ResolvedShell.init(try a.dupe(u8, cfg.custom_shell_path), cfg.custom_shell_args);
         }
         if (!std.ascii.eqlIgnoreCase(cfg.shell, "auto") and cfg.shell.len > 0) {
             for (platform_shell_candidates) |cand| {
-                if (std.ascii.eqlIgnoreCase(cand.id, cfg.shell)) {
-                    const p = try findCandidatePathAlloc(a, cand);
-                    if (p.len > 0) {
-                        errdefer a.free(p);
-                        return .{
-                            .path = p,
-                            .label = try a.dupe(u8, std.fs.path.basename(p)),
-                            .custom_args = try a.dupe(u8, ""),
-                        };
-                    }
-                    a.free(p);
-                }
+                if (!std.ascii.eqlIgnoreCase(cand.id, cfg.shell)) continue;
+                const path = try findCandidatePathAlloc(a, cand);
+                if (path.len > 0) return ResolvedShell.init(path, "");
+                a.free(path);
             }
         }
-        const def = try defaultShellAlloc(a);
-        errdefer a.free(def);
-        return .{
-            .path = def,
-            .label = try a.dupe(u8, std.fs.path.basename(def)),
-            .custom_args = try a.dupe(u8, ""),
-        };
+        return ResolvedShell.init(try defaultShellAlloc(a), "");
     }
 
     // ── Legacy / Direct Session API ─────────────────────────────────────────
@@ -4008,6 +3937,25 @@ test "Codex CLI uses its private profile on open, reopen and fresh attach" {
             if (std.mem.indexOf(u8, delta.bytes, "PRIVATE_PROFILE") != null) break;
         } else return error.MissingCodexProfile;
     }
+}
+
+test "CLI tab allocation failures leave no published session or outstanding worker" {
+    if (is_windows) return error.SkipZigTest;
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var mgr: PtyManager = .{ .allocator = a };
+            defer mgr.deinit();
+            const id = mgr.spawnCliTab("project", "/", "shell", "", "parent") catch |err| {
+                try std.testing.expectEqual(0, mgr.cli_tabs.items.len);
+                try std.testing.expectEqual(0, mgr.last_spawned_block_id.len);
+                return err;
+            };
+            defer a.free(id);
+            try std.testing.expectEqualStrings(id, mgr.last_spawned_block_id);
+            try std.testing.expect(mgr.closeCliTab(id));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
 test "reclaiming a CLI tab transfers keeper descriptors only after all allocations succeed" {
