@@ -189,6 +189,7 @@ const win_pty = if (is_windows) struct {
     pub extern "kernel32" fn CreateProcessW(lpApplicationName: ?[*:0]const u16, lpCommandLine: ?[*:0]u16, lpProcessAttributes: ?*const SECURITY_ATTRIBUTES, lpThreadAttributes: ?*const SECURITY_ATTRIBUTES, bInheritHandles: BOOL, dwCreationFlags: DWORD, lpEnvironment: ?*anyopaque, lpCurrentDirectory: ?[*:0]const u16, lpStartupInfo: *const STARTUPINFOW, lpProcessInformation: *PROCESS_INFORMATION) callconv(.winapi) BOOL;
     pub extern "kernel32" fn ReadFile(hFile: HANDLE, lpBuffer: [*]u8, nNumberOfBytesToRead: DWORD, lpNumberOfBytesRead: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
     pub extern "kernel32" fn WriteFile(hFile: HANDLE, lpBuffer: [*]const u8, nNumberOfBytesToWrite: DWORD, lpNumberOfBytesWritten: *DWORD, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
+    pub extern "kernel32" fn CancelIoEx(hFile: HANDLE, lpOverlapped: ?*anyopaque) callconv(.winapi) BOOL;
     pub extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
     pub extern "kernel32" fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *DWORD) callconv(.winapi) BOOL;
     pub extern "kernel32" fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) callconv(.winapi) BOOL;
@@ -1421,10 +1422,13 @@ pub const PtySession = struct {
         const h = self.win_in_write orelse return error.Closed;
         var pos: usize = 0;
         while (pos < data.len) {
+            if (self.closed.load(.acquire)) return error.Closed;
             const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
             var written: win_pty.DWORD = 0;
-            if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0)
+            if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) {
+                if (self.closed.load(.acquire)) return error.Closed;
                 return error.IoWriteFailed;
+            }
             pos += @intCast(written);
         }
     }
@@ -1591,6 +1595,9 @@ pub const PtySession = struct {
         if (!is_windows and force_kill) self.force_stop.store(true, .release);
         const was_closed = self.closed.swap(true, .acq_rel);
         if (is_windows) {
+            // Interrupt an in-flight paste or reply without waiting for
+            // write_mu. The last session reference still owns the handle.
+            if (self.win_in_write) |h| _ = win_pty.CancelIoEx(h, null);
             const hpc = blk: {
                 self.win_mu.lockUncancelable(io);
                 defer self.win_mu.unlock(io);
@@ -3949,6 +3956,44 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
     try t.expectEqual(4, std.c.write(fds[1], "\x1b[>c", 4));
     try expectPtyOutput(sess, "\x1b[>c");
     // Leave the queue full. Manager teardown must wake the reply writer.
+}
+
+test "ConPTY stop interrupts a pending input write while the pipe is still open" {
+    if (!is_windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Pending = struct {
+        done: std.Io.Event = .unset,
+        interrupted: bool = false,
+
+        fn write(self: *@This(), session: *PtySession) void {
+            defer self.done.set(std.testing.io);
+            const data: [65536]u8 = @splat('x');
+            session.write(&data) catch |err| {
+                self.interrupted = err == error.Closed;
+            };
+        }
+    };
+    const sess = try PtySession.prepare(t.allocator, "blocked", .{}, "", "shell", 80, 24);
+    defer sess.release();
+    var peer: ?win_pty.HANDLE = null;
+    if (win_pty.CreatePipe(&peer, &sess.win_in_write, null, 4096) == 0) return error.PipeFailed;
+    var pending: Pending = .{};
+    const writer = std.Thread.spawn(shared.worker_thread, Pending.write, .{ &pending, sess }) catch |err| {
+        _ = win_pty.CloseHandle(peer.?);
+        return err;
+    };
+    defer {
+        // Also release a stuck writer if the assertion fails.
+        _ = win_pty.CloseHandle(peer.?);
+        writer.join();
+    }
+    // Reading just one byte proves the large synchronous write is in flight.
+    var first: [1]u8 = undefined;
+    var count: win_pty.DWORD = 0;
+    try t.expect(win_pty.ReadFile(peer.?, &first, first.len, &count, null) != 0 and count == 1);
+    sess.stop(true);
+    try pending.done.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+    try t.expect(pending.interrupted);
 }
 
 test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
