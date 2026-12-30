@@ -92,11 +92,20 @@ pub const Verified = struct {
         const end = @min(size, start + max_bytes);
         const bytes = try a.alloc(u8, @intCast(end - begin));
         if (try file.readPositionalAll(io, bytes, begin) != bytes.len) return .{};
-        const skip = if (begin < start) (std.mem.indexOfScalar(u8, bytes, '\n') orelse return .{}) + 1 else 0;
-        const stop = if (end < size) (std.mem.lastIndexOfScalar(u8, bytes, '\n') orelse return .{}) + 1 else bytes.len;
-        const window = Window{ .body = bytes[skip..stop], .offset = begin + skip, .agent_path = agent_path };
+        const skip = if (begin == start) 0 else if (std.mem.indexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else bytes.len;
+        const stop = if (end == size) bytes.len else if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else 0;
+        const window = Window{ .body = bytes[@min(skip, stop)..stop], .offset = begin + skip, .agent_path = agent_path };
         const rows = try project(a, window, self.params.ThreadID);
-        return self.page(a, rows, window.offset > from);
+        var result = try self.page(a, rows, start > from);
+        if (result.Entries.?.len == 0 and start > from) {
+            // A window of checkpoints, ignored events or a very long record
+            // has no row cursor. Continue from the first complete line when
+            // possible, always advancing by at least a quarter window.
+            const next = if (skip <= max_bytes / 4) window.offset else start;
+            result.Before = @intCast(next + 1);
+            result.HasOlder = true;
+        }
+        return result;
     }
 };
 

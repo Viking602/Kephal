@@ -1099,6 +1099,7 @@ pub const History = struct {
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
     HasNewer: ?bool = null,
+    /// Native child pages without renderable rows may still have older data.
     Before: ?i64 = null,
 };
 

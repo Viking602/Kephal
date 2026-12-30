@@ -5,6 +5,13 @@
     "NativeKnownBytes": 8912734,
     "Limit": 240
   },
+  "gap": {
+    "NativeBytes": 8912734,
+    "CodexBytes": 8912734,
+    "Entries": [],
+    "HasOlder": true,
+    "Before": 524127
+  },
   "unchanged": {
     "NativeBytes": 8912734,
     "CodexBytes": 8912734,

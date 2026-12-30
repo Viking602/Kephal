@@ -961,6 +961,7 @@ pub const History = struct {
     HasOlder: bool = false,
     HasNewer: ?bool = null,
     /// Adjusted exclusive end of a byte-bounded jump. Defaults to the request.
+    /// For an empty native page with HasOlder, use this as the next Before.
     Before: ?i64 = null,
 };
 

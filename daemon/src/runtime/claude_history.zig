@@ -342,6 +342,53 @@ test "Claude subagent history reads nested subagents/agent-<id>.jsonl and pairs 
     try t.expect(mixed.NativeBytes == null);
 }
 
+test "Claude child pagination crosses empty projected windows and terminates" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cfg = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const sub = "projects/demo/parent/subagents";
+    try tmp.dir.createDirPath(t.io, sub);
+    const file = try tmp.dir.createFile(t.io, sub ++ "/agent-child.jsonl", .{});
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "{\"type\":\"user\",\"message\":{\"content\":\"early\"}}\n");
+    const gap = try t.allocator.alloc(u8, native.max_bytes + native.max_bytes / 2);
+    defer t.allocator.free(gap);
+    @memset(gap, ' ');
+    const ignored = "{\"type\":\"event_msg\"}";
+    var offset: usize = 0;
+    while (offset < gap.len) : (offset += 4096) {
+        @memcpy(gap[offset..][0..ignored.len], ignored);
+        gap[offset + 4095] = '\n';
+    }
+    try file.writeStreamingAll(t.io, gap);
+    try file.writeStreamingAll(t.io, "{\"type\":\"user\",\"message\":{\"content\":\"late\"}}\n");
+    var params = wire.HistoryParams{ .ThreadID = "child" };
+    const tail = try historyInConfigDir(a, t.io, cfg, "parent", "", params);
+    try t.expect(tail.HasOlder);
+    try t.expectEqualStrings("late", tail.Entries.?[0].Text);
+    params.NativeKnownBytes = tail.NativeBytes;
+    params.Before = tail.Entries.?[0].Seq;
+    var gaps: usize = 0;
+    while (true) {
+        var page_arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer page_arena.deinit();
+        const page = try historyInConfigDir(page_arena.allocator(), t.io, cfg, "parent", "", params);
+        if (page.Entries.?.len > 0) {
+            try t.expectEqualStrings("early", page.Entries.?[0].Text);
+            try t.expect(!page.HasOlder and gaps > 0);
+            break;
+        }
+        try t.expect(page.HasOlder and page.Before != null and page.Before.? > 0 and page.Before.? < params.Before);
+        params.Before = page.Before.?;
+        gaps += 1;
+        try t.expect(gaps < 6);
+    }
+}
+
 test "Claude child pagination preserves IDs across a moving eight MiB window" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

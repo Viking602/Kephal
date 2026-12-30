@@ -266,6 +266,7 @@ pub const Models = struct {
     subagent_ticket: ?u64 = null,
     subagent_native_run: []u8 = &.{},
     subagent_bytes: ?u64 = null,
+    subagent_gap: ?struct { before: i64, revision: u64 } = null,
     subagent_refresh_at: f64 = 0,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         m.tailnet.deinit(a);
@@ -1323,6 +1324,7 @@ fn clearSubagentTimeline(d: *D) void {
     m.subagent_timeline_dirty = false;
     m.subagent_ticket = null;
     m.subagent_bytes = null;
+    m.subagent_gap = null;
     m.subagent_refresh_at = 0;
     d.work.subagent_drawer.child_unavailable = false;
     d.work.subagent_drawer.child_thread_id = "";
@@ -1371,6 +1373,7 @@ pub fn syncSubagentTimeline(d: *D) !void {
     if (m.subagent_timeline_dirty and m.subagent_ticket == null) {
         m.subagent_ticket = try d.submit("history", p.HistoryParams{
             .ThreadID = m.subagent_timeline_thread,
+            .Before = if (m.subagent_gap) |gap| gap.before else 0,
             .NativeParentRunID = if (native.len > 0) native else null,
             .NativeKnownBytes = m.subagent_bytes,
             .CodexParentRunID = if (native.len > 0) native else null,
@@ -1385,6 +1388,7 @@ fn childHistoryFailed(d: *D, ticket: u64) void {
     const m = &d.catalog;
     if (m.subagent_ticket != ticket) return;
     m.subagent_ticket = null;
+    m.subagent_gap = null;
     const drawer = &d.work.subagent_drawer;
     if (m.subagent_native_run.len == 0 or drawer.child_entries.len > 0) return;
     drawer.child_thread_id = m.subagent_timeline_thread;
@@ -3427,9 +3431,24 @@ fn consume(d: *D, node: *const Item) !void {
         const drawer = &d.work.subagent_drawer;
         if (m.subagent_native_run.len > 0) {
             const bytes_rev = hist.NativeBytes orelse hist.CodexBytes;
+            const previous = m.subagent_gap;
+            m.subagent_gap = null;
+            // Never erase a visible child while walking an empty byte range.
+            // Accept only a strictly decreasing cursor from the current ticket.
+            if (hist.HasOlder and bytes_rev != null and hist.Entries != null and hist.Entries.?.len == 0) {
+                const next = hist.Before orelse return;
+                if (next <= 0 or (previous != null and next >= previous.?.before)) return;
+                m.subagent_gap = .{ .before = next, .revision = if (previous) |gap| gap.revision else bytes_rev.? };
+                m.subagent_timeline_dirty = true;
+                d.c.requestFrame();
+                return;
+            }
             if (hist.Entries == null and bytes_rev != null and bytes_rev == m.subagent_bytes) return;
             if (hist.Entries == null and drawer.child_entries.len > 0) return;
-            m.subagent_bytes = bytes_rev;
+            // A child may have appended rows during the backward walk.
+            // Cache the tail revision we saw and request the newer tail.
+            m.subagent_bytes = if (previous != null and bytes_rev != null) previous.?.revision else bytes_rev;
+            if (m.subagent_bytes != bytes_rev) m.subagent_timeline_dirty = true;
             drawer.child_unavailable = bytes_rev == null and !drawer.native_running;
         }
         drawer.child_thread_id = m.subagent_timeline_thread;
@@ -5009,7 +5028,29 @@ test "native child history keeps unchanged rows and ignores obsolete replies" {
     job.outcome = .{ .rpc = same_size };
     try consume(&d, &job);
     try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    const gap = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"c","result":{"NativeBytes":9000000,"HasOlder":true,"Before":500000,"Entries":[]}}
+    , "c");
+    defer gap.deinit();
+    d.catalog.subagent_ticket = 44;
+    job.ticket = 44;
+    job.outcome = .{ .rpc = gap };
+    try consume(&d, &job);
+    try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    try t.expectEqual(500000, d.catalog.subagent_gap.?.before);
+    try t.expect(d.catalog.subagent_timeline_dirty);
+    try t.expectEqual(460, d.catalog.subagent_bytes.?);
+    d.catalog.subagent_timeline_dirty = false;
+    d.catalog.subagent_ticket = 45;
+    job.ticket = 45;
+    try consume(&d, &job);
+    try t.expect(!d.catalog.subagent_timeline_dirty and d.catalog.subagent_gap == null);
+    try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    d.catalog.subagent_ticket = 46;
+    job.ticket = 46;
+    try consume(&d, &job);
     clearSubagentTimeline(&d);
+    try t.expect(d.catalog.subagent_gap == null);
     job.outcome = .{ .rpc = reply };
     try consume(&d, &job);
     try t.expect(drawer.child_thread_id.len == 0 and drawer.child_entries.len == 0);

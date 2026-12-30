@@ -504,6 +504,7 @@ jobs:
               try std.testing.expectEqual(0, catalog.value.disabled.skills.len);
               const native = try protocol.parse(struct {
                   query: protocol.HistoryParams,
+                  gap: protocol.History,
                   unchanged: protocol.History,
               }, a, @embedFile("native_history"));
               defer native.deinit();
@@ -512,6 +513,9 @@ jobs:
               try std.testing.expectEqual(native.value.query.NativeKnownBytes, native.value.unchanged.NativeBytes);
               try std.testing.expectEqual(native.value.unchanged.NativeBytes, native.value.unchanged.CodexBytes);
               try std.testing.expect(native.value.unchanged.Entries == null);
+              try std.testing.expect(native.value.gap.HasOlder);
+              try std.testing.expectEqual(0, native.value.gap.Entries.?.len);
+              try std.testing.expectEqual(524127, native.value.gap.Before.?);
               const compact = try protocol.parse(protocol.History, a, @embedFile("history_compact"));
               defer compact.deinit();
               try std.testing.expect(compact.value.HasOlder and compact.value.Before == 502);

@@ -85,7 +85,9 @@ Other range clients can still supply `MinSeq` to center a backward range on a ta
 
 The side panel requests [native child history](rpc-fixtures/native-history.json) with the child provider ID in `ThreadID` and the parent Kephal run in `NativeParentRunID`. The daemon resolves the runtime and session for that run, then verifies the relationship before returning any rows or revision. Codex skips inherited records. AGY and Claude read their own transcript formats. OpenCode reads its session database in a single read transaction. Missing or unrelated records return no revision, so the panel can fall back to details from the parent.
 
-Each page contains at most 240 rows. File readers examine at most 8 MiB of child records per page. Treat `Seq` as an opaque, increasing cursor and pass the first visible sequence as the exclusive `Before` for older rows. A refresh echoes `NativeBytes` as `NativeKnownBytes`. This value is a file length or an opaque database revision. An unchanged latest page returns the revision without `Entries`. Older pages ignore the refresh token. The [legacy Codex fields](rpc-fixtures/history_codex_child.json) remain supported. Native fields take precedence when both are present.
+Each page contains at most 240 rows. File readers examine at most 8 MiB of child records per page. Treat `Seq` as an opaque, increasing cursor and pass the first visible sequence as the exclusive `Before` for older rows. When a range contains no visible records, an empty `Entries` array and `HasOlder=true` carry a smaller positive `Before`. Pass this value to the next request and retain any rows already displayed.
+
+A refresh echoes `NativeBytes` as `NativeKnownBytes`. This value is a file length or an opaque database revision. An unchanged latest page returns the revision without `Entries`. Older pages ignore the refresh token. The [legacy Codex fields](rpc-fixtures/history_codex_child.json) remain supported. Native fields take precedence when both are present.
 
 ## agenticFS
 
