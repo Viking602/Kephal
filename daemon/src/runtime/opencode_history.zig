@@ -51,25 +51,76 @@ fn verifyOwnership(db: *c_sqlite.Db, parent: Str, child_id: Str) !bool {
     return step(stmt);
 }
 
-fn computeRevision(db: *c_sqlite.Db, child_id: Str) !u64 {
-    var h = std.hash.Wyhash.init(0x0c2e_50ba_6e01);
-    // octet_length reads the size from SQLite's record header even for TEXT.
-    // A failed read must never produce an apparently valid cache token.
-    inline for (.{ "session_message", "session_part" }) |table| {
-        const stmt = try query(
-            db,
-            "SELECT count(*),max(time_updated),sum(octet_length(data)),total(time_updated) FROM " ++ table ++ " WHERE session_id=?1",
-            child_id,
-        );
-        defer _ = c_sqlite.sqlite3_finalize(stmt);
-        if (!try step(stmt)) return error.SqliteStepFailed;
-        for (0..4) |i| {
-            const value = c_sqlite.sqlite3_column_int64(stmt, @intCast(i));
-            h.update(std.mem.asBytes(&value));
-        }
+// Sort only small keys, once. SQLite can step past an arbitrary number of
+// unsupported records without materializing their blobs or reranking the
+// session. Both statements belong to the same verified read transaction.
+const Cursor = struct {
+    keys: *c_sqlite.Stmt,
+    payload: *c_sqlite.Stmt,
+    revision: std.hash.Wyhash = std.hash.Wyhash.init(0x0c2e_50ba_6e01),
+
+    const Row = struct { seq: i64, role: Str, kind: Str, call: Str, data: Str };
+
+    fn init(db: *c_sqlite.Db, params: wire.HistoryParams) !Cursor {
+        const keys = try query(db,
+            \\WITH ordered AS (
+            \\ SELECT m.id, p.ordinal, m.type AS role, coalesce(p.type,'text') AS kind, p.call_id,
+            \\        row_number() OVER (ORDER BY m.seq,m.id,p.ordinal) AS n
+            \\ FROM session_message m LEFT JOIN session_part p
+            \\ ON p.message_id=m.id AND p.session_id=m.session_id
+            \\ WHERE m.session_id=?1
+            \\)
+            \\SELECT id,ordinal,role,kind,call_id,n FROM ordered
+            \\WHERE n<?2 AND (kind IN ('text','reasoning') OR substr(kind,1,4)='tool')
+            \\ORDER BY n DESC
+        , params.ThreadID);
+        errdefer _ = c_sqlite.sqlite3_finalize(keys);
+        const before = if (params.Before > 0) params.Before else std.math.maxInt(i64);
+        if (c_sqlite.sqlite3_bind_int64(keys, 2, before) != c_sqlite.OK) return error.SqliteBindFailed;
+        const payload = try query(db,
+            \\SELECT coalesce(
+            \\ (SELECT data FROM session_part WHERE session_id=?1 AND message_id=?2 AND ordinal=?3),
+            \\ (SELECT data FROM session_message WHERE session_id=?1 AND id=?2))
+        , params.ThreadID);
+        var cursor = Cursor{ .keys = keys, .payload = payload };
+        cursor.revision.update(std.mem.asBytes(&before));
+        cursor.revision.update(std.mem.asBytes(&params.Limit));
+        cursor.revision.update(params.ThreadID);
+        return cursor;
     }
-    return h.final();
-}
+
+    fn deinit(self: Cursor) void {
+        _ = c_sqlite.sqlite3_finalize(self.payload);
+        _ = c_sqlite.sqlite3_finalize(self.keys);
+    }
+
+    /// Borrowed until the next step. Millisecond timestamps and byte lengths
+    /// cannot distinguish equal-sized edits made in a single provider tick.
+    fn next(self: *Cursor) !?Row {
+        if (!try step(self.keys)) return null;
+        if (c_sqlite.sqlite3_reset(self.payload) != c_sqlite.OK) return error.SqliteStepFailed;
+        try c_sqlite.bindText(self.payload, 2, c_sqlite.columnSlice(self.keys, 0));
+        const rc = if (c_sqlite.sqlite3_column_type(self.keys, 1) == c_sqlite.TYPE_NULL)
+            c_sqlite.sqlite3_bind_null(self.payload, 3)
+        else
+            c_sqlite.sqlite3_bind_int64(self.payload, 3, c_sqlite.sqlite3_column_int64(self.keys, 1));
+        if (rc != c_sqlite.OK) return error.SqliteBindFailed;
+        if (!try step(self.payload)) return error.SqliteStepFailed;
+        const row = Row{
+            .role = c_sqlite.columnSlice(self.keys, 2),
+            .kind = c_sqlite.columnSlice(self.keys, 3),
+            .call = c_sqlite.columnSlice(self.keys, 4),
+            .seq = c_sqlite.sqlite3_column_int64(self.keys, 5),
+            .data = c_sqlite.columnSlice(self.payload, 0),
+        };
+        self.revision.update(std.mem.asBytes(&row.seq));
+        for ([_]Str{ row.role, row.kind, row.call, row.data }) |value| {
+            self.revision.update(std.mem.asBytes(&value.len));
+            self.revision.update(value);
+        }
+        return row;
+    }
+};
 
 fn getObj(m: std.json.ObjectMap, k: Str) ?std.json.ObjectMap {
     const v = m.get(k) orelse return null;
@@ -98,127 +149,77 @@ fn extractTextField(a: A, obj: std.json.ObjectMap, key: Str) !Str {
     };
 }
 
-fn projectDb(a: A, db: *c_sqlite.Db, verified: native.Verified) !wire.History {
-    const child_id = verified.params.ThreadID;
-    var entries: std.ArrayList(wire.Entry) = .empty;
-    // Number the keys, not the blobs. Only fetch visible rows and one
-    // predecessor. A prompt may have no parts even when later replies do.
-    const sql =
-        \\WITH ordered AS (
-        \\ SELECT m.id, p.ordinal, row_number() OVER (ORDER BY m.seq,m.id,p.ordinal) AS n
-        \\ FROM session_message m LEFT JOIN session_part p
-        \\ ON p.message_id=m.id AND p.session_id=m.session_id
-        \\ WHERE m.session_id=?1
-        \\), visible AS MATERIALIZED (
-        \\ SELECT * FROM ordered WHERE n<?2 ORDER BY n DESC LIMIT ?3
-        \\)
-        \\SELECT m.type,coalesce(p.type,'text'),p.call_id,coalesce(p.data,m.data),o.n
-        \\FROM visible o JOIN session_message m ON m.id=o.id AND m.session_id=?1
-        \\LEFT JOIN session_part p ON p.message_id=o.id AND p.session_id=?1 AND p.ordinal=o.ordinal
-        \\ORDER BY o.n DESC
-    ;
-    const stmt = try query(db, sql, child_id);
-    defer _ = c_sqlite.sqlite3_finalize(stmt);
-    const want = verified.limit() + 1;
-    var before = if (verified.params.Before > 0) verified.params.Before else std.math.maxInt(i64);
-    // Malformed or unsupported parts consume a key but no visible row.
-    // Advance past them without sorting unbounded payloads in SQLite.
-    while (entries.items.len < want) {
-        const batch = @max(16, want - entries.items.len);
-        if (c_sqlite.sqlite3_bind_int64(stmt, 2, before) != c_sqlite.OK or
-            c_sqlite.sqlite3_bind_int64(stmt, 3, @intCast(batch)) != c_sqlite.OK) return error.SqliteBindFailed;
-        var keys: usize = 0;
-        while (entries.items.len < want and try step(stmt)) {
-            keys += 1;
-            const msg_type = c_sqlite.columnSlice(stmt, 0);
-            const part_type = c_sqlite.columnSlice(stmt, 1);
-            const call_id = c_sqlite.columnSlice(stmt, 2);
-            const seq = c_sqlite.sqlite3_column_int64(stmt, 4);
-            before = seq;
-            const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, c_sqlite.columnSlice(stmt, 3), .{ .allocate = .alloc_always }) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => continue,
-            };
-            if (parsed != .object) continue;
-            const po = parsed.object;
-
-            if (same(part_type, "reasoning")) {
-                const txt = std.mem.trim(u8, try extractTextField(a, po, "text"), " \t\r\n");
-                if (txt.len == 0) continue;
-                try entries.append(a, .{
-                    .ThreadID = child_id,
-                    .Runtime = "opencode",
-                    .ID = try std.fmt.allocPrint(a, "oc-r-{d}", .{seq}),
-                    .Seq = seq,
-                    .Kind = "reasoning",
-                    .Title = "Thinking",
-                    .Text = bounded(txt, 16384),
-                    .Status = "completed",
-                });
-            } else if (same(part_type, "text")) {
-                const txt = std.mem.trim(u8, try extractTextField(a, po, "text"), " \t\r\n");
-                if (txt.len == 0) continue;
-                const is_user = same(msg_type, "user");
-                try entries.append(a, .{
-                    .ThreadID = child_id,
-                    .Runtime = "opencode",
-                    .ID = try std.fmt.allocPrint(a, "oc-m-{d}", .{seq}),
-                    .Seq = seq,
-                    .Kind = if (is_user) "input" else "assistant",
-                    .Text = bounded(txt, 32768),
-                    .Status = "completed",
-                });
-            } else if (std.mem.startsWith(u8, part_type, "tool")) {
-                const tname = blk: {
-                    const n1 = field(po, "name");
-                    if (n1.len > 0) break :blk n1;
-                    break :blk field(po, "tool");
-                };
-                if (tname.len == 0) continue;
-                const state_obj = getObj(po, "state");
-                const input_val = (if (state_obj) |so| so.get("input") else null) orelse po.get("input") orelse po.get("args");
-                const input_json = if (input_val) |iv| blk: {
-                    if (iv == .null) break :blk @as(Str, "");
-                    if (iv == .string) break :blk iv.string;
-                    break :blk try std.json.Stringify.valueAlloc(a, iv, .{});
-                } else "";
-                const out_txt = blk: {
-                    if (state_obj) |so| {
-                        const o1 = try extractTextField(a, so, "output");
-                        if (o1.len > 0) break :blk o1;
-                        const o2 = field(so, "error");
-                        if (o2.len > 0) break :blk o2;
-                    }
-                    const o3 = try extractTextField(a, po, "content");
-                    if (o3.len > 0) break :blk o3;
-                    const o4 = try extractTextField(a, po, "output");
-                    if (o4.len > 0) break :blk o4;
-                    if (getObj(po, "error")) |eo| break :blk field(eo, "message");
-                    break :blk @as(Str, "");
-                };
-                const raw_st = if (state_obj) |so| field(so, "status") else field(po, "status");
-                const st: Str = if (same(raw_st, "error") or same(raw_st, "failed"))
-                    "failed"
-                else if (same(raw_st, "running") or same(raw_st, "pending"))
-                    "inProgress"
-                else
-                    "completed";
-                try entries.append(a, .{
-                    .ThreadID = child_id,
-                    .Runtime = "opencode",
-                    .ID = if (call_id.len > 0) try a.dupe(u8, call_id) else try std.fmt.allocPrint(a, "oc-t-{d}", .{seq}),
-                    .Seq = seq,
-                    .Kind = "tool",
-                    .Title = tname,
-                    .Text = bounded(input_json, 16384),
-                    .OutputHead = bounded(out_txt, 8192),
-                    .Status = st,
-                });
-            }
-        }
-        if (keys < batch or entries.items.len == want or before <= 1) break;
-        if (c_sqlite.sqlite3_reset(stmt) != c_sqlite.OK) return error.SqliteStepFailed;
+fn projectRow(a: A, scratch: A, child: Str, row: Cursor.Row) !?wire.Entry {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, scratch, row.data, .{ .allocate = .alloc_if_needed }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (parsed != .object) return null;
+    const po = parsed.object;
+    var entry: wire.Entry = .{ .ThreadID = child, .Runtime = "opencode", .Seq = row.seq, .Status = "completed" };
+    if (same(row.kind, "reasoning") or same(row.kind, "text")) {
+        const text = std.mem.trim(u8, try extractTextField(scratch, po, "text"), " \t\r\n");
+        if (text.len == 0) return null;
+        const thought = same(row.kind, "reasoning");
+        entry.ID = try std.fmt.allocPrint(a, "oc-{s}-{d}", .{ if (thought) "r" else "m", row.seq });
+        entry.Kind = if (thought) "reasoning" else if (same(row.role, "user")) "input" else "assistant";
+        if (thought) entry.Title = "Thinking";
+        entry.Text = try a.dupe(u8, bounded(text, if (thought) 16384 else 32768));
+        return entry;
     }
+    if (!std.mem.startsWith(u8, row.kind, "tool")) return null;
+    const name = if (field(po, "name").len > 0) field(po, "name") else field(po, "tool");
+    if (name.len == 0) return null;
+    const state = getObj(po, "state");
+    const input = (if (state) |s| s.get("input") else null) orelse po.get("input") orelse po.get("args") orelse .null;
+    const args: Str = switch (input) {
+        .null => "",
+        .string => |s| s,
+        else => try std.json.Stringify.valueAlloc(scratch, input, .{}),
+    };
+    const output = blk: {
+        if (state) |s| {
+            const text = try extractTextField(scratch, s, "output");
+            if (text.len > 0) break :blk text;
+            const err = field(s, "error");
+            if (err.len > 0) break :blk err;
+        }
+        for ([_]Str{ "content", "output" }) |key| {
+            const text = try extractTextField(scratch, po, key);
+            if (text.len > 0) break :blk text;
+        }
+        break :blk if (getObj(po, "error")) |e| field(e, "message") else @as(Str, "");
+    };
+    const status = field(state orelse po, "status");
+    if (same(status, "error") or same(status, "failed")) {
+        entry.Status = "failed";
+    } else if (same(status, "running") or same(status, "pending")) {
+        entry.Status = "inProgress";
+    }
+    entry.ID = if (row.call.len > 0) try a.dupe(u8, row.call) else try std.fmt.allocPrint(a, "oc-t-{d}", .{row.seq});
+    entry.Kind = "tool";
+    entry.Title = try a.dupe(u8, name);
+    entry.Text = try a.dupe(u8, bounded(args, 16384));
+    entry.OutputHead = try a.dupe(u8, bounded(output, 8192));
+    return entry;
+}
+
+fn projectDb(a: A, db: *c_sqlite.Db, params: wire.HistoryParams) !wire.History {
+    var cursor = try Cursor.init(db, params);
+    defer cursor.deinit();
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    var verified = native.Verified{ .params = params, .revision = 0 };
+    var entries: std.ArrayList(wire.Entry) = .empty;
+    const want = verified.limit() + 1;
+    while (entries.items.len < want) {
+        const row = try cursor.next() orelse break;
+        defer _ = scratch.reset(.retain_capacity);
+        const entry = try projectRow(a, scratch.allocator(), params.ThreadID, row) orelse continue;
+        try entries.append(a, entry);
+    }
+    verified.revision = cursor.revision.final();
+    if (verified.cached()) |hit| return hit;
     std.mem.reverse(wire.Entry, entries.items);
     return verified.page(a, entries.items, false);
 }
@@ -238,9 +239,7 @@ fn historyInDbPath(a: A, db_path: Str, parent: Str, params: wire.HistoryParams) 
     try c_sqlite.exec(handle, "BEGIN");
     defer c_sqlite.exec(handle, "ROLLBACK") catch {};
     if (!try verifyOwnership(handle, parent, params.ThreadID)) return .{};
-    const verified = native.Verified{ .params = params, .revision = try computeRevision(handle, params.ThreadID) };
-    if (verified.cached()) |hit| return hit;
-    return projectDb(a, handle, verified);
+    return projectDb(a, handle, params);
 }
 
 pub fn history(a: A, io: std.Io, data_dir: Str, parent: Str, params: wire.HistoryParams) !wire.History {
@@ -298,6 +297,13 @@ test "OpenCode 2 child history verifies session_v2.parent_id and projects messag
     const same_rev = try historyInDbPath(a, db_path, "ses_parent", .{ .ThreadID = "ses_child", .NativeKnownBytes = page.NativeBytes });
     try t.expect(same_rev.Entries == null and same_rev.NativeBytes == page.NativeBytes);
 
+    // Equal timestamps and equal byte counts still represent different output.
+    try c_sqlite.exec(h, "UPDATE session_part SET data=replace(data,'healthy','offline') WHERE message_id='m2' AND ordinal=2");
+    const changed = try historyInDbPath(a, db_path, "ses_parent", .{ .ThreadID = "ses_child", .NativeKnownBytes = page.NativeBytes });
+    try t.expect(changed.NativeBytes != page.NativeBytes);
+    try t.expectEqualStrings("Router is offline.", changed.Entries.?[3].Text);
+    try c_sqlite.exec(h, "UPDATE session_part SET data=replace(data,'offline','healthy') WHERE message_id='m2' AND ordinal=2");
+
     const older = try historyInDbPath(a, db_path, "ses_parent", .{
         .ThreadID = "ses_child",
         .Before = rows[3].Seq,
@@ -323,10 +329,11 @@ test "OpenCode 2 child history verifies session_v2.parent_id and projects messag
     const legacy = try historyInDbPath(a, db_path, "ses_parent", .{ .ThreadID = "ses_child" });
     try t.expectEqualDeep(updated, legacy);
 
-    // One full batch of non-renderable parts must not hide earlier rows.
+    // Neither unsupported payloads nor malformed text can hide earlier rows.
     try c_sqlite.exec(h,
-        \\WITH RECURSIVE ord(k) AS (VALUES(3) UNION ALL SELECT k+1 FROM ord WHERE k<21)
-        \\INSERT INTO session_part SELECT 'm2','ses_child',k,'meta',NULL,105,105,'{}' FROM ord;
+        \\CREATE INDEX by_part ON session_part(session_id,message_id,ordinal);
+        \\WITH RECURSIVE ord(k) AS (VALUES(3) UNION ALL SELECT k+1 FROM ord WHERE k<2048)
+        \\INSERT INTO session_part SELECT 'm2','ses_child',k,CASE WHEN k%64=0 THEN 'text' ELSE 'meta' END,NULL,105,105,'{' FROM ord;
     );
     const filtered = try historyInDbPath(a, db_path, "ses_parent", .{ .ThreadID = "ses_child", .Limit = 1 });
     try t.expect(filtered.HasOlder);
