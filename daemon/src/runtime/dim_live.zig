@@ -426,6 +426,48 @@ const StreamState = struct {
 
 const ToolInfo = struct { name: []const u8, input: []const u8 };
 
+/// Parent and nested results have the same wire format. The caller chooses
+/// whether the output writer retains the whole result or a bounded preview.
+const ToolResult = struct {
+    raw: ?std.json.ObjectMap,
+    exit_code: ?i32 = null,
+    failed: bool = false,
+
+    fn read(raw: ?std.json.ObjectMap) ToolResult {
+        var result = ToolResult{ .raw = raw };
+        const obj = raw orelse return result;
+        if (obj.get("isError")) |e| result.failed = e == .bool and e.bool;
+        for (getArr(obj, "effects")) |effect| {
+            if (effect != .object or !std.mem.eql(u8, getStr(effect.object, "kind"), "commandRun")) continue;
+            const code = getNum(effect.object, "exitCode") orelse continue;
+            if (result.exit_code == null or code != 0)
+                result.exit_code = @intCast(std.math.clamp(code, std.math.minInt(i32), std.math.maxInt(i32)));
+            if (code != 0) result.failed = true;
+        }
+        return result;
+    }
+
+    fn write(self: ToolResult, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        const obj = self.raw orelse return;
+        var wrote = false;
+        if (obj.get("content")) |content| switch (content) {
+            .string => |s| if (s.len != 0) return out.writeAll(s),
+            .array => |arr| for (arr.items) |item| {
+                if (item != .object) continue;
+                const text = getStr(item.object, "text");
+                if (text.len == 0) continue;
+                if (wrote) try out.writeByte('\n');
+                try out.writeAll(text);
+                wrote = true;
+            },
+            else => {},
+        };
+        if (!wrote) if (obj.get("structuredContent")) |sc| {
+            if (sc != .null) try std.json.Stringify.value(sc, .{}, out);
+        };
+    }
+};
+
 const Turn = struct {
     a: Allocator,
     /// Owns the turn-scoped strings and maps.
@@ -547,51 +589,27 @@ const Turn = struct {
         }
         if (!self.tools.contains(id)) self.startTool(id, "", null);
         const info = self.tools.get(id) orelse ToolInfo{ .name = "", .input = "" };
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.a);
-        var exit_code: ?i32 = null;
-        var is_error = false;
-        if (result) |r| {
-            if (r.get("content")) |c| switch (c) {
-                .string => |s| out.appendSlice(self.a, s) catch {},
-                .array => |arr| for (arr.items) |item| {
-                    if (item != .object) continue;
-                    const t = getStr(item.object, "text");
-                    if (t.len == 0) continue;
-                    if (out.items.len > 0) out.append(self.a, '\n') catch {};
-                    out.appendSlice(self.a, t) catch {};
-                },
-                else => {},
-            };
-            if (out.items.len == 0) if (r.get("structuredContent")) |sc| if (sc != .null) {
-                const s = std.json.Stringify.valueAlloc(self.a, sc, .{}) catch "";
-                defer if (s.len > 0) self.a.free(s);
-                out.appendSlice(self.a, s) catch {};
-            };
-            if (r.get("isError")) |e| is_error = e == .bool and e.bool;
-            for (getArr(r, "effects")) |eff| {
-                if (eff != .object) continue;
-                if (!std.mem.eql(u8, getStr(eff.object, "kind"), "commandRun")) continue;
-                if (getNum(eff.object, "exitCode")) |ec| exit_code = @intCast(std.math.clamp(ec, std.math.minInt(i32), std.math.maxInt(i32)));
-            }
-        }
-        const failed = is_error or (exit_code != null and exit_code.? != 0);
+        const outcome = ToolResult.read(result);
         const augmented = if (self.child_steps.getPtr(id)) |cs| cs.encode(self.a, info.input, .{}) catch null else null;
         defer if (augmented) |bytes| self.a.free(bytes);
         const input_text = augmented orelse info.input;
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(self.a);
-        if (input_text.len > 0) body.appendSlice(self.a, input_text) catch {};
-        if (input_text.len > 0 and out.items.len > 0) body.append(self.a, '\n') catch {};
-        body.appendSlice(self.a, out.items) catch {};
+        var body: std.Io.Writer.Allocating = .init(self.a);
+        defer body.deinit();
+        if (input_text.len > 0) {
+            body.writer.writeAll(input_text) catch return;
+            body.writer.writeByte('\n') catch return;
+        }
+        const output_start = body.written().len;
+        outcome.write(&body.writer) catch {};
+        const text = if (body.written().len == output_start) input_text else body.written();
         self.sink.emit(.{
             .kind = .tool_end,
             .id = id,
             .title = firstNonEmpty(info.name, "tool"),
-            .text = body.items,
+            .text = text,
             .replace = true,
-            .status = if (failed) "failed" else "completed",
-            .exit_code = exit_code,
+            .status = if (outcome.failed) "failed" else "completed",
+            .exit_code = outcome.exit_code,
         });
     }
 
@@ -614,26 +632,12 @@ const Turn = struct {
     }
 
     fn recordChildResult(self: *Turn, steps: *ChildSteps, id: []const u8, result: ?std.json.ObjectMap) bool {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.a);
-        var failed = false;
-        if (result) |r| {
-            if (r.get("isError")) |e| failed = e == .bool and e.bool;
-            if (r.get("content")) |content| switch (content) {
-                .string => |text| return steps.finishTool(self.ar, id, text, failed) catch false,
-                .array => |arr| for (arr.items) |item| {
-                    if (item != .object) continue;
-                    const text = getStr(item.object, "text");
-                    if (text.len == 0) continue;
-                    if (out.items.len > 0) out.append(self.a, '\n') catch break;
-                    const clipped = ChildSteps.bounded(text, ChildSteps.max_text -| out.items.len);
-                    out.appendSlice(self.a, clipped) catch break;
-                    if (out.items.len >= ChildSteps.max_text or clipped.len < text.len) break;
-                },
-                else => {},
-            };
-        }
-        return steps.finishTool(self.ar, id, out.items, failed) catch false;
+        const outcome = ToolResult.read(result);
+        // Include the first omitted byte so finishTool can clip a split UTF-8 codepoint.
+        var bytes: [ChildSteps.max_text + 1]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&bytes);
+        outcome.write(&writer) catch {};
+        return steps.finishTool(self.ar, id, writer.buffered(), outcome.failed) catch false;
     }
 
     fn emitChildUpdate(self: *Turn, parent_id: []const u8, cs: *const ChildSteps) void {
@@ -1765,6 +1769,10 @@ test "Dim Turn aggregates parent_call_id nested child tool calls into parent _st
         "{\"type\":\"step\",\"name\":\"thinking\",\"parent_call_id\":\"p1\",\"data\":{\"delta\":\"Checking code\"}}",
         "{\"type\":\"step\",\"name\":\"tool-call\",\"parent_call_id\":\"p1\",\"data\":{\"calls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"input\":{\"path\":\"a.zig\"}}]}}",
         "{\"type\":\"step\",\"name\":\"tool-completed\",\"parent_call_id\":\"p1\",\"data\":{\"call_id\":\"c1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}}",
+        \\{"type":"step","name":"tool-call","parent_call_id":"p1","data":{"calls":[{"id":"c2","name":"shell"},{"id":"c3","name":"inspect"}]}}
+        ,
+        \\{"type":"step","name":"tool-result","parent_call_id":"p1","data":{"results":[{"call_id":"c2","result":{"content":"bad exit","effects":[{"kind":"commandRun","exitCode":1}]}},{"call_id":"c3","result":{"content":"","structuredContent":{"found":42}}}]}}
+        ,
         "{\"type\":\"step\",\"name\":\"tool-completed\",\"data\":{\"call_id\":\"p1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Subagent done\"}]}}}",
     };
     for (events) |raw| {
@@ -1772,9 +1780,12 @@ test "Dim Turn aggregates parent_call_id nested child tool calls into parent _st
         defer parsed.deinit();
         turn.onEvent("b1", parsed.value.object);
     }
-    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"_stepCount\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"_stepCount\":4") != null);
     try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"name\":\"read_file\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "\"_stepCount\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "\"_stepCount\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"status\":\"failed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "bad exit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "{\\\"found\\\":42}") != null);
     try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "Subagent done") != null);
 }
 
