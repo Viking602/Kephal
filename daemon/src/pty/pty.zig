@@ -1202,25 +1202,33 @@ pub const PtySession = struct {
         }
     }
 
-    fn waitUnix(self: *PtySession, fd: c_int, events: i16) bool {
+    const UnixReady = enum { ready, hangup, stopped };
+
+    fn waitUnix(self: *PtySession, fd: c_int, events: i16) UnixReady {
         var fds = [_]std.posix.pollfd{
             .{ .fd = fd, .events = events, .revents = 0 },
             .{ .fd = self.wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
         };
-        _ = std.posix.poll(&fds, -1) catch return false;
-        return fds[1].revents == 0 and fds[0].revents & events != 0;
+        _ = std.posix.poll(&fds, -1) catch return .stopped;
+        if (fds[1].revents != 0) return .stopped;
+        if (fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) return .hangup;
+        return if (fds[0].revents & events != 0) .ready else .stopped;
     }
 
     fn readUnix(self: *PtySession, buf: []u8) usize {
-        while (self.waitUnix(self.master_fd, std.posix.POLL.IN)) {
+        while (true) {
+            const state = self.waitUnix(self.master_fd, std.posix.POLL.IN);
+            if (state == .stopped) return 0;
+            // A hangup can arrive with unread bytes and no POLLIN. Drain
+            // those bytes, but never spin on a persistent, empty hangup.
             const n = std.c.read(self.master_fd, buf.ptr, buf.len);
             if (n >= 0) return @intCast(n);
             switch (std.c.errno(n)) {
-                .INTR, .AGAIN => continue,
+                .INTR => continue,
+                .AGAIN => if (state == .hangup) return 0,
                 else => return 0,
             }
         }
-        return 0;
     }
 
     fn writeUnix(self: *PtySession, data: []const u8) !void {
@@ -1244,7 +1252,7 @@ pub const PtySession = struct {
             }
             switch (err) {
                 .INTR => continue,
-                .AGAIN => if (!self.waitUnix(fd, std.posix.POLL.OUT)) return error.Closed,
+                .AGAIN => if (self.waitUnix(fd, std.posix.POLL.OUT) != .ready) return error.Closed,
                 else => return error.IoWriteFailed,
             }
         }
@@ -3680,6 +3688,30 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     try std.testing.expectError(error.TerminalWorkspaceChanged, mgr.attachThreadTerminal("__global__", "__global__", "/other", 90, 26, true));
     try std.testing.expect(mgr.closeSession("__global__"));
     try expectSoleOwner(io, global_sess, true);
+}
+
+test "PTY hangup preserves the entire last burst across reader buffers" {
+    if (is_windows) return error.SkipZigTest;
+    const t = std.testing;
+    var workers: PtyWorkers = .{};
+    const sess = try PtySession.spawnEx(t.allocator, "tail", .{
+        .shell_path = "/bin/sh",
+        .args = &.{ "-c", "printf '%32768sPTY-END' ''" },
+        .login_shell = false,
+        .cwd = "/tmp",
+        .workers = &workers,
+    });
+    defer {
+        sess.stop(true);
+        sess.release();
+        workers.wait();
+    }
+    try expectSoleOwner(t.io, sess, true);
+    const output = try sess.replayAlloc(t.allocator);
+    defer t.allocator.free(output);
+    try t.expectEqual(32768 + "PTY-END".len, output.len);
+    try t.expect(std.mem.allEqual(u8, output[0..32768], ' '));
+    try t.expectEqualStrings("PTY-END", output[32768..]);
 }
 
 test "PTY close lets a cooperative child exit and reaps an unresponsive child without EOF" {
