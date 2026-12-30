@@ -565,7 +565,7 @@ pub fn projectWorkspaceMode(value: String) String {
 
 /// One switch for this Kephal data directory, independent of project policies.
 pub const AgenticFSControl = struct {
-    enabled: bool = false,
+    enabled: bool = true,
     revision: u64 = 0,
 };
 

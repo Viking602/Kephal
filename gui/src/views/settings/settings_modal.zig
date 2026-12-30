@@ -1262,7 +1262,8 @@ test "agenticFS switch is global, clickable with no project and absent for a leg
         try tester.frame();
         try t.expect(Host.region(tester.ctx) == null);
         host.state.data.agenticfs = .{};
-        for ([_]bool{ true, false }) |enabled| {
+        try t.expect(host.state.data.agenticfs.?.enabled);
+        for ([_]bool{ false, true }) |enabled| {
             try tester.frame();
             const r = Host.region(tester.ctx) orelse return error.MissingAgenticFSSwitch;
             try t.expect(r.x >= 0 and r.y >= 0 and r.right() <= @as(f32, @floatFromInt(size[0])) and r.bottom() <= @as(f32, @floatFromInt(size[1])));

@@ -99,8 +99,9 @@ omits some daemon-only details. Readers check `protocol == 1`.
 | `cache`, `suspend`, `maintain` | The host partitions private tool profiles. A normal suspension checkpoints and retains the directory. Only the host may assert `exclusive`, name private files, keep sources on suspension, collect grants, manage the global budget or release storage. |
 | `preview`, `verify`, `apply`, `recover` | Native main-directory previews can be provisional (`partial=true`). Verification captures the complete source, target and merged roots. Check both validations and conflict status. The daemon rechecks the inputs before writing. Application and conditional recovery require explicit confirmation. |
 
-The switch defaults to off for each Kephal data directory. It applies to all
-existing and future projects. `settings.get` projects the same `agenticfs`
+Each Kephal data directory starts with the switch enabled at revision 0.
+A saved choice, including an explicit disable, survives upgrades and restarts.
+The switch applies to all existing and future projects. `settings.get` projects the same `agenticfs`
 object as `agenticfs.status.control` with `enabled` and `revision`. Standard
 settings saves preserve this read-only projection. A global configure reply
 includes `scope="global"`, `control` and `preserved=true`. A replay returns the

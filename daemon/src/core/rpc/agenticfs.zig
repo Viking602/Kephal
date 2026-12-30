@@ -695,7 +695,7 @@ test "agenticFS golden requests cover every method and shared client projection"
         for (g.requests) |req| {
             if (!eq(req.method, method.method)) continue;
             if (eq(method.method, "agenticfs.configure")) {
-                try t.expect(req.params.ThreadID.len == 0 and req.params.ProjectID.len == 0 and req.params.enabled.?);
+                try t.expect(req.params.ThreadID.len == 0 and req.params.ProjectID.len == 0 and !req.params.enabled.?);
                 try t.expectEqual(0, req.params.control_revision.?);
             } else try t.expectEqualStrings(g.thread.ID, req.params.ThreadID);
             if (eq(method.method, "agenticfs.new")) try t.expect(req.params.mode == .auto and req.params.enter);
@@ -704,7 +704,7 @@ test "agenticFS golden requests cover every method and shared client projection"
         }
         try t.expectEqual(1, count);
     }
-    try t.expect(g.status.control.enabled and g.status.control.revision == 1 and g.status.policy.chunk_large_files);
+    try t.expect(g.status.control.enabled and g.status.control.revision == 0 and g.status.policy.chunk_large_files);
     try t.expectEqualStrings(g.thread.WorkspaceToken, g.status.workspace_token);
     try t.expectEqualStrings(g.status.workspaces.?[0].id, g.selection.current.?.WorkspaceID);
     try t.expect(g.selection.pending_next_turn and !g.selection.entered);

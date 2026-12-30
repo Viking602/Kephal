@@ -261,7 +261,7 @@ pub fn reconcile(d: *Daemon) !void {
     // A damaged switch must not prevent recovery of existing workspaces.
     d.agenticfs = afs.feature.read(a, d.data_dir) catch |err| blk: {
         std.log.warn("agenticFS control unavailable ({s}), disabling new allocations", .{@errorName(err)});
-        break :blk .{};
+        break :blk .{ .enabled = false };
     };
     if (!try fs.exists(try fs.join(a, d.data_dir, "agenticfs/projects"))) return;
     const raw = try d.store.queryRawJsonArray("SELECT json_object('id',id,'path',path) FROM projects", &.{});
