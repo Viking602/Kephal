@@ -59,7 +59,7 @@ Kephal stores Codex sessions and SQLite state under `<dataDir>/runtime-profiles/
 Download prebuilt installers from [GitHub Releases](https://github.com/Viking602/Kephal/releases):
 
 - **Windows (x64)**: `Kephal-Setup-windows-amd64.exe` (single-file pure-Zig installer with bundled CEF 158 browser engine)
-- **macOS (Apple Silicon & Intel)**: signed & notarized `Kephal-darwin-arm64.dmg` / `Kephal-darwin-amd64.dmg`
+- **macOS (Apple Silicon, ARM64)**: signed and notarized `Kephal-darwin-arm64.dmg`
 - **Linux (Wayland / XDG — x86_64 & arm64)**: `kephal-linux-amd64.tar.gz` / `kephal-linux-arm64.tar.gz`
 - **Arch Linux / Omarchy (x86_64)**: `kephal-<pkgver>-1-x86_64.pkg.tar.zst`
 
@@ -67,13 +67,15 @@ Pre-release builds (e.g. `v1.0.0-alpha.1`, `beta`, `rc`) are published as GitHub
 
 The [Release workflow](.github/workflows/release.yml) checks `main` daily at 00:00 UTC. Each new commit selected at that time gets a GitHub **pre-release** tagged `nightly-<short SHA>`. The version in the build is the short commit ID. A published nightly for the same commit skips all package builds. Download these snapshots from [GitHub Releases](https://github.com/Viking602/Kephal/releases) since the in-app updater compares semantic versions.
 
-Every PR into `main` must pass **Release packages**. It builds and verifies the same eight packages against the proposed merge, with ad hoc macOS signing. One ARM64 macOS runner runs the tests and builds the Apple Silicon and Intel DMGs in sequence. Release builds use Apple Developer ID signing and notarization. Linux runners cross-compile the Windows x64 binaries and test suites with Zig. Wine runs the compatible tests and verifies installer extraction and DLL loading. Tests that depend on native Windows networking, services or the installer UI require a Windows host to run.
+Every PR into `main` must pass **Release packages**. Linux and Windows packaging run on every proposed merge. For PRs and merge groups, the [macOS change filter](.github/scripts/macos_changes.py) selects native sources, Mac-specific code in shared files, build inputs and packaging changes. Documentation and ordinary application changes skip the Mac job. If the comparison is unavailable, the Mac checks run. When selected, an Apple Silicon Mac runs the tests and builds one ad hoc signed ARM64 DMG. Release builds use Apple Developer ID signing and notarization.
 
-The owner's nightly builds on `main`, version tag pushes and manual Release runs on `main` use the ARM64 VM `virtual-1` for both macOS DMGs. Signed jobs wait for the VM when it is busy or offline. Owner retries use the same VM. Each job signs with a temporary keychain and removes it and the notarization key during cleanup.
+Linux runners cross-compile the Windows x64 binaries and test suites with Zig. Wine runs the compatible tests and verifies installer extraction and DLL loading. Tests that depend on native Windows networking, services or the installer UI require a Windows host to run.
 
-The owner's same-repository PRs and regular CI on `main` prefer the VM on the first attempt. If the job is still unassigned after a 60-second queue check, the retry workflow requests a GitHub-hosted `macos-15` runner when the current attempt finishes. Build and test failures remain visible. Other contributors, merge groups and memory benchmarks use hosted runners directly.
+The owner's nightlies on `main`, version tag pushes and manual Release runs on `main` use [`namespace-profile-vk-mac`](https://namespace.so/docs/solutions/github-actions) immediately, including owner reruns. The runner builds the ARM64 DMG, signs it with a temporary keychain and submits it to Apple for notarization. Cleanup removes the keychain and notarization key.
 
-The VM runs [an owner check](.github/scripts/runner-owner-only.sh) before job steps. Install a trusted copy outside the checkout, set `ACTIONS_RUNNER_HOOK_JOB_STARTED` in the runner's `.env` to its absolute path and restart the runner. Update the installed copy when the policy changes. Only the Release workflow on `main` may run on a schedule. Keep the VM isolated from personal credentials and other machines.
+PR checks and regular CI on `main` request GitHub-hosted `macos-15` first. Main pushes use the same change filter. For the owner's same-repository PRs and regular CI on `main`, the queue watcher checks whether the Mac is still unassigned after five minutes. Two consecutive waiting results release that job from the queue. If the queue expires or GitHub reports an allocation failure, the retry workflow requests `namespace-profile-vk-mac` once the current attempt finishes. It retries the Mac job only once on Namespace.
+
+Manual check reruns, other contributors, merge groups and memory benchmarks stay on GitHub-hosted runners. Build failures, test failures and user cancellations never trigger the fallback.
 
 ### Prerequisites
 
@@ -109,12 +111,12 @@ Setup detects an existing registered installation automatically. Choose **Yes** 
 
 For unattended installs, close the running app and pass `/S` or `-silent` (optional flags: `-dir <path>`, `-no-launch`, `-no-shortcuts`, or `-extract-only -dir <path>` for a portable copy).
 
-#### macOS
+#### macOS (Apple Silicon only)
 
 ```bash
 git clone https://github.com/Viking602/Kephal.git
 cd Kephal
-bash packaging/macos/package-macos.sh  # -> bin/Kephal.app + dist/Kephal-darwin-<arch>.dmg (bundled CEF 158 browser engine)
+bash packaging/macos/package-macos.sh  # -> bin/Kephal.app + dist/Kephal-darwin-arm64.dmg (bundled CEF 158 browser engine)
 # Pass --dev for Kephal Dev, or --no-dmg to build only the .app bundle
 ```
 

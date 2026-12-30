@@ -1,6 +1,7 @@
-"""Exercise the release decision without publishing or accessing GitHub."""
+"""Exercise the release policy and packaging entry points offline."""
 
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -91,6 +92,35 @@ class LookupTest(unittest.TestCase):
                 release.lookup("tag")
         request.side_effect = HTTPError("url", 404, "", {}, None)
         self.assertIsNone(release.lookup("tag"))
+
+
+class MacPackagingTest(unittest.TestCase):
+    root = Path(__file__).resolve().parents[2]
+
+    def test_only_the_arm64_terminal_library_is_pinned_for_macos(self):
+        pins = (self.root / "scripts/ghostty-vt.pin").read_text().splitlines()
+        self.assertEqual([line.split()[0] for line in pins if line.startswith("darwin-")],
+                         ["darwin-arm64"])
+
+    def test_unsupported_mac_targets_fail_before_writing_output(self):
+        package = self.root / "packaging/macos/package-macos.sh"
+        deps = self.root / "packaging/macos/build-macos-deps.sh"
+        gui = self.root / "scripts/build-gui-macos.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            for arch in ("amd64", "x86_64", "x64"):
+                for command, options in (
+                    ([package, "--arch", arch, "--no-dmg", output], {}),
+                    ([package, "--no-dmg", output], {"KEPHAL_ARCH": arch}),
+                    ([deps, "--arch", arch, "--prefix", output], {}),
+                    ([gui, "--gui-only", output], {"KEPHAL_ZIG_TARGET": f"{arch}-macos"}),
+                ):
+                    with self.subTest(arch=arch, command=command):
+                        result = subprocess.run(["bash", *command], cwd=tmp, capture_output=True, text=True,
+                                                env={"HOME": tmp, "ZIG": "false", **options})
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("ARM64", result.stderr)
+                        self.assertFalse(output.exists())
 
 
 class RunnerHookTest(unittest.TestCase):

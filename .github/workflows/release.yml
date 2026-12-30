@@ -39,12 +39,15 @@ jobs:
     name: Resolve Release Metadata
     runs-on: ubuntu-latest
     outputs:
-      vm_deadline: ${{ steps.vm.outputs.deadline }}
-      vm_eligible: >-
+      macos_required: ${{ steps.mac.outputs.macos_required }}
+      namespace_eligible: >-
+        ${{ github.event_name == 'pull_request' && github.repository_id == '1464764238' &&
+          github.actor_id == '27732503' && github.triggering_actor == 'Viking602' &&
+          github.event.pull_request.user.id == 27732503 &&
+          github.event.pull_request.head.repo.id == 1464764238 }}
+      namespace_release: >-
         ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
-          ((github.event_name == 'pull_request' && github.event.pull_request.user.id == 27732503 &&
-            github.event.pull_request.head.repo.id == 1464764238) ||
-           (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+          ((github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
            (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted) ||
            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -57,7 +60,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: .github/scripts
+          # A PR merge commit has the base as its first parent. Merge queues
+          # can contain several PRs, so keep their full history.
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || github.event_name == 'pull_request' && '2' || '1' }}
 
       - name: Test release and retry policies
         run: python3 -m unittest discover -s .github/scripts
@@ -71,10 +76,9 @@ jobs:
           GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
         run: python3 .github/scripts/release.py
 
-      # Only PR checks have a queue deadline. Signed jobs wait for the VM.
-      - id: vm
-        if: github.event_name == 'pull_request'
-        run: echo "deadline=$(($(date +%s) + 60))" >> "$GITHUB_OUTPUT"
+      - name: Check for macOS changes
+        id: mac
+        run: python3 .github/scripts/macos_changes.py
 
   build-windows:
     name: Build Windows Setup Installer (amd64)
@@ -201,39 +205,29 @@ jobs:
   macos-queue:
     needs: meta
     if: >-
-      github.event_name == 'pull_request' && github.run_attempt == 1 &&
-      github.triggering_actor == 'Viking602' && needs.meta.outputs.vm_eligible == 'true' &&
-      needs.meta.outputs.should_build == 'true'
+      github.run_attempt == 1 && needs.meta.outputs.namespace_eligible == 'true' &&
+      needs.meta.outputs.should_build == 'true' && needs.meta.outputs.macos_required == 'true'
     permissions:
       actions: read
     uses: ./.github/workflows/macos-queue.yml
-    with:
-      deadline: ${{ needs.meta.outputs.vm_deadline }}
 
   build-macos:
-    name: Build macOS DMGs (ARM64 and Intel)
+    name: Build macOS DMG (ARM64)
     needs: meta
-    if: needs.meta.outputs.should_build == 'true'
-    # A single-job retry reuses metadata. Check the current actor and attempt here.
+    if: needs.meta.outputs.should_build == 'true' && needs.meta.outputs.macos_required == 'true'
+    # Signed owner releases go directly to Namespace. PRs only switch there
+    # on the allocation bot's first retry of an eligible hosted job.
     runs-on: >-
-      ${{ fromJSON(needs.meta.outputs.vm_eligible == 'true' && github.triggering_actor == 'Viking602' &&
-          (github.event_name != 'pull_request' || github.run_attempt == 1) &&
-          '["self-hosted","macOS","ARM64","virtual-1"]' || '["macos-15"]') }}
-    concurrency: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
+      ${{ ((needs.meta.outputs.namespace_release == 'true' && github.triggering_actor == 'Viking602') ||
+           (needs.meta.outputs.namespace_eligible == 'true' && github.run_attempt == 2 &&
+            github.triggering_actor == 'github-actions[bot]')) &&
+          'namespace-profile-vk-mac' || 'macos-15' }}
+    concurrency: macos-hosted-${{ github.run_id }}-${{ github.run_attempt }}
+    env:
+      DMG_PATH: dist/Kephal-darwin-arm64.dmg
     permissions:
       contents: read
     steps:
-      # A runner coming online during expiration must not start a build.
-      - name: Check VM start deadline
-        if: github.event_name == 'pull_request' && runner.environment == 'self-hosted'
-        env:
-          DEADLINE: ${{ needs.meta.outputs.vm_deadline }}
-        run: |
-          if (( $(date +%s) > DEADLINE )); then
-            echo "::error::VM accepted too late. Retry on a hosted Mac."
-            exit 1
-          fi
-
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -253,10 +247,8 @@ jobs:
       - name: Cache macOS text dependencies
         uses: actions/cache@v4
         with:
-          path: |
-            ~/Library/Caches/kephal/macos-deps-arm64
-            ~/Library/Caches/kephal/macos-deps-amd64
-          key: macos-deps-ca-png1.6.59-ft2.14.1-hb15.2.0-arm64-amd64-v2
+          path: ~/Library/Caches/kephal/macos-deps-arm64
+          key: macos-deps-ca-png1.6.59-ft2.14.1-hb15.2.0-arm64-v2
 
       - name: Build macOS text dependencies
         env:
@@ -266,15 +258,13 @@ jobs:
           if ! command -v cmake >/dev/null 2>&1; then
             brew install cmake
           fi
-          for arch in arm64 amd64; do
-            bash packaging/macos/build-macos-deps.sh --arch "$arch" --prefix "$HOME/Library/Caches/kephal/macos-deps-$arch"
-          done
+          bash packaging/macos/build-macos-deps.sh --arch arm64 --prefix "$HOME/Library/Caches/kephal/macos-deps-arm64"
 
       - name: Cache Spotify CEF 158 (macOS)
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/kephal/cef
-          key: cef-158.0.8127.89-darwin-arm64-amd64-v1
+          path: ~/Library/Caches/kephal/cef/*/macosarm64
+          key: cef-158.0.8127.89-darwin-arm64-v1
 
       - name: Import Apple Developer ID signing certificate
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
@@ -318,7 +308,7 @@ jobs:
           fi
           rm -f "$CERT_P12"
           {
-            # Scope codesign to this job without changing the VM's default keychain.
+            # Scope codesign to this job without changing the runner's default keychain.
             echo "KEPHAL_SIGN_KEYCHAIN=$KEYCHAIN_PATH"
             echo "KEPHAL_SIGN_IDENTITY=$(printf '%s' "$MACOS_SIGN_IDENTITY" | tr -d '\r\n')"
             echo "KEPHAL_HARDENED_RUNTIME=1"
@@ -334,40 +324,40 @@ jobs:
           KEPHAL_SIGN_IDENTITY="$(printf '%s' "${KEPHAL_SIGN_IDENTITY:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
           export KEPHAL_SIGN_IDENTITY
           APPLE_TEAM_ID="$(printf '%s' "${APPLE_TEAM_ID:-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-          for arch in arm64 amd64; do
-            export KEPHAL_FREETYPE_PREFIX="$HOME/Library/Caches/kephal/macos-deps-$arch"
-            APP_PATH="$RUNNER_TEMP/$arch/Kephal.app"
-            bash packaging/macos/package-macos.sh --arch "$arch" "$APP_PATH"
-            DMG_PATH="dist/Kephal-darwin-$arch.dmg"
+          export KEPHAL_FREETYPE_PREFIX="$HOME/Library/Caches/kephal/macos-deps-arm64"
+          APP_PATH="$RUNNER_TEMP/Kephal.app"
+          bash packaging/macos/package-macos.sh --arch arm64 "$APP_PATH"
 
-            WANT_ARCH="$arch"
-            if [[ "$WANT_ARCH" == "amd64" ]]; then WANT_ARCH="x86_64"; fi
-            for bin in \
-              "$APP_PATH/Contents/Helpers/Kephal Browser Engine.app/Contents/MacOS/kephal-browser-engine" \
-              "$APP_PATH/Contents/MacOS/kephal-gui" \
-              "$APP_PATH/Contents/MacOS/kephal" \
-              "$APP_PATH/Contents/MacOS/libghostty-vt.dylib" \
-              "$APP_PATH/Contents/MacOS/libs"/*.dylib; do
-              if [[ ! -f "$bin" ]]; then
-                echo "error: missing expected Mach-O binary: $bin" >&2
-                exit 1
-              fi
-              GOT_ARCH="$(lipo -archs "$bin")"
-              if [[ "$GOT_ARCH" != "$WANT_ARCH" ]]; then
-                echo "error: Mach-O architecture mismatch for $bin: expected $WANT_ARCH, got $GOT_ARCH" >&2
-                exit 1
-              fi
-            done
-
-            codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-            if [[ -n "$APPLE_TEAM_ID" ]]; then
-              codesign -dvv "$APP_PATH" 2>&1 | grep -q "TeamIdentifier=${APPLE_TEAM_ID}"
+          browser="$APP_PATH/Contents/Helpers/Kephal Browser Engine.app/Contents"
+          cef="$browser/Frameworks/Chromium Embedded Framework.framework"
+          for bin in \
+            "$browser/MacOS/kephal-browser-engine" \
+            "$browser/Frameworks/"*.app/Contents/MacOS/* \
+            "$cef/Chromium Embedded Framework" \
+            "$cef/Libraries/"*.dylib \
+            "$APP_PATH/Contents/MacOS/kephal-gui" \
+            "$APP_PATH/Contents/MacOS/kephal" \
+            "$APP_PATH/Contents/MacOS/libghostty-vt.dylib" \
+            "$APP_PATH/Contents/MacOS/libs"/*.dylib; do
+            if [[ ! -f "$bin" ]]; then
+              echo "error: missing expected Mach-O binary: $bin" >&2
+              exit 1
             fi
-            if [[ -n "$KEPHAL_SIGN_IDENTITY" ]]; then
-              codesign --verify --verbose=2 "$DMG_PATH"
+            GOT_ARCH="$(lipo -archs "$bin")"
+            if [[ "$GOT_ARCH" != "arm64" ]]; then
+              echo "error: Mach-O architecture mismatch for $bin: expected arm64, got $GOT_ARCH" >&2
+              exit 1
             fi
-            hdiutil verify "$DMG_PATH"
           done
+
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          if [[ -n "$APPLE_TEAM_ID" ]]; then
+            codesign -dvv "$APP_PATH" 2>&1 | grep -q "TeamIdentifier=${APPLE_TEAM_ID}"
+          fi
+          if [[ -n "$KEPHAL_SIGN_IDENTITY" ]]; then
+            codesign --verify --verbose=2 "$DMG_PATH"
+          fi
+          hdiutil verify "$DMG_PATH"
 
       - name: Notarize and staple macOS DMG
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
@@ -394,40 +384,37 @@ jobs:
           ' "$ASC_KEY_FILE"
           chmod 600 "$ASC_KEY_FILE"
 
-          for arch in arm64 amd64; do
-            DMG_PATH="dist/Kephal-darwin-$arch.dmg"
-            NOTARY_JSON="${RUNNER_TEMP}/notary-$arch.json"
+          NOTARY_JSON="${RUNNER_TEMP}/notary-arm64.json"
 
-            set +e
-            xcrun notarytool submit "$DMG_PATH" \
-              --key "$ASC_KEY_FILE" \
-              --key-id "$ASC_KEY_ID" \
-              --issuer "$ASC_ISSUER_ID" \
-              --wait \
-              --output-format json | tee "$NOTARY_JSON"
-            SUBMIT_RC="${PIPESTATUS[0]}"
-            set -e
+          set +e
+          xcrun notarytool submit "$DMG_PATH" \
+            --key "$ASC_KEY_FILE" \
+            --key-id "$ASC_KEY_ID" \
+            --issuer "$ASC_ISSUER_ID" \
+            --wait \
+            --output-format json | tee "$NOTARY_JSON"
+          SUBMIT_RC="${PIPESTATUS[0]}"
+          set -e
 
-            STATUS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$NOTARY_JSON" 2>/dev/null || true)"
-            SUBMISSION_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+          STATUS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+          SUBMISSION_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$NOTARY_JSON" 2>/dev/null || true)"
 
-            if [[ "$SUBMIT_RC" -ne 0 || "$STATUS" != "Accepted" ]]; then
-              echo "error: Apple notarization failed (exit=${SUBMIT_RC}, status=${STATUS})" >&2
-              if [[ -n "$SUBMISSION_ID" ]]; then
-                xcrun notarytool log "$SUBMISSION_ID" \
-                  --key "$ASC_KEY_FILE" \
-                  --key-id "$ASC_KEY_ID" \
-                  --issuer "$ASC_ISSUER_ID" || true
-              fi
-              exit 1
+          if [[ "$SUBMIT_RC" -ne 0 || "$STATUS" != "Accepted" ]]; then
+            echo "error: Apple notarization failed (exit=${SUBMIT_RC}, status=${STATUS})" >&2
+            if [[ -n "$SUBMISSION_ID" ]]; then
+              xcrun notarytool log "$SUBMISSION_ID" \
+                --key "$ASC_KEY_FILE" \
+                --key-id "$ASC_KEY_ID" \
+                --issuer "$ASC_ISSUER_ID" || true
             fi
+            exit 1
+          fi
 
-            xcrun stapler staple "$DMG_PATH"
-            xcrun stapler validate "$DMG_PATH"
-            spctl -a -t open --context context:primary-signature -v "$DMG_PATH"
-            hdiutil verify "$DMG_PATH"
-            shasum -a 256 "$DMG_PATH"
-          done
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl -a -t open --context context:primary-signature -v "$DMG_PATH"
+          hdiutil verify "$DMG_PATH"
+          shasum -a 256 "$DMG_PATH"
 
       - name: Cleanup macOS signing keychain and keys
         if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
@@ -439,14 +426,12 @@ jobs:
             security delete-keychain "$KEYCHAIN_PATH"
           fi
 
-      - name: Upload macOS DMGs
+      - name: Upload macOS DMG
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
         uses: actions/upload-artifact@v4
         with:
           name: kephal-darwin
-          path: |
-            dist/Kephal-darwin-arm64.dmg
-            dist/Kephal-darwin-amd64.dmg
+          path: ${{ env.DMG_PATH }}
           if-no-files-found: error
           retention-days: 7
 
@@ -592,12 +577,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: Require every package build, including every matrix architecture
+      - name: Require every selected package build, including every matrix architecture
         env:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq 'map_values(.result)' <<<"$RESULTS"
-          jq -e 'all(.[]; .result == "success")' <<<"$RESULTS"
+          jq -e '
+            .meta.outputs.macos_required as $mac |
+            ((del(.["build-macos"]) | all(.[]; .result == "success")) and
+             (($mac == "true"  and .["build-macos"].result == "success") or
+              ($mac == "false" and .["build-macos"].result == "skipped")))
+          ' <<<"$RESULTS"
 
   release:
     name: Publish GitHub Release
@@ -613,7 +603,7 @@ jobs:
       - name: Download all platform installers
         uses: actions/download-artifact@v4
         with:
-          path: release-assets
+          path: downloaded-packages
           merge-multiple: true
 
       - name: Verify the complete release and generate SHA256SUMS.txt
@@ -621,17 +611,20 @@ jobs:
           ARCH_FILE: ${{ needs.meta.outputs.arch_file }}
         run: |
           set -euo pipefail
-          cd release-assets
           files=(
             Kephal-Setup-windows-amd64.exe
-            Kephal-darwin-{amd64,arm64}.dmg
+            Kephal-darwin-arm64.dmg
             kephal-linux-{amd64,arm64}.tar.gz
             "${ARCH_FILE}"
             kephal-nix-linux-{aarch64,x86_64}.tar.zst
           )
+          # Publish only the packages in the checksum manifest, even on a rerun.
+          mkdir release-assets
           for file in "${files[@]}"; do
-            test -s "$file" || { echo "Missing or empty package: $file"; exit 1; }
+            test -s "downloaded-packages/$file" || { echo "Missing or empty package: $file"; exit 1; }
+            mv -- "downloaded-packages/$file" release-assets/
           done
+          cd release-assets
           LC_ALL=C sha256sum "${files[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -676,8 +669,8 @@ jobs:
           ### Windows (x64)
           Download and run \`Kephal-Setup-windows-amd64.exe\` (single-file pure-Zig installer with native Direct3D 11 GUI and bundled CEF 158 browser engine).
 
-          ### macOS (Apple Silicon & Intel)
-          Download \`Kephal-darwin-arm64.dmg\` (Apple Silicon) or \`Kephal-darwin-amd64.dmg\` (Intel), open the signed & notarized disk image, and drag **Kephal.app** into **Applications**.
+          ### macOS (Apple Silicon, ARM64)
+          Download \`Kephal-darwin-arm64.dmg\`, open the signed and notarized disk image, and drag **Kephal.app** into **Applications**.
 
           ### Linux (Wayland / XDG — x86_64 & arm64)
           Download \`kephal-linux-amd64.tar.gz\` or \`kephal-linux-arm64.tar.gz\`:

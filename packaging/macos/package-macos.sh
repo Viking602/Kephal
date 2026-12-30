@@ -9,7 +9,8 @@ CLEAN_CEF=0
 BUILD_DMG=1
 DMG_OUT=""
 APP_DIR=""
-TARGET_ARCH="${KEPHAL_ARCH:-}"
+HOST_ARCH="$(uname -m)"
+TARGET_ARCH="${KEPHAL_ARCH:-$HOST_ARCH}"
 APP_VERSION="${KEPHAL_VERSION:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -70,45 +71,22 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$TARGET_ARCH" ]]; then
-  case "$(uname -m)" in
-    arm64|aarch64) TARGET_ARCH="arm64" ;;
-    x86_64|amd64) TARGET_ARCH="amd64" ;;
-    *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
-  esac
-fi
-
 case "$TARGET_ARCH" in
-  arm64|aarch64)
-    TARGET_ARCH="arm64"
-    ZIG_ARCH="aarch64"
-    CEF_PLATFORM="macosarm64"
-    CEF_SHA1="63faae7ccd6a497430c06d26b17c4cac20dca387"
-    ;;
-  amd64|x86_64)
-    TARGET_ARCH="amd64"
-    ZIG_ARCH="x86_64"
-    CEF_PLATFORM="macosx64"
-    CEF_SHA1="49f270a76788af4ff8d5d6de05b1adf22377108c"
-    ;;
+  arm64|aarch64) ;;
   *)
-    echo "Unsupported macOS architecture: $TARGET_ARCH" >&2
+    echo "Unsupported macOS architecture: $TARGET_ARCH. Kephal requires ARM64 (Apple Silicon)." >&2
     exit 1
     ;;
 esac
 
-HOST_ARCH="$(uname -m)"
-HOST_ZIG_TARGET=""
-case "$HOST_ARCH" in
-  arm64|aarch64) HOST_ZIG_TARGET="aarch64-macos" ;;
-  x86_64|amd64) HOST_ZIG_TARGET="x86_64-macos" ;;
-esac
-ZIG_TARGET="${ZIG_ARCH}-macos"
+CEF_PLATFORM="macosarm64"
+CEF_SHA1="63faae7ccd6a497430c06d26b17c4cac20dca387"
+ZIG_TARGET="aarch64-macos"
 ZIG_TARGET_FLAGS=()
 DAEMON_SDK_FLAGS=()
 BROWSER_SDK_FLAGS=()
 MACOS_SDK=""
-if [[ "$ZIG_TARGET" != "$HOST_ZIG_TARGET" ]]; then
+if [[ "$HOST_ARCH" != arm64 && "$HOST_ARCH" != aarch64 ]]; then
   ZIG_TARGET_FLAGS=("-Dtarget=${ZIG_TARGET}")
   MACOS_SDK="${KEPHAL_MACOS_SDK:-${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}}"
   if [[ -z "$MACOS_SDK" ]]; then
@@ -234,13 +212,17 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
 
   CEF_CACHE_DIR="$HOME/Library/Caches/kephal/cef/${CEF_FULL_VERSION}/${CEF_PLATFORM}"
   CEF_FW_CACHE="$CEF_CACHE_DIR/Chromium Embedded Framework.framework"
+  is_arm64_cef() {
+    local binary="$1/Chromium Embedded Framework"
+    [[ -f "$binary" && "$(lipo -archs "$binary" 2>/dev/null)" == arm64 ]]
+  }
   if [[ ! -f "$CEF_FW_CACHE/Chromium Embedded Framework" ]]; then
     mkdir -p "$CEF_CACHE_DIR"
     EXISTING_FW=""
     for cand in \
       "$HOME/.kephal/browser-engine"/*/Kephal\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework \
       "$HOME/.kephal/browser-engine"/*/Vortex\ Browser\ Engine.app/Contents/Frameworks/Chromium\ Embedded\ Framework.framework; do
-      if [[ -f "$cand/Chromium Embedded Framework" ]]; then
+      if is_arm64_cef "$cand"; then
         EXISTING_FW="$cand"
         break
       fi
@@ -265,6 +247,10 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
       rm -rf "$TMP_CEF"
     fi
   fi
+  if ! is_arm64_cef "$CEF_FW_CACHE"; then
+    echo "error: expected an ARM64 Chromium framework at $CEF_FW_CACHE" >&2
+    exit 1
+  fi
 
   HELPERS_DIR="$CONTENTS/Helpers"
   BR_APP="$HELPERS_DIR/Kephal Browser Engine.app"
@@ -278,8 +264,8 @@ if [[ "${KEPHAL_SKIP_BROWSER_BUNDLE:-0}" != "1" ]]; then
   if [[ "$FAST_BUILD" -eq 1 && "$BUILD_DMG" -eq 0 && "$CLEAN_CEF" -eq 0 \
         && -f "$STAMP_FILE" \
         && "$(cat "$STAMP_FILE" 2>/dev/null || true)" == "$CEF_STAMP" \
-        && -f "$BR_APP/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework" \
-        && -f "$BR_APP/Contents/MacOS/kephal-browser-engine" ]]; then
+        && -f "$BR_APP/Contents/MacOS/kephal-browser-engine" ]] \
+        && is_arm64_cef "$BR_APP/Contents/Frameworks/Chromium Embedded Framework.framework"; then
     SKIP_CEF_RESIGN=1
   else
     mkdir -p "$BR_APP/Contents/MacOS" "$BR_APP/Contents/Frameworks" "$BR_APP/Contents/Resources"
@@ -466,7 +452,7 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
   fi
   if [[ -z "$DMG_OUT" ]]; then
     mkdir -p "$ROOT/dist"
-    DMG_OUT="$ROOT/dist/${DMG_PREFIX}-darwin-${TARGET_ARCH}.dmg"
+    DMG_OUT="$ROOT/dist/${DMG_PREFIX}-darwin-arm64.dmg"
   else
     [[ "$DMG_OUT" == /* ]] || DMG_OUT="$PWD/$DMG_OUT"
     mkdir -p "$(dirname "$DMG_OUT")"

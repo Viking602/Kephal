@@ -12,6 +12,14 @@ if [ "$#" -ne 0 ]; then
     destination=$2
     gui_only=true
 fi
+case "$(uname -m)" in
+    arm64|aarch64) host_zig_target="aarch64-macos" ;;
+    *) host_zig_target="" ;;
+esac
+case "${KEPHAL_ZIG_TARGET:-$host_zig_target}" in
+    aarch64-macos|aarch64-macos.*|aarch64-macos-*) ;;
+    *) echo "Kephal for macOS requires ARM64 (Apple Silicon)" >&2; exit 1 ;;
+esac
 mkdir -p "$destination"
 destination=$(cd "$destination" && pwd)
 prefix=${KEPHAL_FREETYPE_PREFIX:-$(brew --prefix)}
@@ -21,13 +29,6 @@ if [ -d "$prefix/lib/pkgconfig" ]; then
         export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig"
     fi
 fi
-
-host_arch=$(uname -m)
-case "$host_arch" in
-    arm64) host_zig_target="aarch64-macos" ;;
-    x86_64) host_zig_target="x86_64-macos" ;;
-    *) host_zig_target="" ;;
-esac
 
 macos_sdk=""
 if [ -n "${KEPHAL_ZIG_TARGET:-}" ] && [ "$KEPHAL_ZIG_TARGET" != "$host_zig_target" ]; then
@@ -66,7 +67,7 @@ if otool -L "$destination/kephal-gui" | grep -Eiq 'lib(MoltenVK|vulkan)|/Metal(K
 fi
 # Bundle non-system dynamic libraries (e.g., Homebrew freetype/harfbuzz and their
 # transitive deps) into libs/ with explicit @executable_path/libs/<name> install names
-# so Kephal.app is self-contained on any Mac without touching Apple system frameworks.
+# so Kephal.app is self-contained without touching Apple system frameworks.
 libs_dir="$destination/libs"
 mkdir -p "$libs_dir"
 queue_file=$(mktemp "${TMPDIR:-/tmp}/kephal-dylib-queue.XXXXXX")
