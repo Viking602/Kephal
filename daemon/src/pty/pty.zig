@@ -417,6 +417,9 @@ pub const PtySession = struct {
     win_started: std.Io.Event = .unset,
     win_status_ready: std.Io.Event = .unset,
     callback_mu: std.Io.Mutex = .init,
+    // A single input or VT reply may take several writes. Shutdown must
+    // remain able to wake a blocked writer without acquiring this lock.
+    write_mu: std.Io.Mutex = .init,
     win_hpc: if (is_windows) ?win_pty.HPCON else void = if (is_windows) null else {},
     win_in_write: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
     win_out_read: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
@@ -1405,9 +1408,11 @@ pub const PtySession = struct {
     }
 
     fn writeBytes(self: *PtySession, data: []const u8, source: enum { input, reply }) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.write_mu.lockUncancelable(io);
+        defer self.write_mu.unlock(io);
         if (self.closed.load(.acquire) or self.exited.load(.acquire) or self.detached.load(.acquire)) return error.Closed;
         if (source == .input) {
-            const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             self.loc.noteInput(data);
             self.mu.unlock(io);
@@ -3877,6 +3882,11 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
     const Pair = struct {
         extern "c" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, fds: *[2]c_int) c_int;
 
+        fn paste(sess: *PtySession, data: []const u8) void {
+            // The peer below checks the exact bytes and detects short writes.
+            sess.write(data) catch {};
+        }
+
         fn fill(fd: c_int) !usize {
             const chunk: [4096]u8 = @splat('x');
             var sent: usize = 0;
@@ -3909,21 +3919,31 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
     const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
     try t.expect(flags >= 0 and flags & nonblock != 0);
 
-    const filled = try Pair.fill(fds[0]);
+    // A paste longer than the socket buffer must not be split by a DA1 reply.
+    const text = try t.allocator.alloc(u8, 512 << 10);
+    defer t.allocator.free(text);
+    @memset(text, 'x');
+    const paste = (try sendInputAlloc(t.allocator, "paste", text, true)).?;
+    defer t.allocator.free(paste);
+    const writer = try std.Thread.spawn(shared.worker_thread, Pair.paste, .{ sess, paste });
+    defer writer.join();
+    errdefer sess.stop(true);
+    var peer = [_]std.posix.pollfd{.{ .fd = fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&peer, 2000) == 0) return error.MissingPtyInput;
     const reply = "\x1b[?62;22c";
     try t.expectEqual(3, std.c.write(fds[1], "\x1b[c", 3));
     try expectPtyOutput(sess, "\x1b[c");
-    const bytes = try t.allocator.alloc(u8, filled + reply.len);
+    const bytes = try t.allocator.alloc(u8, paste.len + reply.len);
     defer t.allocator.free(bytes);
     var pos: usize = 0;
     while (pos < bytes.len) {
-        var peer = [_]std.posix.pollfd{.{ .fd = fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
         if (try std.posix.poll(&peer, 2000) == 0) return error.MissingPtyReply;
         const n = std.c.read(fds[1], bytes[pos..].ptr, bytes.len - pos);
         if (n <= 0) return error.MissingPtyReply;
         pos += @intCast(n);
     }
-    try t.expectEqualStrings(reply, bytes[filled..]);
+    try t.expect(std.mem.eql(u8, paste, bytes[0..paste.len]));
+    try t.expectEqualStrings(reply, bytes[paste.len..]);
 
     _ = try Pair.fill(fds[0]);
     try t.expectEqual(4, std.c.write(fds[1], "\x1b[>c", 4));
