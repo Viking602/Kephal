@@ -11,6 +11,7 @@ pub const worker = @import("worker.zig");
 pub const worker_thread = @import("shared").worker_thread;
 pub const protocol = @import("protocol.zig");
 pub const model_name = @import("shared").model_name;
+pub const shell_preview = @import("shared").shell_preview;
 pub const shell_output = @import("shared").shell_output;
 pub const token_rate = @import("shared").token_rate;
 pub const session_reference = @import("shared").session_reference;

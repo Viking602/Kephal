@@ -650,15 +650,24 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
 // switches, without retaining command text, history arenas or UI state.
 // Plans and subagents still need the full path even when folded.
 fn foldedToolEdit(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry) !?bool {
-    if (e.Text.len > 8192 or e.OutputHead.len + e.OutputTail.len > 8192) return null;
+    // An explicit Shell title owns the invocation. Its output cannot turn
+    // it into another operation and need not be hashed or tokenized here.
+    const shell = b.app.shell_preview.title_prefix;
+    const command = b.same(e.Kind, "tool") and std.mem.startsWith(u8, e.Title, shell);
+    if (!command and (e.Text.len > 8192 or e.OutputHead.len + e.OutputTail.len > 8192)) return null;
     var key = b.id("chat.folded.tool");
-    for ([_][]const u8{ e.Kind, e.Title, e.Text, e.OutputHead, e.OutputTail }) |field| key = b.keyId(key, field);
+    key = b.keyId(b.keyId(key, e.Kind), e.Title);
+    if (!command) {
+        for ([_][]const u8{ e.Text, e.OutputHead, e.OutputTail }) |field| key = b.keyId(key, field);
+    }
     const edits = &f.s.timeline.folded_edits;
     if (edits.get(key)) |edit| return edit;
-    if (e.isSubagentEntry()) return null;
-    const info = try tools.classifyIn(scratch, e);
-    if (info.is_plan_update) return null;
-    const edit = info.category == .edit;
+    const edit = if (command) try tools.foldedShellEdit(scratch, e.Title[shell.len..]) else blk: {
+        if (e.isSubagentEntry()) return null;
+        const info = try tools.classifyIn(scratch, e);
+        if (info.is_plan_update) return null;
+        break :blk info.category == .edit;
+    };
     if (edits.count() >= 4096) edits.clearRetainingCapacity();
     try edits.put(f.s.allocator, key, edit);
     return edit;

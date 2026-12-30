@@ -754,221 +754,10 @@ fn categoryFor(e: b.p.Entry, raw_tool: []const u8, title: []const u8, doc: Paylo
     return .other;
 }
 
-fn nextWord(rest: *[]const u8) []const u8 {
-    const s = trim(rest.*);
-    if (s.len == 0) return "";
-    const quote = s[0] == '\'' or s[0] == '"';
-    const start: usize = @intFromBool(quote);
-    const end = if (quote) (std.mem.indexOfScalar(u8, s[1..], s[0]) orelse s.len - 1) + 1 else std.mem.indexOfAny(u8, s, " \t\r\n") orelse s.len;
-    rest.* = trim(s[@min(end + start, s.len)..]);
-    return s[start..end];
-}
-
-// Codex quotes a command as one shell word. A single PowerShell script can
-// alternate '...' and "..." fragments (including literal quote characters).
-// Decode the wrapper only, without expanding variables or evaluating the script.
-fn unquoteScript(a: A, raw: []const u8) ![]const u8 {
-    if (raw.len < 2 or (raw[0] != '\'' and raw[0] != '"')) return raw;
-    const end = raw[raw.len - 1];
-    if (end != '\'' and end != '"') return raw;
-    const fallback = if (raw[0] == end) raw[1 .. raw.len - 1] else raw;
-    if (std.mem.indexOf(u8, raw, "'\"") == null and std.mem.indexOf(u8, raw, "\"'") == null and
-        std.mem.indexOf(u8, raw, "\\\"") == null) return fallback;
-    var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
-    while (i < raw.len) {
-        const quote = raw[i];
-        if (quote != '\'' and quote != '"') return fallback;
-        i += 1;
-        while (i < raw.len and raw[i] != quote) : (i += 1) {
-            if (quote == '"' and raw[i] == '\\' and i + 1 < raw.len and
-                (raw[i + 1] == '"' or raw[i + 1] == '\\' or raw[i + 1] == '$')) i += 1;
-            try out.append(a, raw[i]);
-        }
-        if (i == raw.len) return fallback;
-        i += 1;
-    }
-    return out.items;
-}
-
-// Find a statement boundary outside quoted strings, e.g. $env:PATH="a;b".
-fn statement(rest: *[]const u8, separator: u8) []const u8 {
-    const src = rest.*;
-    var quote: u8 = 0;
-    var i: usize = 0;
-    while (i < src.len) : (i += 1) {
-        const ch = src[i];
-        if (quote != 0) {
-            if (quote == '"' and ch == '\\' and i + 1 < src.len) {
-                i += 1;
-            } else if (ch == quote) {
-                quote = 0;
-            }
-        } else if (ch == '"' or ch == '\'') {
-            quote = ch;
-        } else if (ch == separator or ch == '\n') {
-            rest.* = trim(src[i + 1 ..]);
-            return trim(src[0..i]);
-        }
-    }
-    rest.* = "";
-    return trim(src);
-}
-
-fn isPosixIdentStart(ch: u8) bool {
-    return std.ascii.isAlphabetic(ch) or ch == '_';
-}
-
-fn isPosixIdentChar(ch: u8) bool {
-    return std.ascii.isAlphanumeric(ch) or ch == '_';
-}
-
-/// True when `line` is solely a POSIX variable assignment (`NAME=VALUE`) with no
-/// trailing command on the same statement (so `FOO=1 pytest` is NOT skipped).
-fn isPosixAssignmentOnly(line: []const u8) bool {
-    if (line.len < 2 or !isPosixIdentStart(line[0])) return false;
-    var i: usize = 1;
-    while (i < line.len and isPosixIdentChar(line[i])) : (i += 1) {}
-    if (i >= line.len or line[i] != '=') return false;
-    i += 1;
-    var quote: u8 = 0;
-    var parens: usize = 0;
-    while (i < line.len) : (i += 1) {
-        const ch = line[i];
-        if (quote != 0) {
-            if (quote == '"' and ch == '\\' and i + 1 < line.len) {
-                i += 1;
-            } else if (ch == quote) {
-                quote = 0;
-            }
-        } else if (ch == '\\' and i + 1 < line.len) {
-            i += 1;
-        } else if (ch == '\'' or ch == '"') {
-            quote = ch;
-        } else if (ch == '(') {
-            parens += 1;
-        } else if (ch == ')' and parens > 0) {
-            parens -= 1;
-        } else if (parens == 0 and (ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n')) {
-            return false;
-        }
-    }
-    return true;
-}
-
-fn startsWithWord(line: []const u8, word: []const u8) bool {
-    if (!std.ascii.startsWithIgnoreCase(line, word)) return false;
-    return line.len == word.len or line[word.len] == ' ' or line[word.len] == '\t';
-}
-
-/// Non-substantive shell setup / preamble statement that should be skipped in
-/// previews whenever a real command follows it.
-fn isShellSetup(line: []const u8) bool {
-    if (line.len == 0) return true;
-    if (line[0] == '#') return true;
-    // Windows / PowerShell preamble
-    if (std.ascii.startsWithIgnoreCase(line, "[Console]::OutputEncoding") or
-        std.ascii.startsWithIgnoreCase(line, "[Console]::InputEncoding") or
-        std.ascii.startsWithIgnoreCase(line, "chcp 65001") or
-        std.ascii.startsWithIgnoreCase(line, "Get-Date -Format ") or
-        std.ascii.startsWithIgnoreCase(line, "Push-Location ") or
-        std.ascii.startsWithIgnoreCase(line, "Set-Location ")) return true;
-    // POSIX / Bash / Zsh preamble (e.g. Codex `umask 077; set -o pipefail; export ...; cd ...; date; <cmd>`)
-    if (startsWithWord(line, "umask") or
-        startsWithWord(line, "export") or
-        startsWithWord(line, "unset") or
-        startsWithWord(line, "readonly") or
-        startsWithWord(line, "typeset") or
-        startsWithWord(line, "declare") or
-        startsWithWord(line, "local") or
-        startsWithWord(line, "setopt") or
-        startsWithWord(line, "unsetopt") or
-        startsWithWord(line, "shopt") or
-        startsWithWord(line, "cd") or
-        startsWithWord(line, "pushd") or
-        startsWithWord(line, "popd") or
-        startsWithWord(line, "date")) return true;
-    if (std.mem.startsWith(u8, line, "set -") or std.mem.startsWith(u8, line, "set +")) return true;
-    if (isPosixAssignmentOnly(line)) return true;
-    return false;
-}
-
-/// Split `head && tail` at the first unquoted `&&` so leading setup chains like
-/// `umask 077 && set -e && cd /repo && rg foo` skip to the real command.
-fn splitAndPrefix(line: []const u8) ?struct { head: []const u8, tail: []const u8 } {
-    var quote: u8 = 0;
-    var i: usize = 0;
-    while (i + 1 < line.len) : (i += 1) {
-        const ch = line[i];
-        if (quote != 0) {
-            if (quote == '"' and ch == '\\' and i + 1 < line.len) {
-                i += 1;
-            } else if (ch == quote) {
-                quote = 0;
-            }
-        } else if (ch == '\'' or ch == '"') {
-            quote = ch;
-        } else if (ch == '&' and line[i + 1] == '&') {
-            return .{ .head = trim(line[0..i]), .tail = trim(line[i + 2 ..]) };
-        }
-    }
-    return null;
-}
-
-fn commandPreview(script: []const u8) []const u8 {
-    var rest = trim(script);
-    while (rest.len > 0) {
-        // A PowerShell here-string is data. Use its pipeline consumer.
-        if (rest.len >= 3 and rest[0] == '@' and (rest[1] == '\'' or rest[1] == '"') and (rest[2] == '\n' or rest[2] == '\r')) {
-            const end = [_]u8{ '\n', rest[1], '@' };
-            if (std.mem.indexOf(u8, rest, &end)) |stop| {
-                rest = trim(rest[stop + end.len ..]);
-                if (std.mem.startsWith(u8, rest, "|")) rest = trim(rest[1..]);
-                continue;
-            }
-        }
-        var line = statement(&rest, ';');
-        if (line.len == 0) continue;
-        while (splitAndPrefix(line)) |pair| {
-            if (pair.tail.len == 0 or !isShellSetup(pair.head)) break;
-            line = pair.tail;
-        }
-        if (rest.len > 0 and isShellSetup(line)) continue;
-        if (line[0] == '$') {
-            if (std.mem.indexOfScalar(u8, line, '=')) |eq| {
-                const key = trim(line[1..eq]);
-                if (std.mem.indexOfAny(u8, key, " \t|()") == null) {
-                    const rhs = trim(line[eq + 1 ..]);
-                    // Preserve the operation in "$lines = Get-Content ...".
-                    if (std.ascii.startsWithIgnoreCase(rhs, "Get-") or std.ascii.startsWithIgnoreCase(rhs, "Select-String ") or
-                        std.ascii.startsWithIgnoreCase(rhs, "rg ")) return firstLine(rhs);
-                    if (rest.len > 0) continue;
-                }
-            }
-        }
-        if (std.ascii.startsWithIgnoreCase(line, "[void](") and line[line.len - 1] == ')') line = trim(line[7 .. line.len - 1]);
-        if (std.ascii.startsWithIgnoreCase(line, "try {")) line = trim(line[5..]);
-        if (std.mem.startsWith(u8, line, "& ")) line = trim(line[2..]);
-        if (line.len > 0) return firstLine(line);
-    }
-    return firstLine(script);
-}
-
-fn shellCommand(a: A, raw: []const u8, command: *ToolInfo) ![]const u8 {
-    const script = trim(raw);
-    var rest = script;
-    const exe = executableName(nextWord(&rest));
-    if (oneOf(exe, &.{ "powershell", "pwsh", "cmd", "bash", "sh", "zsh", "fish" })) {
-        command.tool_name = if (nameIs(exe, "powershell")) "PowerShell" else exe;
-        while (rest.len > 0) {
-            const flag = nextWord(&rest);
-            if (oneOf(flag, &.{ "-command", "-lc", "-c", "/c", "/k" })) {
-                return commandPreview(try unquoteScript(a, rest));
-            }
-        }
-    }
-    return commandPreview(script);
-}
+const shell_preview = b.app.shell_preview;
+const nextWord = shell_preview.nextWord;
+const statement = shell_preview.statement;
+const executableName = shell_preview.executableName;
 
 // Preserve quoted operands. Never expand globs or environment variables into
 // purported filenames. Comma braces have bounded, purely lexical expansion.
@@ -1002,11 +791,6 @@ fn expandOperand(a: A, paths: *std.ArrayList([]const u8), word: []const u8, dept
     return true;
 }
 
-fn executableName(word: []const u8) []const u8 {
-    const exe = std.fs.path.basenameWindows(word);
-    return if (std.ascii.endsWithIgnoreCase(exe, ".exe")) exe[0 .. exe.len - 4] else exe;
-}
-
 fn shellOperation(exe: []const u8) ToolCategory {
     if (oneOf(exe, &.{ "set-content", "add-content", "out-file", "new-item", "remove-item", "move-item", "copy-item", "rename-item" })) return .edit;
     if (oneOf(exe, &.{ "sed", "cat", "nl", "head", "tail", "less", "more", "bat", "get-content", "gc", "type" })) return .read;
@@ -1033,9 +817,15 @@ fn bareCommand(title: []const u8) bool {
     });
 }
 
-fn shellInfo(a: A, raw: []const u8) !ToolInfo {
+pub fn foldedShellEdit(a: A, raw: []const u8) !bool {
+    return (try shellInfo(a, raw, true)).category == .edit;
+}
+
+fn shellInfo(a: A, raw: []const u8, comptime edits_only: bool) !ToolInfo {
     var command = info(.shell);
-    var cmd = try shellCommand(a, raw, &command);
+    const parsed = try shell_preview.parse(a, raw);
+    if (parsed.tool.len > 0) command.tool_name = parsed.tool;
+    var cmd = parsed.command;
     // Only a literal write command in the pipeline denotes an edit. A
     // quoted search expression or output containing its name does not.
     var pipeline = cmd;
@@ -1068,6 +858,7 @@ fn shellInfo(a: A, raw: []const u8) !ToolInfo {
         }
         return command;
     }
+    if (edits_only) return command;
     const sed = nameIs(exe, "sed");
     const read = op == .read;
     const search = op == .search;
@@ -1566,7 +1357,7 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
             .verb_en = if (steps) "Update plan" else "Manage task",
             .verb_zh = if (steps) "更新计划" else "管理任务",
         };
-        if (bareCommand(title)) return shellInfo(a, title);
+        if (bareCommand(title)) return shellInfo(a, title, false);
     }
     var text = e.Text;
     // Some archived entries put the argument object directly after the tool name.
@@ -1647,7 +1438,7 @@ pub fn classifyIn(a: A, e: b.p.Entry) !ToolInfo {
                 for (v.array.items) |word| if (word == .string) try words.append(a, word.string);
                 cmd = try std.mem.join(a, " ", words.items);
             }
-            result = try shellInfo(a, cmd);
+            result = try shellInfo(a, cmd, false);
             if (!oneOf(tool, &.{ "shell", "commandExecution", "execute" })) {
                 // Preserve the actual tool name when the runtime supplies one.
                 result.tool_name = tool;

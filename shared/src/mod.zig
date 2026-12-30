@@ -8,6 +8,7 @@ pub const json_raw = @import("json_raw.zig");
 pub const model_name = @import("model_name.zig");
 pub const protocol = @import("protocol.zig");
 pub const session_reference = @import("session_reference.zig");
+pub const shell_preview = @import("shell_preview.zig");
 pub const shell_output = @import("shell_output.zig");
 pub const token_rate = @import("token_rate.zig");
 pub const shm_ring = @import("shm_ring.zig");
@@ -67,6 +68,7 @@ test {
     _ = protocol;
     _ = session_reference;
     _ = shell_output;
+    _ = shell_preview;
     _ = token_rate;
     _ = shm_ring;
     _ = transport;
