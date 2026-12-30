@@ -282,20 +282,21 @@ pub fn populateNative(db: Db, base: git.Base, root: Str, index_root: Str, workin
     defer scratch.deinit();
     var cloned: usize = 0;
     var pending: std.ArrayList(Str) = .empty;
-    if (allow_clone and clone.supported and base.protection != .files and
-        (fs.inode(base.source.path) catch null) == base.source.inode)
-    {
-        const baseline = if (eq(base.root, index_root)) index else try tree.list(db, base.root);
-        for (index) |entry| {
-            defer _ = scratch.reset(.retain_capacity);
-            if (tree.Entry.matches(entry, tree.find(baseline, entry.path)) and tree.Entry.matches(entry, tree.find(work, entry.path)) and
-                try clone.tracked(scratch.allocator(), db, base, root, entry))
-            {
-                cloned += 1;
-            } else try pending.append(db.a, entry.path);
-        }
+    const can_clone = allow_clone and clone.supported and base.protection != .files and
+        (fs.inode(base.source.path) catch null) == base.source.inode;
+    const baseline = if (!can_clone or eq(base.root, index_root)) index else try tree.list(db, base.root);
+    for (index) |entry| {
+        defer _ = scratch.reset(.retain_capacity);
+        // Leave index-only paths staged. Creating them on disk would leave
+        // directories in the way when a working file replaces a subtree.
+        const current = tree.find(work, entry.path) orelse continue;
+        if (can_clone and tree.Entry.matches(entry, current) and tree.Entry.matches(entry, tree.find(baseline, entry.path)) and
+            try clone.tracked(scratch.allocator(), db, base, root, entry))
+        {
+            cloned += 1;
+        } else try pending.append(db.a, entry.path);
     }
-    if (cloned == 0) {
+    if (pending.items.len == index.len) {
         _ = try git.cmd(db.a, root, &.{ "checkout-index", "--all" });
     } else {
         // Bound both argument count and encoded size, including long paths.
@@ -308,9 +309,6 @@ pub fn populateNative(db: Db, base: git.Base, root: Str, index_root: Str, workin
             _ = try git.cmd(db.a, root, try std.mem.concat(db.a, Str, &.{ &.{ "checkout-index", "--" }, pending.items[start..end] }));
             start = end;
         }
-    }
-    for (index) |entry| {
-        if (tree.find(work, entry.path) == null) try files.replace(db, base, root, entry.path, entry, null);
     }
     for (work) |entry| {
         const old = tree.find(index, entry.path);

@@ -239,6 +239,22 @@ test "agenticFS borrowed baseline uses an owned direct ref and fails closed on r
     try t.expectError(error.AgenticBaseUnavailable, entry.read(p.db, base));
 }
 
+test "agenticFS Git export keeps an indexed subtree when the worktree replaces it with a file" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const f = try Fixture.init(arena.allocator(), "afs-file-over-tree");
+    defer f.deinit();
+    const p = try openEnabled(f, .copy);
+    defer p.close();
+    const first = try p.create(.{ .thread_id = "t", .request_id = "start" });
+    const dir = (try tree.lookup(p.db, first.workspace.root, "src")).?;
+    const deleted = try p.edit(first.binding, 1, "remove", &.{.{ .action = .delete, .path = "src", .expected_digest = dir.id }});
+    _ = try p.edit(first.binding, deleted.revision, "replace", &.{.{ .path = "src", .expected_digest = "", .content = "single file" }});
+    const ex = try afs.recovery.exportSource(p, first.binding, "export", &.{});
+    try t.expectEqualStrings("single file", (try afs.files.read(p.a, ex.path, "src")).?.bytes);
+    try t.expectEqualStrings("src/main.txt", try git.cmd(p.a, ex.path, &.{ "ls-files", "--", "src" }));
+}
+
 test "agenticFS explicitly carries separate index and working versions without importing ignored or unrelated files" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -962,7 +978,8 @@ test "agenticFS tracked private names require host approval before protection an
     const f = try Fixture.init(arena.allocator(), "afs-sensitive");
     defer f.deinit();
     try f.write("src/.env.local", "private fixture");
-    _ = try f.command(&.{ "add", "-f", "src/.env.local" });
+    try f.write("src/.aws/name", "scoped fixture");
+    _ = try f.command(&.{ "add", "-f", "src/.env.local", "src/.aws/name" });
     _ = try f.command(&.{ "commit", "-qm", "configuration" });
     const refs = try f.command(&.{"show-ref"});
     const p = try openEnabled(f, .borrow);
@@ -973,10 +990,15 @@ test "agenticFS tracked private names require host approval before protection an
     try t.expectEqual(0, (try p.db.keys("base")).len);
     try tree.setApprovals(p.db, &.{".env.local"});
     try t.expectError(error.SourceApprovalRequired, p.create(request));
-    try tree.setApprovals(p.db, &.{"src/.env.local"});
+    try tree.setApprovals(p.db, &.{ "src/.env.local", "src/.aws/name" });
     const first = try p.create(request);
     const pin = try afs.maintenance.pin(p, first.binding, "pin", "source approval", &.{});
     try tree.setApprovals(p.db, &.{});
+    const base = try p.baseOf(first.workspace);
+    const original = first.workspace.root;
+    const dir = (try tree.lookup(p.db, original, "src/.aws")).?;
+    try t.expectError(error.SourceApprovalRequired, tree.edit(p.db, base, original, &.{.{ .action = .rename, .path = "src/.env.local", .to = "public", .expected_digest = &fs.hash("private fixture") }}));
+    try t.expectError(error.SourceApprovalRequired, tree.edit(p.db, base, original, &.{.{ .action = .rename, .path = "src/.aws", .to = "other", .expected_digest = dir.id }}));
     try t.expectError(error.SourceApprovalRequired, p.create(.{ .thread_id = "t", .request_id = "from-pin", .checkpoint_id = pin.id }));
     try t.expectError(error.SourceApprovalRequired, p.create(.{ .thread_id = "t", .request_id = "root", .source_id = "" }));
     try t.expectEqual(1, (try p.list()).len);

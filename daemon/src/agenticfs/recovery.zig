@@ -224,6 +224,31 @@ pub fn separateIndex(w: Workspace, base: afs.git.Base) bool {
     return base.protection == .native and base.source.commit.len != 0 and !fs.eq(w.root, w.index_root);
 }
 
+// A Git export can become the only copy after release. checkout-index and
+// the private repository have their own writers. Flush them before publishing
+// the export receipt, without following links into the user's filesystem.
+fn syncGitExport(parent: Dir, name: Str, depth: usize) anyerror!void {
+    if (depth > 160) return error.InvalidAgenticPath;
+    var dir = try parent.openDir(io(), name, .{ .follow_symlinks = false, .iterate = true });
+    defer dir.close(io());
+    var it = dir.iterate();
+    while (try it.next(io())) |entry| switch (entry.kind) {
+        .directory => try syncGitExport(dir, entry.name, depth + 1),
+        .file => {
+            const file = try dir.openFile(io(), entry.name, .{
+                .follow_symlinks = false,
+                .allow_directory = false,
+                .mode = if (fs.windows) .read_write else .read_only,
+            });
+            defer file.close(io());
+            try file.sync(io());
+        },
+        .sym_link => {}, // The containing directory persists the link itself.
+        else => return error.UnsupportedAgenticFile,
+    };
+    try afs.files.syncDir(dir);
+}
+
 /// Explicit source + index export. Native work and staged snapshots share
 /// a single publication directory when both are needed. Never overwrite
 /// an existing directory or include unapproved private files, refs or caches.
@@ -246,11 +271,15 @@ pub fn exportSource(p: Project, b: afs.Binding, request_id: Str, new_files: []co
         defer dir.close(io());
         try afs.files.syncDir(dir);
     }
-    if (base.protection != .native) _ = try afs.git.cmd(p.a, temp, &.{ "fsck", "--full", "--no-dangling", "--no-reflogs" });
+    if (base.protection != .native) {
+        _ = try afs.git.cmd(p.a, temp, &.{ "fsck", "--full", "--no-dangling", "--no-reflogs" });
+        try syncGitExport(.cwd(), temp, 0);
+    }
     try Dir.cwd().renamePreserve(temp, .cwd(), path, io());
     var parent = try Dir.cwd().openDir(io(), std.fs.path.dirname(path).?, .{ .iterate = true });
     defer parent.close(io());
     try afs.files.syncDir(parent);
+    try afs.lifecycle.syncParent(std.fs.path.dirname(path).?);
     const result = Export{
         .path = if (separate) try fs.join(p.a, path, "work") else path,
         .index_path = if (separate) try fs.join(p.a, path, "index") else "",

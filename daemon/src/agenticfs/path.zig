@@ -148,18 +148,20 @@ pub fn validateLink(path: Str, target: Str) !void {
 /// check its prefix, and later follow a potentially changed symlink.
 pub fn parent(root: Str, path: Str, mode: enum { read, modify, create }) !Dir {
     try validate(path);
-    // Zig opens non-iterable directories with O_PATH on Linux. Keep that
-    // lightweight handle for traversal, but fsync needs a readable parent.
+    // Linux O_PATH handles cannot be synced. Creation may also need to
+    // persist a new entry in any of the intermediate directories.
+    const creating = mode == .create;
     const syncable = mode != .read and builtin.os.tag == .linux;
     var it = std.mem.tokenizeScalar(u8, std.fs.path.dirnamePosix(path) orelse "", '/');
-    var dir = try Dir.cwd().openDir(io(), root, .{ .follow_symlinks = false, .iterate = syncable and it.peek() == null });
+    var dir = try Dir.cwd().openDir(io(), root, .{ .follow_symlinks = false, .iterate = syncable and (creating or it.peek() == null) });
     errdefer dir.close(io());
     while (it.next()) |part| {
-        if (mode == .create) dir.createDir(io(), part, .default_dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return err,
-        };
-        const next = try dir.openDir(io(), part, .{ .follow_symlinks = false, .iterate = syncable and it.peek() == null });
+        if (creating) {
+            if (dir.createDir(io(), part, .default_dir)) |_| {
+                try @import("files.zig").syncDir(dir);
+            } else |err| if (err != error.PathAlreadyExists) return err;
+        }
+        const next = try dir.openDir(io(), part, .{ .follow_symlinks = false, .iterate = syncable and (creating or it.peek() == null) });
         dir.close(io());
         dir = next;
     }

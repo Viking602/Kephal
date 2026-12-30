@@ -410,6 +410,9 @@ pub fn edit(db: Db, base: git.Base, root: Str, changes: []const Change) !Str {
     for (changes) |change| {
         const path = change.path;
         const old = try r.get(root, path);
+        // Moving a leaf retains its bytes even if the new name is unrestricted.
+        if (change.action == .rename and old != null and old.?.mode != .directory)
+            try authorize(db, path);
         if (old) |entry| {
             if (!eq(change.expected_digest, try entry.digest(db, base))) return error.DigestMismatch;
         } else if (change.expected_digest.len != 0) return error.DigestMismatch;
@@ -430,6 +433,7 @@ pub fn edit(db: Db, base: git.Base, root: Str, changes: []const Change) !Str {
                     // Only a directory move needs to inspect the descendants.
                     // A relative link may now have too few parent components.
                     for (try list(db, entry.id)) |leaf| {
+                        try authorize(db, try std.fmt.allocPrint(db.a, "{s}/{s}", .{ path, leaf.path }));
                         const to = try std.fmt.allocPrint(db.a, "{s}/{s}", .{ change.to, leaf.path });
                         try checkMoved(db, base, &sensitive, leaf, to);
                     }
