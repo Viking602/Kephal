@@ -88,10 +88,7 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
     var enabled_names: std.StringArrayHashMapUnmanaged(void) = .empty;
     const items = try ext.discoverSkillItems(a, &settings, home, root, .paths);
     for (items) |sk| {
-        if (ext.skillEnabled(sk, project, rt)) {
-            if (pi) try allowed.append(a, sk.skill_file);
-            continue;
-        }
+        if (ext.skillEnabled(sk, project, rt)) continue;
         try denied.add(a, sk.skill_file);
         if (by_name) {
             try addName(a, &names, std.fs.path.basename(sk.path));
@@ -103,14 +100,17 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
     // A name-only loader cannot select one copy without also authorizing
     // a disabled namesake. The path-scoped catalog remains authoritative.
     var name_conflict = false;
-    if (by_name) {
+    if (by_name or pi) {
         for (names.keys()) |name| try denied.names.put(a, try std.ascii.allocLowerString(a, name), {});
         for (items) |sk| {
             if (!ext.skillEnabled(sk, project, rt)) continue;
             const name = try manifestName(a, sk);
-            if (denied.names.contains(try std.ascii.allocLowerString(a, name))) {
+            if (std.mem.startsWith(u8, name, "__")) continue;
+            if (pi) {
+                try allowed.append(a, sk.skill_file);
+            } else if (denied.names.contains(try std.ascii.allocLowerString(a, name))) {
                 name_conflict = true;
-            } else if (dim and !std.mem.startsWith(u8, name, "__")) {
+            } else if (dim) {
                 try addName(a, &enabled_names, name);
             }
         }
@@ -247,6 +247,29 @@ test "Codex skill exclusions follow the saved switch, project and runtime withou
     const other = (try resolve(a, dir, override, home, wt, wt, "codex")).codex_config;
     const global = try std.json.parseFromSliceLeaky(@TypeOf(parsed), a, other, .{});
     try t.expectEqual(@as(usize, 3), global.skills.config.len);
+}
+
+test "Pi admits public manifest names even under private-looking directory names" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2]Str{ .{ "off", "off" }, .{ "__private", "__private" }, .{ "other", "__internal" }, .{ "__alias", "public" } }) |item| {
+        const dir = try std.fs.path.join(a, &.{ ".agents/skills", item[0] });
+        try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{
+            .sub_path = try std.fs.path.join(a, &.{ dir, "SKILL.md" }),
+            .data = try std.fmt.allocPrint(a, "---\nname: {s}\n---\n", .{item[1]}),
+        });
+    }
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const plan = try resolve(a, ":memory:",
+        \\{"shared_skill_overrides":{"shared:off":{"disabled":true}}}
+    , home, "", "", "pi");
+    try t.expectEqual(1, plan.allowed_files.len);
+    try t.expectEqualStrings("__alias", std.fs.path.basename(std.fs.path.dirname(plan.allowed_files[0]).?));
 }
 
 test "skill switches preserve path identity and flag ambiguous native names" {
