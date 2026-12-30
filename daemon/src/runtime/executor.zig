@@ -5,6 +5,7 @@
 //! forwards image/file attachments, captures stderr diagnostics, persists bound ProviderIDs,
 //! and broadcasts events.
 const std = @import("std");
+const OpenCodeTools = @import("opencode_tools.zig");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const build_info = @import("../build_info.zig");
@@ -4244,6 +4245,8 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         }
     }
 
+    var tools = OpenCodeTools{ .a = a, .session = session_id, .sink = .{ .ctx = sink, .emit_fn = LiveSink.onEvent } };
+    defer tools.deinit();
     var part_lens: std.StringHashMapUnmanaged(usize) = .empty;
     defer {
         var it = part_lens.keyIterator();
@@ -4271,8 +4274,9 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         if (parsed.value != .object) continue;
         const ev_type = jsonObjStr(parsed.value.object, "type");
         const props = ocObject(parsed.value.object, "data") orelse continue;
-        if (!std.mem.eql(u8, jsonObjStr(props, "sessionID"), session_id)) continue;
         const eq = std.mem.eql;
+
+        if (try tools.consume(ev_type, props)) continue;
         if (eq(u8, ev_type, "session.inbox.delivered") and std.mem.startsWith(u8, jsonObjStr(props, "inboxID"), opencode.steer_prefix)) {
             // The previous model call can still stream after the POST. Split
             // only once OpenCode actually delivers the new user message.
@@ -4307,20 +4311,6 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 slot.value_ptr.* += val.len - offset;
             }
             if (ending) LiveSink.onEvent(sink, .{ .kind = if (reasoning) .reasoning_end else .text_end });
-        } else if (eq(u8, ev_type, "session.tool.input.started")) {
-            LiveSink.onEvent(sink, .{ .kind = .tool_start, .id = jsonObjStr(props, "id"), .title = jsonObjStr(props, "name"), .status = "inProgress" });
-            LiveSink.onEvent(sink, .{ .kind = .stream_pause });
-        } else if (eq(u8, ev_type, "session.tool.success") or eq(u8, ev_type, "session.tool.failed")) {
-            const failed = eq(u8, ev_type, "session.tool.failed");
-            var output = jsonObjStr(ocObject(props, "error"), "message");
-            if (props.get("content")) |arr| if (arr == .array and !failed) {
-                for (arr.array.items) |item| {
-                    if (item != .object) continue;
-                    output = jsonObjStr(item.object, "text");
-                    if (output.len > 0) break;
-                }
-            };
-            LiveSink.onEvent(sink, .{ .kind = .tool_end, .id = jsonObjStr(props, "id"), .text = output, .status = if (failed) "failed" else "completed", .replace = true });
         } else if (eq(u8, ev_type, "session.step.ended")) {
             LiveSink.onEvent(sink, .{ .kind = .stream_pause });
             if (props.get("tokens")) |tv| if (tv == .object) {
