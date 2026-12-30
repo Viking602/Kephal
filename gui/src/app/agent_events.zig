@@ -107,7 +107,15 @@ fn swarmEvent(text: Str) Event {
     const Swarm = struct { action: Str = "" };
     var bytes: [512]u8 = undefined;
     var stack = std.heap.FixedBufferAllocator.init(&bytes);
-    const sw = std.json.parseFromSliceLeaky(Swarm, stack.allocator(), text, .{ .ignore_unknown_fields = true }) catch return .control;
+    // ACP appends output to the call. Read exactly one argument object,
+    // leaving both plain output and any subsequent JSON untouched.
+    var scanner = std.json.Scanner.initCompleteInput(stack.allocator(), text);
+    defer scanner.deinit();
+    const sw = std.json.innerParse(Swarm, stack.allocator(), &scanner, .{
+        .ignore_unknown_fields = true,
+        .max_value_len = text.len,
+        .allocate = .alloc_if_needed,
+    }) catch return .control;
     if (nameIs(sw.action, "add")) return .delegate;
     return .control;
 }
@@ -157,6 +165,10 @@ test "only tool identities can delegate, never command text, output, argument na
     try expect(Event.control, classify("tool", "mcp__kephal__subagent_close", ""));
     try expect(Event.control, classify("tool", "manage_subagents", "{\"Action\":\"kill\",\"ConversationIds\":[\"c1\"]}"));
     try expect(Event.delegate, classify("tool", "swarm", "{\"action\":\"add\",\"name\":\"worker\",\"brief\":\"Check\"}"));
+    try expect(Event.delegate, classify("tool", "swarm", "{\"action\":\"add\",\"brief\":\"nested } brace\"}\nstarted"));
+    try expect(Event.delegate, classify("tool", "swarm", "{\"action\":\"add\"}\n{\"action\":\"kill\"}"));
+    try expect(Event.control, classify("tool", "swarm", "{\"action\":\"kill\"}\n{\"action\":\"add\"}"));
+    try expect(Event.control, classify("tool", "swarm", "{\"action\":\nnot-json"));
     try expect(Event.control, classify("tool", "swarm", "{\"action\":\"kill\",\"name\":\"worker\"}"));
     try expect(Event.delegate, classify("tool", "run_workflow", "{\"Description\":\"Audit\"}"));
     try expect(Event.control, classify("tool", "define_subagent", "{\"Name\":\"reviewer\"}"));
