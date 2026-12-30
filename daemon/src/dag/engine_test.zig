@@ -1342,4 +1342,33 @@ test "dag: a claude agent node runs in the run cwd, and a failed start names the
         try std.testing.expect(std.mem.indexOf(u8, log, "working directory") != null);
         try std.testing.expect(std.mem.indexOf(u8, log, gone) != null);
     }
+
+    // An isolated project normally creates an AgenticFS checkout. A DAG
+    // already selected its directory and shares it across all node kinds.
+    try tmp.dir.createDirPath(io(), "project");
+    try tmp.dir.writeFile(io(), .{ .sub_path = "project/file", .data = "project" });
+    const project = try std.fs.path.join(a, &.{ root, "project" });
+    defer a.free(project);
+    {
+        const json = try std.json.Stringify.valueAlloc(a, .{ .ID = "isolated", .Path = project, .WorkspaceMode = "isolated" }, .{});
+        defer a.free(json);
+        e.d.actor_mu.lockUncancelable(io());
+        defer e.d.actor_mu.unlock(io());
+        try e.d.store.upsertProject("isolated", project, json);
+    }
+    a.free(try e.call("agenticfs.configure", "{\"enabled\":true}"));
+    try tmp.dir.deleteFile(io(), "turn_cwd");
+    const start = try Snap.parse(try e.callf("dag.run.start", "{{\"target\":\"ask\",\"project_id\":\"isolated\",\"cwd\":\"{s}\"}}", .{work}));
+    defer start.deinit();
+    const done = try e.wait(start.run().id, 30);
+    defer done.deinit();
+    const actual = try tmp.dir.readFileAlloc(io(), "turn_cwd", a, .limited(4096));
+    defer a.free(actual);
+    try std.testing.expectEqualStrings(work, std.mem.trim(u8, actual, " \r\n"));
+    const thread_id = done.parsed.value.attempts.?[0].thread_id;
+    e.d.actor_mu.lockUncancelable(io());
+    defer e.d.actor_mu.unlock(io());
+    const dir = (try e.d.store.resolveWorkspaceDirAlloc("isolated", thread_id)).?;
+    defer e.d.store.allocator.free(dir);
+    try std.testing.expectEqualStrings(work, dir);
 }

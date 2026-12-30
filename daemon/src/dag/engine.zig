@@ -1646,23 +1646,21 @@ fn ensureHeadlessProject(eng: *Engine) !void {
     try st.upsertProject(headless_project, path, json);
 }
 
-/// Mark the thread of an agent node: role "dag-node", and the run cwd as its
-/// Worktree, so the turn runs in the run cwd (Go dagAgentRunner: Worktree =
-/// attempt.Cwd). Without it the turn runs in the project path. The headless
-/// project path of a Go store is the placeholder "__dag_headless__".
-fn markThreadRole(eng: *Engine, thread_id: []const u8, cwd: []const u8) void {
+/// Both the executor (thread JSON) and file RPCs (worktree column) must use
+/// the run directory, including for legacy "__dag_headless__" projects.
+fn bindRunDirectory(eng: *Engine, thread_id: []const u8, cwd: []const u8) !void {
+    if (cwd.len == 0) return;
     const st = eng.store();
     const a = eng.allocator;
-    const raw = (st.getThreadJsonAlloc(thread_id) catch return) orelse return;
+    const raw = (try st.getThreadJsonAlloc(thread_id)) orelse return error.NotFound;
     defer st.allocator.free(raw);
-    var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     defer parsed.deinit();
-    if (parsed.value != .object) return;
-    parsed.value.object.put(parsed.arena.allocator(), "Role", .{ .string = "dag-node" }) catch return;
-    if (cwd.len > 0) parsed.value.object.put(parsed.arena.allocator(), "Worktree", .{ .string = cwd }) catch return;
-    const out = std.json.Stringify.valueAlloc(a, parsed.value, .{}) catch return;
+    if (parsed.value != .object) return error.InvalidState;
+    try parsed.value.object.put(parsed.arena.allocator(), "Worktree", .{ .string = cwd });
+    const out = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
     defer a.free(out);
-    st.updateThreadJson(thread_id, out) catch {};
+    try st.updateWorkspaceThread(thread_id, cwd, out);
 }
 
 fn rpcId(a: Allocator, d: *Daemon, method: []const u8, params: []const u8) ![]u8 {
@@ -1690,7 +1688,17 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
         defer d.actor_mu.unlock(io);
         ensureHeadlessProject(eng) catch |e| return errRes(a, "headless project", e);
     }
-    const tparams = std.json.Stringify.valueAlloc(a, .{ .ProjectID = project, .Title = req.title, .Runtime = req.runtime, .Model = req.model, .Effort = req.effort }, .{}) catch |e| return errRes(a, "params", e);
+    // The DAG already selected a shared run directory. Inheriting the project's
+    // isolation default would allocate a separate checkout for every node.
+    const tparams = std.json.Stringify.valueAlloc(a, .{
+        .ProjectID = project,
+        .Title = req.title,
+        .Runtime = req.runtime,
+        .Model = req.model,
+        .Effort = req.effort,
+        .Role = "dag-node",
+        .WorkspaceMode = "local",
+    }, .{}) catch |e| return errRes(a, "params", e);
     defer a.free(tparams);
     const thread_id = rpcId(a, d, "thread.create", tparams) catch |e| return errRes(a, "thread.create", e);
     // The job arena copy outlives res.thread_id, which workerMain frees before onJobDone.
@@ -1698,7 +1706,11 @@ fn runAgentTurn(eng: *Engine, job: *Job, req: AgentJob) AgentResult {
     {
         d.actor_mu.lockUncancelable(io);
         defer d.actor_mu.unlock(io);
-        markThreadRole(eng, thread_id, req.cwd);
+        bindRunDirectory(eng, thread_id, req.cwd) catch |e| {
+            var r = errRes(a, "DAG working directory", e);
+            r.thread_id = thread_id;
+            return r;
+        };
         job.agent_thread_id = bound_thread;
     }
     const sparams = std.json.Stringify.valueAlloc(a, .{ .ThreadID = thread_id, .Text = req.prompt }, .{}) catch |e| {
