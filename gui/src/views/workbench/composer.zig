@@ -608,6 +608,16 @@ pub fn findPermissionMode(mode: []const u8) PermMode {
     return perm_modes[3];
 }
 
+fn permissionDisplay(f: *b.Frame) struct { icon: w.IconId, label: []const u8 } {
+    const pm = if (f.s.machines.host) |host| blk: {
+        if (!host.control) return .{ .icon = .lock, .label = f.s.tr("Read only", "只读") };
+        const remote = std.mem.trim(u8, f.thread.PermissionMode, " \t\r\n");
+        if (remote.len == 0) return .{ .icon = .monitor, .label = f.s.tr("Host policy", "主机权限") };
+        break :blk findPermissionMode(normalizePermissionMode(remote));
+    } else findPermissionMode(activePermissionMode(f));
+    return .{ .icon = pm.icon, .label = f.s.tr(pm.en, pm.zh) };
+}
+
 fn activeServiceTier(f: *b.Frame, row: ?models.Row) []const u8 {
     const d = f.s.compose.draft();
     if (d.tier_bytes.items.len > 0) return d.tier_bytes.items;
@@ -2391,21 +2401,22 @@ const Toolbar = struct {
 
     const tool_gap: f32 = 2;
     const workspace_div_space: f32 = 14; // 5 gap + 1 hairline + 8 gap
-    const menu_pad: f32 = 54; // symmetric pad_x 10 + icon 15 + gap 5 + gap 4 + chevron 10 + pad_x 10
-    fn menu(c: *b.C, r: b.R, icon: w.IconId, label: []const u8, ink: w.Color, key: u64, open: bool) !void {
+    const label_pad: f32 = 20 + icon_size + 5;
+    fn menu(c: *b.C, r: b.R, icon: w.IconId, label: []const u8, ink: w.Color, key: u64, open: ?bool) !void {
         if (r.w <= height + 0.5) return c.icon(icon, centered(r, icon_size), ink);
         const pad_x: f32 = 10;
         const inner = r.inset(.symmetric(@min(pad_x, r.w * 0.25), 0));
         const gap_l: f32 = 5;
-        const gap_r: f32 = 4;
-        const chev_w: f32 = 10;
+        const gap_r: f32 = if (open == null) 0 else 4;
+        const chev_w: f32 = if (open == null) 0 else 10;
         const avail_tw = @max(0, inner.w - icon_size - gap_l - gap_r - chev_w);
         const tw = @min(avail_tw, try b.textWidth(c, label, 12, .medium));
         const content_w = icon_size + gap_l + tw + gap_r + chev_w;
         const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
         try c.icon(icon, glyph(r, start_x, icon_size), ink);
         try c.labelWeight(rect(start_x + icon_size + gap_l, r.y, @min(avail_tw, tw + 1), r.h), label, 12, .medium, ink, false);
-        const turn = try c.tweenInteractive(key, if (open) 1 else 0, 0.16, .easeOut);
+        const expanded = open orelse return;
+        const turn = try c.tweenInteractive(key, if (expanded) 1 else 0, 0.16, .easeOut);
         try b.live_shimmer.paintDownChevron(c, glyph(r, start_x + icon_size + gap_l + tw + gap_r, chev_w), turn, ink);
     }
 
@@ -2577,6 +2588,39 @@ test "composer effort gauge and quick config use identical gradients across them
             }
         }
     }
+}
+
+test "remote permissions expose host policy and read-only state without opening the local menu" {
+    const t = std.testing;
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(t.allocator, 900, 200, false);
+    defer tester.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(drawTestComposer, &f);
+    work.machines.host = .{ .peer_id = "host", .control = true };
+    try tester.frame();
+    try t.expectEqualStrings("Host policy", permissionDisplay(&f).label);
+    try t.expectEqual(w.IconId.monitor, permissionDisplay(&f).icon);
+    try t.expect(work.compose.perm_rect.w > Toolbar.height);
+    work.machines.host.?.control = false;
+    tester.width = 360;
+    try tester.advance(16);
+    try t.expectEqualStrings("Read only", permissionDisplay(&f).label);
+    try t.expectEqual(w.IconId.lock, permissionDisplay(&f).icon);
+    const r = work.compose.perm_rect;
+    const x = r.x + r.w / 2;
+    const y = r.y + r.h / 2;
+    try tester.moveMouse(x, y);
+    try tester.advance(16);
+    try tester.advance(400);
+    try t.expectEqual(b.id("composer.perm"), tester.ctx.hovered.?);
+    try tester.click(x, y);
+    try tester.advance(16);
+    try t.expect(!work.compose.perm_open);
+    try t.expectEqual(0, f.actions.items.len);
 }
 
 test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
@@ -3342,9 +3386,8 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const tier_index = if (has_tiers) speedIndex(current.?.service_tiers, cur_tier) else 0;
     const tier_opt = if (has_tiers) current.?.service_tiers[tier_index] else b.p.ServiceTierOption{ .tier = cur_tier };
     const tier_lbl = localizedSpeedTitle(f.s, tier_opt.tier, tier_opt.name);
-    const active_perm = activePermissionMode(f);
-    const pm = findPermissionMode(active_perm);
-    const perm_lbl = if (on_host and !remote_view.host.?.control) f.s.tr("Read only", "只读") else if (on_host and f.thread.PermissionMode.len == 0) f.s.tr("Host policy", "主机权限") else f.s.tr(pm.en, pm.zh);
+    if (on_host) s.perm_open = false;
+    const permission = permissionDisplay(f);
     const has_orch = !on_host and isOrchestratorAvailable(f, selected, current);
     const has_effort = if (on_host) f.thread.Effort.len != 0 else !has_orch and current != null and selected.runtime.len > 0;
     const orch_label: []const u8 = if (has_orch) blk: {
@@ -3363,7 +3406,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const sizes = Toolbar.fit(
         right_x - r.x - side_pad - ctx_space,
         if (show_speed) Toolbar.height else 0,
-        Toolbar.height,
+        if (on_host) Toolbar.label_pad + try b.textWidth(c, permission.label, 12, .medium) else Toolbar.height,
         ws_want,
         50 + try b.textWidth(c, model_label, 11.5, .medium),
         if (has_effort) 54 + try b.textWidth(c, effort_label, 11, .medium) else if (has_orch) 35 + try b.textWidth(c, orch_label, 11, .medium) else 0,
@@ -3481,10 +3524,10 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const perm_press = try w.ButtonPress.begin(c, b.id("composer.perm"), .{ .hovered = p_hit.hovered or s.perm_open, .pressed = p_hit.pressed, .clicked = p_hit.clicked });
     try Toolbar.surface(c, pr, p_hit, perm_press);
     const p_ink = if (p_hit.hovered or s.perm_open) b.ui.glass.buttonInk(p, .subtle, false) else ink;
-    try Toolbar.menu(c, pr, pm.icon, perm_lbl, p_ink, b.id("composer.perm.chev"), s.perm_open);
+    try Toolbar.menu(c, pr, permission.icon, permission.label, p_ink, b.id("composer.perm.chev"), if (on_host) null else s.perm_open);
     perm_press.apply(c, pr);
-    if (p_hit.hovered and !s.perm_open) {
-        const tip = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ f.s.tr("Permissions", "权限"), perm_lbl });
+    if (c.hovered == b.id("composer.perm") and !s.perm_open) {
+        const tip = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ f.s.tr("Permissions", "权限"), permission.label });
         try tooltipDelayed(c, pr, tip, 0.35);
     }
     if (p_hit.clicked) {
@@ -3513,7 +3556,8 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     }
 
     // 7. Rich Glass Overlays: Permission, Speed tier, Workspace mode, Quick Config (effort), Orchestrator, @chip, Mentions, Model picker.
-    if (s.perm_open or w.popoverMounted(c, b.id("composer.perm.menu"))) {
+    if (!on_host and (s.perm_open or w.popoverMounted(c, b.id("composer.perm.menu")))) {
+        const active_perm = activePermissionMode(f);
         var items: [perm_modes.len]RichMenuItem = undefined;
         var sel_idx: usize = 0;
         for (perm_modes, 0..) |mode_item, i| {
