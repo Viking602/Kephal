@@ -267,6 +267,10 @@ test "skill_catalog rechecks switches in an active session and ignores supplied 
     defer tmp.cleanup();
     try tmp.dir.createDirPath(t.io, ".agents/skills/demo");
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".agents/skills/demo/SKILL.md", .data = "---\nname: sample\ndescription: allowed-metadata\n---\nnever-send-body" });
+    try tmp.dir.createDirPath(t.io, ".agents/skills/__public");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".agents/skills/__public/SKILL.md", .data = "---\nname: public-name\n---\nnever-send-body" });
+    try tmp.dir.createDirPath(t.io, ".agents/skills/hidden");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".agents/skills/hidden/SKILL.md", .data = "---\nname: __hidden\n---\nnever-send-body" });
     const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     defer a.free(home);
     rc.home_override = home;
@@ -282,6 +286,8 @@ test "skill_catalog rechecks switches in an active session and ignores supplied 
     const before = try callTool(&b, "skill_catalog", "{}");
     defer before.deinit(a);
     try t.expect(!before.is_error and before.has("shared:demo") and before.has("allowed-metadata") and !before.has("never-send-body"));
+    try t.expect(before.has("shared:__public") and before.has("public-name"));
+    try t.expect(!before.has("hidden"));
     {
         env.d.actor_mu.lockUncancelable(io());
         defer env.d.actor_mu.unlock(io());

@@ -1059,7 +1059,8 @@ fn scanSkillRootMode(a: Allocator, skills_dir: []const u8, origin: []const u8, m
             (try readSkillMetadata(a, skill_file)) orelse continue
         else if (isFilePath(io, skill_file)) Frontmatter{} else continue;
         const name = if (fm.name.len > 0) fm.name else try a.dupe(u8, entry.name);
-        if (std.mem.startsWith(u8, name, "__")) continue;
+        // A path-only scan knows the slug, not the manifest's public name.
+        if (mode == .metadata and std.mem.startsWith(u8, name, "__")) continue;
         try out.append(a, .{
             .slug = try a.dupe(u8, entry.name),
             .name = name,
