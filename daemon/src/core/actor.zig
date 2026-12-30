@@ -2274,6 +2274,7 @@ pub const Daemon = struct {
 
     /// Broadcast a coalesced `PUSH_DELTA` frame directly to all persistent v2 subscribers!
     pub fn broadcastDelta(self: *Daemon, cutoff_seq: i64, mask: shared.frame.DomainMask, thread_id: []const u8, patch_kind: shared.frame.PatchKind, raw_patch: []const u8) void {
+        if (self.subscribers.items.len == 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         var enc: shared.frame.PushDeltaEncoder = .{};
         defer enc.deinit(self.allocator);

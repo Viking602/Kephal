@@ -483,6 +483,10 @@ pub const Store = struct {
     }
 
     pub fn upsertTimelineEntry(self: *Store, id: []const u8, thread_id: []const u8, run_id: []const u8, seq: i64, json_data: []const u8) !void {
+        // Standalone imports may not have an enclosing event transaction.
+        const own_tx = json_data.len >= tool_summary.threshold and sqlite.sqlite3_get_autocommit(self.db) != 0;
+        if (own_tx) try sqlite.exec(self.db, "BEGIN IMMEDIATE");
+        errdefer if (own_tx) sqlite.exec(self.db, "ROLLBACK") catch {};
         const sql =
             \\INSERT INTO timeline(id,thread_id,seq,data,run_id) VALUES(?,?,?,?,?)
             \\ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, data=excluded.data, run_id=excluded.run_id
@@ -496,6 +500,8 @@ pub const Store = struct {
         try sqlite.bindBlob(stmt.?, 4, json_data);
         try sqlite.bindText(stmt.?, 5, run_id);
         if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        try tool_summary.indexSummary(self.db, self.allocator, id, json_data);
+        if (own_tx) try sqlite.exec(self.db, "COMMIT");
         // Incrementally keep the lightweight turn marker index updated for user/steer rows.
         if (self.extractNavMarker(self.allocator, json_data, id, seq, run_id) catch null) |marker| {
             defer marker.deinit(self.allocator);
@@ -1419,16 +1425,18 @@ pub const Store = struct {
     };
 
     const RawTimelineItem = struct {
-        id: []u8,
+        id: []const u8,
         seq: i64,
-        raw: []u8,
-        // Keep pagination independent of the negotiated wire projection.
+        raw: []const u8,
+        // Charge the bytes actually read, before on-the-fly projection.
         source_len: usize,
         from_hot: bool,
+        pinned: bool = false,
     };
 
     fn deinitRawTimelineItems(a: Allocator, list: *std.ArrayList(RawTimelineItem)) void {
         for (list.items) |it| {
+            if (it.pinned) continue;
             a.free(it.id);
             a.free(it.raw);
         }
@@ -1474,8 +1482,33 @@ pub const Store = struct {
         after: i64,
         before: i64,
         summaries: bool,
+        pins: archive.Projection.Pins = .{},
 
         pub fn onLine(self: *PageRows, line: []const u8) !void {
+            try self.onSummaryLine(line, null);
+        }
+
+        pub fn onProjectedRows(self: *PageRows, frame: *archive.Projection) !void {
+            var pinned: ?bool = null;
+            for (frame.rows.items) |row| {
+                if (row.seq <= self.after or row.seq >= self.before) continue;
+                if (pinned == null) pinned = self.pins.pin(frame);
+                const id = if (pinned.?) row.id else try self.a.dupe(u8, row.id);
+                errdefer if (!pinned.?) self.a.free(id);
+                const raw = if (pinned.?) row.raw else try self.a.dupe(u8, row.raw);
+                errdefer if (!pinned.?) self.a.free(raw);
+                try self.out.append(self.a, .{
+                    .id = id,
+                    .raw = raw,
+                    .seq = row.seq,
+                    .source_len = row.source_len,
+                    .from_hot = false,
+                    .pinned = pinned.?,
+                });
+            }
+        }
+
+        pub fn onSummaryLine(self: *PageRows, line: []const u8, capture: ?*archive.Projection) !void {
             const raw = std.mem.trim(u8, line, " \r\t");
             if (raw.len < 2 or raw[0] != '{') return;
             // Project while the frame is borrowed. Large folded outputs
@@ -1483,11 +1516,28 @@ pub const Store = struct {
             var projected = if (self.summaries) try tool_summary.summary(self.a, raw) else null;
             defer if (projected) |bytes| self.a.free(bytes);
             const meta = try parseEntryMeta(self.a, projected orelse raw);
+            errdefer self.a.free(meta.id);
+            // Capture the entire frame before applying this query's exclusive
+            // bounds. Hot rows still win in the normal merge after a cache hit.
+            if (capture) |frame| {
+                frame.remember(.{
+                    .seq = meta.seq,
+                    .id = meta.id,
+                    .raw = projected orelse raw,
+                    .source_len = raw.len,
+                });
+                if (frame.complete) {
+                    self.a.free(meta.id);
+                    return;
+                }
+                // The next row would exceed the capture limit, or storage
+                // ran out. Flush the prefix once, then continue in order.
+                try self.onProjectedRows(frame);
+            }
             if (meta.seq <= self.after or meta.seq >= self.before) {
                 self.a.free(meta.id);
                 return;
             }
-            errdefer self.a.free(meta.id);
             const owned = projected orelse try self.a.dupe(u8, raw);
             projected = null;
             errdefer self.a.free(owned);
@@ -1673,22 +1723,58 @@ pub const Store = struct {
         }
     };
 
+    const HotRange = union(enum) {
+        prefix: i64,
+        page: struct { after: i64, before: i64, limit: i64 },
+        changes: i64,
+    };
+
+    /// Every read of the hot timeline negotiates summaries the same way.
+    /// CASE and COALESCE short circuit before SQLite loads the original BLOB.
+    /// Pages fetch a sentinel row so callers can detect a truncated range.
+    fn hotRows(self: *Store, thread_id: []const u8, summaries: bool, range: HotRange) !*sqlite.Stmt {
+        const data = "CASE WHEN ?1 AND octet_length(data)>=" ++ std.fmt.comptimePrint("{d}", .{tool_summary.threshold}) ++
+            " THEN coalesce((SELECT summary FROM timeline_tool_summaries WHERE entry_id=timeline.id),data) ELSE data END";
+        const source = " FROM timeline INDEXED BY timeline_summary_lookup WHERE thread_id=?2 AND ";
+        const page = "SELECT id,seq," ++ data ++ source;
+        const sql: [:0]const u8 = switch (range) {
+            .prefix => "SELECT seq," ++ data ++ source ++ "seq<?3 ORDER BY seq",
+            .page => |p| if (p.after > 0)
+                page ++ "seq>?3 AND seq<?4 ORDER BY seq LIMIT ?5"
+            else
+                page ++ "seq<?4 ORDER BY seq DESC LIMIT ?5",
+            .changes => "SELECT " ++ data ++ " FROM timeline WHERE thread_id=?2 AND seq IN " ++
+                "(SELECT CASE WHEN entry_seq=0 THEN seq ELSE entry_seq END FROM events WHERE seq>?3 AND thread_id=?2) ORDER BY seq",
+        };
+        var raw: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, -1, &raw, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        const stmt = raw.?;
+        errdefer _ = sqlite.sqlite3_finalize(stmt);
+        if (sqlite.sqlite3_bind_int64(stmt, 1, @intFromBool(summaries)) != sqlite.OK) return error.SqliteBindFailed;
+        try sqlite.bindText(stmt, 2, thread_id);
+        switch (range) {
+            .prefix, .changes => |seq| if (sqlite.sqlite3_bind_int64(stmt, 3, seq) != sqlite.OK) return error.SqliteBindFailed,
+            .page => |p| {
+                if (sqlite.sqlite3_bind_int64(stmt, 3, p.after) != sqlite.OK or
+                    sqlite.sqlite3_bind_int64(stmt, 4, p.before) != sqlite.OK or
+                    sqlite.sqlite3_bind_int64(stmt, 5, p.limit + 1) != sqlite.OK) return error.SqliteBindFailed;
+            },
+        }
+        return stmt;
+    }
+
     /// Emit a single seekable image, keeping the current KARC block and at
     /// most one decoded warm chunk beside the compressed result.
     pub fn exportHistory(self: *Store, thread_id: []const u8, before: i64, summaries: bool) ![]u8 {
         const a = self.allocator;
-        const hot_sql = "SELECT seq,data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq";
-        var hot: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(self.db, hot_sql, -1, &hot, null) != sqlite.OK) return error.SqlitePrepareFailed;
-        defer _ = sqlite.sqlite3_finalize(hot.?);
-        try sqlite.bindText(hot.?, 1, thread_id);
-        _ = sqlite.sqlite3_bind_int64(hot.?, 2, before);
+        const hot = try self.hotRows(thread_id, summaries, .{ .prefix = before });
+        defer _ = sqlite.sqlite3_finalize(hot);
         var out = HistoryExport{
             .store = self,
             .thread = thread_id,
             .before = before,
             .summaries = summaries,
-            .hot = hot.?,
+            .hot = hot,
             .writer = try archive.Writer.init(a, .{
                 .level = 1,
                 .limit = shared.karc.max_history_bytes,
@@ -1754,8 +1840,29 @@ pub const Store = struct {
     /// Bound the initial JSON in bytes as well as rows. Explicit history
     /// reads, runtime handoffs and cursor deltas retain their own contracts.
     fn snapshotTail(self: *Store, thread_id: []const u8, after_seq: i64, summaries: bool) !TimelinePage {
-        return self.timelinePage(thread_id, after_seq, 0, 240, if (after_seq == 0) shared.karc.window_bytes else 0, summaries);
+        return self.timelinePage(thread_id, after_seq, 0, SnapshotTail.rows, SnapshotTail.byteLimit(after_seq), summaries);
     }
+
+    const SnapshotTail = struct {
+        store: *Store,
+        thread: []const u8,
+        after: i64,
+        summaries: bool,
+
+        const rows = 240;
+        fn byteLimit(after: i64) usize {
+            return if (after == 0) shared.karc.window_bytes else 0;
+        }
+
+        pub fn appendTo(self: @This(), _: Allocator, buffer: *std.ArrayList(u8)) !shared.frame.SegmentFlags {
+            // Return even a partially grown allocation to the encoder on
+            // error. addGenerated rolls its length back to the last segment.
+            var rb = shared.json_raw.RawBuilder{ .buf = buffer.* };
+            defer buffer.* = rb.buf;
+            const page = try self.store.appendTimelinePage(&rb, self.thread, self.after, 0, rows, byteLimit(self.after), self.summaries);
+            return .{ .delta = self.after > 0, .has_older = page.has_older };
+        }
+    };
 
     /// Read towards the live tail without skipping sparse sequences or a
     /// byte-limited range of large tools.
@@ -1795,6 +1902,27 @@ pub const Store = struct {
     ) !TimelinePage {
         const a = self.allocator;
         if (thread_id.len == 0) return .{ .entries_json = try a.dupe(u8, "[]"), .has_older = false };
+        var rb: shared.json_raw.RawBuilder = .{};
+        defer rb.deinit(a);
+        var page = try self.appendTimelinePage(&rb, thread_id, after_seq, before_seq, limit_in, byte_limit, summaries);
+        page.entries_json = try rb.buf.toOwnedSlice(a);
+        return page;
+    }
+
+    /// Append the same JSON to a standalone page or a v2 frame. The returned
+    /// slice borrows rb until the caller hands off its backing allocation.
+    fn appendTimelinePage(
+        self: *Store,
+        rb: *shared.json_raw.RawBuilder,
+        thread_id: []const u8,
+        after_seq: i64,
+        before_seq: i64,
+        limit_in: i64,
+        byte_limit: usize,
+        summaries: bool,
+    ) !TimelinePage {
+        const a = self.allocator;
+        std.debug.assert(thread_id.len != 0);
         const limit: usize = @intCast(@max(1, @min(limit_in, 1000)));
         const upper: i64 = if (before_seq > 0) before_seq else std.math.maxInt(i64);
 
@@ -1810,26 +1938,16 @@ pub const Store = struct {
         var lower = if (after_seq > 0) after_seq else std.math.minInt(i64);
         var colder_upper = upper;
         {
-            const sql = if (after_seq > 0)
-                "SELECT id, seq, data FROM timeline WHERE thread_id=? AND seq>? AND seq<? ORDER BY seq ASC LIMIT ?"
-            else
-                "SELECT id, seq, data FROM timeline WHERE thread_id=? AND seq<? ORDER BY seq DESC LIMIT ?";
-            var stmt: ?*sqlite.Stmt = null;
-            if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
-            defer _ = sqlite.sqlite3_finalize(stmt.?);
-            try sqlite.bindText(stmt.?, 1, thread_id);
-            if (after_seq > 0) {
-                _ = sqlite.sqlite3_bind_int64(stmt.?, 2, after_seq);
-                _ = sqlite.sqlite3_bind_int64(stmt.?, 3, upper);
-                _ = sqlite.sqlite3_bind_int64(stmt.?, 4, @intCast(limit + 1));
-            } else {
-                _ = sqlite.sqlite3_bind_int64(stmt.?, 2, upper);
-                _ = sqlite.sqlite3_bind_int64(stmt.?, 3, @intCast(limit + 1));
-            }
-            while (try stepRow(stmt.?)) {
-                const raw_id = sqlite.columnSlice(stmt.?, 0);
-                const seq = sqlite.sqlite3_column_int64(stmt.?, 1);
-                const raw_data = sqlite.columnSlice(stmt.?, 2);
+            const stmt = try self.hotRows(thread_id, summaries, .{ .page = .{
+                .after = after_seq,
+                .before = upper,
+                .limit = @intCast(limit),
+            } });
+            defer _ = sqlite.sqlite3_finalize(stmt);
+            while (try stepRow(stmt)) {
+                const raw_id = sqlite.columnSlice(stmt, 0);
+                const seq = sqlite.sqlite3_column_int64(stmt, 1);
+                const raw_data = sqlite.columnSlice(stmt, 2);
                 if (raw_data.len == 0) continue;
                 if (byte_limit != 0 and hot_count != 0 and hot_bytes + raw_data.len > byte_limit) {
                     byte_cutoff = true;
@@ -1859,6 +1977,7 @@ pub const Store = struct {
         // 2. Merge all tiers in the overlapping range. Use indexed
         // max_seq order for backwards reads, small rowids for forwards.
         var rows = PageRows{ .a = a, .out = &items, .after = lower, .before = colder_upper, .summaries = summaries };
+        defer rows.pins.deinit();
         var has_older_chunks = false;
         {
             const sql = if (after_seq > 0)
@@ -1916,18 +2035,22 @@ pub const Store = struct {
         defer by_id.deinit(a);
         var deduped: std.ArrayList(RawTimelineItem) = .empty;
         defer deduped.deinit(a); // borrows slices owned by `items`
+        try deduped.ensureTotalCapacityPrecise(a, items.items.len);
+        try by_id.ensureTotalCapacity(a, @intCast(@min(items.items.len, limit + 1)));
         for (items.items) |it| {
             if (it.id.len == 0) {
-                try deduped.append(a, it);
+                deduped.appendAssumeCapacity(it);
                 continue;
             }
-            if (by_id.get(it.id)) |idx| {
+            const slot = try by_id.getOrPut(a, it.id);
+            if (slot.found_existing) {
+                const idx = slot.value_ptr.*;
                 if (it.from_hot and !deduped.items[idx].from_hot) {
                     deduped.items[idx] = it;
                 }
             } else {
-                try by_id.put(a, it.id, deduped.items.len);
-                try deduped.append(a, it);
+                slot.value_ptr.* = deduped.items.len;
+                deduped.appendAssumeCapacity(it);
             }
         }
         std.mem.sort(RawTimelineItem, deduped.items, {}, lessBySeq);
@@ -2012,8 +2135,13 @@ pub const Store = struct {
             self.loadThreadRunRuntimes(thread_id, &run_runtimes);
         }
 
-        var rb: shared.json_raw.RawBuilder = .{};
-        errdefer rb.deinit(a);
+        // Reserve the exact JSON array size on the common path, before any
+        // legacy runtime expansion. Avoid moving the prefix on every growth.
+        const offset = rb.buf.items.len;
+        var page_len: usize = 2 + (view.len + fallback_usages.items.len -| 1);
+        for (view) |it| page_len += it.raw.len;
+        for (fallback_usages.items) |row| page_len += row.len;
+        try rb.buf.ensureTotalCapacityPrecise(a, try std.math.add(usize, offset, page_len));
         try rb.beginArray(a);
         var first = true;
         for (view, 0..) |it, idx| {
@@ -2034,7 +2162,7 @@ pub const Store = struct {
         }
         try rb.endArray(a);
         return .{
-            .entries_json = try rb.buf.toOwnedSlice(a),
+            .entries_json = rb.buf.items[offset..],
             .has_older = has_older,
             .has_newer = has_newer,
             .first_seq = if (view.len > 0) view[0].seq else 0,
@@ -2128,7 +2256,13 @@ pub const Store = struct {
 
         // 1. Hot timeline rows (only decode rows matching user/input/steer).
         {
-            const sql = "SELECT id, seq, COALESCE(run_id,''), data FROM timeline WHERE thread_id=? ORDER BY seq ASC";
+            // Projected tools cannot contain user markers. Exclude them
+            // before loading either data or the trailing run_id column.
+            const sql =
+                \\SELECT id,seq,coalesce(run_id,''),data FROM timeline
+                \\WHERE thread_id=? AND NOT EXISTS(SELECT 1 FROM timeline_tool_summaries WHERE entry_id=timeline.id)
+                \\ORDER BY seq ASC
+            ;
             var stmt: ?*sqlite.Stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
             defer _ = sqlite.sqlite3_finalize(stmt.?);
@@ -2300,25 +2434,17 @@ pub const Store = struct {
             if (sqlite.sqlite3_step(stmt.?) != sqlite.ROW) return error.SqliteStepFailed;
             if (sqlite.sqlite3_column_int64(stmt.?, 0) != 0) return null;
         }
-        const sql = "SELECT data FROM timeline WHERE thread_id=? AND seq IN (SELECT CASE WHEN entry_seq=0 THEN seq ELSE entry_seq END FROM events WHERE seq>? AND thread_id=?) ORDER BY seq";
-        var stmt: ?*sqlite.Stmt = null;
-        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
-        defer _ = sqlite.sqlite3_finalize(stmt.?);
-        try sqlite.bindText(stmt.?, 1, thread_id);
-        _ = sqlite.sqlite3_bind_int64(stmt.?, 2, cursor);
-        try sqlite.bindText(stmt.?, 3, thread_id);
+        const stmt = try self.hotRows(thread_id, summaries, .{ .changes = cursor });
+        defer _ = sqlite.sqlite3_finalize(stmt);
         const a = self.allocator;
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
         try out.append(a, '[');
         var first = true;
-        while (true) {
-            const rc = sqlite.sqlite3_step(stmt.?);
-            if (rc == sqlite.DONE) break;
-            if (rc != sqlite.ROW) return error.SqliteStepFailed;
+        while (try stepRow(stmt)) {
             if (!first) try out.append(a, ',');
             first = false;
-            const raw = sqlite.columnSlice(stmt.?, 0);
+            const raw = sqlite.columnSlice(stmt, 0);
             const summary = if (summaries) try tool_summary.summary(a, raw) else null;
             defer if (summary) |bytes| a.free(bytes);
             try out.appendSlice(a, summary orelse raw);
@@ -2398,22 +2524,37 @@ pub const Store = struct {
             try enc.addSegment(self.allocator, .{ .domain = .tasks, .rev = self.cache.tasks.rev, .bytes = try self.cachedTasks() });
         }
         if (thread_id.len > 0) {
+            // A positive cursor equal to MAX(events.seq) proves there is
+            // no event to replay at this cutoff. Preserve the empty delta
+            // on the wire, including any separately changed static domains.
+            if (after_seq == 0 and cursor > 0 and cursor == cutoff) {
+                return enc.finishOwned(self.allocator, .{
+                    .domain = .timeline,
+                    .flags = .{ .delta = true },
+                    .rev = @intCast(cutoff),
+                    .bytes = "[]",
+                });
+            }
             const use_cursor = after_seq == 0 and cursor > 0 and cursor <= cutoff and cutoff - cursor <= delta_page_cap;
             const delta = if (use_cursor) try self.changedEntries(thread_id, cursor, summaries) else null;
-            const page: TimelinePage = if (delta) |entries|
-                .{ .entries_json = entries, .has_older = false }
-            else
-                try self.snapshotTail(thread_id, after_seq, summaries);
-            defer self.allocator.free(page.entries_json);
-            const is_delta = after_seq > 0 or delta != null;
-            try enc.addSegment(self.allocator, .{
-                .domain = .timeline,
-                .flags = .{ .delta = is_delta, .has_older = page.has_older },
-                .rev = @intCast(@max(0, cutoff)),
-                .bytes = page.entries_json,
+            const rev: u64 = @intCast(@max(0, cutoff));
+            if (delta) |entries| {
+                defer self.allocator.free(entries);
+                return enc.finishOwned(self.allocator, .{
+                    .domain = .timeline,
+                    .flags = .{ .delta = true },
+                    .rev = rev,
+                    .bytes = entries,
+                });
+            }
+            try enc.addGenerated(self.allocator, .timeline, rev, SnapshotTail{
+                .store = self,
+                .thread = thread_id,
+                .after = after_seq,
+                .summaries = summaries,
             });
         }
-        return self.allocator.dupe(u8, enc.finish());
+        return enc.finishOwned(self.allocator, null);
     }
 
     pub fn queryEventsRawJsonAlloc(self: *Store, after: i64) ![]u8 {
@@ -3020,6 +3161,109 @@ pub const Store = struct {
     }
 };
 
+test "unchanged cursor preserves the empty timeline delta without masking paging or static updates" {
+    const t = std.testing;
+    const a = t.allocator;
+    var db = try Store.open(a, ":memory:");
+    defer db.close();
+    try db.upsertProject("p", "/repo", "{\"ID\":\"p\"}");
+    try db.upsertThread("t", "p", "/repo", 1, "hot", "", "{\"ID\":\"t\"}", "{\"ID\":\"t\"}");
+    const entry = "{\"ID\":\"e\",\"ThreadID\":\"t\",\"Seq\":2,\"Text\":\"retained\"}";
+    try db.upsertTimelineEntry("e", "t", "", 2, entry);
+    const cursor = try db.emitEvent("EntryUpdated", "codex", "t", "", 0, 2);
+    try t.expect(cursor > 0);
+    for ([_]struct { after: i64, cursor: i64, delta: bool, empty: bool }{
+        .{ .after = 0, .cursor = cursor, .delta = true, .empty = true },
+        .{ .after = 1, .cursor = cursor, .delta = true, .empty = false },
+        .{ .after = 0, .cursor = cursor + 1, .delta = false, .empty = false },
+        .{ .after = 0, .cursor = 0, .delta = false, .empty = false },
+    }) |case| {
+        const bytes = try db.snapshotSegments("t", case.after, case.cursor, @splat(0), true);
+        defer a.free(bytes);
+        const segments = try shared.frame.RawSegmentsView.parse(bytes);
+        try t.expectEqual(cursor, segments.cutoff_seq);
+        var it = segments.iterator();
+        var timeline = false;
+        var projects = false;
+        while (try it.next()) |seg| switch (seg.domain) {
+            .projects => projects = true,
+            .timeline => {
+                timeline = true;
+                try t.expectEqual(case.delta, seg.flags.delta);
+                try t.expectEqualStrings(if (case.empty) "[]" else "[" ++ entry ++ "]", seg.bytes);
+            },
+            else => {},
+        };
+        try t.expect(projects and timeline);
+    }
+}
+
+test "oversized in-progress tools never displace the live tail and retain exact details" {
+    const t = std.testing;
+    const a = t.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+    try st.upsertProject("p", "/repo", "{}");
+    try st.upsertThread("t", "p", "/repo", 1, "hot", "", "{}", "{}");
+    try st.upsertTimelineEntry("first", "t", "r", 1,
+        \\{"ID":"first","Seq":1,"Kind":"input","Text":"question"}
+    );
+    const cursor = try st.emitEvent("EntryUpdated", "codex", "t", "r", 0, 1);
+    const output = try a.alloc(u8, shared.karc.max_history_frame);
+    defer a.free(output);
+    @memset(output, 'x');
+    const line = try std.json.Stringify.valueAlloc(a, .{
+        .ID = "big",
+        .Seq = 2,
+        .Kind = "tool",
+        .Title = "Shell · test",
+        .Text = output,
+        .Status = "inProgress",
+    }, .{});
+    defer a.free(line);
+    _ = try st.upsertTimelineEntryWithEvent("big", "t", "r", 2, line, "EntryUpdated", "codex", 0);
+    try st.upsertTimelineEntry("latest", "t", "r", 3,
+        \\{"ID":"latest","Seq":3,"Kind":"steer","Text":"stop"}
+    );
+    try t.expectEqual(1, st.queryScalarI64("SELECT COUNT(*) FROM timeline_tool_summaries"));
+    // Simulate the first upgrade of an interrupted legacy session.
+    try sqlite.exec(st.db,
+        \\DELETE FROM timeline_tool_summaries;
+        \\DELETE FROM schema_backfills WHERE name='folded_tool_summaries_v2';
+        \\DROP INDEX timeline_run_sizes;
+        \\INSERT INTO timeline(id,thread_id,seq,data,run_id) VALUES('legacy','t',4,'malformed','');
+    );
+    try migrations.migrate(st.db, a, null);
+    try sqlite.exec(st.db, "DELETE FROM timeline WHERE id='legacy'");
+    try migrations.migrate(st.db, a, null);
+    try t.expectEqual(1, st.queryScalarI64("SELECT COUNT(*) FROM timeline_tool_summaries"));
+    const tail = try st.snapshotTail("t", 0, true);
+    defer a.free(tail.entries_json);
+    try t.expect(!tail.has_older and tail.first_seq == 1 and tail.entries_json.len < 512);
+    const rows = try shared.protocol.parse([]const shared.protocol.Entry, a, tail.entries_json);
+    defer rows.deinit();
+    try t.expectEqual(3, rows.value.len);
+    try t.expect(rows.value[1].DetailDeferred == true);
+    try t.expectEqualStrings("inProgress", rows.value[1].Status);
+    const delta = (try st.changedEntries("t", cursor, true)).?;
+    defer a.free(delta);
+    try t.expect(delta.len < 256 and std.mem.indexOf(u8, delta, "\"DetailDeferred\":true") != null);
+    const image = try st.exportHistory("t", 3, true);
+    defer a.free(image);
+    try t.expect(image.len < 1024);
+    const detail = try st.forwardHistory("t", 1, 3, 1, false);
+    defer a.free(detail.entries_json);
+    try t.expectEqualStrings(line, detail.entries_json[1 .. detail.entries_json.len - 1]);
+    // Same identity, new contents, including a rollback to an older writer.
+    try sqlite.exec(st.db,
+        \\UPDATE timeline SET data='{"ID":"big","Seq":2,"Kind":"tool","Text":"new"}' WHERE id='big'
+    );
+    try t.expectEqual(0, st.queryScalarI64("SELECT COUNT(*) FROM timeline_tool_summaries"));
+    try st.upsertTimelineEntry("big", "t", "r", 2, line);
+    try sqlite.exec(st.db, "DELETE FROM timeline WHERE id='big'");
+    try t.expectEqual(0, st.queryScalarI64("SELECT COUNT(*) FROM timeline_tool_summaries"));
+}
+
 test "a byte-limited snapshot keeps whole rows and exports every omitted message once" {
     const t = std.testing;
     const a = t.allocator;
@@ -3053,6 +3297,20 @@ test "a byte-limited snapshot keeps whole rows and exports every omitted message
         try t.expectEqual(line.len, items.items[0].source_len);
         try t.expect(items.items[0].raw.len < 256);
     }
+    // Precomputed summaries fit on one page without reading the original
+    // blobs. A legacy writer can leave the same rows without that index,
+    // in which case projecting on read must still respect the byte limit.
+    const indexed = try st.snapshotTail("t", 0, true);
+    defer a.free(indexed.entries_json);
+    try t.expect(!indexed.has_older and indexed.first_seq == 1 and indexed.entries_json.len < 3 * 256);
+    const summaries = try shared.protocol.parse([]const shared.protocol.Entry, a, indexed.entries_json);
+    defer summaries.deinit();
+    try t.expectEqual(3, summaries.value.len);
+    for (summaries.value, 1..) |entry, i| {
+        try t.expectEqual(@as(i64, @intCast(i)), entry.Seq);
+        try t.expect(entry.DetailDeferred == true);
+    }
+    try sqlite.exec(st.db, "DELETE FROM timeline_tool_summaries");
     const folded = try st.snapshotTail("t", 0, true);
     defer a.free(folded.entries_json);
     try t.expect(folded.has_older and folded.first_seq == 3 and folded.entries_json.len < 256);
@@ -3213,6 +3471,170 @@ test "navigation marker scan accepts a nested Kind, retries a corrupt archive an
     try t.expect(std.mem.indexOf(u8, markers, "History") != null);
     try t.expect(std.mem.indexOf(u8, markers, "Answer") == null);
     try t.expect(try st.hasRow("SELECT 1 FROM timeline_markers_state WHERE thread_id=?1 AND indexed=2", "batch"));
+}
+
+test "summary pages copy rows if the pin limit is reached and clean up a failed append" {
+    const t = std.testing;
+    const a = t.allocator;
+    var frame = archive.Projection{ .arena = .init(a) };
+    defer frame.arena.deinit();
+    frame.remember(.{ .id = "row", .seq = 2, .raw = "{}", .source_len = 15 });
+    var items: std.ArrayList(Store.RawTimelineItem) = .empty;
+    defer Store.deinitRawTimelineItems(a, &items);
+    var rows = Store.PageRows{ .a = a, .out = &items, .after = 1, .before = 3, .summaries = true };
+    defer rows.pins.deinit();
+    while (rows.pins.pin(&frame)) {}
+    try rows.onProjectedRows(&frame);
+    try t.expectEqual(1, items.items.len);
+    try t.expect(!items.items[0].pinned);
+    try t.expect(items.items[0].id.ptr != frame.rows.items[0].id.ptr);
+    try t.expect(items.items[0].raw.ptr != frame.rows.items[0].raw.ptr);
+    try t.expectEqualStrings("{}", items.items[0].raw);
+    rows.pins.deinit();
+    {
+        var failing = std.heap.FixedBufferAllocator.init(&.{});
+        var empty: std.ArrayList(Store.RawTimelineItem) = .empty;
+        defer Store.deinitRawTimelineItems(failing.allocator(), &empty);
+        var other = Store.PageRows{ .a = failing.allocator(), .out = &empty, .after = 1, .before = 3, .summaries = true };
+        defer other.pins.deinit();
+        try t.expectError(error.OutOfMemory, other.onProjectedRows(&frame));
+        try t.expectEqual(0, empty.items.len);
+    }
+    try t.expectEqual(1, frame.refs.load(.acquire));
+}
+
+test "an oversized projection flushes its prefix once and leaves the entire frame readable" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const text = try a.alloc(u8, 130 << 10);
+    defer a.free(text);
+    @memset(text, 'a');
+    const large = try std.json.Stringify.valueAlloc(a, .{ .ID = "large", .Seq = 2, .Kind = "input", .Text = text }, .{});
+    defer a.free(large);
+    const lines = [_][]const u8{ "{\"ID\":\"a\",\"Seq\":1}", large, "{\"ID\":\"z\",\"Seq\":3}" };
+    const bytes = try archive.encodeArchiveAlloc(a, &lines, &.{ 1, 2, 3 }, false);
+    defer a.free(bytes);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inline.karc", .data = bytes });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "inline.karc", a);
+    defer a.free(path);
+    var stats: archive.ReadStats = .{};
+    var cache = archive.ReadCache{ .stats = &stats };
+    defer cache.deinit(a);
+    for (0..2) |_| {
+        var items: std.ArrayList(Store.RawTimelineItem) = .empty;
+        defer Store.deinitRawTimelineItems(a, &items);
+        var rows = Store.PageRows{ .a = a, .out = &items, .after = 0, .before = 4, .summaries = true };
+        defer rows.pins.deinit();
+        try archive.visitRangeFromFile(a, path, 0, 4, .{ .cache = &cache }, &rows);
+        try t.expectEqual(3, items.items.len);
+        for (items.items, lines, 0..) |item, line, i| {
+            try t.expectEqual(i == 0, item.pinned);
+            try t.expectEqualStrings(line, item.raw);
+        }
+    }
+    try t.expectEqual(2, stats.frames);
+    try t.expectEqual(0, stats.projected_hits);
+}
+
+test "archive summaries reuse validated frames across bounds but not edits, details or replacements" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var st = try Store.open(a, dir);
+    defer st.close();
+    try st.upsertProject("p", "/repo", "{\"ID\":\"p\"}");
+    try st.upsertThread("t", "p", "/repo", 1, "archived", "", "{\"ID\":\"t\",\"ProjectID\":\"p\"}", "{}");
+    try st.upsertRun("r", "t", "completed", 1, "{\"ID\":\"r\"}", "{}");
+    var stats: archive.ReadStats = .{};
+    st.archive_cache.stats = &stats;
+    defer st.archive_cache.stats = null;
+    try tmp.dir.createDirPath(t.io, "archives");
+    const output: [8192]u8 = @splat('v');
+    const tool = "{\"ID\":\"tool\",\"Seq\":20,\"Kind\":\"tool\",\"Status\":\"completed\",\"Title\":\"Shell\",\"Text\":\"" ++ output ++ "\"}";
+    const input = "{\"ID\":\"question\",\"Seq\":10,\"Kind\":\"input\",\"Text\":\"old\"}";
+    const reply = "{\"ID\":\"answer\",\"Seq\":30,\"Kind\":\"assistant\",\"Text\":\"first version\"}";
+    const bytes = try archive.encodeArchiveAlloc(a, &.{ input, tool, reply }, &.{ 10, 20, 30 }, false);
+    defer a.free(bytes);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "archives/t.karc", .data = bytes });
+    const one = try st.forwardHistory("t", 10, 30, 1, true);
+    defer a.free(one.entries_json);
+    try t.expect(std.mem.indexOf(u8, one.entries_json, "\"DetailDeferred\":true") != null);
+    try t.expectEqual(0, stats.projected_hits);
+    const decoded = stats.decoded_bytes;
+    try t.expect(decoded > output.len);
+    const wide = try st.snapshotTail("t", 0, true);
+    defer a.free(wide.entries_json);
+    try t.expectEqual(1, stats.projected_hits);
+    try t.expectEqual(decoded, stats.decoded_bytes);
+    try t.expectEqual(10, wide.first_seq);
+    try t.expect(std.mem.indexOf(u8, wide.entries_json, "first version") != null);
+    const limited = try st.timelinePage("t", 0, 31, 3, 2048, true);
+    defer a.free(limited.entries_json);
+    try t.expect(limited.has_older and limited.first_seq == 30);
+    const full = try st.forwardHistory("t", 19, 21, 1, false);
+    defer a.free(full.entries_json);
+    try t.expect(std.mem.indexOf(u8, full.entries_json, &output) != null);
+    try t.expect(stats.decoded_bytes > decoded);
+    try st.upsertTimelineEntry("question", "t", "r", 10, "{\"ID\":\"question\",\"Seq\":10,\"Kind\":\"input\",\"Text\":\"edited\"}");
+    const changed = try st.snapshotTail("t", 0, true);
+    defer a.free(changed.entries_json);
+    try t.expect(std.mem.indexOf(u8, changed.entries_json, "edited") != null);
+    try t.expect(std.mem.indexOf(u8, changed.entries_json, "\"old\"") == null);
+    // Pause a page between visiting the archive and serializing its reply.
+    // Another query must be able to replace the cache in the meantime.
+    const path = st.archivePathAlloc("t") orelse return error.NoArchive;
+    defer a.free(path);
+    var previous: std.ArrayList(Store.RawTimelineItem) = .empty;
+    defer Store.deinitRawTimelineItems(a, &previous);
+    var reader = Store.PageRows{ .a = a, .out = &previous, .after = 25, .before = 31, .summaries = true };
+    defer reader.pins.deinit();
+    try archive.visitRangeFromFile(a, path, 25, 31, .{ .cache = &st.archive_cache }, &reader);
+    try t.expectEqual(1, reader.pins.count);
+    try t.expectEqual(1, previous.items.len);
+    try t.expect(previous.items[0].pinned);
+    const replacement = try archive.encodeArchiveAlloc(a, &.{
+        input,                                                                               tool,
+        "{\"ID\":\"answer\",\"Seq\":30,\"Kind\":\"assistant\",\"Text\":\"second version\"}",
+    }, &.{ 10, 20, 30 }, false);
+    defer a.free(replacement);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "archives/new.karc", .data = replacement });
+    try std.Io.Dir.rename(tmp.dir, "archives/new.karc", tmp.dir, "archives/t.karc", t.io);
+    const fresh = try st.snapshotTail("t", 0, true);
+    defer a.free(fresh.entries_json);
+    try t.expect(std.mem.indexOf(u8, fresh.entries_json, "second version") != null);
+    try t.expect(std.mem.indexOf(u8, fresh.entries_json, "first version") == null);
+    try t.expectEqualStrings("answer", previous.items[0].id);
+    try t.expectEqualStrings(reply, previous.items[0].raw);
+    try t.expect(st.archive_cache.used <= 2 << 20);
+
+    // Exercise the standalone JSON and direct-to-frame destinations with
+    // a hot edit, an archived tool, a positive lower bound and an empty tail.
+    for ([_]bool{ false, true }) |summaries| {
+        for ([_]i64{ 0, 19, 30 }) |after| {
+            const page = try st.snapshotTail("t", after, summaries);
+            defer a.free(page.entries_json);
+            const wire = try st.snapshotSegments("t", after, 0, @splat(0), summaries);
+            defer a.free(wire);
+            const segments = try shared.frame.RawSegmentsView.parse(wire);
+            var it = segments.iterator();
+            var found = false;
+            while (try it.next()) |seg| {
+                if (seg.domain != .timeline) continue;
+                try t.expect(!found);
+                found = true;
+                try t.expectEqualStrings(page.entries_json, seg.bytes);
+                try t.expectEqual(page.has_older, seg.flags.has_older);
+                try t.expectEqual(after > 0, seg.flags.delta);
+            }
+            try t.expect(found);
+            try t.expectEqual(segments.rest.len, it.pos);
+        }
+    }
 }
 
 test "Store reads warm timeline_chunks + cold .karc archive and sets has_older on v2 snapshots" {
@@ -3620,4 +4042,51 @@ test "Issue #61: changedTimelineEntriesAlloc falls back to full page when events
     const delta_s2 = (try st.changedTimelineEntriesAlloc("t1", s2)) orelse return error.ExpectedDelta;
     defer a.free(delta_s2);
     try std.testing.expect(std.mem.indexOf(u8, delta_s2, "\"e3\"") != null);
+}
+
+test "indexed Shell previews cover selection, delta, legacy upgrade and lossless details" {
+    const t = std.testing;
+    const a = t.allocator;
+    var st = try Store.open(a, ":memory:");
+    defer st.close();
+    try st.upsertProject("p", "/repo", "{}");
+    try st.upsertThread("t", "p", "/repo", 1, "hot", "", "{}", "{}");
+    const filler: [3000]u8 = @splat('x');
+    const title = "Shell \u{b7} pwsh -Command \"@'\n" ++ filler ++ "\n'@ | python -\"";
+    const line = try std.json.Stringify.valueAlloc(a, .{
+        .Kind = "tool",
+        .ID = "cmd",
+        .Seq = 5,
+        .Text = "command result",
+        .Status = "completed",
+        .Title = title,
+        .ExitCode = 0,
+        .Extra = .{ .Title = "nested" },
+    }, .{});
+    defer a.free(line);
+    const cursor = try st.emitEvent("EntryUpdated", "codex", "t", "r", 0, 1);
+    _ = try st.upsertTimelineEntryWithEvent("cmd", "t", "r", 5, line, "EntryUpdated", "codex", 0);
+    try t.expectEqual(1, st.queryScalarI64("SELECT count(*) FROM timeline_tool_summaries"));
+    const tail = try st.snapshotTail("t", 0, true);
+    defer a.free(tail.entries_json);
+    const entries = try shared.protocol.parse([]const shared.protocol.Entry, a, tail.entries_json);
+    defer entries.deinit();
+    try t.expectEqualStrings("Shell \u{b7} pwsh -Command python -", entries.value[0].Title);
+    try t.expect(entries.value[0].DetailDeferred == true and entries.value[0].Text.len == 0);
+    try t.expect(std.mem.indexOf(u8, tail.entries_json, "\"Title\":\"nested\"") != null);
+    const delta = (try st.changedEntries("t", cursor, true)).?;
+    defer a.free(delta);
+    try t.expectEqualStrings(tail.entries_json, delta);
+    try sqlite.exec(st.db,
+        \\DELETE FROM timeline_tool_summaries;
+        \\DELETE FROM schema_backfills WHERE name='folded_tool_summaries_v2';
+        \\INSERT OR IGNORE INTO schema_backfills(name) VALUES('large_tool_outputs_v1');
+    );
+    try migrations.migrate(st.db, a, null);
+    try t.expectEqual(1, st.queryScalarI64("SELECT count(*) FROM timeline_tool_summaries"));
+    const detail = try st.forwardHistory("t", 4, 6, 1, false);
+    defer a.free(detail.entries_json);
+    try t.expectEqualStrings(line, detail.entries_json[1 .. detail.entries_json.len - 1]);
+    try st.upsertTimelineEntry("cmd", "t", "r", 5, "{\"ID\":\"cmd\",\"Seq\":5,\"Text\":\"new\"}");
+    try t.expectEqual(0, st.queryScalarI64("SELECT count(*) FROM timeline_tool_summaries"));
 }
