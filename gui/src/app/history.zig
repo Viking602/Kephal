@@ -130,9 +130,75 @@ pub const Cache = struct {
     index: ?Index = null,
     strings: @import("store.zig").EntryArena,
     rows: std.ArrayList(p.Entry) = .empty,
-
+    edits: Edits = .{},
     original_open: bool = false,
     output_index: usize = 0,
+
+    // Usage and long-running tools can keep changing after scrolling out
+    // of the live tail. Own just the latest edit of each such row, including
+    // changes received while the initial history RPC is still in flight.
+    pub const Edits = struct {
+        const Edit = struct { row: p.Entry, arena: std.heap.ArenaAllocator };
+        items: std.AutoHashMapUnmanaged(i64, Edit) = .empty,
+
+        pub fn clear(self: *Edits, a: Allocator) void {
+            var it = self.items.valueIterator();
+            while (it.next()) |edit| edit.arena.deinit();
+            self.items.clearAndFree(a);
+        }
+
+        pub fn put(self: *Edits, a: Allocator, row: p.Entry) !p.Entry {
+            var arena = std.heap.ArenaAllocator.init(a);
+            errdefer arena.deinit();
+            const owned = try @import("store.zig").copyRow(arena.allocator(), row);
+            const slot = try self.items.getOrPut(a, row.Seq);
+            if (slot.found_existing) slot.value_ptr.arena.deinit();
+            slot.value_ptr.* = .{ .row = owned, .arena = arena };
+            return owned;
+        }
+    };
+
+    /// The prefix is strictly ordered. Never patch a different row after
+    /// a deletion or renumbering, even if the sequence still exists.
+    fn matchingRow(self: *Cache, row: p.Entry) ?*p.Entry {
+        var lo: usize = 0;
+        var hi = self.count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const old = &self.rows.items[mid];
+            if (old.Seq == row.Seq) {
+                if (row.ID.len == 0 or !std.mem.eql(u8, old.ID, row.ID)) return null;
+                return old;
+            }
+            if (old.Seq < row.Seq) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    pub fn replace(self: *Cache, row: p.Entry) bool {
+        const old = self.matchingRow(row) orelse return false;
+        old.* = self.edits.put(self.allocator, row) catch return false;
+        return true;
+    }
+
+    /// Validate the entire batch before publishing any edit. Transfer its
+    /// arenas once, so a pending large tool result needs no second copy.
+    pub fn applyPending(self: *Cache, pending: *Edits) bool {
+        if (pending.items.count() == 0) return true;
+        var it = pending.items.valueIterator();
+        while (it.next()) |edit| _ = self.matchingRow(edit.row) orelse return false;
+        self.edits.items.ensureUnusedCapacity(self.allocator, pending.items.count()) catch return false;
+        it = pending.items.valueIterator();
+        while (it.next()) |edit| {
+            const row = self.matchingRow(edit.row).?;
+            const slot = self.edits.items.getOrPutAssumeCapacity(edit.row.Seq);
+            if (slot.found_existing) slot.value_ptr.arena.deinit();
+            slot.value_ptr.* = edit.*;
+            row.* = edit.row;
+        }
+        pending.items.clearRetainingCapacity();
+        return true;
+    }
 
     fn init(a: Allocator, before: i64) !*Cache {
         if (before <= 0) return error.InvalidHistoryRange;
@@ -149,9 +215,23 @@ pub const Cache = struct {
     pub fn release(self: *Cache) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         if (self.index) |index| index.deinit();
+        self.edits.clear(self.allocator);
         self.rows.deinit(self.allocator);
         self.strings.deinit();
         self.allocator.destroy(self);
+    }
+
+    /// Count owned allocations before retaining a previously viewed prefix.
+    /// Edited rows have independent arenas and need fresh reconciliation.
+    pub fn park(self: *Cache, budget: usize) ?usize {
+        if (self.edits.items.count() != 0) return null;
+        const bytes = @sizeOf(Cache) + self.strings.queryCapacity() +
+            self.rows.capacity * @sizeOf(p.Entry) +
+            (if (self.index) |idx| idx.arena.queryCapacity() else 0);
+        if (bytes > budget) return null;
+        // The live tail borrows its own arena, which a later snapshot can replace.
+        self.rows.shrinkRetainingCapacity(self.count);
+        return bytes;
     }
 
     // Only the UI thread calls this after publication. Reuse the prefix in
@@ -166,7 +246,7 @@ pub const Cache = struct {
     // The original view pages the stored UTF-8 fields directly. Each page
     // is a borrowed slice. No line-offset table or second large copy remains.
     pub const OutputPage = struct {
-        field: enum { text, head, tail },
+        field: enum { command, text, head, tail },
         bytes: []const u8,
         count: usize,
     };
@@ -185,7 +265,9 @@ pub const Cache = struct {
     pub fn outputPage(self: *const Cache) ?OutputPage {
         if (self.count != 1) return null;
         const e = self.rows.items[0];
-        const fields = [_][]const u8{ e.Text, e.OutputHead, e.OutputTail };
+        const shell = @import("shared").shell_preview.title_prefix;
+        const command = if (e.Title.len >= 1024 and std.mem.startsWith(u8, e.Title, shell)) e.Title[shell.len..] else "";
+        const fields = [_][]const u8{ command, e.Text, e.OutputHead, e.OutputTail };
         var count: usize = 0;
         var page: ?OutputPage = null;
         for (fields, 0..) |bytes, i| {
@@ -214,6 +296,8 @@ pub const Cache = struct {
     }
 
     pub fn sameContents(self: *const Cache, other: *const Cache) bool {
+        // Frame CRCs describe only the original transfer.
+        if (self.edits.items.count() != 0 or other.edits.items.count() != 0) return false;
         if (self.before != other.before or self.count != other.count) return false;
         const left = self.index orelse return false;
         const right = other.index orelse return false;
@@ -225,7 +309,7 @@ pub const Cache = struct {
         return true;
     }
 
-    // The compressed reply and per-row parser scratch die before publication.
+    // The compressed reply and decompression buffers die before publication.
     // Only owned fields, a small validation index and the Entry array survive.
     pub fn open(a: Allocator, reply: rpc.CallResult, before: i64, selection: Selection) !*Cache {
         defer reply.deinit();
@@ -251,10 +335,7 @@ pub const Cache = struct {
         try self.rows.ensureTotalCapacityPrecise(a, self.count + 240);
         var builder = Builder{ .cache = self };
         defer builder.deinit();
-        var scratch = std.heap.ArenaAllocator.init(a);
-        defer scratch.deinit();
-        var options = p.parse_options;
-        options.allocate = .alloc_if_needed;
+        const arena = self.strings.small.allocator();
         last = 0;
         for (frames) |f| {
             try selection.check();
@@ -265,12 +346,11 @@ pub const Cache = struct {
             while (it.next()) |line| {
                 if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
                 if (self.rows.items.len - start >= f.count) return error.InvalidHistoryCount;
-                _ = scratch.reset(.retain_capacity);
-                const row = try timeline_json.parseLeaky(p.Entry, scratch.allocator(), line, options);
+                const row = try timeline_json.parseRecordLeaky(p.Entry, arena, line, p.parse_options, &builder);
                 if (row.Seq <= last or row.Seq > f.max_seq or
                     (self.rows.items.len == start and row.Seq != f.min_seq)) return error.InvalidHistoryOrder;
                 last = row.Seq;
-                self.rows.appendAssumeCapacity(try builder.own(row));
+                self.rows.appendAssumeCapacity(row);
             }
             if (self.rows.items.len - start != f.count or last != f.max_seq) return error.InvalidHistoryCount;
         }
@@ -314,8 +394,7 @@ pub const Cache = struct {
     }
 };
 
-// The decoder borrows unescaped strings from a block. Copy the actual
-// fields once and share repeated metadata and identical tool output.
+// Decode into the final arena and share repeated metadata and tool output.
 // The deduplication table is temporary and never used by the UI thread.
 const Builder = struct {
     cache: *Cache,
@@ -325,17 +404,48 @@ const Builder = struct {
         self.strings.deinit(self.cache.allocator);
     }
 
+    fn share(comptime name: []const u8, len: usize) bool {
+        return !std.mem.eql(u8, name, "ID") and
+            (len >= 256 or (!std.mem.eql(u8, name, "Text") and !std.mem.eql(u8, name, "Title")));
+    }
+
+    fn storePlain(self: *Builder, comptime name: []const u8, text: []const u8) ![]const u8 {
+        if (text.len == 0) return "";
+        if (!share(name, text.len)) return self.cache.strings.dupe(text);
+        return self.intern(text);
+    }
+
+    /// Unescape once into a final allocation. If interning finds a prior
+    /// instance, the new allocation is still the last one in its arena.
+    pub fn storeString(self: *Builder, comptime name: []const u8, token: timeline_json.String) Allocator.Error![]const u8 {
+        if (token.len == token.bytes.len) return self.storePlain(name, token.bytes);
+        const arena = &self.cache.strings;
+        const large = token.len >= @import("store.zig").EntryArena.large_threshold;
+        const a = if (large) arena.small.child_allocator else arena.small.allocator();
+        const decoded = try token.decode(a);
+        errdefer a.free(decoded);
+        if (share(name, decoded.len)) {
+            const slot = try self.strings.getOrPut(self.cache.allocator, decoded);
+            if (slot.found_existing) {
+                a.free(decoded);
+                return slot.key_ptr.*;
+            }
+        }
+        if (large) arena.takeLarge(decoded) catch |err| {
+            if (share(name, decoded.len)) _ = self.strings.remove(decoded);
+            return err;
+        };
+        return decoded;
+    }
+
+    // Legacy paged replies are owned by the reader until the next read.
     fn own(self: *Builder, row: p.Entry) !p.Entry {
         const a = self.cache.strings.small.allocator();
         var dst: p.Entry = undefined;
         inline for (@typeInfo(p.Entry).@"struct".field_names) |name| {
             const value = @field(row, name);
             if (comptime @TypeOf(value) == []const u8) {
-                @field(dst, name) = if (value.len == 0) "" else if (std.mem.eql(u8, name, "ID") or
-                    (value.len < 256 and (std.mem.eql(u8, name, "Text") or std.mem.eql(u8, name, "Title"))))
-                    try self.cache.strings.dupe(value)
-                else
-                    try self.intern(value);
+                @field(dst, name) = try self.storePlain(name, value);
             } else {
                 @field(dst, name) = try @import("store.zig").copyRow(a, value);
             }
@@ -349,6 +459,36 @@ const Builder = struct {
         return key.key_ptr.*;
     }
 };
+
+test "history owns nested fields and interns escaped large outputs across frame lifetimes" {
+    const t = std.testing;
+    const payload: [64 << 10]u8 = @splat('x');
+    const raw = "{\"ID\":\"e\\u0031\",\"Seq\":1,\"Text\":\"" ++ payload ++
+        "\\n\",\"Title\":\"\\u4e2d\",\"Attachments\":[{\"name\":\"retained\"}]," ++
+        "\"AskReply\":{\"Choices\":[\"one\",\"two\"]}}";
+    const Case = struct {
+        fn run(a: Allocator) !void {
+            const cache = try Cache.init(a, 3);
+            defer cache.release();
+            var builder: Builder = .{ .cache = cache };
+            defer builder.deinit();
+            const input = try a.dupe(u8, raw);
+            defer a.free(input);
+            const arena = cache.strings.small.allocator();
+            const row = try timeline_json.parseRecordLeaky(p.Entry, arena, input, p.parse_options, &builder);
+            const other = try timeline_json.parseRecordLeaky(p.Entry, arena, input, p.parse_options, &builder);
+            @memset(input, '!');
+            try t.expectEqualStrings("e1", row.ID);
+            try t.expectEqualStrings("中", row.Title);
+            try t.expectEqualStrings("retained", row.Attachments.?[0].name);
+            try t.expectEqualStrings("two", row.AskReply.?.Choices[1]);
+            try t.expectEqualStrings(payload ++ "\n", row.Text);
+            try t.expectEqual(row.Text.ptr, other.Text.ptr);
+            try t.expectEqual(payload.len + 1, cache.strings.large_bytes);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Case.run, .{});
+}
 
 test "all original output pages concatenate without duplicate or broken Unicode bytes" {
     const t = std.testing;
@@ -604,6 +744,91 @@ test "whole history decodes a normal conversation eagerly without changing the l
     try t.expect(store.history_cache == null);
 }
 
+test "pending edits validate the whole prefix before transferring owned results" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cache = try Cache.open(a, try example(a, 3), 7, .{});
+    defer cache.release();
+    var pending: Cache.Edits = .{};
+    defer pending.clear(a);
+    const before = try cache.withLive(&.{});
+    const original = before[0].Text;
+    const large: [65536]u8 = @splat('x');
+    const updated = try pending.put(a, .{ .Seq = 2, .ID = "e1", .Text = &large });
+    _ = try pending.put(a, .{ .Seq = 4, .ID = "reused", .Text = "wrong" });
+    try t.expect(!cache.applyPending(&pending));
+    try t.expectEqualStrings(original, (try cache.withLive(&.{}))[0].Text);
+    _ = try pending.put(a, .{ .Seq = 4, .ID = "e2", .Text = "correct" });
+    try t.expect(cache.applyPending(&pending));
+    pending.clear(a);
+    const after = try cache.withLive(&.{});
+    try t.expect(after[0].Text.ptr == updated.Text.ptr);
+    try t.expectEqualStrings(&large, after[0].Text);
+    try t.expectEqualStrings("correct", after[1].Text);
+}
+
+test "old usage edits during and after a history read do not reload the conversation" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Store = @import("store.zig").AppStore;
+    var store = try Store.init(a, "");
+    defer store.deinit();
+    try store.select("p", "t");
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":1,"HasOlder":true,"Timeline":[{"ID":"tail","Seq":2001}]}
+    ), "t");
+    store.pending_history = 7;
+    store.history_requested = true;
+    const cache = try Cache.open(a, try example(a, 1000), 2001, .{});
+    defer cache.release();
+    const unedited = try Cache.open(a, try example(a, 1000), 2001, .{});
+    defer unedited.release();
+    try t.expect(cache.sameContents(unedited));
+    var result = @import("worker.zig").Completion{
+        .allocator = a,
+        .ticket = 7,
+        .method = "history",
+        .history_floor = 2001,
+        .outcome = .{ .history_loaded = cache },
+    };
+    for (2..102) |i| {
+        var buf: [256]u8 = undefined;
+        const json = try std.fmt.bufPrint(&buf,
+            \\[{{"ID":"e500","Seq":1000,"Kind":"usage","Text":"usage-{d}"}}]
+        , .{i});
+        try store.applySnapshotV2(.{ .timeline_delta = true, .cutoff_seq = @intCast(i), .timeline = try p.parse(?[]const p.Entry, a, json) }, "t");
+        if (i <= 50) {
+            try t.expect(store.pending_history == 7);
+            if (i == 50) {
+                try store.consumeCompletion(&result);
+                try t.expectEqualStrings("usage-50", cache.rows.items[499].Text);
+            }
+        } else {
+            try t.expect(store.history_cache == cache and store.history_requested and store.pending_history == null);
+        }
+    }
+    try t.expect(!cache.sameContents(unedited));
+    var view: Store = undefined;
+    const chat = try store.historyView(&view);
+    try t.expectEqual(1001, chat.timeline.len);
+    try t.expectEqualStrings("usage-101", chat.timeline[499].Text);
+    try t.expectEqualStrings("tail", chat.timeline[1000].ID);
+    // A reused sequence with a new identity still requires a fresh prefix.
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":102,"TimelineDelta":true,"Timeline":[{"ID":"new","Seq":1000}]}
+    ), "t");
+    try t.expect(store.history_cache == null and !store.history_requested);
+    store.pending_history = 8;
+    store.history_requested = true;
+    try store.applySnapshot(try p.parse(p.Snapshot, a,
+        \\{"CutoffSeq":103,"TimelineDelta":true,"Timeline":[{"ID":"new","Seq":1000}]}
+    ), "t");
+    try store.select("p", "other");
+    result.ticket = 8;
+    try store.consumeCompletion(&result);
+    try t.expect(store.history_cache == null and store.pending_history == null);
+}
+
 test "4096 sparse messages are all available in one list without another allocation on scroll" {
     const t = std.testing;
     const a = t.allocator;
@@ -660,4 +885,107 @@ test "over-budget compact transport resolves sparse history once, rejects stalle
     const selection = Selection{ .latest = &ticket, .ticket = 1 };
     try t.expectError(error.Superseded, Cache.collect(a, 1001, &src, selection));
     try t.expectError(error.Superseded, Cache.open(a, try example(a, 500), 1001, selection));
+}
+
+test "the original of a deferred shell title includes the complete command and its output" {
+    const t = std.testing;
+    const a = t.allocator;
+    const filler: [4100]u8 = @splat('x');
+    const script = "echo " ++ filler ++ "\u{4e2d}\necho done";
+    const raw = try std.json.Stringify.valueAlloc(a, .{ .Entries = .{.{
+        .Seq = 1,
+        .Kind = "tool",
+        .Title = "Shell \u{b7} " ++ script,
+        .Text = "output",
+    }} }, .{});
+    defer a.free(raw);
+    const detail = try Cache.fromDetail(a, 2, raw);
+    defer detail.release();
+    var command: std.ArrayList(u8) = .empty;
+    defer command.deinit(a);
+    while (detail.outputPage()) |page| : (detail.output_index += 1) {
+        if (page.field == .text) break;
+        try t.expect(page.field == .command);
+        try t.expect(std.unicode.utf8ValidateSlice(page.bytes));
+        try command.appendSlice(a, page.bytes);
+    }
+    try t.expectEqualStrings(script, command.items);
+    try t.expectEqualStrings("output", detail.outputPage().?.bytes);
+}
+
+test "returning to an idle thread reuses its matching prefix and only its own live tail" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Store = @import("store.zig").AppStore;
+    var store = try Store.init(a, "");
+    defer store.deinit();
+    store.connected = true;
+    const snap =
+        \\{"Threads":[{"ID":"t","ProjectID":"p","LastActiveAt":"1"}],"CutoffSeq":8,"HasOlder":true,"Timeline":[{"ID":"end","Seq":2001}]}
+    ;
+    try store.select("p", "t");
+    try store.applySnapshot(try p.parse(p.Snapshot, a, snap), "t");
+    const cache = try Cache.open(a, try example(a, 1000), 2001, .{});
+    defer cache.release();
+    store.history_cache = cache.retain();
+    store.history_requested = true;
+    var view: Store = undefined;
+    try t.expectEqual(1001, (try store.historyView(&view)).timeline.len);
+    try t.expect(cache.park(1) == null);
+    const queue = try @import("worker.zig").AsyncWorker.createRpcOnly(a, .{ .io = t.io, .data_dir = "" }, null, null);
+    defer queue.destroy();
+    const ticket = queue.next_ticket;
+    for (0..5) |i| {
+        try store.select("p", "other");
+        try t.expect(store.history_cache == null and store.timeline.len == 0 and cache.rows.items.len == cache.count);
+        try store.select("p", "t");
+        try t.expect(store.history_cache == cache and store.history_requested and store.pending_history == null);
+        const chat = try store.historyView(&view);
+        try t.expectEqualStrings("e1", chat.timeline[0].ID);
+        try t.expectEqualStrings("end", chat.timeline[1000].ID);
+        if (i == 1) try store.applySnapshot(try p.parse(p.Snapshot, a, snap), "t");
+        if (i == 2) try store.applySnapshotV2(.{
+            .cutoff_seq = 8,
+            .has_older = true,
+            .timeline = try p.parse(?[]const p.Entry, a, "[{\"ID\":\"end\",\"Seq\":2001}]"),
+        }, "t");
+        store.requestHistory(queue);
+        try t.expectEqual(ticket, queue.next_ticket);
+    }
+    store.applyEvent(.{ .seq = 9, .kind = "EntryUpdated", .thread_id = "t" });
+    try t.expect(store.history_cache == null and !store.history_requested);
+}
+
+test "an invalidated, edited or unconfirmed prefix cannot be restored across threads" {
+    const t = std.testing;
+    const a = t.allocator;
+    for (0..7) |case| {
+        const Store = @import("store.zig").AppStore;
+        var store = try Store.init(a, "");
+        defer store.deinit();
+        store.connected = true;
+        try store.select("p", "t");
+        try store.applySnapshot(try p.parse(p.Snapshot, a,
+            \\{"Threads":[{"ID":"t","ProjectID":"p","LastActiveAt":"1"}],"CutoffSeq":8,"HasOlder":true,"Timeline":[{"ID":"end","Seq":7}]}
+        ), "t");
+        store.event_cursor = 8;
+        store.history_requested = true;
+        store.history_cache = try Cache.open(a, try example(a, 3), 7, .{});
+        if (case == 0) try t.expect(store.history_cache.?.replace(.{ .ID = "e1", .Seq = 2, .Text = "changed" }));
+        if (case == 1) store.pending_history = 4;
+        try store.select("p", "other");
+        if (case == 2) store.applyEvent(.{ .seq = 9, .kind = "EntryUpdated", .thread_id = "t" });
+        if (case == 3) store.applyEvent(.{ .seq = 11, .kind = "EntryUpdated", .thread_id = "other" });
+        if (case == 4) try store.dropThread("t");
+        try store.select("p", "t");
+        if (case == 5) try store.applySnapshot(try p.parse(p.Snapshot, a,
+            \\{"Threads":[{"ID":"t","ProjectID":"p","LastActiveAt":"2"}],"CutoffSeq":9,"HasOlder":true,"Timeline":[{"ID":"end","Seq":7}]}
+        ), "t");
+        if (case == 6) try store.applySnapshotV2(.{
+            .cutoff_seq = 9,
+            .has_older = true,
+            .timeline = try p.parse(?[]const p.Entry, a, "[{\"ID\":\"changed\",\"Seq\":7}]"),
+        }, "t");
+        try t.expect(store.history_cache == null and !store.history_requested);
+    }
 }

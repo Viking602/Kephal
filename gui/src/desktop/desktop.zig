@@ -24,6 +24,7 @@ pub const Str = []const u8;
 pub const Config = struct {
     dir: Str = "",
     daemon_exe: Str = "",
+    decode_allocator: ?std.mem.Allocator = null,
     persist: bool = true,
     /// Launch override for this window. It wins over prefs and is never written to prefs.
     surface: ?wb.Surface = null,
@@ -47,6 +48,7 @@ pub fn daemonBuildId(io: std.Io, exe: Str, buf: *[96]u8) Str {
 pub const EarlyStart = struct {
     project: Str,
     thread_id: Str,
+    decode_allocator: ?std.mem.Allocator = null,
     done: std.atomic.Value(bool) = .init(false),
     err: ?anyerror = null,
     worker: ?*app.worker.AsyncWorker = null,
@@ -770,7 +772,11 @@ pub const Desktop = struct {
         wnd.postWake();
     }
     pub fn connect(d: *Desktop) !void {
-        d.worker = try app.worker.AsyncWorker.create(d.a, .{ .io = d.io, .data_dir = d.config.dir }, 0, wake, d.window);
+        d.worker = try app.worker.AsyncWorker.create(d.a, .{ .io = d.io, .data_dir = d.config.dir }, .{
+            .decode_allocator = d.config.decode_allocator,
+            .wake_fn = wake,
+            .wake_context = d.window,
+        });
         try d.ensure(.startup);
     }
     pub fn attachEarlyWorker(d: *Desktop, worker: *app.worker.AsyncWorker, snapshot_ticket: ?u64, files_ticket: ?u64) !void {
@@ -2880,7 +2886,7 @@ test "cold start with file explorer open loads, recovers from startup races, and
 
     // Case 1: daemon already running + early "files" prefetch loads before Frame 1.
     {
-        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, 0, null, null);
+        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, .{});
         const snap_ticket = try early_w.submit("snapshot", "", snap_p, 10000);
         const files_ticket = try early_w.submit("files", "", files_body, 10000);
         _ = try early_w.submit("ping", "", "null", 3000);
@@ -2950,7 +2956,7 @@ test "cold start with file explorer open loads, recovers from startup races, and
         const stale_layout = "{\"LayoutVersion\":4,\"Project\":\"DELETED_PROJECT_ID\",\"Thread\":\"DELETED_THREAD_ID\",\"ShowWorkspace\":true,\"WorkspacePage\":0,\"Surface\":\"desktop\"}";
         try tmp.dir.writeFile(t.io, .{ .sub_path = "data/layout.json", .data = stale_layout });
 
-        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, 0, null, null);
+        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, .{});
         const snap_ticket = try early_w.submit("snapshot", "", "{\"ThreadID\":\"DELETED_THREAD_ID\"}", 10000);
         const files_ticket = try early_w.submit("files", "", "{\"ProjectID\":\"DELETED_PROJECT_ID\",\"ThreadID\":\"DELETED_THREAD_ID\"}", 10000);
         t.io.sleep(.fromMilliseconds(80), .awake) catch {};
@@ -2984,7 +2990,7 @@ test "cold start with file explorer open loads, recovers from startup races, and
     }
     defer _ = app.daemon.shutdownIfIdle(t.allocator, t.io, data_dir);
     {
-        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, 0, null, null);
+        const early_w = try app.worker.AsyncWorker.create(std.heap.c_allocator, .{ .io = t.io, .data_dir = data_dir }, .{});
         const snap_ticket = try early_w.submit("snapshot", "", snap_p, 10000);
         const files_ticket = try early_w.submit("files", "", files_body, 10000);
         _ = try early_w.submit("ping", "", "null", 3000);

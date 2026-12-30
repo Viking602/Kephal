@@ -855,7 +855,11 @@ fn startEarly(
     app.daemon.ensureDaemonWithBuild(heap, exe, dir, build) catch |err| {
         early.err = err;
     };
-    const w = app.worker.AsyncWorker.create(heap, .{ .io = io, .data_dir = dir }, 0, Host.earlyWake, host) catch |err| {
+    const w = app.worker.AsyncWorker.create(heap, .{ .io = io, .data_dir = dir }, .{
+        .decode_allocator = early.decode_allocator,
+        .wake_fn = Host.earlyWake,
+        .wake_context = host,
+    }) catch |err| {
         early.err = err;
         return;
     };
@@ -896,6 +900,10 @@ pub fn main(init: std.process.Init) !void {
     profile_t0 = kit.platform.now();
     const a = init.arena.allocator();
     const heap = kit.platform.desktop_allocator;
+    app.worker.enableJsonAcceleration(init.io);
+    // AppStore may retain a completed result across worker restarts.
+    var pages = app.worker.DecodePages.init(heap);
+    defer pages.deinit();
     const args = try init.minimal.args.toSlice(a);
     const opts = Opts.parse(args[1..]) catch |err| {
         std.debug.print("kephal-gui: {s}\n" ++ Opts.usage, .{@errorName(err)});
@@ -955,7 +963,7 @@ pub fn main(init: std.process.Init) !void {
         else
             null;
         // Preferences transfer to Desktop and can change before startup ends.
-        early = .{ .project = try a.dupe(u8, pv.Project), .thread_id = try a.dupe(u8, pv.Thread) };
+        early = .{ .project = try a.dupe(u8, pv.Project), .thread_id = try a.dupe(u8, pv.Thread), .decode_allocator = pages.allocator() };
         starter = std.Thread.spawn(app.worker_thread, startEarly, .{ &early, &host, heap, init.io, dir, exe, launch, files_body }) catch null;
     }
 
@@ -997,7 +1005,9 @@ pub fn main(init: std.process.Init) !void {
     };
     const prefs = saved_prefs;
     saved_prefs = null;
-    var d = root.Desktop.initWithPrefs(heap, init.io, desktopConfig(opts, dir, exe), renderer, prefs) catch |err| {
+    var config = desktopConfig(opts, dir, exe);
+    config.decode_allocator = pages.allocator();
+    var d = root.Desktop.initWithPrefs(heap, init.io, config, renderer, prefs) catch |err| {
         logGuiError(init.io, dir, "startup.desktop_init", err);
         return err;
     };

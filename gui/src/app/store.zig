@@ -81,6 +81,7 @@ pub fn copyRow(a: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
 /// as the rows, including when exchanging a cached live timeline.
 pub const EntryArena = struct {
     const Large = struct { bytes: []const u8, next: ?*Large };
+    pub const large_threshold = 64 << 10;
     small: std.heap.ArenaAllocator,
     large: ?*Large = null,
     large_bytes: usize = 0,
@@ -107,13 +108,20 @@ pub const EntryArena = struct {
     }
 
     pub fn dupe(self: *EntryArena, bytes: []const u8) ![]const u8 {
-        const a = self.small.allocator();
-        if (bytes.len < 64 << 10) return a.dupe(u8, bytes);
-        const item = try a.create(Large);
-        item.* = .{ .bytes = try self.small.child_allocator.dupe(u8, bytes), .next = self.large };
+        if (bytes.len < large_threshold) return self.small.allocator().dupe(u8, bytes);
+        const owned = try self.small.child_allocator.dupe(u8, bytes);
+        errdefer self.small.child_allocator.free(owned);
+        try self.takeLarge(owned);
+        return owned;
+    }
+
+    /// Takes an exact child allocation on success only.
+    pub fn takeLarge(self: *EntryArena, bytes: []u8) !void {
+        std.debug.assert(bytes.len >= large_threshold);
+        const item = try self.small.allocator().create(Large);
+        item.* = .{ .bytes = bytes, .next = self.large };
         self.large = item;
         self.large_bytes += bytes.len;
-        return item.bytes;
     }
 
     fn copy(self: *EntryArena, row: p.Entry) !p.Entry {
@@ -253,6 +261,7 @@ const CachedTimeline = struct {
     edit_index: ?usize = null,
     timeline_stale_bytes: usize = 0,
     has_older: bool = false,
+    history_cache: ?*HistoryCache = null,
 
     fn bytes(saved: *const CachedTimeline) usize {
         return saved.timeline_arena.queryCapacity() + saved.edit_arena.queryCapacity() +
@@ -266,12 +275,14 @@ const CachedTimeline = struct {
     }
 
     fn exchange(saved: *CachedTimeline, store: *AppStore) void {
+        std.mem.swap(?*HistoryCache, &saved.history_cache, &store.history_cache);
         inline for (.{ "active_project", "active_thread", "timeline_rows", "timeline_agent_count", "timeline_index", "timeline_arena", "edit_arena", "edit_index", "timeline_stale_bytes", "has_older" }) |name| {
             std.mem.swap(@FieldType(CachedTimeline, name), &@field(saved, name), &@field(store, name));
         }
     }
 
     fn deinit(saved: *CachedTimeline, a: Allocator) void {
+        if (saved.history_cache) |prefix| prefix.release();
         a.free(saved.active_project);
         a.free(saved.active_thread);
         saved.timeline_rows.deinit(a);
@@ -327,6 +338,7 @@ pub const AppStore = struct {
     // always operate on the live tail.
     history_cache: ?*HistoryCache = null,
     pending_history: ?u64 = null,
+    pending_history_edits: HistoryCache.Edits = .{},
     history_failed: bool = false,
     history_version: u64 = 0,
     details: @import("history.zig").Details = .{},
@@ -340,7 +352,7 @@ pub const AppStore = struct {
     edit_arena: EntryArena = undefined,
     edit_index: ?usize = null,
     timeline_stale_bytes: usize = 0,
-    // Most recent first. Never retain background history pages or details.
+    // Only complete idle histories can accompany their own tail.
     recent_timelines: [3]?CachedTimeline = @splat(null),
     previews: std.ArrayList(TimelinePreview) = .empty,
     pending_preview: ?u64 = null,
@@ -469,6 +481,11 @@ pub const AppStore = struct {
         if (self.history_cache != null or self.history_failed) self.mark(.{ .chat = true });
         if (self.history_cache) |cache| cache.release();
         self.history_cache = null;
+        self.clearHistoryRequest();
+    }
+
+    fn clearHistoryRequest(self: *AppStore) void {
+        self.pending_history_edits.clear(self.allocator);
         self.history_requested = false;
         self.history_failed = false;
         self.pending_history = null;
@@ -504,18 +521,26 @@ pub const AppStore = struct {
         self.has_older = has_older;
         self.oldest_seq = if (self.timeline.len > 0) self.timeline[0].Seq else 0;
         if (!has_older or previous != self.oldest_seq) self.resetHistoryCache();
+        if (self.restored_idle) |stamp| {
+            if (self.idleStamp(self.active_project, self.active_thread) != stamp) self.resetHistoryCache();
+            self.restored_idle = null;
+        }
     }
 
-    fn invalidateEditedHistory(self: *AppStore, rows: []const p.Entry, is_delta: bool) void {
+    fn updateHistory(self: *AppStore, rows: []const p.Entry, is_delta: bool) void {
         if (self.details.invalidate(self.allocator, rows, is_delta)) self.mark(.{ .chat = true });
-        // The live delta index deliberately excludes older rows. A rare
-        // status/edit event below the floor must also refresh the prefix.
-        if (!is_delta or (!self.history_requested and self.history_cache == null)) return;
+        if (!is_delta or (self.pending_history == null and self.history_cache == null)) return;
         for (rows) |row| {
             if (row.Seq <= 0 or row.Seq >= self.oldest_seq) continue;
-            self.resetHistoryCache();
-            self.mark(.{ .chat = true });
-            return;
+            // The in-flight read may predate this delta. Replay the latest
+            // edit on completion instead of restarting a whole-thread read.
+            if (self.pending_history != null) {
+                _ = self.pending_history_edits.put(self.allocator, row) catch return self.resetHistoryCache();
+            }
+            if (self.history_cache) |cache| {
+                if (!cache.replace(row)) return self.resetHistoryCache();
+                self.mark(.{ .chat = true });
+            }
         }
     }
 
@@ -689,6 +714,8 @@ pub const AppStore = struct {
 
     fn invalidatePreview(self: *AppStore, thread: []const u8, run_boundary: ?i64) void {
         if (same(thread, self.active_thread)) {
+            // A switch raced a new event before the confirming snapshot.
+            if (self.restored_idle != null and self.history_cache != null) self.resetHistoryCache();
             self.restored_idle = null;
             if (run_boundary) |seq| self.preview_after = @max(self.preview_after, seq);
         }
@@ -712,13 +739,28 @@ pub const AppStore = struct {
             std.mem.swap(?CachedTimeline, slot, &carry);
         }
         self.discardTimeline(&carry);
+        // Keep the small tail previews even if a prefix is too large.
+        var history_budget: usize = 16 << 20;
         var remaining: usize = 8 << 20;
         for (&self.recent_timelines) |*slot| {
-            const size = (slot.* orelse continue).bytes();
+            const page = if (slot.*) |*entry| entry else continue;
+            const size = page.bytes();
             if (size > remaining) {
                 self.discardTimeline(slot);
                 remaining = 0;
-            } else remaining -= size;
+                continue;
+            }
+            remaining -= size;
+            if (page.history_cache) |prefix| {
+                if (page.revision == .idle and page.has_older) {
+                    if (prefix.park(history_budget)) |used| {
+                        history_budget -= used;
+                        continue;
+                    }
+                }
+                prefix.release();
+                page.history_cache = null;
+            }
         }
     }
 
@@ -866,6 +908,8 @@ pub const AppStore = struct {
 
     fn switchTimeline(self: *AppStore, project: []const u8, thread: []const u8) bool {
         const revision = self.cacheRevision();
+        if (self.history_cache != null and (!self.history_requested or self.pending_history != null or self.history_failed))
+            self.resetHistoryCache();
         self.restored_idle = null;
         self.preview_after = 0;
         for (&self.recent_timelines) |*slot| {
@@ -915,7 +959,13 @@ pub const AppStore = struct {
         }
         self.clearNavMarkers();
         self.details.clear(self.allocator);
-        self.resetHistoryCache();
+        // Only a recent timeline exchanged its own prefix. On a preview
+        // hit an uncacheable outgoing selection can still own the old one.
+        if (recent and self.history_cache != null) {
+            self.clearHistoryRequest();
+            self.history_requested = true;
+            self.history_version +%= 1;
+        } else self.resetHistoryCache();
         self.oldest_seq = if (self.timeline.len == 0) 0 else self.timeline[0].Seq;
         self.timeline_cutoff = 0;
         self.bootstrap_hydrated = preview;
@@ -1154,9 +1204,10 @@ pub const AppStore = struct {
             return;
         }
         const fresh_timeline: []const p.Entry = next.value.Timeline orelse &.{};
-        self.invalidateEditedHistory(fresh_timeline, next.value.TimelineDelta);
+        self.updateHistory(fresh_timeline, next.value.TimelineDelta);
         const run_count = self.activeRunCount(next.value.Runs orelse &.{});
         const plan = self.analyzeTimeline(fresh_timeline, next.value.TimelineDelta, next.value.HasOlder);
+        if (self.restored_idle != null and plan.changed) self.resetHistoryCache();
 
         const nav_markers_update: ?[]const p.NavMarker = if (!next.value.TimelineDelta) next.value.NavMarkers else null;
         const nav_markers_changed = if (nav_markers_update) |nm| !contentEqual(self.nav_markers, nm) else false;
@@ -1176,6 +1227,7 @@ pub const AppStore = struct {
             if (!dirty.chat and !dirty.workspace and run_count == self.active_runs.len) {
                 if (nav_markers_update != null) self.refresh_nav_markers = false;
                 self.bootstrap_hydrated = false;
+                self.restored_idle = null;
                 self.timeline_cutoff = y.CutoffSeq;
                 self.snapshot.?.value.CutoffSeq = y.CutoffSeq;
                 next.deinit();
@@ -1250,11 +1302,12 @@ pub const AppStore = struct {
 
         const has_timeline_seg = delta.timeline != null;
         const fresh_timeline: []const p.Entry = if (delta.timeline) |tl| (tl.value orelse &.{}) else &.{};
-        self.invalidateEditedHistory(fresh_timeline, delta.timeline_delta);
+        self.updateHistory(fresh_timeline, delta.timeline_delta);
         const plan: TimelinePlan = if (has_timeline_seg)
             self.analyzeTimeline(fresh_timeline, delta.timeline_delta, delta.has_older)
         else
             .{ .next_has_older = self.has_older };
+        if (self.restored_idle != null and plan.changed) self.resetHistoryCache();
 
         var dirty = Dirty{ .sidebar = true, .chat = true, .workspace = true };
         const effective_runs = if (delta.runs) |rn| rn.value else if (self.snapshot) |old| old.value.Runs else null;
@@ -1281,6 +1334,7 @@ pub const AppStore = struct {
                 if (delta.tasks_rev) |r| self.known_revs[4] = r;
                 self.known_revs[5] = delta.browser_rev;
                 self.bootstrap_hydrated = false;
+                self.restored_idle = null;
                 self.timeline_cutoff = delta.cutoff_seq;
                 self.snapshot.?.value.CutoffSeq = delta.cutoff_seq;
                 self.snapshot.?.value.BrowserRevision = delta.browser_rev;
@@ -1445,6 +1499,7 @@ pub const AppStore = struct {
             // Keep the readable window while offline and drop detached output.
             self.details.clear(self.allocator);
             self.pending_history = null;
+            self.pending_history_edits.clear(self.allocator);
             self.history_requested = false;
             self.loading_older = false;
             self.pending_nav_markers = null;
@@ -1500,6 +1555,7 @@ pub const AppStore = struct {
         }
         if (item.history_floor > 0) {
             self.pending_history = null;
+            defer self.pending_history_edits.clear(self.allocator);
             self.loading_older = false;
             defer self.mark(.{ .chat = true });
             const cache = item.outcome.history_loaded catch {
@@ -1508,6 +1564,7 @@ pub const AppStore = struct {
                 return;
             };
             if (!self.has_older or cache.before != self.oldest_seq) return;
+            if (!cache.applyPending(&self.pending_history_edits)) return self.resetHistoryCache();
             self.history_failed = false;
             if (self.history_cache) |old| if (old.sameContents(cache)) return;
             if (self.history_cache) |old| old.release();

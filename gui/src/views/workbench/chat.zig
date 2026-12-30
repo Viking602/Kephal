@@ -3649,6 +3649,7 @@ fn inspectDeferred(f: *b.Frame, key: u64, area: b.R, cache: anytype, read_path: 
     }
     const page = cache.outputPage() orelse return 28;
     const field = switch (page.field) {
+        .command => f.s.tr("Command", "命令"),
         .text => f.s.tr("Text", "正文"),
         .head => f.s.tr("Output start", "输出开头"),
         .tail => f.s.tr("Output end", "输出结尾"),
