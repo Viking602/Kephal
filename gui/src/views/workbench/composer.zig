@@ -755,10 +755,18 @@ fn shortOrchToken(name: []const u8) []const u8 {
     return name;
 }
 
+fn dockSidePadding(width: f32) f32 {
+    return if (width < 660) 12 else 15;
+}
+
+fn attachmentLayout(dock: b.R, top: f32) b.image_lightbox.AttachmentLayout {
+    const side = dockSidePadding(dock.w);
+    return .{ .area = rect(dock.x + side, top, @max(1, dock.w - side * 2), 0) };
+}
+
 fn attachmentTargetHeight(f: *const b.Frame, files: []const b.p.Attachment, width: f32) f32 {
     if (files.len == 0) return 0;
-    const side: f32 = if (width < 680) 11 else 15;
-    var flow = b.image_lightbox.AttachmentLayout{ .area = rect(0, 0, @max(1, width - side * 2), 0) };
+    var flow = attachmentLayout(rect(0, 0, width, 0), 0);
     for (files) |file| _ = flow.next(f, file);
     return @max(62, flow.heightUsed() + 14);
 }
@@ -887,7 +895,7 @@ pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     // Cover the message column with 6 DIPs to spare per side at the rounded edges.
     const max_w: f32 = if (new_session) 660 else b.max_column_width + 12;
     const width = @min(max_w, @max(1, pane.w - 44));
-    const side_pad: f32 = if (width < 660) 12 else 15;
+    const side_pad = dockSidePadding(width);
     const target_file_h = attachmentTargetHeight(f, d.files.items, width);
     const file_h: f32 = if (s.att_visual_h > 0.5)
         s.att_visual_h
@@ -2433,6 +2441,42 @@ const Toolbar = struct {
     }
 };
 
+fn drawTestComposer(c: *b.C, area: b.R) !void {
+    const frame = b.Frame.get(c);
+    frame.actions = .empty;
+    try frame.s.compose.bind(frame);
+    try paint(frame, area);
+}
+
+test "six videos reserve their painted rows on both sides of the dock wrap boundary" {
+    const t = std.testing;
+    for ([_]u32{ 628, 630 }) |width| {
+        var store = try b.Store.init(t.allocator, "");
+        defer store.deinit();
+        var work = try b.WorkbenchState.init(t.allocator);
+        defer work.deinit();
+        const tester = try b.ui.tester.Tester.init(t.allocator, width, 300, false);
+        defer tester.deinit();
+        var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+        tester.setView(drawTestComposer, &f);
+        try tester.frame();
+        for (0..6) |index| {
+            var buf: [64]u8 = undefined;
+            const path = try std.fmt.bufPrint(&buf, if (std.fs.path.sep == '/') "/tmp/clip{d}.mp4" else "C:\\clip{d}.mp4", .{index});
+            try work.compose.addAttachment(.{ .name = "clip.mp4", .path = path });
+        }
+        try tester.advance(16);
+        try tester.advance(400);
+        const last = for (tester.ctx.layout.hitRegions()) |hit| {
+            if (hit.id == w.childId(b.id("attachment"), 5)) break hit.rect;
+        } else return error.MissingControl;
+        const expected: f32 = if (width == 628) 128 else 68;
+        try t.expectEqual(expected, attachmentTargetHeight(&f, work.compose.draft().files.items, @floatFromInt(width)));
+        try t.expect(last.bottom() <= work.compose.editor_rect.y);
+        try t.expect(last.right() <= @as(f32, @floatFromInt(width)) - 12);
+    }
+}
+
 test "playing a draft video preserves the attachment and its remove button never plays it" {
     const t = std.testing;
     var store = try b.Store.init(t.allocator, "");
@@ -2442,15 +2486,7 @@ test "playing a draft video preserves the attachment and its remove button never
     const tester = try b.ui.tester.Tester.init(t.allocator, 740, 235, false);
     defer tester.deinit();
     var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
-    const View = struct {
-        fn draw(c: *b.C, area: b.R) !void {
-            const frame = b.Frame.get(c);
-            frame.actions = .empty;
-            try frame.s.compose.bind(frame);
-            try paint(frame, area);
-        }
-    };
-    tester.setView(View.draw, &f);
+    tester.setView(drawTestComposer, &f);
     try tester.frame();
     try work.compose.addAttachment(.{ .name = "clip.mp4", .path = if (std.fs.path.sep == '/') "/tmp/clip.mp4" else "C:\\clip.mp4" });
     tester.ctx.requestFrame();
@@ -3095,7 +3131,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const show_workspace = showWorkspaceStrip(f);
     const r = dock;
 
-    const side_pad: f32 = if (r.w < 660) 12 else 15;
+    const side_pad = dockSidePadding(r.w);
     const focused = c.layout.focused == b.id("composer.editor");
     const marquee_active = focused and !f.s.dragging_files;
 
@@ -3167,7 +3203,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
         const first_clip = c.scene.clips.items.len;
         const clip_h = @max(0, att_h);
         if (clip_h < target_att_h - 0.5) try c.scene.pushClip(c.pixels(rect(r.x + side_pad - 2, att_top - 4, r.w - side_pad * 2 + 4, clip_h + 4)), 0);
-        var flow = b.image_lightbox.AttachmentLayout{ .area = rect(r.x + side_pad, att_top, r.w - side_pad * 2, 0) };
+        var flow = attachmentLayout(r, att_top);
         for (d.files.items, 0..) |file, i| {
             const chip = flow.next(f, file);
             const key = w.childId(b.id("attachment"), i);
@@ -3199,7 +3235,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
             const first_clip = c.scene.clips.items.len;
             const clip_r = rect(r.x + side_pad - 2, att_top - 14, r.w - side_pad * 2 + 4, att_h + 14);
             try c.scene.pushClip(c.pixels(clip_r), 0);
-            var flow = b.image_lightbox.AttachmentLayout{ .area = rect(r.x + side_pad, att_top, r.w - side_pad * 2, 0) };
+            var flow = attachmentLayout(r, att_top);
             for (d.exiting_files.items) |file| {
                 const preview = b.image_lightbox.hasPreview(f, file);
                 const chip = flow.next(f, file);
