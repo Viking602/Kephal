@@ -128,13 +128,16 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
     const config = if (std.mem.eql(u8, rt, "codex")) try codexConfig(a, &denied) else "";
     var fp = std.hash.Wyhash.init(0);
     const isolate_agy = agy and settings.clean_startup;
-    if (isolate_agy) fp.update("isolated");
-    if (name_conflict) fp.update("name-conflict");
-    fp.update(config);
-    for ([_][]const Str{ denied.files.keys(), names.keys(), allowed.items, enabled_names.keys() }) |list| {
+    // Warm clients can reuse their startup arguments only when membership
+    // in each list is unchanged, including moves from allowed to denied.
+    std.hash.autoHash(&fp, isolate_agy);
+    std.hash.autoHash(&fp, name_conflict);
+    for ([_][]const Str{ &.{config}, denied.files.keys(), names.keys(), allowed.items, enabled_names.keys() }, 0..) |list, index| {
+        std.hash.autoHash(&fp, index);
+        std.hash.autoHash(&fp, list.len);
         for (list) |item| {
+            std.hash.autoHash(&fp, item.len);
             fp.update(item);
-            fp.update("\x00");
         }
     }
     return .{
@@ -346,6 +349,13 @@ test "skill switches apply to all agents and preserve the native OpenCode route"
             try t.expectEqualStrings("--no-skills", argv.items[0]);
             try t.expectEqualStrings("--skill", argv.items[1]);
             try t.expectEqualStrings("on", std.fs.path.basename(std.fs.path.dirname(argv.items[2]).?));
+            const same_plan = try resolve(a, ":memory:", saved, home, "", "", rt);
+            try t.expectEqual(plan.fingerprint, same_plan.fingerprint);
+            const all_off = try resolve(a, ":memory:",
+                \\{"shared_skill_overrides":{"shared:off":{"disabled":true},"shared:on":{"disabled":true}}}
+            , home, "", "", rt);
+            try t.expect(all_off.restricted and all_off.allowed_files.len == 0);
+            try t.expect(plan.fingerprint != all_off.fingerprint);
         }
         if (std.mem.eql(u8, rt, "claude") or std.mem.eql(u8, rt, "opencode")) {
             try t.expectEqual(@as(usize, 2), plan.denied_names.len);
