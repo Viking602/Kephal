@@ -1,5 +1,5 @@
 //! Thin, safe Zig C-ABI bindings over our vendored zero-dep C libraries:
-//! - SQLite 3.49.1 (`sqlite3.c`)
+//! - SQLite 3.49.1 + the 3.51.3 WAL-reset fix (third_party/sqlite3/KEPHAL.md)
 //! - Zstd 1.5.7 (`zstd.c`) for bit-for-bit `.karc` seekable archive compatibility
 //! - Nayuki QR Code generator (`qrcodegen.c`) for Relay pairing QR SVG rendering
 const std = @import("std");
@@ -22,6 +22,7 @@ pub const sqlite = struct {
     pub const OPEN_CREATE: c_int = 0x00000004;
     pub const OPEN_URI: c_int = 0x00000040;
     pub const OPEN_FULLMUTEX: c_int = 0x00010000;
+    pub const OPEN_NOFOLLOW: c_int = 0x01000000;
     pub const OPEN_NOMUTEX: c_int = 0x00008000;
 
     pub const TYPE_INTEGER: c_int = 1;
