@@ -1,0 +1,80 @@
+{
+  "moego": "3242c34380924b06c6add198f7d38a1aa7f4245e",
+  "baseline": "874075f1f485d740a72412a4b5fe3b2e3aad8888",
+  "cases": {
+    "W1-1KiB": {
+      "bytes": 1023,
+      "sha256": "d66f6889c21f62ccfa079c08ddd6455f8f35c2c7e1a80f593055f1cdb5a39d74"
+    },
+    "W1-64KiB": {
+      "bytes": 65535,
+      "sha256": "9b033dc981d9f7fb926042e9657ed87b3ba12178593eada2372589ccb532a0d1"
+    },
+    "W1-1MiB": {
+      "bytes": 1048575,
+      "sha256": "c07f46ea4b7d17dbf0a21d05b9c6833a369bbb74da9ef457c0eaff61e3a9683c"
+    },
+    "W1-8MiB": {
+      "bytes": 8388607,
+      "sha256": "ab5d742242d326cc0d5e134b7557dcc05abff68a760f00383f6214dc4c3853eb"
+    },
+    "W1t-16KiB": {
+      "bytes": 8610,
+      "sha256": "1c6274810e52a82b6ba4a927c6c147ed34bcfb5d71665fc9bd9d76b8058bd637"
+    },
+    "W1t-100Ktok": {
+      "bytes": 376782,
+      "sha256": "93b7e7c8d3a6e123431315c8800f64940c1b03bdd7b878bf175b10e3016a5350"
+    },
+    "W1t-256Ktok": {
+      "bytes": 961597,
+      "sha256": "f35a1c37944087f13f4f7cae7ab7ca08af0155cdfaea9f97175d5aff1b810049"
+    },
+    "W2-claude-1KiB": {
+      "bytes": 1024,
+      "sha256": "09bf303bda1711fb5bc065abd24d3c9c300c4bc2736f41cda917aed67b356275"
+    },
+    "W2-claude-1MiB": {
+      "bytes": 1048576,
+      "sha256": "c342d536ddfae4be812432a072acc26f0f2794f98c731cbc1ad15ad21512efac"
+    },
+    "W2-responses-1KiB": {
+      "bytes": 1025,
+      "sha256": "0fc0be68f9537ac759d110bf532086676dcaee883037b7c96e6e41764696c67f"
+    },
+    "W2-responses-1MiB": {
+      "bytes": 1048577,
+      "sha256": "c968862a59809f260322d0981037f20ba9afd6a2bf5a7a1345a4e518043a0710"
+    },
+    "W3-content": {
+      "bytes": 302,
+      "sha256": "74757a1d66b74c5473cfb396889434e6ef70c868e121eb217e567334439e9675"
+    },
+    "W3-tool": {
+      "bytes": 413,
+      "sha256": "5a074132b78f6bd9f5bb266600d7f0746cfb39c290a262a8218cd13b39c0c357"
+    },
+    "W3-usage": {
+      "bytes": 588,
+      "sha256": "347288373fe2d9bd4b86419242f78a469b36e57b585a022d796fa765bcea0b8a"
+    },
+    "W6-1x1536": {
+      "bytes": 19271,
+      "sha256": "f8b9b6557dde36c89108d72ddad92fc6ea1eeca1e59544850b55ad261b8ffdd2"
+    },
+    "W6-16x1536": {
+      "bytes": 306662,
+      "sha256": "d74802ef907890aaf1a602b0d88a6ef6af69ea2c758de58f6fdff42cb4f2dcbb"
+    },
+    "K128": {
+      "bytes": 1048577,
+      "sha256": "d380b93a7d3776e5742257a09a7f4143441b93e749b7d2eeba9de5a096327075"
+    }
+  },
+  "adapter_sha256": {
+    "engine.go": "3da1ccdeaa1f6652ad4d6347e8dbce0ca0b62eeb78301ce79dfe176befc0c4e4",
+    "go.mod": "91fe4ebd8e975d9fe72ed2055c14ee52ca41cbfb897613088aa02cd1e842d2c8",
+    "original.zig": "8d183d5686feebf590058e2b369c5303a59cc5ca061702f7afe23b96c79d8724",
+    "run.go": "fa44cacfbda951611988cffb6af5a2c18f1f8170216590785c47b556ef2b8f01"
+  }
+}

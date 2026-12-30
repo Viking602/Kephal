@@ -44,6 +44,9 @@ jobs:
       - name: Check HTTP benchmark results
         run: python3 scripts/test_http_results.py
 
+      - name: Test JSON benchmark scoring
+        run: python3 scripts/json-bench/test_gate.py
+
       - name: Test CI runner retry policy
         run: python3 .github/scripts/test_retry_ci.py
 

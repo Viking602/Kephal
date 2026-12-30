@@ -94,6 +94,8 @@ pub fn build(b: *std.Build) void {
     const run_bench = testRun(b, bench, true);
     const jsonl = b.option([]const u8, "history-jsonl", "Read an existing Kephal Entry JSONL file instead of generating benchmark data");
     run_bench.setEnvironmentVariable("KEPHAL_BENCH_JSONL", jsonl orelse "");
+    const export_dir = b.option([]const u8, "history-snapshot-dir", "Write synthetic v2 benchmark frames to a new directory");
+    run_bench.setEnvironmentVariable("KEPHAL_BENCH_SNAPSHOT_DIR", export_dir orelse "");
     b.step("bench-history", "Measure 300 MiB JSONL and seekable history reads").dependOn(&run_bench.step);
 
     // End-to-end CLI tests: the built kephal binary against a real daemon.
