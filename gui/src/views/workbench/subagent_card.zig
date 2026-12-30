@@ -64,23 +64,6 @@ pub fn isNativeHistoryEntry(e: b.p.Entry) bool {
     });
 }
 
-fn parseEmbeddedJson(a: A, raw: []const u8) !V {
-    const trimmed = t.trim(raw);
-    if (trimmed.len == 0) return .null;
-    const direct = (try t.payload(a, trimmed)).root;
-    if (direct != .null) return direct;
-    // AGY `invoke_subagent` prefixes prose (`Created At: ...\nCreated the following subagent:\n{...}`).
-    var pos: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, trimmed, pos, '{')) |idx| {
-        if (idx == 0 or trimmed[idx - 1] == '\n' or trimmed[idx - 1] == '\r' or trimmed[idx - 1] == ' ') {
-            const candidate = (try t.payload(a, trimmed[idx..])).root;
-            if (candidate == .object) return candidate;
-        }
-        pos = idx + 1;
-    }
-    return .null;
-}
-
 fn statusOf(status: []const u8, live: bool) Status {
     if (b.contains(status, "fail") or b.contains(status, "error") or b.contains(status, "declin")) return .failed;
     if (t.oneOf(status, &.{ "interrupted", "cancelled", "canceled", "shutdown", "stopped", "aborted" })) return .interrupted;
@@ -216,8 +199,11 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         e.Text);
     const args = doc.args;
     const target = t.field(args, &.{"target"});
+    const op = b.p.agent_events.operation(e.Title, e.Text);
+    const is_agy_spawn = t.oneOf(op, &.{ "invoke_subagent", "swarm", "run_workflow" });
     const raw_result = b.fallback(e.OutputTail, b.fallback(doc.trailing, e.OutputHead));
-    const raw_root = if (raw_result.len > 0) try parseEmbeddedJson(a, raw_result) else V.null;
+    const body = if (is_agy_spawn) b.p.agent_events.agySpawnBody(raw_result) orelse raw_result else raw_result;
+    const raw_root = if (body.len > 0) (try t.payload(a, body)).root else V.null;
     var child = try childRecord(a, doc.root);
     if (child == .null) child = try childRecord(a, args);
     if (child == .null and raw_root != .null) child = try childRecord(a, raw_root);
@@ -252,8 +238,6 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         try steps.ensureTotalCapacity(a, available);
         for (list.array.items) |item| steps.appendAssumeCapacity(try childStep(a, item));
     }
-    const op = b.p.agent_events.operation(e.Title, e.Text);
-    const is_agy_spawn = t.oneOf(op, &.{ "invoke_subagent", "swarm", "run_workflow" });
     const is_spawn_ack = raw_root != .null and t.string(raw_root, &.{ "conversationId", "logAbsoluteUri" }).len > 0 and output(raw_root, 0).len == 0;
     var summary = output(child, 0);
     if (summary.len == 0) summary = output(t.field(args, &.{ "final_summary", "summary" }), 0);
@@ -3097,6 +3081,29 @@ test "AGY invoke_subagent parses embedded conversationId, tracks async completio
     ), "parent");
     try tester.frame();
     try testing.expectEqual(@as(usize, 0), (try collectItems(&f, tester.ctx.temp())).len);
+}
+
+test "subagent replies keep prose containing JSON and unmatched opening braces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const braces = try a.alloc(u8, 16384);
+    for (braces, 0..) |*byte, i| byte.* = if (i % 2 == 0) ' ' else '{';
+    for ([_][]const u8{
+        "Audit complete.\n{\"enabled\":true}\nNo changes required.",
+        "Example:\nCreated the following subagent:\n{\"conversationId\":\"example\"}",
+        try std.mem.concat(a, u8, &.{ "prefix", braces }),
+    }) |reply| {
+        const result = try parseAgent(a, .{
+            .Kind = "tool",
+            .Title = "invoke_subagent",
+            .Text = "{\"Prompt\":\"audit\"}",
+            .OutputTail = reply,
+            .Status = "completed",
+        }, true, false);
+        try std.testing.expectEqualStrings(reply, result.summary);
+        try std.testing.expectEqualStrings("", result.thread_id);
+    }
 }
 
 test "OpenCode task keeps opencode runtime, Claude TaskOutput resolves async Agent, and Codex resumeAgent reopens closed child" {

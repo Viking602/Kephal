@@ -1,5 +1,5 @@
 //! AGY writes structured notifications inside transcript JSON strings.
-//! Interpret their headers the same way for live tracking and stored history.
+//! Interpret their headers the same way for live tracking, history and cards.
 const std = @import("std");
 const Str = []const u8;
 const trim = std.mem.trim;
@@ -71,15 +71,21 @@ pub fn stripTimestampHeader(raw: Str) Str {
     return trim(u8, s, space);
 }
 
+/// AGY may wrap the result in timestamps and a fixed acknowledgement.
+/// Never search for a JSON example inside ordinary assistant prose.
+pub fn spawnBody(raw: Str) ?Str {
+    const marker = "Created the following subagent:";
+    const output = stripTimestampHeader(trim(u8, raw, space));
+    const body = if (std.mem.startsWith(u8, output, marker)) trim(u8, output[marker.len..], space) else output;
+    return if (body.len != 0 and body[0] == '{') body else null;
+}
+
 pub const Spawn = struct { conversationId: Str, logAbsoluteUri: Str = "" };
 
 /// The caller pairs this result with an invoke_subagent call. Ordinary
 /// command output or quoted conversation IDs do not establish ownership.
 pub fn spawn(a: std.mem.Allocator, raw: Str) !?std.json.Parsed(Spawn) {
-    const marker = "Created the following subagent:";
-    const output = stripTimestampHeader(raw);
-    const body = if (std.mem.startsWith(u8, output, marker)) trim(u8, output[marker.len..], space) else output;
-    if (body.len == 0 or body[0] != '{') return null;
+    const body = spawnBody(raw) orelse return null;
     var scanner = std.json.Scanner.initCompleteInput(a, body);
     defer scanner.deinit();
     scanner.skipValue() catch |err| switch (err) {
@@ -90,4 +96,19 @@ pub fn spawn(a: std.mem.Allocator, raw: Str) !?std.json.Parsed(Spawn) {
         error.OutOfMemory => return err,
         else => return null,
     };
+}
+
+test "AGY accepts bare and timestamped acknowledgements only at the start of a result" {
+    const ack = "{\"conversationId\":\"a1\"}";
+    for ([_]Str{
+        ack,
+        "Created the following subagent: " ++ ack,
+        "\r\nCreated At: 10:00\r\nCompleted At: 10:01\r\nCreated the following subagent:\r\n" ++ ack ++ "\nextra",
+    }) |raw| {
+        const parsed = (try spawn(std.testing.allocator, raw)).?;
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("a1", parsed.value.conversationId);
+    }
+    try std.testing.expect(spawnBody("Example:\nCreated the following subagent:\n" ++ ack) == null);
+    try std.testing.expect(spawnBody("Created At: 10:00\nExample " ++ ack) == null);
 }

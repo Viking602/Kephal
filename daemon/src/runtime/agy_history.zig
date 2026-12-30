@@ -20,7 +20,7 @@ fn transcriptPathAlloc(a: A, brain_dir: Str, session_id: Str) ![]u8 {
     return std.fs.path.join(a, &.{ brain_dir, session_id, ".system_generated", "logs", "transcript.jsonl" });
 }
 
-const transcript = @import("agy_transcript.zig");
+const transcript = shared.agy_transcript;
 
 /// Only the initial system envelope identifies a sender. Text in a user
 /// prompt, tool result or a later reply from another agent cannot grant access.

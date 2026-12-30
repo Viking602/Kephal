@@ -6,6 +6,7 @@ pub const zstd = @import("zstd.zig");
 pub const HttpClient = @import("network").HttpClient;
 pub const json_raw = @import("json_raw.zig");
 pub const model_name = @import("model_name.zig");
+pub const agy_transcript = @import("agy_transcript.zig");
 pub const protocol = @import("protocol.zig");
 pub const session_reference = @import("session_reference.zig");
 pub const shell_preview = @import("shell_preview.zig");
@@ -65,6 +66,7 @@ test {
     _ = timeline_json;
     _ = json_lines;
     _ = model_name;
+    _ = agy_transcript;
     _ = protocol;
     _ = session_reference;
     _ = shell_output;

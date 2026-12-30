@@ -34,7 +34,7 @@
 //!        if wedged), marks lingering hung tools `interrupted`, emits a visible
 //!        `diagnostic` warning banner, and settles the turn cleanly as `completed`.
 const std = @import("std");
-const agy_transcript = @import("agy_transcript.zig");
+const agy_transcript = shared.agy_transcript;
 const builtin = @import("builtin");
 const shared = @import("shared");
 const core = @import("core.zig");

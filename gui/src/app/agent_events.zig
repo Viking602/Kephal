@@ -5,6 +5,8 @@ const Str = []const u8;
 
 pub const Event = enum { none, delegate, peer, control, wait, status };
 
+pub const agySpawnBody = @import("shared").agy_transcript.spawnBody;
+
 // Runtimes differ in case, underscore and hyphen spelling (filePath/File_Path).
 pub fn nameIs(s: Str, expected: Str) bool {
     if (std.mem.startsWith(u8, s, "_") != std.mem.startsWith(u8, expected, "_")) return false;
