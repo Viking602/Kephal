@@ -19,7 +19,7 @@ const TestApp = struct {
         try Dir.cwd().createDirPath(io(), data);
         const d = try Daemon.init(t.allocator, data, "test", "test", "");
         errdefer d.deinit();
-        const subs = try Subsystems.init(t.allocator, "test", data, "", &d.store);
+        const subs = try Subsystems.init(t.allocator, "test", d.data_dir, "", &d.store);
         subs.attach(d);
         return .{ .a = a, .d = d, .subs = subs };
     }
@@ -551,6 +551,34 @@ test "agenticFS recovers an unreadable startup switch on a revision-zero enable"
     try t.expectEqual(0, field(field(recovered, "control"), "revision").integer);
     const after = try app.call("settings.get", "", struct {}{});
     try t.expect(field(field(after, "agenticfs"), "enabled").bool);
+}
+
+test "agenticFS relative data directory supports isolation and retains an opt-out on restart" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const relative = try std.fs.path.relativeAlloc(a, cwd, null, cwd, dir);
+    try t.expect(!std.fs.path.isAbsolute(relative));
+    const source = try temp.createDirAlloc(a, t.io, "afs-relative");
+    defer Dir.cwd().deleteTree(t.io, source) catch {};
+    {
+        const app = try TestApp.start(a, relative);
+        defer app.close();
+        try app.seed(source);
+        const first = try app.call("thread.create", "relative-isolation", .{ .ProjectID = "project", .WorkspaceMode = "isolated" });
+        try t.expectEqualStrings("agenticfs", field(first, "WorkspaceMode").string);
+        _ = try app.call("agenticfs.configure", "relative-off", .{ .enabled = false, .control_revision = 0 });
+    }
+    const app = try TestApp.start(a, relative);
+    defer app.close();
+    try t.expect(std.fs.path.isAbsolute(app.d.data_dir));
+    const settings = try app.call("settings.get", "", struct {}{});
+    try t.expect(!field(field(settings, "agenticfs"), "enabled").bool);
+    try t.expectEqual(1, field(field(settings, "agenticfs"), "revision").integer);
 }
 
 test "agenticFS global control works before opening a project and governs old and new projects across restarts" {

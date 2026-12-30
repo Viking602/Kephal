@@ -112,6 +112,16 @@ pub const Subscriber = struct {
     thread_id: []u8,
 };
 
+/// Resolve disk profiles before creating the IPC endpoint or opening any stores.
+/// Embedded callers may also select a non-persistent store.
+pub fn dataDirAlloc(a: Allocator, dir: []const u8) ![]u8 {
+    if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:") or std.fs.path.isAbsolute(dir))
+        return a.dupe(u8, dir);
+    const cwd = try std.process.currentPathAlloc(workspace.sharedProcIo(), a);
+    defer a.free(cwd);
+    return std.fs.path.resolveAlloc(a, &.{ cwd, dir });
+}
+
 pub const Daemon = struct {
     allocator: Allocator,
     /// Live child processes share one spawn mutex and an allocator for argv, cwd and env.
@@ -187,22 +197,22 @@ pub const Daemon = struct {
     pub fn init(a: Allocator, data_dir: []const u8, version: []const u8, build_id: []const u8, self_exe: []const u8) !*Daemon {
         const self = try a.create(Daemon);
         errdefer a.destroy(self);
-        const dir_copy = try a.dupe(u8, data_dir);
+        const dir_copy = try dataDirAlloc(a, data_dir);
         errdefer a.free(dir_copy);
         const bid_copy = try a.dupe(u8, build_id);
         errdefer a.free(bid_copy);
         const exe_copy = try a.dupe(u8, self_exe);
         errdefer a.free(exe_copy);
-        var st = try Store.open(a, data_dir);
+        var st = try Store.open(a, dir_copy);
         errdefer st.close();
         st.reconcileOrphanedRunsOnStartup();
-        const def_settings = try config_store.load(a, data_dir, try st.cachedProjects());
+        const def_settings = try config_store.load(a, dir_copy, try st.cachedProjects());
         errdefer a.free(def_settings);
         // The disk catalog can supply models and account metadata. Availability is
         // verified against this process's environment on the first probe.
-        const def_probe = loadProbeMapJsonAlloc(a, data_dir) catch try a.dupe(u8, "{}");
+        const def_probe = loadProbeMapJsonAlloc(a, dir_copy) catch try a.dupe(u8, "{}");
         errdefer a.free(def_probe);
-        const rm = try relay_mod.RelayManager.init(a, data_dir, def_settings);
+        const rm = try relay_mod.RelayManager.init(a, dir_copy, def_settings);
         errdefer rm.deinit();
 
         self.* = .{
