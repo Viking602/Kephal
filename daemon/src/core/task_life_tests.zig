@@ -135,15 +135,7 @@ const Env = struct {
     fn createRoot(a: Allocator) ![:0]u8 {
         // Native workspaces reject Git ancestors. The build cache lives in
         // the source checkout on CI, so keep the daemon data outside it.
-        const cwd = std.Io.Dir.cwd();
-        const prefix = @import("../test_tmp.zig").path("task-life");
-        var nonce: [12]u8 = undefined;
-        try io().randomSecure(&nonce);
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const scratch = try std.fmt.bufPrint(&buf, "{s}-{s}", .{ prefix, std.fmt.bytesToHex(nonce, .lower) });
-        try cwd.createDir(io(), scratch, @import("../agenticfs/path.zig").private_dir);
-        errdefer cwd.deleteTree(io(), scratch) catch {};
-        return cwd.realPathFileAlloc(io(), scratch, a);
+        return @import("../test_tmp.zig").createDirAlloc(a, io(), "task-life");
     }
 
     fn create(a: Allocator) !*Env {

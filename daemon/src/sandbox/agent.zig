@@ -367,9 +367,8 @@ test "agent sandbox: a real Bubblewrap run keeps a fake agent CLI inside the pro
     const probe = std.process.run(a, std.testing.io, .{ .argv = &.{ bwrap, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--", "/bin/sh", "-c", "exit 0" } }) catch return error.SkipZigTest;
     if (probe.term != .exited or probe.term.exited != 0) return error.SkipZigTest;
 
-    // The project lives under the temp dir, outside any git repository.
-    const root = @import("../test_tmp.zig").path("agent-bwrap");
-    std.Io.Dir.cwd().deleteTree(tio(), root) catch {};
+    // Bubblewrap needs a physical mount destination even when TMPDIR is a link.
+    const root = try @import("../test_tmp.zig").createDirAlloc(a, tio(), "agent-bwrap");
     defer std.Io.Dir.cwd().deleteTree(tio(), root) catch {};
     const proj = try std.fs.path.join(a, &.{ root, "proj" });
     const outside = try std.fs.path.join(a, &.{ root, "outside" });
