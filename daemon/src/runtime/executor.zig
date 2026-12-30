@@ -308,6 +308,25 @@ const LiveSink = struct {
 
     const stream_persist_interval_ms: i64 = 45;
     const tool_persist_interval_ms: i64 = 60;
+    const command_preview_bytes = 8 << 10;
+    const command_preview_interval_ms: i64 = 250;
+
+    // Only the live card is bounded. Keep the complete stream in ToolState
+    // for a final result without aggregatedOutput, including interruption.
+    // Bound the UTF-8 input before JSON escaping (a NUL expands to six bytes).
+    fn commandPreview(bytes: []const u8, buf: *[command_preview_bytes]u8) []const u8 {
+        if (bytes.len <= buf.len) return bytes;
+        const gap = "\n…\n";
+        var head = buf.len / 4;
+        var tail = bytes.len - (buf.len - head - gap.len);
+        while (head > 0 and bytes[head] & 0xc0 == 0x80) head -= 1;
+        while (tail < bytes.len and bytes[tail] & 0xc0 == 0x80) tail += 1;
+        @memcpy(buf[0..head], bytes[0..head]);
+        @memcpy(buf[head..][0..gap.len], gap);
+        const end = head + gap.len + bytes.len - tail;
+        @memcpy(buf[head + gap.len .. end], bytes[tail..]);
+        return buf[0..end];
+    }
 
     const ToolState = struct {
         seq: i64,
@@ -319,6 +338,10 @@ const LiveSink = struct {
         done: bool = false,
         last_persist_ms: i64 = 0,
         dirty: bool = false,
+
+        fn needsPreview(self: *const ToolState) bool {
+            return self.output.items.len > command_preview_bytes and turn_watchdog.isCommandToolTitle(self.title);
+        }
     };
 
     const PlanState = struct {
@@ -785,7 +808,13 @@ const LiveSink = struct {
                 }
                 if (ev.text.len > 0) {
                     if (ev.replace) {
-                        gop.value_ptr.output.clearRetainingCapacity();
+                        // A small final aggregatedOutput can replace many MiB
+                        // of streamed command text early in a long turn.
+                        const output = &gop.value_ptr.output;
+                        if (ev.kind == .tool_end and ev.text.len < output.capacity / 2)
+                            output.clearAndFree(self.a)
+                        else
+                            output.clearRetainingCapacity();
                     }
                     gop.value_ptr.output.appendSlice(self.a, ev.text) catch {};
                 }
@@ -798,8 +827,9 @@ const LiveSink = struct {
                 self.syncWatchdogOpenTools();
 
                 const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                const interval = if (gop.value_ptr.needsPreview()) command_preview_interval_ms else tool_persist_interval_ms;
                 const must_persist = !gop.found_existing or ev.kind == .tool_start or is_done or
-                    (now_ms - gop.value_ptr.last_persist_ms >= tool_persist_interval_ms);
+                    (now_ms - gop.value_ptr.last_persist_ms >= interval);
                 if (!must_persist) {
                     gop.value_ptr.dirty = true;
                     return;
@@ -807,36 +837,14 @@ const LiveSink = struct {
                 gop.value_ptr.dirty = false;
                 gop.value_ptr.last_persist_ms = now_ms;
 
-                var eid_buf: [96]u8 = undefined;
-                const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, gop.value_ptr.seq }) catch "tool";
-                const st: []const u8 = if (is_done) blk: {
-                    if (ev.status.len == 0 or std.ascii.eqlIgnoreCase(ev.status, "running") or std.ascii.eqlIgnoreCase(ev.status, "inProgress")) {
-                        break :blk if (gop.value_ptr.exit_code != null and gop.value_ptr.exit_code.? != 0) "failed" else "completed";
-                    }
-                    break :blk ev.status;
-                } else "inProgress";
-                var end_buf: [32]u8 = undefined;
-                const ended = if (is_done) formatIsoNowBuf(&end_buf) else "";
-                // A diagnostic can span multiple deltas. Repair the assembled
-                // shell output once, before persisting and broadcasting it.
-                const output = gop.value_ptr.output.items;
-                const title = gop.value_ptr.title;
-                const repaired = if (is_done and (std.mem.startsWith(u8, title, "Shell · ") or std.mem.eql(u8, title, "Shell")))
-                    shared.shell_output.repairAlloc(self.a, output) catch null
+                if (!is_done) return self.persistLiveTool(gop.value_ptr);
+                const st: []const u8 = if (ev.status.len == 0 or std.ascii.eqlIgnoreCase(ev.status, "running") or std.ascii.eqlIgnoreCase(ev.status, "inProgress"))
+                    (if ((gop.value_ptr.exit_code orelse 0) != 0) "failed" else "completed")
                 else
-                    null;
-                defer if (repaired) |text| self.a.free(text);
-                self.upsertEntry(
-                    eid,
-                    gop.value_ptr.seq,
-                    "tool",
-                    gop.value_ptr.title,
-                    repaired orelse output,
-                    st,
-                    gop.value_ptr.started_at[0..gop.value_ptr.started_len],
-                    ended,
-                    .{ .exit_code = gop.value_ptr.exit_code },
-                );
+                    ev.status;
+                var end_buf: [32]u8 = undefined;
+                const ended = formatIsoNowBuf(&end_buf);
+                self.persistFinalTool(gop.value_ptr, st, ended);
             },
             // A plan card, or a titled status card (Kind "event", e.g. compaction).
             .plan_update, .event => {
@@ -1068,6 +1076,30 @@ const LiveSink = struct {
         }
     }
 
+    fn persistTool(self: *LiveSink, tool: *const ToolState, output: []const u8, status: []const u8, ended: []const u8) void {
+        var eid_buf: [96]u8 = undefined;
+        const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, tool.seq }) catch "tool";
+        self.upsertEntry(eid, tool.seq, "tool", tool.title, output, status, tool.started_at[0..tool.started_len], ended, .{ .exit_code = tool.exit_code });
+    }
+
+    fn persistFinalTool(self: *LiveSink, tool: *const ToolState, status: []const u8, ended: []const u8) void {
+        // A diagnostic may span multiple deltas. Repair the complete output
+        // once, including when interruption supplies the terminal status.
+        const output = tool.output.items;
+        const repaired = if (std.mem.startsWith(u8, tool.title, shared.shell_preview.title_prefix) or std.mem.eql(u8, tool.title, "Shell"))
+            shared.shell_output.repairAlloc(self.a, output) catch null
+        else
+            null;
+        defer if (repaired) |text| self.a.free(text);
+        self.persistTool(tool, repaired orelse output, status, ended);
+    }
+
+    fn persistLiveTool(self: *LiveSink, tool: *const ToolState) void {
+        var buf: [command_preview_bytes]u8 = undefined;
+        const output = if (tool.needsPreview()) commandPreview(tool.output.items, &buf) else tool.output.items;
+        self.persistTool(tool, output, "inProgress", "");
+    }
+
     fn flushDirtyStreaming(self: *LiveSink) void {
         if (self.assistant_dirty and self.assistant_seq != 0) {
             self.assistant_dirty = false;
@@ -1103,19 +1135,7 @@ const LiveSink = struct {
         while (it.next()) |kv| {
             if (!kv.value_ptr.dirty or kv.value_ptr.done) continue;
             kv.value_ptr.dirty = false;
-            var eid_buf: [96]u8 = undefined;
-            const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, kv.value_ptr.seq }) catch "tool";
-            self.upsertEntry(
-                eid,
-                kv.value_ptr.seq,
-                "tool",
-                kv.value_ptr.title,
-                kv.value_ptr.output.items,
-                "inProgress",
-                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
-                "",
-                .{ .exit_code = kv.value_ptr.exit_code },
-            );
+            self.persistLiveTool(kv.value_ptr);
         }
     }
 
@@ -1183,19 +1203,7 @@ const LiveSink = struct {
         while (it.next()) |kv| {
             if (kv.value_ptr.done) continue;
             kv.value_ptr.done = true;
-            var eid_buf: [96]u8 = undefined;
-            const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, kv.value_ptr.seq }) catch "tool";
-            self.upsertEntry(
-                eid,
-                kv.value_ptr.seq,
-                "tool",
-                kv.value_ptr.title,
-                kv.value_ptr.output.items,
-                status,
-                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
-                ended,
-                .{ .exit_code = kv.value_ptr.exit_code },
-            );
+            self.persistFinalTool(kv.value_ptr, status, ended);
         }
     }
 
@@ -8044,6 +8052,66 @@ test "applyDeferredHandoffAlloc preserves leading kephal context prefixes and co
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<session_handoff source_agent=\"Codex\" target_agent=\"Claude Code\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Pooled WinHTTP session handle.") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Now optimize parallel handoff") != null);
+}
+
+test "LiveSink bounds command writes and pause flushes but keeps complete terminal results" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try Daemon.init(a, ":memory:", "test", "test", "/tmp/kephal-stream-test");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{}");
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "", "{}", "{}");
+    var live: LiveSink = .{ .a = a, .daemon = d, .thread_id = "t", .run_id = "r", .runtime_id = "codex" };
+    defer live.deinit();
+    const sink = core.TurnSink{ .ctx = &live, .emit_fn = LiveSink.onEvent };
+    const chunk: [4096]u8 = @splat(0);
+    sink.emit(.{ .kind = .tool_start, .id = "cmd", .title = "Shell · test", .text = "begin" });
+    for (0..64) |i| {
+        // Simulate slow output as well as bursts flushed on stream pause.
+        if (i % 2 == 0) live.tool_seqs.getPtr("cmd").?.last_persist_ms = -1000;
+        sink.emit(.{ .kind = .tool_update, .id = "cmd", .text = &chunk });
+        if (i % 2 == 1) sink.emit(.{ .kind = .stream_pause });
+        const raw = try d.store.queryThreadTimelineRaw("t", 0, 1);
+        defer d.store.allocator.free(raw);
+        try t.expect(raw.len <= 6 * LiveSink.command_preview_bytes + 512);
+    }
+    sink.emit(.{ .kind = .tool_update, .id = "cmd", .text = "末尾" });
+    sink.emit(.{ .kind = .stream_pause });
+    const current = try d.store.queryThreadTimelineRaw("t", 0, 1);
+    defer d.store.allocator.free(current);
+    const parsed = try shared.protocol.parse([]const shared.protocol.Entry, a, current);
+    defer parsed.deinit();
+    const preview = parsed.value[0];
+    try t.expectEqualStrings("inProgress", preview.Status);
+    try t.expect(preview.Text.len <= LiveSink.command_preview_bytes);
+    try t.expect(std.mem.startsWith(u8, preview.Text, "begin") and std.mem.endsWith(u8, preview.Text, "末尾"));
+    try t.expect(std.mem.indexOf(u8, preview.Text, "\n…\n") != null);
+    sink.emit(.{ .kind = .tool_end, .id = "cmd", .exit_code = 1 });
+    const complete = try d.store.queryThreadTimelineRaw("t", 0, 1);
+    defer d.store.allocator.free(complete);
+    const final = try shared.protocol.parse([]const shared.protocol.Entry, a, complete);
+    defer final.deinit();
+    try t.expectEqualStrings("failed", final.value[0].Status);
+    try t.expectEqualStrings(preview.ID, final.value[0].ID);
+    try t.expectEqual("begin".len + chunk.len * 64 + "末尾".len, final.value[0].Text.len);
+
+    const wide = try a.alloc(u8, "测".len * 5000);
+    defer a.free(wide);
+    for (0..5000) |i| @memcpy(wide[i * "测".len ..][0.."测".len], "测");
+    var buf: [LiveSink.command_preview_bytes]u8 = undefined;
+    const short = LiveSink.commandPreview(wide, &buf);
+    try t.expect(std.unicode.utf8ValidateSlice(short) and short.len <= buf.len);
+    sink.emit(.{ .kind = .tool_start, .id = "cmd2", .title = "Bash", .text = wide });
+    sink.emit(.{ .kind = .tool_end, .id = "cmd2", .text = "authoritative", .replace = true });
+    sink.emit(.{ .kind = .tool_start, .id = "cmd3", .title = "Bash", .text = wide });
+    live.finishOpenTools("interrupted");
+    const rows = try d.store.queryThreadTimelineRaw("t", 0, 2);
+    defer d.store.allocator.free(rows);
+    const end = try shared.protocol.parse([]const shared.protocol.Entry, a, rows);
+    defer end.deinit();
+    try t.expectEqualStrings("authoritative", end.value[0].Text);
+    try t.expectEqualStrings("interrupted", end.value[1].Status);
+    try t.expectEqualStrings(wide, end.value[1].Text);
 }
 
 test "Codex message phases survive coalescing, late completion, SQLite history and timeline deltas" {
