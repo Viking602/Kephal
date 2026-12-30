@@ -12,6 +12,10 @@ deny() {
 [ "${GITHUB_TRIGGERING_ACTOR:-}" = Viking602 ] || deny trigger
 case "${GITHUB_EVENT_NAME:-}" in
   push|workflow_dispatch) ;;
+  schedule)
+    [ "${GITHUB_REF:-}" = refs/heads/main ] || deny schedule-ref
+    [ "${GITHUB_WORKFLOW_REF:-}" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" ] || deny schedule-workflow
+    ;;
   pull_request)
     [ -f "${GITHUB_EVENT_PATH:-}" ] || deny event
     [ "$(/usr/bin/plutil -extract pull_request.head.repo.id raw -o - "$GITHUB_EVENT_PATH")" = "1464764238" ] || deny fork

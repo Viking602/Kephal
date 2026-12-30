@@ -1,6 +1,8 @@
 """Exercise the release decision without publishing or accessing GitHub."""
 
+import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
@@ -89,6 +91,31 @@ class LookupTest(unittest.TestCase):
                 release.lookup("tag")
         request.side_effect = HTTPError("url", 404, "", {}, None)
         self.assertIsNone(release.lookup("tag"))
+
+
+class RunnerHookTest(unittest.TestCase):
+    def check_hook(self, allowed, **changes):
+        env = dict(GITHUB_REPOSITORY="Viking602/Kephal", GITHUB_REPOSITORY_ID="1464764238",
+                   GITHUB_ACTOR="Viking602", GITHUB_ACTOR_ID="27732503", GITHUB_TRIGGERING_ACTOR="Viking602",
+                   GITHUB_EVENT_NAME="schedule", GITHUB_REF="refs/heads/main",
+                   GITHUB_WORKFLOW_REF="Viking602/Kephal/.github/workflows/release.yml@refs/heads/main")
+        env.update(changes)
+        hook = Path(__file__).with_name("runner-owner-only.sh")
+        result = subprocess.run(["bash", hook], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0 if allowed else 1, result.stdout + result.stderr)
+
+    def test_owner_release_events(self):
+        self.check_hook(True)
+        self.check_hook(True, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.2.3")
+        self.check_hook(True, GITHUB_EVENT_NAME="workflow_dispatch")
+
+    def test_only_the_owner_release_schedule_on_main_is_allowed(self):
+        for field, value in (("GITHUB_REPOSITORY_ID", "42"), ("GITHUB_ACTOR_ID", "42"),
+                             ("GITHUB_TRIGGERING_ACTOR", "someone-else"), ("GITHUB_REF", "refs/heads/dev"),
+                             ("GITHUB_WORKFLOW_REF", "Viking602/Kephal/.github/workflows/ci.yml@refs/heads/main"),
+                             ("GITHUB_EVENT_NAME", "merge_group")):
+            with self.subTest(field=field):
+                self.check_hook(False, **{field: value})
 
 
 if __name__ == "__main__":

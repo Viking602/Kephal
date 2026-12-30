@@ -69,9 +69,11 @@ The [Release workflow](.github/workflows/release.yml) checks `main` daily at 00:
 
 Every PR into `main` must pass **Release packages**. It builds and verifies the same eight packages against the proposed merge, with ad hoc macOS signing. One ARM64 macOS runner runs the tests and builds the Apple Silicon and Intel DMGs in sequence. Release builds use Apple Developer ID signing and notarization. Linux runners cross-compile the Windows x64 binaries and test suites with Zig. Wine runs the compatible tests and verifies installer extraction and DLL loading. Tests that depend on native Windows networking, services or the installer UI require a Windows host to run.
 
-For the owner's same-repository PRs and normal owner-triggered CI on `main`, the first attempt prefers the ARM64 VM `virtual-1`. If its job is still unassigned after a 60-second queue check, the retry workflow requests a GitHub-hosted `macos-15` runner when the current attempt finishes. Build and test failures remain visible. Other contributors, signed releases (including nightlies), merge groups and memory benchmarks use hosted runners directly.
+The owner's nightly builds on `main`, version tag pushes and manual Release runs on `main` use the ARM64 VM `virtual-1` for both macOS DMGs. Signed jobs wait for the VM when it is busy or offline. Owner retries use the same VM. Each job signs with a temporary keychain and removes it and the notarization key during cleanup.
 
-The VM also runs [an owner check](.github/scripts/runner-owner-only.sh) before job steps. Install a trusted copy outside the checkout, set `ACTIONS_RUNNER_HOOK_JOB_STARTED` in the runner's `.env` to its absolute path and restart the runner. The hook rejects unauthorized jobs after assignment. Keep the VM isolated from credentials and other machines.
+The owner's same-repository PRs and regular CI on `main` prefer the VM on the first attempt. If the job is still unassigned after a 60-second queue check, the retry workflow requests a GitHub-hosted `macos-15` runner when the current attempt finishes. Build and test failures remain visible. Other contributors, merge groups and memory benchmarks use hosted runners directly.
+
+The VM runs [an owner check](.github/scripts/runner-owner-only.sh) before job steps. Install a trusted copy outside the checkout, set `ACTIONS_RUNNER_HOOK_JOB_STARTED` in the runner's `.env` to its absolute path and restart the runner. Update the installed copy when the policy changes. Only the Release workflow on `main` may run on a schedule. Keep the VM isolated from personal credentials and other machines.
 
 ### Prerequisites
 

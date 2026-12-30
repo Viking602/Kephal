@@ -380,6 +380,10 @@ STRINGS
 
 if command -v codesign >/dev/null 2>&1; then
   SIGN_FLAGS=(--force --sign "$SIGN_IDENTITY")
+  if [[ "$SIGN_IDENTITY" != "-" && -n "${KEPHAL_SIGN_KEYCHAIN:-}" ]]; then
+    SIGN_FLAGS+=(--keychain "$KEPHAL_SIGN_KEYCHAIN")
+  fi
+  DMG_SIGN_FLAGS=("${SIGN_FLAGS[@]}" --timestamp)
   if [[ "$USE_HARDENED_RUNTIME" -eq 1 ]]; then
     SIGN_FLAGS+=(--options runtime --timestamp)
   fi
@@ -503,7 +507,7 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
   mv -f "$TMP_DMG" "$DMG_OUT"
 
   if command -v codesign >/dev/null 2>&1 && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "" ]] && [[ "${KEPHAL_SIGN_IDENTITY:-}" != "-" ]]; then
-    codesign --force --sign "$KEPHAL_SIGN_IDENTITY" --timestamp "$DMG_OUT" >/dev/null
+    codesign "${DMG_SIGN_FLAGS[@]}" "$DMG_OUT" >/dev/null
   fi
 
   echo "Packaged $DMG_OUT"

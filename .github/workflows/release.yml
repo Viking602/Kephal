@@ -40,11 +40,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       vm_deadline: ${{ steps.vm.outputs.deadline }}
-      prefer_vm: >-
+      vm_eligible: >-
         ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
-          github.triggering_actor == 'Viking602' &&
-          github.event_name == 'pull_request' && github.event.pull_request.user.id == 27732503 &&
-          github.event.pull_request.head.repo.id == 1464764238 }}
+          ((github.event_name == 'pull_request' && github.event.pull_request.user.id == 27732503 &&
+            github.event.pull_request.head.repo.id == 1464764238) ||
+           (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted) ||
+           (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       arch_file: ${{ steps.meta.outputs.arch_file }}
@@ -69,8 +71,9 @@ jobs:
           GH_TOKEN: ${{ github.event_name == 'schedule' && github.token || '' }}
         run: python3 .github/scripts/release.py
 
-      # The VM and the queue guard must agree when admission closes.
+      # Only PR checks have a queue deadline. Signed jobs wait for the VM.
       - id: vm
+        if: github.event_name == 'pull_request'
         run: echo "deadline=$(($(date +%s) + 60))" >> "$GITHUB_OUTPUT"
 
   build-windows:
@@ -198,7 +201,8 @@ jobs:
   macos-queue:
     needs: meta
     if: >-
-      github.run_attempt == 1 && needs.meta.outputs.prefer_vm == 'true' &&
+      github.event_name == 'pull_request' && github.run_attempt == 1 &&
+      github.triggering_actor == 'Viking602' && needs.meta.outputs.vm_eligible == 'true' &&
       needs.meta.outputs.should_build == 'true'
     permissions:
       actions: read
@@ -210,15 +214,18 @@ jobs:
     name: Build macOS DMGs (ARM64 and Intel)
     needs: meta
     if: needs.meta.outputs.should_build == 'true'
-    # Re-evaluate run_attempt here. A single-job retry reuses the original metadata.
-    runs-on: ${{ fromJSON(github.run_attempt == 1 && needs.meta.outputs.prefer_vm == 'true' && '["self-hosted","macOS","ARM64","virtual-1"]' || '["macos-15"]') }}
+    # A single-job retry reuses metadata. Check the current actor and attempt here.
+    runs-on: >-
+      ${{ fromJSON(needs.meta.outputs.vm_eligible == 'true' && github.triggering_actor == 'Viking602' &&
+          (github.event_name != 'pull_request' || github.run_attempt == 1) &&
+          '["self-hosted","macOS","ARM64","virtual-1"]' || '["macos-15"]') }}
     concurrency: macos-vm-${{ github.run_id }}-${{ github.run_attempt }}
     permissions:
       contents: read
     steps:
       # A runner coming online during expiration must not start a build.
       - name: Check VM start deadline
-        if: runner.environment == 'self-hosted'
+        if: github.event_name == 'pull_request' && runner.environment == 'self-hosted'
         env:
           DEADLINE: ${{ needs.meta.outputs.vm_deadline }}
         run: |
@@ -282,6 +289,7 @@ jobs:
             echo "error: MACOS_CERT_P12_BASE64 and MACOS_SIGN_IDENTITY secrets are required for signed macOS DMG builds" >&2
             exit 1
           fi
+          umask 077
           KEYCHAIN_PATH="${RUNNER_TEMP}/kephal-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
           CERT_P12="${RUNNER_TEMP}/dev-id.p12"
@@ -298,9 +306,6 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_P12" -P "${MACOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-          # shellcheck disable=SC2046 # intended split: one argument per existing keychain path
-          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
-          security default-keychain -s "$KEYCHAIN_PATH"
           IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
           echo "$IDENTITIES"
           if echo "$IDENTITIES" | grep -q '0 valid identities found'; then
@@ -309,6 +314,8 @@ jobs:
           fi
           rm -f "$CERT_P12"
           {
+            # Scope codesign to this job without changing the VM's default keychain.
+            echo "KEPHAL_SIGN_KEYCHAIN=$KEYCHAIN_PATH"
             echo "KEPHAL_SIGN_IDENTITY=$(printf '%s' "$MACOS_SIGN_IDENTITY" | tr -d '\r\n')"
             echo "KEPHAL_HARDENED_RUNTIME=1"
             echo "APPLE_TEAM_ID=$(printf '%s' "$APPLE_TEAM_ID" | tr -d '\r\n')"
@@ -373,7 +380,8 @@ jobs:
             exit 1
           fi
 
-          ASC_KEY_FILE="${RUNNER_TEMP}/AuthKey_${ASC_KEY_ID}.p8"
+          umask 077
+          ASC_KEY_FILE="${RUNNER_TEMP}/kephal-notary.p8"
           python3 -c '
           import base64, os, sys
           data = base64.b64decode("".join(os.environ["ASC_KEY_P8_BASE64"].split()))
@@ -420,8 +428,12 @@ jobs:
       - name: Cleanup macOS signing keychain and keys
         if: always() && github.event_name != 'pull_request' && github.event_name != 'merge_group'
         run: |
-          security delete-keychain "${RUNNER_TEMP}/kephal-signing.keychain-db" 2>/dev/null || true
-          rm -f "${RUNNER_TEMP}"/AuthKey_*.p8 "${RUNNER_TEMP}/dev-id.p12"
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/kephal-notary.p8" "${RUNNER_TEMP}/dev-id.p12"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/kephal-signing.keychain-db"
+          if [[ -f "$KEYCHAIN_PATH" ]]; then
+            security delete-keychain "$KEYCHAIN_PATH"
+          fi
 
       - name: Upload macOS DMGs
         if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
