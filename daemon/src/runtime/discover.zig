@@ -3411,7 +3411,7 @@ test "probe keeps a runtime available when --version is slower than the timeout"
     defer a.free(path);
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = path,
-        .data = "#!/bin/sh\nsleep 3\necho 2.1.337 (Claude Code)\n",
+        .data = "#!/bin/sh\nsleep 3\necho '2.1.337 (Claude Code)'\n",
         .flags = .{ .permissions = .executable_file },
     });
     // The script needs `sleep` from the host PATH (NixOS has no /bin/sleep).
@@ -3434,12 +3434,24 @@ test "probe keeps a runtime available when --version is slower than the timeout"
     try testing.expectEqualStrings(path, r.path);
     try testing.expectEqualStrings("", r.version);
     try testing.expect(r.timed_out);
+}
 
-    // A slow version command must not restore the previous account's models.
-    r.account_changed = true;
+test "probe keeps a runtime's verified version without replaying stale models" {
+    const a = testing.allocator;
+    // A logged-out account would hide these models for either value of
+    // account_changed, so use an explicitly usable account in both cases.
+    var r: ProbeResult = .{
+        .path = try a.dupe(u8, "claude"),
+        .available = true,
+        .timed_out = true,
+        .account = .{ .logged_in = true },
+        .account_changed = true,
+    };
+    defer r.deinit(a);
     r.latest_version = try a.dupe(u8, "2.2.0");
-    const cached_json = try std.json.Stringify.valueAlloc(a, .{ .Path = path, .Available = true, .Version = "2.1.337", .Models = .{"old"} }, .{});
-    defer a.free(cached_json);
+    const cached_json =
+        \\{"Path":"claude","Available":true,"Version":"2.1.337","Models":[{"id":"old"}]}
+    ;
     var cached = try std.json.parseFromSlice(std.json.Value, a, cached_json, .{});
     defer cached.deinit();
     try testing.expect(try reuseTimedOutVersion(a, &r, cached.value) == null);
@@ -3450,6 +3462,16 @@ test "probe keeps a runtime available when --version is slower than the timeout"
     try testing.expectEqualStrings("2.1.337", jsonStrField(parsed.value.object, "Version"));
     try testing.expect(parsed.value.object.get("UpdateAvailable").?.bool);
     try testing.expect(!parsed.value.object.contains("Models"));
+
+    // The same valid cached model remains visible for an unchanged account.
+    r.account_changed = false;
+    const same = try infoJsonAlloc(a, findSpec("claude").?, &r, cached.value);
+    defer a.free(same);
+    var control = try std.json.parseFromSlice(std.json.Value, a, same, .{});
+    defer control.deinit();
+    const models = control.value.object.get("Models") orelse return error.MissingCachedModels;
+    try testing.expectEqual(1, models.array.items.len);
+    try testing.expectEqualStrings("old", jsonStrField(models.array.items[0].object, "id"));
 }
 
 test "infoJson recomputes UpdateAvailable against cached LatestVersion when version changes" {
