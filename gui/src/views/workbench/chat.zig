@@ -673,6 +673,48 @@ fn foldedToolEdit(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry) !?bool 
     return edit;
 }
 
+// A short tail can belong to either a short conversation or a long one.
+// Remember only the resting extent, never message data or a previous scroll
+// position. A new tail, changed thread or reflow requires a fresh measurement.
+const SessionHeights = struct {
+    const Saved = struct { key: u64, height: f64 };
+    slots: [b.Store.preview_capacity]?Saved = @splat(null),
+    next: usize = 0,
+
+    fn keyFor(f: *const b.Frame) ?u64 {
+        const s = &f.s.timeline;
+        if (f.store.timeline.len == 0 or f.thread.LastActiveAt.len == 0 or !b.same(f.thread.ID, f.store.active_thread)) return null;
+        const last = f.store.timeline[f.store.timeline.len - 1];
+        var h = std.hash.Wyhash.init(s.layout_sig);
+        h.update(f.thread.ID);
+        h.update(std.mem.asBytes(&f.thread.Epoch));
+        h.update(std.mem.asBytes(&f.s.auto_fold));
+        h.update(std.mem.asBytes(&last.Seq));
+        h.update(std.mem.asBytes(&s.top_pad));
+        h.update(f.thread.LastActiveAt);
+        h.update(last.ID);
+        return h.final();
+    }
+
+    fn get(self: *const SessionHeights, key: u64) ?f64 {
+        for (self.slots) |slot| {
+            if (slot != null and slot.?.key == key) return slot.?.height;
+        }
+        return null;
+    }
+
+    fn remember(self: *SessionHeights, key: u64, height: f64) void {
+        for (&self.slots) |*slot| {
+            if (slot.* != null and slot.*.?.key == key) {
+                slot.*.?.height = height;
+                return;
+            }
+        }
+        self.slots[self.next] = .{ .key = key, .height = height };
+        self.next = (self.next + 1) % self.slots.len;
+    }
+};
+
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
     // Keep a closing detail mounted until its last visible frame.
@@ -746,6 +788,7 @@ pub const State = struct {
     revision: ?u64 = null,
     thread: ?u64 = null,
     loading_since: ?f64 = null,
+    session_heights: SessionHeights = .{},
     first_seq: ?i64 = null,
     history_slot: bool = false,
     top_pad: f32 = 0,
@@ -765,6 +808,7 @@ pub const State = struct {
         top_pad: f32 = 0,
         paint_above: f32 = 0,
         paint_below: f32 = 0,
+        full_height: ?f64 = null,
         total: usize = 0,
     } = .{},
     live_row_painted: bool = false,
@@ -827,6 +871,17 @@ pub const State = struct {
         list.setStickToBottom(true);
         return .{ .list = list, .ask = .init(a), .queue_edit = try QueueEdit.init(a) };
     }
+    // Empty and underfilled pages share one deadline from selection. An
+    // arriving page redraws immediately, with a single wake for a slow read.
+    fn waitingForHistory(s: *State, c: *b.C) bool {
+        const start = s.loading_since orelse c.now;
+        s.loading_since = start;
+        const delay = start + 0.12 - c.now;
+        if (delay <= 0) return false;
+        c.scheduleRefresh(delay);
+        return true;
+    }
+
     fn prependRows(s: *State, count: usize) !void {
         s.segment_keys_dirty = true;
         // Top padding and the paging control belong to slot zero, even as
@@ -4906,6 +4961,59 @@ test "thread switch frees large parallel row caches and reuses short ones" {
     try std.testing.expect(s.row_heights.capacity() > 0 and s.row_heights.count() == 0);
 }
 
+test "a slow partial history appears at the top once without waiting again" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "cold");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Seq":50,"ID":"msg","Kind":"assistant","Text":"Done"}]}
+    ), "a");
+    store.loading_older = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(0, s.rows_painted);
+    try std.testing.expectApproxEqAbs(t.ctx.now + 0.12, t.ctx.next_wake_at, 0.001);
+    try t.advance(130);
+    try std.testing.expect(s.rows_painted > 0);
+    try std.testing.expectEqual(0, s.paint_offset);
+    try std.testing.expect(s.loading_since == null);
+    try std.testing.expectEqual(0, t.ctx.next_wake_at);
+    try t.advance(16);
+    try std.testing.expect(s.rows_painted > 0);
+    try std.testing.expectEqual(0, s.paint_offset);
+    try std.testing.expect(s.loading_since == null);
+}
+
+// Visit a different thread between the full history and its cached tail.
+// The selected store owns the same entries throughout the simulated refresh.
+fn revisitTail(tester: *b.ui.tester.Tester, f: *b.Frame, tail: *b.Store) !void {
+    const a = std.testing.allocator;
+    var other = try b.Store.init(a, "other");
+    defer other.deinit();
+    try other.select("p", "b");
+    try other.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"b","ProjectID":"p"}],"Timeline":[{"Seq":1,"ID":"b","Kind":"input","Text":"Other"}]}
+    ), "b");
+    f.store = &other;
+    defer f.store = tail;
+    try tester.advance(16);
+    try std.testing.expectEqual(@as(f32, 0), f.s.timeline.paint_offset);
+    f.store = tail;
+    tail.loading_older = true;
+    try tester.advance(16);
+    try std.testing.expect(f.s.timeline.rows_painted != 0);
+}
+
 test "a complete prefix merges a tool-heavy turn without a pager before or after publication" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
@@ -4913,7 +5021,7 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     store.connected = true;
     try store.select("p", "a");
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
-        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"unchanged"}],"HasOlder":true,"Timeline":[
         \\{"Seq":5000,"ID":"live","Kind":"tool","RunID":"run","Title":"shell","Text":"pwd","Status":"completed"},
         \\{"Seq":5001,"ID":"msg","Kind":"assistant","RunID":"run","Text":"Done"}]}
     ), "a");
@@ -4927,13 +5035,13 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try t.frame();
     const s = &work.timeline;
     try std.testing.expect(!s.history_slot and !showHistoryRetry(&f));
-    // The partial page stays pinned while the earlier tools load.
+    // A cold tail with no known origin must not flash at the composer.
     const turn = turnKey("a", "run");
-    const pending_y = s.paint_offset + s.top_pad + 12;
-    try std.testing.expect(s.paint_offset > 0);
-    try t.wheel(300, pending_y, -60);
+    try std.testing.expectEqual(0, s.paint_offset);
+    try std.testing.expectEqual(0, s.rows_painted);
+    try std.testing.expect(!ChatTestView.visible(t, turn));
     try t.advance(16);
-    try std.testing.expectEqual(turn, t.hitIdAt(300, pending_y));
+    try std.testing.expectEqual(0, s.rows_painted);
 
     const Source = struct {
         pub fn read(_: @This(), before: i64) !std.json.Parsed(b.p.History) {
@@ -4957,6 +5065,21 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try std.testing.expectEqual(0, s.list.maxScroll());
     try std.testing.expectEqual(0, s.paint_offset);
     const header_y: f32 = @floatCast(s.list.rowOffset(1) + 12);
+    try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
+    try revisitTail(t, &f, &store);
+    try std.testing.expectApproxEqAbs(header_y, s.paint_offset + s.top_pad + 12, 0.5);
+    try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
+    const saved = SessionHeights.keyFor(&f).?;
+    try std.testing.expect(s.session_heights.get(saved) != null);
+    f.thread.Epoch += 1;
+    try std.testing.expect(s.session_heights.get(SessionHeights.keyFor(&f).?) == null);
+    f.thread.Epoch -= 1;
+    s.layout_sig ^= 1;
+    try std.testing.expect(s.session_heights.get(SessionHeights.keyFor(&f).?) == null);
+    s.layout_sig ^= 1;
+    f.store = &view;
+    view.dirty_chat += 1;
+    try t.advance(16);
     try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
     for ([_]f32{ -60, 60 }) |dy| {
         try t.trackpad(300, header_y, dy);
@@ -5280,7 +5403,7 @@ test "a partial turn keeps its receipt and bottom position when older history ar
     store.connected = true;
     try store.select("p", "a");
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
-        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"unchanged"}],"HasOlder":true,"Timeline":[
         \\{"Seq":50,"ID":"call","RunID":"r","Kind":"tool","Title":"shell","Status":"completed","Text":"pwd"},
         \\{"Seq":50,"ID":"other-usage-ctx","RunID":"other","Kind":"usage"},
         \\{"Seq":50,"ID":"r-usage-ctx","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":72}"},
@@ -5297,9 +5420,9 @@ test "a partial turn keeps its receipt and bottom position when older history ar
     const s = &work.timeline;
     try t.expectEqual(1, s.usage.count());
     try t.expectEqual(2, s.usage.get(4).?);
-    try t.expect(s.paint_offset > 0);
+    try t.expectEqual(0, s.rows_painted);
     const height = s.list.rowHeight(s.list.itemCount() - 2);
-    const y = s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y + s.paint_offset;
+    const y = s.list.rowOffset(s.list.itemCount() - 2) + s.list.viewport_h - s.list.totalHeight();
     const Source = struct {
         pub fn read(_: @This(), _: i64) !std.json.Parsed(b.p.History) {
             return b.p.parse(b.p.History, t.allocator,
@@ -5320,6 +5443,13 @@ test "a partial turn keeps its receipt and bottom position when older history ar
     try t.expectEqual(0, s.arrival_times.count());
     try t.expect(s.list.scroll_y > 0 and s.paint_offset == 0);
     try t.expectEqual(height, s.list.rowHeight(s.list.itemCount() - 2));
+    try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
+    try revisitTail(tester, &f, &store);
+    try t.expect(s.paint_offset > 0);
+    try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) + s.paint_offset, 0.5);
+    f.store = &view;
+    view.dirty_chat += 1;
+    try tester.advance(16);
     try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
 }
 
@@ -8929,12 +9059,14 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         }
     }
     const key = threadKey(f);
-    if (!f.store.timeline_pending) s.loading_since = null;
+    if (!f.store.timeline_pending and !f.store.has_older) s.loading_since = null;
     if (s.thread != key) {
         // Discard a previous send even if this page has no bubbles to paint.
         if (s.launch != null and snapSession(f)) s.launch = null;
         s.loading_since = null;
         s.resetHistoryRows(f.s.allocator);
+        s.painted_scroll_y = null;
+        s.scroll_cache_origin = 0;
         s.list.setStickToBottom(true);
         s.thread = key;
         s.tail_at = -10;
@@ -10435,10 +10567,11 @@ fn beforePaintList(c: *b.C, r: b.R, list: *b.core.virtual_list.VirtualList, padd
         try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, down, &budget, true, scrolling_up and down == vis_after.first);
         covered += list.rowHeight(down);
     }
-    // Pin a partial page to the composer only while older rows are missing.
-    // historyView clears has_older once it includes the cached prefix.
-    if (f.store.has_older and !s.history_slot and list.following_bottom and !f.s.bot_active)
-        s.paint_offset = @floatCast(@max(0, r.h - list.totalHeight()));
+    // HasOlder says nothing about the height of the missing rows once tools
+    // fold. Only align a partial page to a *known* end of the conversation.
+    if (ctx.full_height) |height| {
+        if (list.following_bottom) s.paint_offset = @floatCast(@max(0, @min(height, r.h) - list.totalHeight()));
+    }
 }
 
 // Pre-measure active streaming tail rows (reasoning + assistant), live unfold
@@ -10822,14 +10955,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         try s.list.setItemCount(0);
         s.row_keys.clearRetainingCapacity();
         if (f.store.timeline_pending) {
-            // Give fast switches a frame to resolve without flashing a label.
-            // Wake only once for a slow read, then rely on the IPC completion.
-            const start = s.loading_since orelse c.now;
-            s.loading_since = start;
-            const delay = start + 0.12 - c.now;
-            if (delay > 0) {
-                c.scheduleWake(delay);
-            } else if (f.store.connected) {
+            if (!s.waitingForHistory(c) and f.store.connected) {
                 try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
             }
         } else if (!has_docked_asks) {
@@ -10876,6 +11002,19 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         layoutTurnFolds(f, col_w, c.scale, r.h);
         if (active_anchor) |anchor| anchor.restore(&s.list);
         b.chat_navigator.resolvePendingJump(f);
+        const idle_history = total != 0 and !s.history_slot and !has_docked_asks and !has_recovery and !s.show_now and
+            q_rows == 0 and f.run == null and !f.s.bot_active and f.s.machines.host == null and
+            s.expanded.count() == 0 and s.step_choice.count() == 0 and s.turn_folds.count() == 0;
+        var full_height: ?f64 = null;
+        if (idle_history and f.store.has_older and s.list.following_bottom and s.list.totalHeight() < r.h) {
+            if (SessionHeights.keyFor(f)) |key| full_height = s.session_heights.get(key);
+            // Keep an unknown tail offscreen only while its first read is
+            // pending. A slow read falls back to the regular top inset.
+            const reading = f.store.connected and (f.store.bootstrap_hydrated or f.store.refresh_snapshot or
+                f.store.pending_snapshot != null or f.store.loading_older);
+            if (full_height == null and s.painted_scroll_y == null and reading and s.waitingForHistory(c)) return;
+        }
+        s.loading_since = null;
         const list_first_item = c.scene.items.items.len;
         b.chat_navigator.advance(f);
         if (!f.s.bot_active) try b.chat_navigator.handleInput(f, r);
@@ -10908,6 +11047,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             .top_pad = top_pad,
             .paint_above = paint_above,
             .paint_below = bottom_inset,
+            .full_height = full_height,
             .total = total,
         };
         {
@@ -11060,6 +11200,9 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             }
         }
         s.painted_scroll_y = s.list.scroll_y;
+        if (idle_history and !f.store.has_older and !f.store.bootstrap_hydrated and s.measurements.items.len == 0 and !s.history_moving) {
+            if (SessionHeights.keyFor(f)) |key| s.session_heights.remember(key, s.list.totalHeight());
+        }
         if (!f.s.bot_active) try b.chat_navigator.paint(f, r);
     }
     for (s.measurements.items) |m| measurePaintedRow(s, m);
