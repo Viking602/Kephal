@@ -730,7 +730,7 @@ fn railFilterButton(ctx: *MenuCtx, key: u64, r: Rect, icon: ?w.IconId, label: St
     }
     const sel = ps.filter == key;
     if (!sel) _ = try l.hoverGlassTween(c, w.childId(key, 777), r, 8, v.hovered and c.pressed == null);
-    if (v.focused and c.focus_visible) try c.border(r, 8, @splat(0), c.palette.focus, 1);
+    try c.focusRing(v.focused, r, 8);
     const side: f32 = if (group != null) 19 else if (icon == .star_filled) 14 else 11;
     const mark = rect(r.x + (r.w - side) / 2, r.y + (r.h - side) / 2, side, side);
     if (group) |g| {
@@ -818,12 +818,8 @@ fn paintRail(ctx: *MenuCtx, r: Rect) !void {
     if (ctx.opts.show_add_provider) {
         const add = rect(r.x + 7, footer_y + 5, 28, 28);
         try c.divider(rect(r.x + 1, footer_y, @max(0, r.w - 2), 1));
-        const dash_ink = if (c.palette.dark) ui.theme.rgba(255, 255, 255, 0.22) else ui.theme.rgba(34, 26, 82, 0.22);
-        for (0..4) |i| {
-            const offset = 5 + 5 * @as(f32, @floatFromInt(i));
-            for ([_]f32{ add.y, add.bottom() - 1 }) |y| try c.box(rect(add.x + offset, y, 3, 1), 0.5, dash_ink);
-            for ([_]f32{ add.x, add.right() - 1 }) |x| try c.box(rect(x, add.y + offset, 1, 3), 0.5, dash_ink);
-        }
+        const rim = if (c.palette.dark) ui.theme.rgba(255, 255, 255, 0.22) else ui.theme.rgba(34, 26, 82, 0.22);
+        try c.border(add, add.h * 0.5, @splat(0), rim, 1 / c.scale);
         if ((try w.iconButton(c, w.childId(ctx.key, m.id("rail.add")), add, .plus, .{
             .tooltip = s.local("Add provider", "添加供应商"),
             .icon_size = 13,

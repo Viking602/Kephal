@@ -208,7 +208,7 @@ pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, 
     return settingsGlassButtonState(c, key, area, label, icon, enabled, false);
 }
 pub fn settingsGlassButtonState(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
-    const width = @min(area.w, try buttonWidth(c, label, icon orelse w.IconId.loader_circle));
+    const width = @min(area.w, try buttonWidth(c, label, if (loading) w.IconId.loader_circle else icon));
     const h = @min(area.h, w.ControlMetrics.regular);
     const r = rect(area.right() - width, area.y + (area.h - h) / 2, width, h);
     return glassButtonState(c, key, r, label, icon, enabled, loading);
@@ -331,11 +331,12 @@ pub fn banner(p: *Pane, text: m.Str, tone: w.Tone) !void {
     var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), text, .{ .px = 12 * c.scale }, inner_w * c.scale, .word, false);
     defer lines_ref.deinit();
     const lines = lines_ref.get().*;
-    const h = @max(32, lines.metrics.height / c.scale + 16);
+    const text_h = lines.metrics.height / c.scale;
+    const h = @max(32, text_h + 16);
     const r = p.row(h);
     if (r.intersect(p.view).isEmpty()) return;
-    try c.border(r, 9, fill, ui.theme.withAlpha(ink, 0.30), 1 / c.scale);
-    try lines.emitGlyphs(c.scene, (r.x + 12) * c.scale, (r.y + 8) * c.scale, ink);
+    try c.border(r, 8, fill, ui.theme.withAlpha(ink, 0.30), 1 / c.scale);
+    try lines.emitGlyphs(c.scene, (r.x + 12) * c.scale, (r.y + (r.h - text_h) * 0.5) * c.scale, ink);
 }
 pub fn selected(options: []const m.Str, current: m.Str) usize {
     for (options, 0..) |item, i| if (m.equal(item, current) or (m.equal(item, "nebula-glass") and m.equal(current, "nebula"))) return i;
@@ -694,11 +695,11 @@ pub const Pane = struct {
     pub fn heading(p: *Pane, text: m.Str, runtime: ?m.Str) !void {
         try p.endSection();
         const c = p.f.c;
-        var r = p.spacedRow(17, 8).inset(.symmetric(4, 0));
+        var r = p.spacedRow(20, 8).inset(.symmetric(4, 0));
         if (r.intersect(p.view).isEmpty()) return;
         if (runtime) |rid| {
-            try c.runtimeBrand(rid, rect(r.x, r.y + 2, 18, 18), null);
-            r = r.inset(.{ .left = 24 });
+            try c.runtimeBrand(rid, rect(r.x, r.y + (r.h - 16) * 0.5, 16, 16), null);
+            r = r.inset(.{ .left = 22 });
         }
         try c.labelWeight(r, text, 12, .medium, c.palette.text_subtle, false);
     }
@@ -715,7 +716,7 @@ pub const Pane = struct {
             // The final row determines the height. Move the card's paint commands
             // behind its children without measuring twice or replaying input.
             const count = c.scene.items.items.len - g.first_item;
-            try c.box(card, 11, ui.theme.surfaceFor(c.palette, .section));
+            try c.box(card, 12, ui.theme.surfaceFor(c.palette, .section));
             const items = c.scene.items.items[g.first_item..];
             std.mem.rotate(@TypeOf(items[0]), items, count);
             c.refraction.shift(c.scene, g.first_item, items.len - count);

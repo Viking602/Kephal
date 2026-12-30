@@ -247,10 +247,10 @@ pub fn glassSearchInput(c: *w.UiContext, key: u64, r: w.Rect, ed: *m.Editor, pla
     else
         (if (focused) alpha(white, 0.94) else if (hovered) alpha(white, 0.88) else alpha(white, 0.74));
     const edge = if (focused) pal.accent else if (hovered) pal.border else pal.border_subtle;
-    try c.border(r, 8, fill, edge, 1 / c.scale);
-    try c.icon(.search, rect(r.x + 9, r.y + (r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.text_subtle);
+    try c.border(r, w.ControlMetrics.radius(r.h), fill, edge, if (focused) ui.theme.focusRingWidth() else 1 / c.scale);
+    try c.icon(.search, rect(r.x + 11, r.y + (r.h - 13) / 2, 13, 13), if (focused) pal.accent else pal.text_subtle);
     const has_text = ed.text().len > 0;
-    const text_r = r.inset(.{ .left = 20, .right = if (has_text) 24 else 2 });
+    const text_r = r.inset(.{ .left = 22, .right = if (has_text) 24 else 4 });
     const res = try w.textInput(c, key, text_r, ed, .{
         .placeholder = placeholder,
         .font = .{ .px = 12.5 },
@@ -493,7 +493,7 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
     const s = f.s;
     const e = try s.editor(key, initial, false);
     const eye_w: f32 = 28;
-    const input_r = rect(r.x, r.y, @max(40, r.w - eye_w - 4), r.h);
+    const input_r = rect(r.x, r.y, @max(40, r.w - eye_w - w.ControlMetrics.glass_gap), r.h);
     const eye_r = rect(r.right() - eye_w, r.y + (r.h - 28) / 2, eye_w, 28);
     if ((try w.iconButton(c, w.childId(key, 99), eye_r, .eye, .{ .active = s.provider_show_key })).clicked) {
         s.provider_show_key = !s.provider_show_key;
@@ -544,8 +544,8 @@ fn password(f: *m.Frame, key: u64, r: w.Rect, initial: m.Str) !m.Str {
     };
     const focused = c.layout.focused == key;
     const show_caret = try c.caretBlink(key, focused, e.caret, had_interaction, false);
-    try c.border(input_r, 8, ui.glass.glassControlBg(c.palette, c.hovered == key or focused), if (focused) alpha(c.palette.accent, 0.75) else if (c.hovered == key) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1);
-    const inner = input_r.inset(.symmetric(8, 1));
+    try c.border(input_r, w.ControlMetrics.radius(input_r.h), ui.glass.glassControlBg(c.palette, c.hovered == key or focused), if (focused) alpha(c.palette.accent, 0.75) else if (c.hovered == key) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1 / c.scale);
+    const inner = input_r.inset(.symmetric(12, 1));
     if (inner.isEmpty()) return e.text();
     try c.scene.pushClip(c.pixels(inner), 0);
     defer c.scene.popClip() catch unreachable;
@@ -1487,10 +1487,15 @@ fn headersEditor(p: *l.Pane, key: u64, saved_headers: ?pcol.Map(m.Str)) !?pcol.M
             const ved = try s.editor(vid, init_v, false);
             const r = p.spacedRow(30, 6);
             if (r.intersect(p.view).isEmpty()) continue;
-            const fw = @max(40, (r.w - 38) / 2);
+            const gap = w.ControlMetrics.glass_gap;
+            const fw = @max(40, (r.w - 28 - gap * 2) / 2);
             _ = try w.textInput(c, kid, rect(r.x, r.y, fw, 30), ked, .{ .placeholder = "Header-Name", .font = .{ .px = 12.5, .mono = true } });
-            _ = try w.textInput(c, vid, rect(r.x + fw + 6, r.y, fw, 30), ved, .{ .placeholder = "Value", .font = .{ .px = 12.5, .mono = true } });
-            if ((try w.iconButton(c, w.childId(w.childId(key, 44), hi), rect(r.right() - 28, r.y + 1, 28, 28), .trash, .{})).clicked) remove_idx = hi;
+            _ = try w.textInput(c, vid, rect(r.x + fw + gap, r.y, fw, 30), ved, .{ .placeholder = "Value", .font = .{ .px = 12.5, .mono = true } });
+            const rm_id = w.childId(w.childId(key, 44), hi);
+            if ((try w.iconButton(c, rm_id, rect(r.right() - 28, r.y + 1, 28, 28), .trash, .{
+                .tooltip = s.local("Remove header", "移除请求头"),
+                .icon_color = if (c.hovered == rm_id) c.palette.danger else c.palette.icon_muted,
+            })).clicked) remove_idx = hi;
         }
         if (remove_idx) |rm| {
             for (rm..s.provider_header_rows - 1) |hi| {
@@ -1563,11 +1568,12 @@ fn agentBindingsRow(p: *l.Pane, key: u64, cfg: pcol.ProviderConfig) ![]const m.S
         x += bw + 8;
         if (chip.intersect(p.view).isEmpty()) continue;
         const act = try c.control(w.childId(w.childId(key, 50), i), chip, supported);
+        const chip_rad = w.ControlMetrics.radius(chip.h);
         if (!supported) {
-            try c.border(chip, 9, l.glassTint(c.palette, 0.30, 0.22), c.palette.border_subtle, 1 / c.scale);
+            try c.border(chip, chip_rad, l.glassTint(c.palette, 0.30, 0.22), c.palette.border_subtle, 1 / c.scale);
         } else {
             if (!on) try l.choiceSurface(c, chip, act, false);
-            try ui.liquid.latch(c, w.childId(w.childId(key, 50), i), chip, 9, on, act);
+            try ui.liquid.latch(c, w.childId(w.childId(key, 50), i), chip, chip_rad, on, act);
         }
         try c.runtimeBrand(rid, rect(chip.x + 8, chip.y + 9.5, 13, 13), if (!supported) c.palette.text_subtle else null);
         try c.labelWeight(chip.inset(.{ .left = 26, .right = 6 }), name, 11.5, .medium, if (!supported) c.palette.text_subtle else if (on) c.palette.text else c.palette.text_muted, false);
@@ -2828,8 +2834,8 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     var chip_ids: [filters.len]u64 = undefined;
     var chip_inputs: [filters.len]w.Interaction = @splat(.{});
     for (filters, 0..) |flt, i| {
-        const tw = try textWidth(c, flt.label, 11.5, .medium);
-        const iw: f32 = if (flt.icon != null) 16 else 0;
+        const tw = try textWidth(c, flt.label, 11.5, w.numericWeight(600));
+        const iw: f32 = if (flt.icon != null) 12 + 5 else 0;
         const cw = @min(filter_row.w, tw + iw + 18);
         if (fx > filter_row.x and fx + cw > filter_row.right()) {
             filter_row = p.spacedRow(26, 8);
@@ -2837,7 +2843,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         }
         chip_tiles[i] = rect(fx, filter_row.y, cw, 26);
         chip_ids[i] = w.childId(id("models.capability"), i);
-        fx += cw + 6;
+        fx += cw + w.ControlMetrics.glass_gap;
     }
     const prev_cap = @min(s.capability_filter, filters.len - 1);
     const cap_choice = try ui.liquid.choose(c, id("models.capability.strip"), &chip_tiles, prev_cap, .{
@@ -2880,8 +2886,10 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         const ink = if (active or input.hovered) pal.text else pal.text_muted;
         const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
         if (flt.icon) |ic| {
-            try c.icon(ic, rect(chip.x + 8, chip.y + (chip.h - 12) / 2, 12, 12), ink);
-            try c.labelWeight(rect(chip.x + 24, chip.y, @max(0, chip.w - 30), chip.h), flt.label, 11.5, weight, ink, false);
+            const tw = @min(@max(0, chip.w - 35), try textWidth(c, flt.label, 11.5, weight));
+            const start_x = chip.x + (chip.w - (12 + 5 + tw)) * 0.5;
+            try c.icon(ic, rect(start_x, chip.y + (chip.h - 12) / 2, 12, 12), ink);
+            try c.labelWeight(rect(start_x + 17, chip.y, tw + 1, chip.h), flt.label, 11.5, weight, ink, false);
         } else {
             try c.labelWeight(chip, flt.label, 11.5, weight, ink, true);
         }
@@ -3492,18 +3500,16 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         if (!stack_actions) actions_left = test_r.x - 10;
     } else {
         // Serene built-in hero matching Screenshot 3; surface direct Re-login CTA when expired.
-        const cfg_r = rect(card.right() - 40, card.y + 19, 26, 26);
-        const cfg_in = try c.control(w.childId(prov.key, 12), cfg_r, true);
-        const cfg_ht = try l.hoverGlassTween(c, w.childId(prov.key, 782), cfg_r, 7, cfg_in.hovered or cfg_in.focused);
-        if (cfg_ht > 0.01) {
-            try c.icon(.sliders, rect(cfg_r.x + 6, cfg_r.y + 6, 14, 14), ui.theme.withAlpha(pal.accent, cfg_ht));
-        }
-        if (cfg_in.clicked) {
+        const cfg_r = rect(card.right() - 42, card.y + 18, 28, 28);
+        if ((try w.iconButton(c, w.childId(prov.key, 12), cfg_r, .sliders, .{
+            .tooltip = s.local("Configure runtime", "配置运行时"),
+            .icon_size = 14,
+        })).clicked) {
             s.runtime_index = l.selected(&g.runtime_ids, prov.config.id);
             s.show(.agents);
             try f.emit(.{ .select_tab = .agents });
         }
-        actions_left = cfg_r.x - 8;
+        actions_left = cfg_r.x - w.ControlMetrics.glass_gap;
         if (is_expired) {
             const rel_lbl = if (partial) s.local("Manage accounts", "管理账号") else s.local("Sign in again", "重新登录");
             const rel_w = @min(124, try l.buttonWidth(c, rel_lbl, null));

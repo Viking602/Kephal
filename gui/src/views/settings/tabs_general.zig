@@ -339,7 +339,7 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
     const tiles = try c.temp().alloc(w.Rect, items.len);
     var natural: f32 = 0;
     for (items, tiles) |item, *tile| {
-        const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+        const m_sz = try c.text.measure(item.label, .{ .px = 12 * c.scale, .weight = w.numericWeight(600) }, 0);
         const icon_w: f32 = if (item.icon != null) 18 else 0;
         tile.* = inner;
         tile.w = @ceil(m_sz.width / c.scale) + icon_w + 20;
@@ -374,7 +374,7 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
         if (!sel_i and hovered) {
             try c.box(tile, tile.h / 2, hov_bg);
         }
-        if (c.layout.focused == seg_id and c.focus_visible) try c.border(tile, tile.h / 2, @splat(0), pal.focus, 1 / c.scale);
+        try c.focusRing(c.layout.focused == seg_id, tile, tile.h / 2);
         const content_mark = c.scene.items.items.len;
         const content_clip = c.scene.clips.items.len;
         const text_ink = if (sel_i) (item.icon_color orelse pal.text) else if (hovered) pal.text else pal.text_muted;
@@ -1379,7 +1379,7 @@ fn agents(p: *Pane) !void {
                         try w.progressBar(c, bar_r, rem / 100, tone);
                     }
                     if (sub_line.len > 0) {
-                        try c.labelStyled(rect(ci.x, ci.y + 30, ci.w, 14), sub_line, .{ .px = 11, .color = pal.text_subtle, .ellipsis = true });
+                        try c.labelStyled(rect(ci.x, ci.y + 30, ci.w, 14), sub_line, .{ .px = 11, .tnum = true, .color = pal.text_subtle, .ellipsis = true });
                     }
                 }
                 p.y += 4;
@@ -1582,19 +1582,19 @@ fn agents(p: *Pane) !void {
         const browse_lbl = s.local("Browse…", "浏览…");
         const bw_browse = @min(96, try l.buttonWidth(c, browse_lbl, .folder_open));
         const has_exe = std.mem.trim(u8, exe_ed.text(), " \t").len > 0;
-        const clear_w: f32 = if (has_exe) 32 else 0;
-        const input_w = @max(60, exe_area.w - bw_browse - clear_w - 8);
+        const clear_w: f32 = if (has_exe) 30 + w.ControlMetrics.glass_gap else 0;
+        const input_w = @max(60, exe_area.w - bw_browse - clear_w - w.ControlMetrics.glass_gap);
         _ = try w.textInput(c, exe_key, rect(exe_area.x, exe_area.y, input_w, 30), exe_ed, .{
             .placeholder = exe_placeholder,
             .font = .{ .px = 12, .mono = true },
         });
-        const browse_x = exe_area.x + input_w + 8;
+        const browse_x = exe_area.x + input_w + w.ControlMetrics.glass_gap;
         if (try l.glassButton(c, m.keyed(id("runtime.browse"), key), rect(browse_x, exe_area.y, bw_browse, 30), browse_lbl, .folder_open, true)) {
             try f.emit(.{ .runtime_browse_executable = key });
         }
         if (has_exe) {
             const clr_r = rect(exe_area.right() - 30, exe_area.y, 30, 30);
-            if ((try w.iconButton(c, m.keyed(id("runtime.exe.clear"), key), clr_r, .rotate_ccw, .{})).clicked) {
+            if ((try w.iconButton(c, m.keyed(id("runtime.exe.clear"), key), clr_r, .rotate_ccw, .{ .tooltip = s.local("Reset path", "恢复默认") })).clicked) {
                 try exe_ed.setText("");
                 c.requestFrame();
             }
@@ -1649,10 +1649,17 @@ fn agents(p: *Pane) !void {
             const er = p.row(30);
             if (er.intersect(p.view).isEmpty()) continue;
             const del_w: f32 = 28;
-            const field_w = @max(40, (er.w - del_w - 12) / 2);
+            const gap = w.ControlMetrics.glass_gap;
+            const field_w = @max(40, (er.w - del_w - gap * 2) / 2);
             _ = try w.textInput(c, k_id, rect(er.x, er.y, field_w, 30), k_ed, .{ .placeholder = "KEY", .font = .{ .px = 12, .mono = true } });
-            _ = try w.textInput(c, v_id, rect(er.x + field_w + 6, er.y, field_w, 30), v_ed, .{ .placeholder = "VALUE", .font = .{ .px = 12, .mono = true } });
-            if ((try w.iconButton(c, w.childId(m.keyed(id("runtime.env.rm"), key), ei), rect(er.right() - del_w, er.y, del_w, 30), .trash, .{})).clicked) {
+            _ = try w.textInput(c, v_id, rect(er.x + field_w + gap, er.y, field_w, 30), v_ed, .{ .placeholder = "VALUE", .font = .{ .px = 12, .mono = true } });
+            const rm_id = w.childId(m.keyed(id("runtime.env.rm"), key), ei);
+            const rm_r = rect(er.right() - del_w, er.y + (er.h - del_w) * 0.5, del_w, del_w);
+            const rm_hovered = c.hovered == rm_id;
+            if ((try w.iconButton(c, rm_id, rm_r, .trash, .{
+                .tooltip = s.local("Remove variable", "移除变量"),
+                .icon_color = if (rm_hovered) c.palette.danger else c.palette.icon_muted,
+            })).clicked) {
                 remove_idx = ei;
             }
         }
@@ -1809,11 +1816,7 @@ fn storage(p: *Pane) !void {
     try c.labelStyled(agents_row.inset(.{ .right = manage_w + 10 }), agent_summary, .{ .px = 12.5, .mono = true, .align_x = .right, .color = c.palette.text_subtle });
     if (!agents_row.intersect(p.view).isEmpty()) {
         const mr = rect(agents_row.right() - manage_w, agents_row.y, manage_w, 28);
-        const minput = try c.control(id("storage.manage_agents"), mr, true);
-        try c.border(mr, 8, ui.glass.glassControlBg(c.palette, minput.hovered), if (minput.hovered) c.palette.border_strong else ui.glass.glassCardBorder(c.palette), 1 / c.scale);
-        try c.labelWeight(mr.inset(.{ .left = 10, .right = 22 }), manage_lbl, 12, w.numericWeight(540), c.palette.text, false);
-        try c.icon(.chevron_right, rect(mr.right() - 18, mr.y + 8, 12, 12), if (minput.hovered) c.palette.accent else c.palette.icon_muted);
-        if (minput.clicked) {
+        if (try l.glassButton(c, id("storage.manage_agents"), mr, manage_lbl, .chevron_right, true)) {
             s.show(.agents);
             try f.emit(.{ .select_tab = .agents });
         }
@@ -2117,7 +2120,7 @@ fn about(p: *Pane) !void {
                 try f.fmt("{s} / {s} ({d}%)", .{ try formatMB(f, job.downloaded_bytes), try formatMB(f, job.total_bytes), pct })
             else
                 try f.fmt("{s} ({d}%)", .{ m.fallback(job.message, job.status), pct });
-            try c.label(rect(prog_r.x, prog_r.y, prog_r.w - 130, 20), summary, 12, c.palette.text, false);
+            try c.labelStyled(rect(prog_r.x, prog_r.y, prog_r.w - 130, 20), summary, .{ .px = 12, .tnum = true, .color = c.palette.text });
             if (job.sha256_verified) {
                 try w.badge(c, rect(prog_r.right() - 122, prog_r.y, 122, 20), s.local("SHA-256 verified", "SHA-256 已校验"), .success);
             }
@@ -2135,7 +2138,7 @@ fn about(p: *Pane) !void {
 
     // Download / Cancel / Open / Reveal / Restart & Install row
     if (has_update_actions) {
-        const up_r = p.spacedRow(30, 0);
+        const up_r = p.spacedRow(28, 0);
         if (!up_r.intersect(p.view).isEmpty()) {
             var x = up_r.x;
             if (downloading) {

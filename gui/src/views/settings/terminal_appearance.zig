@@ -193,7 +193,7 @@ pub fn paint(p: *l.Pane) !void {
     const cursor_labels = [_]m.Str{ s.local("Program", "跟随程序"), s.local("Block", "块状"), s.local("Bar", "竖线"), s.local("Underline", "下划线") };
     var cursor_w: f32 = 8;
     for (cursor_labels) |lbl| {
-        const m_sz = try c.text.measure(lbl, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0);
+        const m_sz = try c.text.measure(lbl, .{ .px = 12 * c.scale, .weight = w.numericWeight(600) }, 0);
         cursor_w += @ceil(m_sz.width / c.scale) + 22;
     }
     const cursor_r = try p.flatRow(s.local("Cursor style", "光标样式"), "", @min(p.body.w, @max(240, cursor_w)), 31, false);
@@ -249,8 +249,10 @@ pub fn paint(p: *l.Pane) !void {
     }
 
     // 16-Color ANSI Palette preview & editor
-    const ansi_head = try p.flatRow(s.local("16-color ANSI palette", "16 色 ANSI 调色板"), s.local("Click any ANSI swatch to customize its hex color.", "点击任意 ANSI 色块即可自定义十六进制颜色。"), 96, 28, false);
-    if (!ansi_head.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("terminal.ansi.toggle"), ansi_head, if (s.terminal_ansi_open) s.local("Hide", "收起") else s.local("Customize", "自定义"), .palette, true)) {
+    const ansi_btn_lbl = if (s.terminal_ansi_open) s.local("Hide", "收起") else s.local("Customize", "自定义");
+    const ansi_btn_w = try l.buttonWidth(c, ansi_btn_lbl, .palette);
+    const ansi_head = try p.flatRow(s.local("16-color ANSI palette", "16 色 ANSI 调色板"), s.local("Click any ANSI swatch to customize its hex color.", "点击任意 ANSI 色块即可自定义十六进制颜色。"), ansi_btn_w, 28, false);
+    if (!ansi_head.intersect(p.view).isEmpty() and try l.settingsGlassButton(c, id("terminal.ansi.toggle"), ansi_head, ansi_btn_lbl, .palette, true)) {
         s.terminal_ansi_open = !s.terminal_ansi_open;
         c.requestFrame();
     }
@@ -282,9 +284,11 @@ pub fn paint(p: *l.Pane) !void {
         const er = p.row(30);
         if (!er.intersect(p.view).isEmpty()) {
             const lbl_w: f32 = 96;
+            const apply_lbl = s.local("Apply", "应用");
+            const apply_w = @max(@as(f32, 68), try l.buttonWidth(c, apply_lbl, null));
             try c.label(rect(er.x, er.y, lbl_w, 30), try f.fmt("{d}: {s}", .{ idx, ansi_names[idx] }), 12, c.palette.text_muted, false);
-            const inp = try w.textInput(c, id("terminal.ansi.hex"), rect(er.x + lbl_w + 4, er.y, @max(60, er.w - lbl_w - 78), 30), aed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
-            const apply = try l.glassButton(c, id("terminal.ansi.apply"), rect(er.right() - 68, er.y, 68, 30), s.local("Apply", "应用"), null, l.parseHexRgb(aed.text()) != null);
+            const inp = try w.textInput(c, id("terminal.ansi.hex"), rect(er.x + lbl_w + 4, er.y, @max(60, er.w - lbl_w - 4 - apply_w - w.ControlMetrics.glass_gap), 30), aed, .{ .placeholder = "#RRGGBB", .font = .{ .px = 12, .mono = true } });
+            const apply = try l.glassButton(c, id("terminal.ansi.apply"), rect(er.right() - apply_w, er.y, apply_w, 30), apply_lbl, null, l.parseHexRgb(aed.text()) != null);
             if (inp.submitted or apply) {
                 if (l.parseHexRgb(aed.text())) |parsed| {
                     v.ansi_index = @intCast(idx);

@@ -68,13 +68,7 @@ fn paintKeyHintPair(c: *w.UiContext, x_in: f32, cy: f32, keys: []const m.Str, la
 }
 
 fn paintBackButton(c: *w.UiContext, key: u64, r: w.Rect) !bool {
-    const pal = c.palette;
-    const hit = try c.control(key, r, true);
-    const bg = if (hit.hovered or hit.pressed) l.glassTint(pal, 0.84, 0.64) else l.glassTint(pal, 0.64, 0.48);
-    const edge = if (hit.focused and c.focus_visible) pal.focus else if (hit.hovered) pal.border_strong else pal.border_subtle;
-    try c.border(r, 8, bg, edge, 1 / c.scale);
-    try c.icon(.arrow_left, l.centered(r, 15, 15), if (hit.hovered) pal.text else pal.text_muted);
-    return hit.clicked;
+    return (try w.iconButton(c, key, r, .arrow_left, .{ .icon_size = 15 })).clicked;
 }
 
 /// Exact Go `pickerHeaderInput`: outlined frosted glass input with inline leading icon.
@@ -99,9 +93,9 @@ fn paintHeaderInput(
 
 /// Keep the shortcut keycap legible on both primary button polarities.
 fn submitKeyButtonWidth(c: *w.UiContext, label: m.Str, shortcut: m.Str) !f32 {
-    const lw = try textWidth(c, label, 12.5, w.numericWeight(580));
+    const lw = try textWidth(c, label, 12.5, w.numericWeight(600));
     const sw = try monoWidth(c, shortcut, 10.5, w.numericWeight(540)) + 10;
-    return 11 + lw + 6 + sw + 7;
+    return 12 + lw + 6 + sw + 7;
 }
 
 fn paintSubmitKeyButton(c: *w.UiContext, key: u64, r: w.Rect, label: m.Str, shortcut: m.Str, enabled: bool) !bool {
@@ -112,7 +106,7 @@ fn paintSubmitKeyButton(c: *w.UiContext, key: u64, r: w.Rect, label: m.Str, shor
     if (enabled) press.trackPointer(c, r);
     const sw = try monoWidth(c, shortcut, 10.5, w.numericWeight(540)) + 10;
     const badge_r = rect(r.right() - 7 - sw, r.y + (r.h - 20) / 2, sw, 20);
-    const label_r = rect(r.x + 12, r.y, @max(0, badge_r.x - r.x - 16), r.h);
+    const label_r = rect(r.x + 12, r.y, @max(0, badge_r.x - r.x - 18), r.h);
     const rad = w.ControlMetrics.radius(r.h);
 
     try ui.glass.paintLiquidButtonEx(
@@ -786,7 +780,7 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
     const result = try w.glassModal(c, view, r, .{
         .id = m.id(if (kind == .palette) "palette.modal" else "picker.modal"),
         .open = &state.open,
-        .radius = if (kind == .palette) 16 else 14,
+        .radius = 14,
         .scrim_color = dialogScrimColor(c.palette),
         .motion = .dialog,
         .dialog_material = true,
@@ -1501,7 +1495,7 @@ fn pickerWorkspaceView(f: *m.Frame, r: w.Rect, layout: WorkspaceLayout) !void {
     const title_x = if (editing) inner.x else r.x + 52;
     const title = if (editing) s.local("Manage workspace", "管理工作空间") else s.local("New workspace", "新建工作空间");
     try c.labelWeight(rect(title_x, r.y + 11, r.right() - title_x - 48, 30), title, 15, w.numericWeight(640), pal.text, false);
-    if ((try w.iconButton(c, m.id("picker.ws.close"), rect(r.right() - 42, r.y + 11, 30, 30), .x, .{ .tooltip = s.local("Close", "关闭") })).clicked) {
+    if ((try w.iconButton(c, m.id("picker.ws.close"), rect(inner.right() - 30, r.y + 11, 30, 30), .x, .{ .tooltip = s.local("Close", "关闭") })).clicked) {
         s.picker.open = false;
         try f.emit(.close_project_picker);
         return;
@@ -1528,7 +1522,7 @@ fn pickerWorkspaceView(f: *m.Frame, r: w.Rect, layout: WorkspaceLayout) !void {
     const cancel_lbl = s.local("Cancel", "取消");
     const save_w = try l.buttonWidth(c, save_lbl, null) + 6;
     const cancel_w = @max(66, try l.buttonWidth(c, cancel_lbl, null));
-    const save_r = rect(footer.right() - save_w, footer.y + 12, save_w, 32);
+    const save_r = rect(footer.right() - save_w, footer.y + (footer.h - 32) * 0.5, save_w, 32);
     const cancel_r = rect(save_r.x - 8 - cancel_w, save_r.y, cancel_w, 32);
     if (try l.glassButton(c, m.id("picker.ws.cancel"), cancel_r, cancel_lbl, null, true)) {
         s.picker.open = false;
