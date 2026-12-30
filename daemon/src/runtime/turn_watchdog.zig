@@ -827,9 +827,7 @@ pub const AgyTranscriptTracker = struct {
     }
 
     fn recordRunningBackgroundTask(self: *AgyTranscriptTracker, content: []const u8) void {
-        const id_marker = "Tool is running as a background task with task id: ";
-        const tid = extractLineValue(content, id_marker) orelse return;
-        if (tid.len == 0) return;
+        const tid = agy_transcript.backgroundId(content) orelse return;
 
         const desc = extractLineValue(content, "Task Description: ") orelse "";
         const log_uri = extractLineValue(content, "Task logs are available at: ");
@@ -883,46 +881,34 @@ pub const AgyTranscriptTracker = struct {
     }
 
     fn recordSystemMessageTaskEvent(self: *AgyTranscriptTracker, content: []const u8, created_at: []const u8) void {
-        // Ignore progress notifications ("is still running") so a NotificationTimeoutSeconds
-        // ping never prematurely clears an active command.
-        const still_running = std.ascii.findIgnoreCase(content, "still running") != null;
-        const cmd_terminal = !still_running and (std.ascii.findIgnoreCase(content, "finished") != null or
-            std.ascii.findIgnoreCase(content, "exited") != null or
-            std.ascii.findIgnoreCase(content, "cancelled") != null or
-            std.ascii.findIgnoreCase(content, "canceled") != null or
-            std.ascii.findIgnoreCase(content, "terminated") != null or
-            std.ascii.findIgnoreCase(content, "completed") != null or
-            std.ascii.findIgnoreCase(content, "failed") != null);
-
-        if (agy_transcript.message(content)) |message| {
-            const sender_id = message.sender;
-            if (cmd_terminal) self.removeCommandTask(sender_id);
-            if (!still_running) {
-                if (self.active_bg_other.get(sender_id)) |info| {
-                    if (!info.is_cron) self.removeOtherTask(sender_id);
-                }
-                if (self.active_subagents.contains(sender_id)) {
-                    self.removeSubagent(sender_id);
-                    var ev: AgySubagentEvent = .{
-                        .kind = .completed,
-                        .conversation_id = self.a.dupe(u8, sender_id) catch return,
-                    };
-                    const msg = message.content;
-                    if (msg.len > 0) ev.summary = self.a.dupe(u8, clipUtf8(msg, 8192)) catch &.{};
-                    if (created_at.len > 0) ev.timestamp = self.a.dupe(u8, created_at) catch &.{};
-                    self.subagent_events.append(self.a, ev) catch ev.deinit(self.a);
-                }
+        const msg = agy_transcript.message(content);
+        if (msg) |m| {
+            if (self.active_subagents.contains(m.sender)) {
+                self.removeSubagent(m.sender);
+                self.removeOtherTask(m.sender);
+                var ev: AgySubagentEvent = .{
+                    .kind = .completed,
+                    .conversation_id = self.a.dupe(u8, m.sender) catch return,
+                };
+                if (m.content.len > 0) ev.summary = self.a.dupe(u8, clipUtf8(m.content, 8192)) catch &.{};
+                if (created_at.len > 0) ev.timestamp = self.a.dupe(u8, created_at) catch &.{};
+                self.subagent_events.append(self.a, ev) catch ev.deinit(self.a);
+                return;
             }
         }
-        // Also parse `Task id "<task_id>" finished` in case sender format changes.
-        const marker = "Task id \"";
-        if (std.mem.indexOf(u8, content, marker)) |idx| {
-            const start = idx + marker.len;
-            if (std.mem.indexOfScalarPos(u8, content, start, '"')) |end_q| {
-                const tid = content[start..end_q];
-                if (cmd_terminal) self.removeCommandTask(tid);
-                if (!still_running) self.removeOtherTask(tid);
+        const body = if (msg) |m| m.content else content;
+        const status = agy_transcript.commandStatus(body);
+        if (std.mem.eql(u8, status orelse "", "inProgress")) return;
+        const terminal = status != null;
+        if (msg) |m| {
+            if (terminal) self.removeCommandTask(m.sender);
+            if (self.active_bg_other.get(m.sender)) |info| {
+                if (!info.is_cron) self.removeOtherTask(m.sender);
             }
+        }
+        if (agy_transcript.notifiedId(body)) |tid| {
+            if (terminal) self.removeCommandTask(tid);
+            self.removeOtherTask(tid);
         }
     }
 
@@ -2009,7 +1995,7 @@ test "AGY live children only accept matching call results and a single completio
     );
     try t.expectEqual(1, tr.active_subagents.count());
     const done =
-        \\{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=155f0218-9066-4eda-93b6-2f79d5518ee6 content=All done.\n</SYSTEM_MESSAGE>"}
+        \\{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=155f0218-9066-4eda-93b6-2f79d5518ee6 content=All checks passed. Nothing is still running.\n</SYSTEM_MESSAGE>"}
     ;
     _ = tr.parseLine(done);
     _ = tr.parseLine(done);
@@ -2020,7 +2006,7 @@ test "AGY live children only accept matching call results and a single completio
     tr.drainSubagentEvents(arena.allocator(), &events);
     try t.expectEqual(2, events.items.len);
     try t.expectEqualStrings("Reviewer", events.items[0].role);
-    try t.expectEqualStrings("All done.", events.items[1].summary);
+    try t.expectEqualStrings("All checks passed. Nothing is still running.", events.items[1].summary);
 }
 
 test "AgyTranscriptTracker extracts invoke_subagent conversationId and SYSTEM_MESSAGE completion events" {

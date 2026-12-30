@@ -126,6 +126,8 @@ fn project(a: A, window: native.Window, id: Str) ![]wire.Entry {
     var entries: std.ArrayList(wire.Entry) = .empty;
     var pending_tools: std.ArrayList(usize) = .empty;
     var pending_head: usize = 0;
+    var background: std.StringHashMapUnmanaged(usize) = .empty;
+    defer background.deinit(a);
 
     const ToolCall = struct {
         name: Str = "",
@@ -170,7 +172,24 @@ fn project(a: A, window: native.Window, id: Str) ![]wire.Entry {
         }
 
         if (same(row.type, "SYSTEM_MESSAGE")) {
-            const txt = if (transcript.message(row.content)) |msg| msg.content else continue;
+            const msg = transcript.message(row.content);
+            const txt = if (msg) |m| m.content else row.content;
+            const sender = if (msg) |m| m.sender else "";
+            const tid = if (background.contains(sender)) sender else transcript.notifiedId(txt) orelse "";
+            if (background.get(tid)) |index| {
+                if (transcript.commandStatus(txt)) |status| {
+                    if (same(status, "inProgress")) continue;
+                    const tool = &entries.items[index];
+                    tool.EndedAt = row.created_at;
+                    tool.OutputHead = bounded(txt, 8192);
+                    tool.ExitCode = row.exit_code;
+                    tool.Status = if ((row.exit_code orelse 0) != 0 or std.ascii.eqlIgnoreCase(row.status, "FAILED") or
+                        std.ascii.eqlIgnoreCase(row.status, "ERROR")) "failed" else status;
+                    _ = background.remove(tid);
+                    continue;
+                }
+            }
+            if (msg == null) continue;
             if (txt.len == 0) continue;
             try entries.append(a, .{
                 .ThreadID = id,
@@ -248,7 +267,6 @@ fn project(a: A, window: native.Window, id: Str) ![]wire.Entry {
             const tool = &entries.items[ti];
             const cleaned = transcript.stripTimestampHeader(row.content);
             if (cleaned.len > 0) tool.OutputHead = bounded(cleaned, 8192);
-            tool.EndedAt = row.created_at;
             tool.ExitCode = row.exit_code;
             const failed = (row.exit_code orelse 0) != 0 or
                 std.ascii.eqlIgnoreCase(row.status, "ERROR") or
@@ -259,6 +277,9 @@ fn project(a: A, window: native.Window, id: Str) ![]wire.Entry {
                 "inProgress"
             else
                 "completed";
+            if (same(tool.Status, "inProgress")) {
+                if (transcript.backgroundId(cleaned)) |tid| try background.put(a, tid, ti);
+            } else tool.EndedAt = row.created_at;
         }
     }
 
@@ -318,6 +339,32 @@ pub fn history(a: A, io: std.Io, data_dir: Str, parent: Str, params: wire.Histor
         }
     }
     return .{};
+}
+
+test "AGY child history pairs background completions by ID after the result FIFO has advanced" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const data =
+        \\{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"build"},{"name":"verify"}]}
+        \\{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: sid/1\nTask Description: compile"}
+        \\{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: sid/2"}
+        \\{"type":"PLANNER_RESPONSE","content":"waiting"}
+        \\{"type":"SYSTEM_MESSAGE","content":"[Message] sender=sid/1 content=Command is still running"}
+        \\{"type":"SYSTEM_MESSAGE","created_at":"t1","content":"[Message] sender=sid/2 content=Command finished","exit_code":1}
+    ;
+    const open = try project(arena.allocator(), .{ .body = data, .offset = 0, .agent_path = "" }, "child");
+    try t.expectEqualStrings("inProgress", open[0].Status);
+    try t.expectEqualStrings("", open[0].EndedAt);
+    try t.expectEqualStrings("failed", open[1].Status);
+    try t.expectEqualStrings("t1", open[1].EndedAt);
+    const end =
+        \\{"type":"SYSTEM_MESSAGE","created_at":"t2","content":"Task id \"sid/1\" finished"}
+    ;
+    const done = try project(arena.allocator(), .{ .body = data ++ "\n" ++ end, .offset = 0, .agent_path = "" }, "child");
+    try t.expectEqualStrings("completed", done[0].Status);
+    try t.expectEqualStrings("t2", done[0].EndedAt);
+    try t.expectEqualStrings("failed", done[1].Status);
 }
 
 test "AGY child history verifies parent ownership, normalizes args, pairs tool results, and caches byte size" {

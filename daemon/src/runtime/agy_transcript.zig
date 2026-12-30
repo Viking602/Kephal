@@ -7,6 +7,35 @@ const space = " \t\r\n";
 
 pub const Message = struct { sender: Str, content: Str };
 
+pub fn backgroundId(raw: Str) ?Str {
+    const marker = "Tool is running as a background task with task id: ";
+    const start = (std.mem.indexOf(u8, raw, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfAnyPos(u8, raw, start, "\r\n") orelse raw.len;
+    const id = trim(u8, raw[start..end], " \t");
+    return if (id.len > 0) id else null;
+}
+
+pub fn notifiedId(raw: Str) ?Str {
+    const marker = "Task id \"";
+    const start = (std.mem.indexOf(u8, raw, marker) orelse return null) + marker.len;
+    const end = std.mem.indexOfScalarPos(u8, raw, start, '"') orelse return null;
+    return if (end > start) raw[start..end] else null;
+}
+
+/// Only command notifications carry progress pings. Child summaries are
+/// arbitrary prose and must not be classified using these keywords.
+pub fn commandStatus(raw: Str) ?Str {
+    if (std.ascii.findIgnoreCase(raw, "still running") != null) return "inProgress";
+    if (std.ascii.findIgnoreCase(raw, "failed") != null) return "failed";
+    for ([_]Str{ "cancelled", "canceled", "terminated" }) |word| {
+        if (std.ascii.findIgnoreCase(raw, word) != null) return "interrupted";
+    }
+    for ([_]Str{ "finished", "exited", "completed" }) |word| {
+        if (std.ascii.findIgnoreCase(raw, word) != null) return "completed";
+    }
+    return null;
+}
+
 pub fn message(raw: Str) ?Message {
     var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
     while (lines.next()) |line| {
