@@ -125,39 +125,101 @@ pub fn hasLetter(s: []const u8) bool {
     return false;
 }
 
-/// Returns the numbers 1..355 of the longest run in a reply; letters between numbers split runs.
-pub fn parseNumbersAlloc(a: Allocator, text: []const u8) ![]i32 {
-    var best: std.ArrayList(i32) = .empty;
-    defer best.deinit(a);
-    var current: std.ArrayList(i32) = .empty;
-    defer current.deinit(a);
+/// Indexes into an append-only answer. A partial digit sequence is counted
+/// only when a delimiter arrives or the final answer is accepted.
+pub const NumberScanner = struct {
+    cursor: usize = 0,
+    pending: ?usize = null,
+    previous_end: usize = 0,
+    first: usize = 0,
+    count: usize = 0,
+    best_start: usize = 0,
+    best_end: usize = 0,
+    best_count: usize = 0,
 
-    var previous_end: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (!isDigit(text[i])) {
-            i += 1;
-            continue;
-        }
-        const start = i;
-        while (i < text.len and isDigit(text[i])) : (i += 1) {}
-        if (current.items.len > 0 and hasLetter(text[previous_end..start])) {
-            if (current.items.len > best.items.len) {
-                best.clearRetainingCapacity();
-                try best.appendSlice(a, current.items);
+    pub const Run = struct {
+        text: []const u8,
+        len: usize,
+
+        pub fn valuesAlloc(run: Run, a: Allocator, limit: usize) ![]i32 {
+            const out = try a.alloc(i32, @min(run.len, limit));
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < run.text.len and n < out.len) {
+                if (!isDigit(run.text[i])) {
+                    i += 1;
+                    continue;
+                }
+                const start = i;
+                while (i < run.text.len and isDigit(run.text[i])) : (i += 1) {}
+                if (numberValue(run.text[start..i])) |v| {
+                    out[n] = v;
+                    n += 1;
+                }
             }
-            current.clearRetainingCapacity();
+            std.debug.assert(n == out.len);
+            return out;
         }
-        if (numberValue(text[start..i])) |v| {
-            try current.append(a, v);
+    };
+
+    fn finishNumber(self: *NumberScanner, text: []const u8) void {
+        const start = self.pending orelse return;
+        self.pending = null;
+        if (self.count > 0 and hasLetter(text[self.previous_end..start])) self.count = 0;
+        self.previous_end = self.cursor;
+        if (numberValue(text[start..self.cursor]) == null) return;
+        if (self.count == 0) self.first = start;
+        self.count += 1;
+        if (self.count > self.best_count) {
+            self.best_start = self.first;
+            self.best_end = self.cursor;
+            self.best_count = self.count;
         }
-        previous_end = i;
     }
-    if (current.items.len > best.items.len) {
-        best.clearRetainingCapacity();
-        try best.appendSlice(a, current.items);
+
+    pub fn scan(self: *NumberScanner, text: []const u8, final: bool) Run {
+        // A final response can replace the streamed text.
+        if (final) self.* = .{};
+        while (self.cursor < text.len) : (self.cursor += 1) {
+            if (isDigit(text[self.cursor])) {
+                if (self.pending == null) self.pending = self.cursor;
+            } else self.finishNumber(text);
+        }
+        if (final) self.finishNumber(text);
+        return .{ .text = text[self.best_start..self.best_end], .len = self.best_count };
     }
-    return best.toOwnedSlice(a);
+};
+
+/// Return the first longest run of numbers in 1..355. Letters separate runs.
+pub fn parseNumbersAlloc(a: Allocator, text: []const u8) ![]i32 {
+    var scanner: NumberScanner = .{};
+    const run = scanner.scan(text, true);
+    return run.valuesAlloc(a, run.len);
+}
+
+test "streaming and final number runs agree across byte splits, ties and replaced answers" {
+    const t = std.testing;
+    var scanner: NumberScanner = .{};
+    const text = "0001, 2, 900, 3中文40 50 60 note: 5 12 7 355";
+    for (0..text.len + 1) |end| {
+        var cutoff = end;
+        while (cutoff > 0 and isDigit(text[cutoff - 1])) cutoff -= 1;
+        const whole = try parseNumbersAlloc(t.allocator, text[0..cutoff]);
+        defer t.allocator.free(whole);
+        const run = scanner.scan(text[0..end], false);
+        const partial = try run.valuesAlloc(t.allocator, run.len);
+        defer t.allocator.free(partial);
+        try t.expectEqualSlices(i32, whole, partial);
+    }
+    const tie = try scanner.scan(text, false).valuesAlloc(t.allocator, 3);
+    defer t.allocator.free(tie);
+    try t.expectEqualSlices(i32, &.{ 1, 2, 3 }, tie);
+    const final = try scanner.scan(text, true).valuesAlloc(t.allocator, 4);
+    defer t.allocator.free(final);
+    try t.expectEqualSlices(i32, &.{ 5, 12, 7, 355 }, final);
+    const replacement = scanner.scan("9", true);
+    try t.expectEqual(1, replacement.len);
+    try t.expectEqualStrings("9", replacement.text);
 }
 
 /// Counts `-?[0-9]+` matches below 1 or above 355.

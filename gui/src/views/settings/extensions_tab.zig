@@ -11,6 +11,7 @@ const agents = [_]struct { rid: m.Str, label: m.Str }{
     .{ .rid = "agy", .label = "AGY" },
     .{ .rid = "pi", .label = "Pi" },
     .{ .rid = "dim", .label = "Dim" },
+    .{ .rid = "opencode", .label = "OpenCode" },
 };
 const pcol = m.protocol;
 const Pane = l.Pane;
@@ -549,8 +550,10 @@ fn searchFilters(p: *Pane, comptime kind: Kind) !m.Str {
     const stacked = row.w < filters_w + 10 + 150;
     const search = rect(row.x, row.y, if (stacked) row.w else row.w - filters_w - 10, 32);
     if (!search.intersect(p.view).isEmpty()) {
-        try c.border(search, 8, l.glassTint(c.palette, 0.56, 0.40), if (c.layout.focused == key) c.palette.focus else c.palette.border_subtle, 1 / c.scale);
-        try c.icon(.search, rect(search.x + 10, search.y + 9, 14, 14), c.palette.icon_muted);
+        const focused = c.layout.focused == key;
+        const rad = w.ControlMetrics.radius(search.h);
+        try c.border(search, rad, l.glassTint(c.palette, 0.56, 0.40), if (focused) c.palette.focus else c.palette.border_subtle, if (focused) ui.theme.focusRingWidth() else 1 / c.scale);
+        try c.icon(.search, rect(search.x + 11, search.y + 9, 14, 14), c.palette.icon_muted);
         const placeholder = switch (kind) {
             .skill => s.local("Search skills…", "搜索技能..."),
             .mcp => s.local("Search MCP…", "搜索 MCP..."),
@@ -1075,10 +1078,10 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item, 
     const managed = !item.read_only and !item.builtin() and !item.shared();
     const icon_count: usize = switch (kind) {
         .skill => 1 + @as(usize, @intFromBool(managed)),
-        .plugin => 2 + @as(usize, @intFromBool(managed)),
+        .plugin => 1 + @as(usize, @intFromBool(managed)),
         .mcp, .hook => if (managed) 3 else 1,
     };
-    const fixed_w = 6 + 30 * l.num(icon_count) + 36;
+    const fixed_w = 6 + 30 * l.num(icon_count) + w.ControlMetrics.switch_w;
     const show_scope = item.enabled;
     const scope_w: f32 = if (show_scope) @min(@max(0, p.body.w - fixed_w), 22 + 12 + (if (scope.all) @as(f32, 16) else 0) + try widthOfWeight(c, scope.label, 11.5, w.numericWeight(520))) else 0;
     const name = if (kind == .plugin and raw.version.len > 0) try f.fmt("{s} v{s}", .{ item.name, raw.version }) else item.name;
@@ -1153,7 +1156,7 @@ fn itemControls(p: *Pane, comptime kind: Kind, raw: itemType(kind), item: Item, 
                 .hook => .{ .extension_delete_hook = item.config_id },
             });
         }
-        if (try greenToggle(p, w.childId(key, 0), rect(row.x, row.y, 36, row.h), item.enabled)) |on|
+        if (try greenToggle(p, w.childId(key, 0), rect(row.x, row.y, w.ControlMetrics.switch_w, row.h), item.enabled)) |on|
             try saveItem(p, kind, item, .{ .enabled = on });
     }
     switch (kind) {
@@ -1356,8 +1359,10 @@ fn hostImport(p: *Pane, total: usize) !void {
     const host_search_key = id("host.search");
     const filter = try s.editor(host_search_key, "", false);
     if (!input.intersect(p.view).isEmpty()) {
-        try f.c.border(input, 8, l.glassTint(f.c.palette, 0.52, 0.40), if (f.c.layout.focused == host_search_key) f.c.palette.focus else f.c.palette.border_subtle, 1 / f.c.scale);
-        try f.c.icon(.search, rect(input.x + 10, input.y + 9, 14, 14), f.c.palette.icon_muted);
+        const focused = f.c.layout.focused == host_search_key;
+        const rad = w.ControlMetrics.radius(input.h);
+        try f.c.border(input, rad, l.glassTint(f.c.palette, 0.52, 0.40), if (focused) f.c.palette.focus else f.c.palette.border_subtle, if (focused) ui.theme.focusRingWidth() else 1 / f.c.scale);
+        try f.c.icon(.search, rect(input.x + 11, input.y + 9, 14, 14), f.c.palette.icon_muted);
         _ = try w.textInput(f.c, host_search_key, input.inset(.{ .left = 23, .right = if (filter.text().len > 0) 30 else 5 }), filter, .{ .placeholder = s.local("Search host extensions…", "搜索本机扩展…"), .font = .{ .px = 12.5 }, .borderless = true });
         if (filter.text().len > 0 and (try w.iconButton(f.c, w.childId(host_search_key, 0), rect(input.right() - 26, input.y + 6, 20, 20), .x, .{ .tooltip = s.local("Clear search", "清除搜索") })).clicked) {
             try filter.setText("");
@@ -1577,7 +1582,8 @@ test "extension lens, item scope, search and host import use the visible tab" {
     try View.click(a, m.keyed(skill, "pi"));
     const changed = view.last.?.extensions_save_settings.managed_skills.?[0];
     try t.expectEqualStrings("review", changed.id);
-    try t.expectEqual(@as(usize, 4), changed.runtimes.?.len);
+    try t.expectEqual(agents.len - 1, changed.runtimes.?.len);
+    try t.expectEqualStrings("opencode", changed.runtimes.?[agents.len - 2]);
     for (changed.runtimes.?) |rid| try t.expect(!m.equal(rid, "pi"));
     // Multi-select scope popover stays open on toggle; Escape closes it cleanly.
     try t.expect(view.state.ext_scope_menu != null);

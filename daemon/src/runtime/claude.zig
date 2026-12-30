@@ -2,6 +2,7 @@
 //! Preserves 100% of Claude's native stream events, thinking/tool_use blocks, permission modes,
 //! and bidirectional `control_request` (`can_use_tool`, `AskUserQuestion`) -> `control_response`.
 const std = @import("std");
+const ChildSteps = @import("child_steps.zig");
 const shared = @import("shared");
 const core = @import("core.zig");
 const Allocator = std.mem.Allocator;
@@ -22,6 +23,19 @@ pub const ClaudeAdapter = struct {
     blocks: std.AutoHashMapUnmanaged(i64, ToolBlock) = .empty,
     /// Complete tool input JSON by tool_use id, kept until the tool_result arrives.
     tool_inputs: std.StringHashMapUnmanaged([]u8) = .empty,
+    /// Subagent step timelines & metadata keyed by parent `tool_use_id`.
+    subagents: std.StringHashMapUnmanaged(SubagentState) = .empty,
+
+    const SubagentState = struct {
+        agent_id: []u8 = &.{},
+        progress: ChildSteps = .{},
+
+        fn deinit(self: *SubagentState, a: Allocator) void {
+            a.free(self.agent_id);
+            self.progress.deinit(a);
+            self.* = .{};
+        }
+    };
 
     const UsageBucket = struct {
         input: i64 = 0,
@@ -65,6 +79,7 @@ pub const ClaudeAdapter = struct {
         self.resetTurnState();
         self.blocks.deinit(self.allocator);
         self.tool_inputs.deinit(self.allocator);
+        self.subagents.deinit(self.allocator);
         self.pool.deinit();
         self.approvals.deinit(self.allocator);
         self.allocator.free(self.executable);
@@ -97,6 +112,12 @@ pub const ClaudeAdapter = struct {
             self.allocator.free(kv.value_ptr.*);
         }
         self.tool_inputs.clearRetainingCapacity();
+        var sit = self.subagents.iterator();
+        while (sit.next()) |kv| {
+            self.allocator.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(self.allocator);
+        }
+        self.subagents.clearRetainingCapacity();
     }
 
     fn freeBlock(self: *ClaudeAdapter, blk: *ToolBlock) void {
@@ -185,8 +206,73 @@ pub const ClaudeAdapter = struct {
         self.saveToolInput(id, input);
     }
 
+    fn getOrPutSubagent(self: *ClaudeAdapter, parent_id: []const u8) !*SubagentState {
+        if (self.subagents.getPtr(parent_id)) |state| return state;
+        const key = try self.allocator.dupe(u8, parent_id);
+        errdefer self.allocator.free(key);
+        const gop = try self.subagents.getOrPut(self.allocator, key);
+        gop.value_ptr.* = .{};
+        return gop.value_ptr;
+    }
+
+    fn buildAugmentedToolJsonAlloc(
+        self: *const ClaudeAdapter,
+        base_input: []const u8,
+        sub: ?*const SubagentState,
+        agent_id_override: []const u8,
+        async_launched: bool,
+    ) ![]u8 {
+        const state = sub orelse &SubagentState{};
+        return state.progress.encode(self.allocator, base_input, .{
+            .agent_id = if (agent_id_override.len > 0) agent_id_override else state.agent_id,
+            .running = async_launched,
+        });
+    }
+
+    fn recordSubagentMessage(self: *ClaudeAdapter, parent_id: []const u8, kind: []const u8, obj: std.json.ObjectMap, sink: core.TurnSink) !void {
+        // Never open an orphan tool row if the parent tool_use was never started on this turn.
+        if (!self.knownTool(parent_id)) return;
+        const msg = getObj(obj, "message") orelse return;
+        const content = msg.get("content") orelse return;
+        if (content != .array) return;
+        const a = self.allocator;
+        const sub = try self.getOrPutSubagent(parent_id);
+        var changed = false;
+
+        for (content.array.items) |item| {
+            if (item != .object) continue;
+            const bt = getStr(item.object, "type");
+            if (std.mem.eql(u8, kind, "assistant")) {
+                if (std.mem.eql(u8, bt, "thinking")) {
+                    changed = try sub.progress.addText(a, .reasoning, getStr(item.object, "thinking"), .message) or changed;
+                } else if (std.mem.eql(u8, bt, "text")) {
+                    changed = try sub.progress.addText(a, .assistant, getStr(item.object, "text"), .message) or changed;
+                } else if (std.mem.eql(u8, bt, "tool_use")) {
+                    changed = try sub.progress.beginTool(a, getStr(item.object, "id"), getStr(item.object, "name"), item.object.get("input")) or changed;
+                }
+            } else if (std.mem.eql(u8, kind, "user") and std.mem.eql(u8, bt, "tool_result")) {
+                const out = try toolResultTextAlloc(a, item.object.get("content"));
+                defer a.free(out);
+                const failed = if (item.object.get("is_error")) |v| (v == .bool and v.bool) else false;
+                changed = try sub.progress.finishTool(a, getStr(item.object, "tool_use_id"), out, failed) or changed;
+            }
+        }
+        if (!changed) return;
+        const base = self.tool_inputs.get(parent_id) orelse "{}";
+        const merged = try self.buildAugmentedToolJsonAlloc(base, sub, "", false);
+        defer a.free(merged);
+        sink.emit(.{
+            .kind = .tool_update,
+            .id = parent_id,
+            .text = merged,
+            .status = "inProgress",
+            .replace = true,
+            .background = true,
+        });
+    }
+
     /// A tool_result block ends the row. The entry text is "<input JSON>\n<output>".
-    fn toolResultBlock(self: *ClaudeAdapter, item: std.json.ObjectMap, sink: core.TurnSink) !void {
+    fn toolResultBlock(self: *ClaudeAdapter, item: std.json.ObjectMap, tool_use_result: ?std.json.ObjectMap, sink: core.TurnSink) !void {
         const id = getStr(item, "tool_use_id");
         if (id.len == 0) return;
         const output = try toolResultTextAlloc(self.allocator, item.get("content"));
@@ -196,7 +282,32 @@ pub const ClaudeAdapter = struct {
             self.allocator.free(kv.key);
             self.allocator.free(kv.value);
         };
-        const input: []const u8 = if (saved) |kv| kv.value else "";
+        var sub_kv = self.subagents.fetchRemove(id);
+        defer if (sub_kv) |*kv| {
+            self.allocator.free(kv.key);
+            kv.value.deinit(self.allocator);
+        };
+        const res_agent_id = if (tool_use_result) |r| blk: {
+            const a1 = getStr(r, "agentId");
+            if (a1.len > 0) break :blk a1;
+            const a2 = getStr(r, "agent_id");
+            if (a2.len > 0) break :blk a2;
+            break :blk getStr(r, "task_id");
+        } else "";
+        const res_async = if (tool_use_result) |r| blk: {
+            const st = getStr(r, "status");
+            const is_a = if (r.get("isAsync")) |v| (v == .bool and v.bool) else false;
+            break :blk is_a or std.mem.eql(u8, st, "async_launched");
+        } else false;
+
+        const raw_input: []const u8 = if (saved) |kv| kv.value else "";
+        const input_owned = if (sub_kv != null or res_agent_id.len > 0 or res_async)
+            try self.buildAugmentedToolJsonAlloc(raw_input, if (sub_kv) |*kv| &kv.value else null, res_agent_id, res_async)
+        else
+            null;
+        defer if (input_owned) |io| self.allocator.free(io);
+        const input: []const u8 = input_owned orelse raw_input;
+
         const body = if (input.len > 0 and output.len > 0)
             try std.fmt.allocPrint(self.allocator, "{s}\n{s}", .{ input, output })
         else
@@ -264,7 +375,59 @@ pub const ClaudeAdapter = struct {
         if (std.mem.eql(u8, kind, "system")) {
             const sid = getStr(obj, "session_id");
             if (sid.len > 0) sink.emit(.{ .kind = .session_bound, .id = sid });
+            const subtype = getStr(obj, "subtype");
+            if (std.mem.eql(u8, subtype, "task_started")) {
+                const parent_id = getStr(obj, "tool_use_id");
+                const tid = blk: {
+                    const a1 = getStr(obj, "task_id");
+                    if (a1.len > 0) break :blk a1;
+                    break :blk getStr(obj, "agent_id");
+                };
+                if (parent_id.len > 0 and tid.len > 0 and self.knownTool(parent_id)) {
+                    const sub = try self.getOrPutSubagent(parent_id);
+                    const owned_id = try self.allocator.dupe(u8, tid);
+                    self.allocator.free(sub.agent_id);
+                    sub.agent_id = owned_id;
+                    const base = self.tool_inputs.get(parent_id) orelse "{}";
+                    const merged = try self.buildAugmentedToolJsonAlloc(base, sub, tid, false);
+                    defer self.allocator.free(merged);
+                    sink.emit(.{ .kind = .tool_update, .id = parent_id, .text = merged, .status = "inProgress", .replace = true, .background = true });
+                }
+            } else if (std.mem.eql(u8, subtype, "task_notification")) {
+                const tid = blk: {
+                    const a1 = getStr(obj, "task_id");
+                    if (a1.len > 0) break :blk a1;
+                    break :blk getStr(obj, "agent_id");
+                };
+                if (tid.len > 0) {
+                    const raw_st = getStr(obj, "status");
+                    const act_kind: []const u8 = if (std.mem.eql(u8, raw_st, "stopped") or std.mem.eql(u8, raw_st, "cancelled") or std.mem.eql(u8, raw_st, "interrupted"))
+                        "interrupted"
+                    else
+                        "completed";
+                    const summary = blk: {
+                        const s1 = getStr(obj, "summary");
+                        if (s1.len > 0) break :blk s1;
+                        break :blk getStr(obj, "output");
+                    };
+                    var rb: shared.json_raw.RawBuilder = .{};
+                    defer rb.deinit(self.allocator);
+                    var f = true;
+                    try rb.beginObject(self.allocator);
+                    try rb.fieldString(self.allocator, &f, "type", "subAgentActivity");
+                    try rb.fieldString(self.allocator, &f, "runtime", "claude");
+                    try rb.fieldString(self.allocator, &f, "kind", act_kind);
+                    try rb.fieldString(self.allocator, &f, "agentThreadId", tid);
+                    if (summary.len > 0) try rb.fieldString(self.allocator, &f, "message", clipUtf8(summary, 4096));
+                    try rb.endObject(self.allocator);
+                    const eid = try std.fmt.allocPrint(self.allocator, "claude-task-done-{s}", .{tid});
+                    defer self.allocator.free(eid);
+                    sink.emit(.{ .kind = .tool_end, .id = eid, .title = "subAgentActivity", .text = rb.bytes(), .status = "completed", .replace = true, .background = true });
+                }
+            }
         } else if (std.mem.eql(u8, kind, "stream_event")) {
+            // Never let a subagent's partial stream deltas bleed into the parent's main timeline.
+            if (getStr(obj, "parent_tool_use_id").len > 0) return;
             const ev = getObj(obj, "event") orelse return;
             const ev_type = getStr(ev, "type");
             if (std.mem.eql(u8, ev_type, "message_start")) {
@@ -330,8 +493,12 @@ pub const ClaudeAdapter = struct {
                 }
             }
         } else if (std.mem.eql(u8, kind, "assistant") or std.mem.eql(u8, kind, "user")) {
-            // Messages of a subagent carry its parent tool id. The author shows only top-level tool rows.
-            if (getStr(obj, "parent_tool_use_id").len > 0) return;
+            // Aggregate subagent inner messages onto the parent Agent/Task tool row's `_steps`.
+            const parent_id = getStr(obj, "parent_tool_use_id");
+            if (parent_id.len > 0) {
+                try self.recordSubagentMessage(parent_id, kind, obj, sink);
+                return;
+            }
             if (std.mem.eql(u8, kind, "user")) sink.emit(.{ .kind = .stream_pause });
             const msg = getObj(obj, "message") orelse return;
             if (std.mem.eql(u8, kind, "assistant")) {
@@ -339,13 +506,14 @@ pub const ClaudeAdapter = struct {
             }
             const content = msg.get("content") orelse return;
             if (content != .array) return;
+            const tool_use_result = getObj(obj, "tool_use_result");
             for (content.array.items) |item| {
                 if (item != .object) continue;
                 const block_type = getStr(item.object, "type");
                 if (std.mem.eql(u8, block_type, "tool_use")) {
                     try self.toolUseBlock(item.object, sink);
                 } else if (std.mem.eql(u8, block_type, "tool_result")) {
-                    try self.toolResultBlock(item.object, sink);
+                    try self.toolResultBlock(item.object, tool_use_result, sink);
                 }
             }
         } else if (std.mem.eql(u8, kind, "control_request")) {
@@ -440,6 +608,8 @@ fn toolResultTextAlloc(a: Allocator, content: ?std.json.Value) ![]u8 {
         else => return std.json.Stringify.valueAlloc(a, v, .{}),
     }
 }
+
+const clipUtf8 = ChildSteps.bounded;
 
 fn getObj(m: std.json.ObjectMap, k: []const u8) ?std.json.ObjectMap {
     const v = m.get(k) orelse return null;
@@ -621,4 +791,37 @@ test "Claude keeps tool arguments supplied only at block start or in the final a
     try std.testing.expectEqualStrings("{\"path\":\"a\"}\none\ntwo", rec.rows.get("early").?.text.items);
     try std.testing.expectEqualStrings("{\"path\":\"b\"}\nthree", rec.rows.get("late").?.text.items);
     try std.testing.expectEqual(@as(usize, 0), adapter.tool_inputs.count());
+}
+
+test "Claude aggregates parent_tool_use_id child steps, agentId, async launch, and task_notification" {
+    const a = std.testing.allocator;
+    var adapter = try ClaudeAdapter.init(a, "claude");
+    defer adapter.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var rec: ToolRows = .{ .arena = arena.allocator() };
+
+    const wire =
+        \\{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_agent","name":"Agent","input":{"description":"Audit UI","prompt":"Inspect views"}}]}}
+        \\{"type":"stream_event","parent_tool_use_id":"tu_agent","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"must not leak"}}}
+        \\{"type":"system","subtype":"task_started","tool_use_id":"tu_agent","task_id":"a9f21b"}
+        \\{"type":"assistant","parent_tool_use_id":"tu_agent","message":{"content":[{"type":"thinking","thinking":"Inspecting files"},{"type":"tool_use","id":"c_read","name":"Read","input":{"file_path":"ui.zig"}}]}}
+        \\{"type":"user","parent_tool_use_id":"tu_agent","message":{"content":[{"type":"tool_result","tool_use_id":"c_read","content":"pub fn paint() {}"}]}}
+        \\{"type":"user","tool_use_result":{"agentId":"a9f21b","status":"async_launched"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu_agent","content":"Agent launched in background."}]}}
+        \\{"type":"system","subtype":"task_notification","task_id":"a9f21b","status":"completed","summary":"UI audit complete."}
+    ;
+    var it = std.mem.splitScalar(u8, wire, '\n');
+    while (it.next()) |line| try adapter.handleStreamLine(line, rec.sink());
+
+    const row = rec.rows.get("tu_agent") orelse return error.MissingAgentRow;
+    try std.testing.expect(std.mem.indexOf(u8, row.text.items, "\"agentId\":\"a9f21b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.text.items, "\"state\":\"running\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.text.items, "\"_stepCount\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.text.items, "\"name\":\"Read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, row.text.items, "pub fn paint() {}") != null);
+    const done_row = rec.rows.get("claude-task-done-a9f21b") orelse return error.MissingTaskNotification;
+    try std.testing.expectEqualStrings("subAgentActivity", done_row.title);
+    try std.testing.expect(std.mem.indexOf(u8, done_row.text.items, "\"kind\":\"completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_row.text.items, "\"agentThreadId\":\"a9f21b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_row.text.items, "UI audit complete.") != null);
 }

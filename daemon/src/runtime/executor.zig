@@ -5,6 +5,7 @@
 //! forwards image/file attachments, captures stderr diagnostics, persists bound ProviderIDs,
 //! and broadcasts events.
 const std = @import("std");
+const OpenCodeTools = @import("opencode_tools.zig");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const build_info = @import("../build_info.zig");
@@ -12,6 +13,7 @@ const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const auth_probe = @import("auth.zig");
 const codex_profile = @import("codex_profile.zig");
+const skills = @import("skills.zig");
 const pi_profile = @import("pi_profile.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
@@ -77,6 +79,8 @@ pub const LiveTurnSpec = struct {
     role: []u8 = &.{},
     provider_id: []u8,
     cwd: []u8,
+    project_path: []u8 = &.{},
+    skill_plan: skills.Plan = .{},
     workspace_token: []u8 = &.{},
     build_cache: []u8 = &.{},
     prompt: []u8,
@@ -98,6 +102,70 @@ pub const LiveTurnSpec = struct {
     /// OS sandbox of the agent CLI for this turn (set by runLiveTurnThread, not owned).
     sandbox: ?*agent_sandbox.Sandbox = null,
 
+    pub const Input = struct {
+        thread_id: []const u8,
+        run_id: []const u8,
+        writer_id: []const u8,
+        epoch: u64,
+        runtime: []const u8,
+        model: []const u8 = "",
+        effort: []const u8 = "",
+        permission_mode: []const u8 = "",
+        service_tier: []const u8 = "",
+        role: []const u8 = "",
+        provider_id: []const u8 = "",
+        cwd: []const u8 = "",
+        project_path: []const u8 = "",
+        workspace_token: []const u8 = "",
+        prompt: []const u8,
+        user_offset: usize = 0,
+        attachments: []const core.OwnedAttachment = &.{},
+        created_at: []const u8,
+        started_at: []const u8,
+        branch: bool = false,
+    };
+
+    /// Copy the complete turn before publishing its writer lease. The actor
+    /// can release every borrowed input as soon as this call returns.
+    pub fn create(a: Allocator, in: Input) !*LiveTurnSpec {
+        const spec = try a.create(LiveTurnSpec);
+        errdefer a.destroy(spec);
+        spec.* = std.mem.zeroInit(LiveTurnSpec, .{
+            .epoch = in.epoch,
+            .user_offset = in.user_offset,
+            .branch = in.branch,
+        });
+        errdefer spec.deinit(a);
+        inline for (@typeInfo(Input).@"struct".field_names, @typeInfo(Input).@"struct".field_types) |name, T| {
+            if (T == []const u8) @field(spec, name) = try a.dupe(u8, @field(in, name));
+        }
+        if (in.attachments.len > 0) {
+            const owned = try a.alloc(core.OwnedAttachment, in.attachments.len);
+            var filled: usize = 0;
+            errdefer {
+                for (owned[0..filled]) |*att| att.deinit(a);
+                a.free(owned);
+            }
+            for (in.attachments, owned) |att, *dst| {
+                dst.* = try core.OwnedAttachment.dupeFromProtocol(a, .{
+                    .id = att.id,
+                    .name = att.name,
+                    .path = att.path,
+                    .mimeType = att.mime_type,
+                    .sizeBytes = att.size_bytes,
+                });
+                filled += 1;
+            }
+            spec.attachments = owned;
+        }
+        return spec;
+    }
+
+    pub fn destroy(self: *LiveTurnSpec, a: Allocator) void {
+        self.deinit(a);
+        a.destroy(self);
+    }
+
     pub fn deinit(self: *LiveTurnSpec, a: Allocator) void {
         a.free(self.thread_id);
         a.free(self.run_id);
@@ -110,6 +178,7 @@ pub const LiveTurnSpec = struct {
         if (self.role.len > 0) a.free(self.role);
         a.free(self.provider_id);
         a.free(self.cwd);
+        a.free(self.project_path);
         a.free(self.workspace_token);
         a.free(self.build_cache);
         a.free(self.prompt);
@@ -119,6 +188,36 @@ pub const LiveTurnSpec = struct {
         a.free(self.started_at);
     }
 };
+
+test "turn creation owns its input and rolls back each partial allocation" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var path = "file.txt".*;
+            var id = "test".*;
+            const att: core.OwnedAttachment = .{ .id = &id, .name = &path, .path = &path, .mime_type = &id, .size_bytes = 9 };
+            const spec = try LiveTurnSpec.create(a, .{
+                .thread_id = &id,
+                .run_id = "run",
+                .writer_id = "writer",
+                .epoch = 3,
+                .runtime = "codex",
+                .cwd = "tree",
+                .project_path = "project",
+                .prompt = "ask",
+                .attachments = &.{ att, att },
+                .created_at = "start",
+                .started_at = "start",
+            });
+            defer spec.destroy(a);
+            path[0] = 'X';
+            id[0] = 'X';
+            try std.testing.expectEqualStrings("test", spec.thread_id);
+            try std.testing.expectEqualStrings("project", spec.project_path);
+            try std.testing.expectEqualStrings("file.txt", spec.attachments[1].path);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
 
 pub fn formatIsoNowAlloc(a: Allocator) ![]u8 {
     var buf: [32]u8 = undefined;
@@ -308,6 +407,25 @@ const LiveSink = struct {
 
     const stream_persist_interval_ms: i64 = 45;
     const tool_persist_interval_ms: i64 = 60;
+    const command_preview_bytes = 8 << 10;
+    const command_preview_interval_ms: i64 = 250;
+
+    // Only the live card is bounded. Keep the complete stream in ToolState
+    // for a final result without aggregatedOutput, including interruption.
+    // Bound the UTF-8 input before JSON escaping (a NUL expands to six bytes).
+    fn commandPreview(bytes: []const u8, buf: *[command_preview_bytes]u8) []const u8 {
+        if (bytes.len <= buf.len) return bytes;
+        const gap = "\n…\n";
+        var head = buf.len / 4;
+        var tail = bytes.len - (buf.len - head - gap.len);
+        while (head > 0 and bytes[head] & 0xc0 == 0x80) head -= 1;
+        while (tail < bytes.len and bytes[tail] & 0xc0 == 0x80) tail += 1;
+        @memcpy(buf[0..head], bytes[0..head]);
+        @memcpy(buf[head..][0..gap.len], gap);
+        const end = head + gap.len + bytes.len - tail;
+        @memcpy(buf[head + gap.len .. end], bytes[tail..]);
+        return buf[0..end];
+    }
 
     const ToolState = struct {
         seq: i64,
@@ -319,6 +437,10 @@ const LiveSink = struct {
         done: bool = false,
         last_persist_ms: i64 = 0,
         dirty: bool = false,
+
+        fn needsPreview(self: *const ToolState) bool {
+            return self.output.items.len > command_preview_bytes and turn_watchdog.isCommandToolTitle(self.title);
+        }
     };
 
     const PlanState = struct {
@@ -785,21 +907,30 @@ const LiveSink = struct {
                 }
                 if (ev.text.len > 0) {
                     if (ev.replace) {
-                        gop.value_ptr.output.clearRetainingCapacity();
+                        // A small final aggregatedOutput can replace many MiB
+                        // of streamed command text early in a long turn.
+                        const output = &gop.value_ptr.output;
+                        if (ev.kind == .tool_end and ev.text.len < output.capacity / 2)
+                            output.clearAndFree(self.a)
+                        else
+                            output.clearRetainingCapacity();
                     }
                     gop.value_ptr.output.appendSlice(self.a, ev.text) catch {};
                 }
                 if (ev.exit_code) |ec| gop.value_ptr.exit_code = ec;
                 const is_done = ev.kind == .tool_end;
                 if (is_done) gop.value_ptr.done = true;
-                if (!gop.found_existing) {
+                // A delayed child completion can be its own timeline row.
+                // Sync still records activity without replacing the reply phase.
+                if (!gop.found_existing and !(ev.background and is_done)) {
                     if (self.watchdog) |wd| wd.noteWorkingEvent();
                 }
                 self.syncWatchdogOpenTools();
 
                 const now_ms = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io()).toMilliseconds();
+                const interval = if (gop.value_ptr.needsPreview()) command_preview_interval_ms else tool_persist_interval_ms;
                 const must_persist = !gop.found_existing or ev.kind == .tool_start or is_done or
-                    (now_ms - gop.value_ptr.last_persist_ms >= tool_persist_interval_ms);
+                    (now_ms - gop.value_ptr.last_persist_ms >= interval);
                 if (!must_persist) {
                     gop.value_ptr.dirty = true;
                     return;
@@ -807,36 +938,14 @@ const LiveSink = struct {
                 gop.value_ptr.dirty = false;
                 gop.value_ptr.last_persist_ms = now_ms;
 
-                var eid_buf: [96]u8 = undefined;
-                const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, gop.value_ptr.seq }) catch "tool";
-                const st: []const u8 = if (is_done) blk: {
-                    if (ev.status.len == 0 or std.ascii.eqlIgnoreCase(ev.status, "running") or std.ascii.eqlIgnoreCase(ev.status, "inProgress")) {
-                        break :blk if (gop.value_ptr.exit_code != null and gop.value_ptr.exit_code.? != 0) "failed" else "completed";
-                    }
-                    break :blk ev.status;
-                } else "inProgress";
-                var end_buf: [32]u8 = undefined;
-                const ended = if (is_done) formatIsoNowBuf(&end_buf) else "";
-                // A diagnostic can span multiple deltas. Repair the assembled
-                // shell output once, before persisting and broadcasting it.
-                const output = gop.value_ptr.output.items;
-                const title = gop.value_ptr.title;
-                const repaired = if (is_done and (std.mem.startsWith(u8, title, "Shell · ") or std.mem.eql(u8, title, "Shell")))
-                    shared.shell_output.repairAlloc(self.a, output) catch null
+                if (!is_done) return self.persistLiveTool(gop.value_ptr);
+                const st: []const u8 = if (ev.status.len == 0 or std.ascii.eqlIgnoreCase(ev.status, "running") or std.ascii.eqlIgnoreCase(ev.status, "inProgress"))
+                    (if ((gop.value_ptr.exit_code orelse 0) != 0) "failed" else "completed")
                 else
-                    null;
-                defer if (repaired) |text| self.a.free(text);
-                self.upsertEntry(
-                    eid,
-                    gop.value_ptr.seq,
-                    "tool",
-                    gop.value_ptr.title,
-                    repaired orelse output,
-                    st,
-                    gop.value_ptr.started_at[0..gop.value_ptr.started_len],
-                    ended,
-                    .{ .exit_code = gop.value_ptr.exit_code },
-                );
+                    ev.status;
+                var end_buf: [32]u8 = undefined;
+                const ended = formatIsoNowBuf(&end_buf);
+                self.persistFinalTool(gop.value_ptr, st, ended);
             },
             // A plan card, or a titled status card (Kind "event", e.g. compaction).
             .plan_update, .event => {
@@ -1068,6 +1177,30 @@ const LiveSink = struct {
         }
     }
 
+    fn persistTool(self: *LiveSink, tool: *const ToolState, output: []const u8, status: []const u8, ended: []const u8) void {
+        var eid_buf: [96]u8 = undefined;
+        const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, tool.seq }) catch "tool";
+        self.upsertEntry(eid, tool.seq, "tool", tool.title, output, status, tool.started_at[0..tool.started_len], ended, .{ .exit_code = tool.exit_code });
+    }
+
+    fn persistFinalTool(self: *LiveSink, tool: *const ToolState, status: []const u8, ended: []const u8) void {
+        // A diagnostic may span multiple deltas. Repair the complete output
+        // once, including when interruption supplies the terminal status.
+        const output = tool.output.items;
+        const repaired = if (std.mem.startsWith(u8, tool.title, shared.shell_preview.title_prefix) or std.mem.eql(u8, tool.title, "Shell"))
+            shared.shell_output.repairAlloc(self.a, output) catch null
+        else
+            null;
+        defer if (repaired) |text| self.a.free(text);
+        self.persistTool(tool, repaired orelse output, status, ended);
+    }
+
+    fn persistLiveTool(self: *LiveSink, tool: *const ToolState) void {
+        var buf: [command_preview_bytes]u8 = undefined;
+        const output = if (tool.needsPreview()) commandPreview(tool.output.items, &buf) else tool.output.items;
+        self.persistTool(tool, output, "inProgress", "");
+    }
+
     fn flushDirtyStreaming(self: *LiveSink) void {
         if (self.assistant_dirty and self.assistant_seq != 0) {
             self.assistant_dirty = false;
@@ -1103,19 +1236,7 @@ const LiveSink = struct {
         while (it.next()) |kv| {
             if (!kv.value_ptr.dirty or kv.value_ptr.done) continue;
             kv.value_ptr.dirty = false;
-            var eid_buf: [96]u8 = undefined;
-            const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, kv.value_ptr.seq }) catch "tool";
-            self.upsertEntry(
-                eid,
-                kv.value_ptr.seq,
-                "tool",
-                kv.value_ptr.title,
-                kv.value_ptr.output.items,
-                "inProgress",
-                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
-                "",
-                .{ .exit_code = kv.value_ptr.exit_code },
-            );
+            self.persistLiveTool(kv.value_ptr);
         }
     }
 
@@ -1183,19 +1304,7 @@ const LiveSink = struct {
         while (it.next()) |kv| {
             if (kv.value_ptr.done) continue;
             kv.value_ptr.done = true;
-            var eid_buf: [96]u8 = undefined;
-            const eid = std.fmt.bufPrint(&eid_buf, "{s}-tool-{d}", .{ self.run_id, kv.value_ptr.seq }) catch "tool";
-            self.upsertEntry(
-                eid,
-                kv.value_ptr.seq,
-                "tool",
-                kv.value_ptr.title,
-                kv.value_ptr.output.items,
-                status,
-                kv.value_ptr.started_at[0..kv.value_ptr.started_len],
-                ended,
-                .{ .exit_code = kv.value_ptr.exit_code },
-            );
+            self.persistFinalTool(kv.value_ptr, status, ended);
         }
     }
 
@@ -1607,10 +1716,21 @@ pub fn buildClaudeSettingsJsonAlloc(
     computer_use_enabled: bool,
     route: ?providers.ClaudeRoute,
 ) ![]u8 {
+    return claudeSettingsWithSkills(a, self_exe, computer_use_enabled, route, &.{});
+}
+
+fn claudeSettingsWithSkills(a: Allocator, self_exe: []const u8, computer_use_enabled: bool, route: ?providers.ClaudeRoute, denied: []const []const u8) ![]u8 {
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
     var top_first = true;
     try rb.beginObject(a);
+    if (denied.len > 0) {
+        try rb.fieldKey(a, &top_first, "skillOverrides");
+        try rb.beginObject(a);
+        var first = true;
+        for (denied) |name| try rb.fieldString(a, &first, name, "off");
+        try rb.endObject(a);
+    }
     if (self_exe.len > 0) {
         const cmd = try buildDesktopGuardCommandAlloc(a, self_exe, "claude", computer_use_enabled);
         defer a.free(cmd);
@@ -1843,7 +1963,7 @@ fn runCodexLive(
     var reused_warm = false;
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| {
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
                 if (warm.session_id.len > 0 and (spec.provider_id.len == 0 or std.mem.eql(u8, warm.session_id, spec.provider_id))) {
                     reused_warm = true;
                     break :blk warm;
@@ -1952,7 +2072,7 @@ fn runCodexLive(
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2014,6 +2134,7 @@ fn runCodexLive(
         stdin_f: *std.Io.File,
         codex_rt: *reg.codex.CodexAdapter,
         usage: reg.codex.TurnUsage,
+        skills_config: []const u8,
         spec: *const LiveTurnSpec,
         effective_model: []const u8,
         sink: *LiveSink,
@@ -2256,6 +2377,7 @@ fn runCodexLive(
             if (include_resume_id and st.spec.provider_id.len > 0) {
                 rb.fieldString(st.a, &pf, "threadId", st.spec.provider_id) catch return;
             }
+            if (st.skills_config.len > 0) rb.fieldRaw(st.a, &pf, "config", st.skills_config) catch return;
             if (st.spec.cwd.len > 0) rb.fieldString(st.a, &pf, "cwd", st.spec.cwd) catch return;
             if (st.effective_model.len > 0) rb.fieldString(st.a, &pf, "model", st.effective_model) catch return;
             if (st.full_access) {
@@ -2289,10 +2411,13 @@ fn runCodexLive(
         }
 
         fn sendInjectItems(st: *@This()) bool {
-            const opts = st.codexHandoffOpts() orelse return false;
+            const resumed_with_exclusions = !st.tried_fresh_thread and st.skills_config.len > 0;
+            const opts = if (std.mem.indexOf(u8, st.spec.prompt, "<session_handoff") == null) st.codexHandoffOpts() else null;
+            if (!resumed_with_exclusions and opts == null) return false;
             const clean_prompt = if (st.spec.raw_prompt.len > 0) st.spec.raw_prompt else st.spec.prompt;
-            const items_json = (session_handoff.buildCodexInjectItemsFromSpecAlloc(st.a, st.daemon, st.spec, clean_prompt, opts) catch return false) orelse return false;
-            defer st.a.free(items_json);
+            const handoff = if (opts) |o| session_handoff.buildCodexInjectItemsFromSpecAlloc(st.a, st.daemon, st.spec, clean_prompt, o) catch return false else null;
+            defer if (handoff) |items| st.a.free(items);
+            if (handoff == null and !resumed_with_exclusions) return false;
 
             var rb: shared.json_raw.RawBuilder = .{};
             defer rb.deinit(st.a);
@@ -2305,9 +2430,18 @@ fn runCodexLive(
             var pf = true;
             rb.beginObject(st.a) catch return false;
             rb.fieldString(st.a, &pf, "threadId", st.bound_thread_id) catch return false;
-            rb.fieldRaw(st.a, &pf, "items", items_json) catch return false;
+            rb.fieldKey(st.a, &pf, "items") catch return false;
+            rb.beginArray(st.a) catch return false;
+            var first = true;
+            // The handoff renderer returns a JSON array of message objects.
+            if (handoff) |items| {
+                if (items.len > 2) rb.appendArrayRawItem(st.a, &first, items[1 .. items.len - 1]) catch return false;
+            }
+            if (resumed_with_exclusions) rb.appendArrayRawItem(st.a, &first, skills.resume_notice) catch return false;
+            rb.endArray(st.a) catch return false;
             rb.endObject(st.a) catch return false;
             rb.endObject(st.a) catch return false;
+            st.injected_handoff = handoff != null;
             st.writeLine(rb.bytes());
             return true;
         }
@@ -2553,11 +2687,9 @@ fn runCodexLive(
                 };
                 st.usage.thread_id = st.bound_thread_id;
                 st.daemon.registerCodexControlWithSplit(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.bound_thread_id, &st.sink.pending_steer_split);
-                if (st.supports_inject_items and std.mem.indexOf(u8, st.spec.prompt, "<session_handoff") == null and st.codexHandoffOpts() != null) {
-                    if (st.sendInjectItems()) {
-                        st.phase = .wait_inject;
-                        return;
-                    }
+                if (st.supports_inject_items and st.sendInjectItems()) {
+                    st.phase = .wait_inject;
+                    return;
                 }
                 st.phase = .wait_turn;
                 st.sendTurnStart();
@@ -2568,8 +2700,6 @@ fn runCodexLive(
                     // Older Codex CLI returning -32601 or error falls back cleanly to inline handoff.
                     st.a.free(emsg);
                     st.injected_handoff = false;
-                } else {
-                    st.injected_handoff = true;
                 }
                 st.phase = .wait_turn;
                 st.sendTurnStart();
@@ -2595,6 +2725,7 @@ fn runCodexLive(
         .lock_guard = lock_guard,
         .stdin_f = stdin_f,
         .codex_rt = &codex_rt,
+        .skills_config = spec.skill_plan.codex_config,
         .usage = .{ .resumed = spec.provider_id.len > 0, .thread_id = spec.provider_id },
         .spec = spec,
         .effective_model = effective_model,
@@ -3095,6 +3226,14 @@ const AgyTranscriptUsageTail = struct {
     fn poll(self: *AgyTranscriptUsageTail, io: std.Io, include_context: bool) ?core.TurnEvent {
         return self.ensure().poll(io, include_context).usage;
     }
+
+    fn drainSubagentEvents(self: *AgyTranscriptUsageTail, io: std.Io, wd: ?*turn_watchdog.TurnStallWatchdog, refresh: bool, dst_a: Allocator, out: *std.ArrayList(turn_watchdog.AgySubagentEvent)) void {
+        if (wd) |watchdog| return watchdog.drainAgySubagentEvents(refresh, dst_a, out);
+        if (self.inner) |*tr| {
+            if (refresh) _ = tr.pollStateOnly(io);
+            tr.drainSubagentEvents(dst_a, out);
+        }
+    }
 };
 
 fn resolveAgyBrainDirAlloc(a: Allocator, data_dir: []const u8) ?[]u8 {
@@ -3127,7 +3266,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     var reused_warm = false;
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| {
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
                 if (warm.session_id.len > 0 and (spec.provider_id.len == 0 or std.mem.eql(u8, warm.session_id, spec.provider_id))) {
                     reused_warm = true;
                     break :blk warm;
@@ -3156,6 +3295,9 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
         try argv.appendSlice(a, &.{ exe, "acp" });
+        // AGY ACP has a single discovery switch. In clean-startup mode,
+        // load the selected project/shared skills through the live bridge.
+        if (spec.skill_plan.isolate_agy) try argv.append(a, "--include-default-customizations=false");
         if (profile) |p| {
             try argv.appendSlice(a, &.{ "--gemini-dir", p.gemini_dir });
         }
@@ -3176,7 +3318,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -3232,6 +3374,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         steered_cache_read: i64 = 0,
         steered_cache_write: i64 = 0,
         steered_total: i64 = 0,
+        seen_agy_subagents: usize = 0,
 
         fn deinit(st: *@This()) void {
             st.transcript_tail.deinit();
@@ -3240,16 +3383,105 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             if (st.held_warning_msg.len > 0) st.a.free(st.held_warning_msg);
         }
 
+        fn emitAgySubagentEvents(st: *@This(), refresh: bool) void {
+            var events: std.ArrayList(turn_watchdog.AgySubagentEvent) = .empty;
+            defer {
+                for (events.items) |*ev| ev.deinit(st.a);
+                events.deinit(st.a);
+            }
+            st.transcript_tail.drainSubagentEvents(st.io, st.sink.watchdog, refresh, st.a, &events);
+            for (events.items) |ev| {
+                switch (ev.kind) {
+                    .started => {
+                        st.seen_agy_subagents += 1;
+                        var out_rb: shared.json_raw.RawBuilder = .{};
+                        defer out_rb.deinit(st.a);
+                        var f = true;
+                        out_rb.beginObject(st.a) catch continue;
+                        out_rb.fieldString(st.a, &f, "conversationId", ev.conversation_id) catch continue;
+                        if (ev.log_uri.len > 0) out_rb.fieldString(st.a, &f, "logAbsoluteUri", ev.log_uri) catch continue;
+                        out_rb.endObject(st.a) catch continue;
+
+                        if (st.acp_rt.takeInvocation()) |inv| {
+                            const combined = if (inv.input_json.len > 0)
+                                std.fmt.allocPrint(st.a, "{s}\n{s}", .{ inv.input_json, out_rb.bytes() }) catch continue
+                            else
+                                st.a.dupe(u8, out_rb.bytes()) catch continue;
+                            defer st.a.free(combined);
+                            LiveSink.onEvent(st.sink, .{
+                                .kind = .tool_end,
+                                .id = inv.tool_id,
+                                .title = "invoke_subagent",
+                                .text = combined,
+                                .status = "completed",
+                                .replace = true,
+                                .background = true,
+                            });
+                        } else {
+                            var act: shared.json_raw.RawBuilder = .{};
+                            defer act.deinit(st.a);
+                            var af = true;
+                            act.beginObject(st.a) catch continue;
+                            act.fieldString(st.a, &af, "type", "subAgentActivity") catch continue;
+                            act.fieldString(st.a, &af, "runtime", "agy") catch continue;
+                            act.fieldString(st.a, &af, "kind", "started") catch continue;
+                            act.fieldString(st.a, &af, "agentThreadId", ev.conversation_id) catch continue;
+                            if (ev.role.len > 0) act.fieldString(st.a, &af, "role", ev.role) catch continue;
+                            if (ev.type_name.len > 0) act.fieldString(st.a, &af, "TypeName", ev.type_name) catch continue;
+                            if (ev.prompt.len > 0) act.fieldString(st.a, &af, "prompt", ev.prompt) catch continue;
+                            if (ev.model.len > 0) act.fieldString(st.a, &af, "model", ev.model) catch continue;
+                            act.endObject(st.a) catch continue;
+                            const eid = std.fmt.allocPrint(st.a, "agy-sub-start-{s}", .{ev.conversation_id}) catch continue;
+                            defer st.a.free(eid);
+                            LiveSink.onEvent(st.sink, .{
+                                .kind = .tool_end,
+                                .id = eid,
+                                .title = "subAgentActivity",
+                                .text = act.bytes(),
+                                .status = "completed",
+                                .replace = true,
+                                .background = true,
+                            });
+                        }
+                    },
+                    .completed => {
+                        var act: shared.json_raw.RawBuilder = .{};
+                        defer act.deinit(st.a);
+                        var af = true;
+                        act.beginObject(st.a) catch continue;
+                        act.fieldString(st.a, &af, "type", "subAgentActivity") catch continue;
+                        act.fieldString(st.a, &af, "runtime", "agy") catch continue;
+                        act.fieldString(st.a, &af, "kind", "completed") catch continue;
+                        act.fieldString(st.a, &af, "agentThreadId", ev.conversation_id) catch continue;
+                        if (ev.summary.len > 0) act.fieldString(st.a, &af, "message", ev.summary) catch continue;
+                        act.endObject(st.a) catch continue;
+                        const eid = std.fmt.allocPrint(st.a, "agy-sub-done-{s}", .{ev.conversation_id}) catch continue;
+                        defer st.a.free(eid);
+                        LiveSink.onEvent(st.sink, .{
+                            .kind = .tool_end,
+                            .id = eid,
+                            .title = "subAgentActivity",
+                            .text = act.bytes(),
+                            .status = "completed",
+                            .replace = true,
+                            .background = true,
+                        });
+                    },
+                }
+            }
+        }
+
         fn pollTranscriptUsage(st: *@This()) void {
             if (st.sink.watchdog) |wd| {
                 if (wd.pollAgyUsage(st.sink.usage_context_tokens == 0)) |uev| {
                     LiveSink.onEvent(st.sink, uev);
                 }
-                return;
+            } else {
+                if (st.transcript_tail.poll(st.io, st.sink.usage_context_tokens == 0)) |uev| {
+                    LiveSink.onEvent(st.sink, uev);
+                }
             }
-            if (st.transcript_tail.poll(st.io, st.sink.usage_context_tokens == 0)) |uev| {
-                LiveSink.onEvent(st.sink, uev);
-            }
+            st.emitAgySubagentEvents(false);
         }
 
         fn clearHeldWarning(st: *@This()) void {
@@ -3461,7 +3693,12 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                                 if (pv.object.get("update")) |uv| {
                                     if (uv == .object) {
                                         const kind = if (uv.object.get("sessionUpdate")) |kv| (if (kv == .string) kv.string else "") else "";
-                                        if (std.mem.eql(u8, kind, "usage_update") or std.mem.eql(u8, kind, "tool_call")) {
+                                        if (std.mem.eql(u8, kind, "usage_update") or
+                                            std.mem.eql(u8, kind, "tool_call") or
+                                            std.mem.eql(u8, kind, "tool_call_update") or
+                                            ((st.acp_rt.awaitingChild() or st.seen_agy_subagents > 0) and
+                                                (std.mem.eql(u8, kind, "agent_thought_chunk") or std.mem.eql(u8, kind, "agent_message_chunk"))))
+                                        {
                                             poll_transcript = true;
                                         }
                                         if (std.mem.eql(u8, kind, "agent_message_chunk")) {
@@ -3651,7 +3888,9 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                             }
                         };
                     };
-                    if (!got_result_usage) st.pollTranscriptUsage();
+                    // An ACP usage report replaces transcript accounting, but
+                    // child completions may have arrived since the last read.
+                    if (got_result_usage) st.emitAgySubagentEvents(true) else st.pollTranscriptUsage();
                     st.flushHeldWarning();
                     LiveSink.onEvent(st.sink, .{ .kind = .completed });
                 }
@@ -3897,7 +4136,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
-        if (warm_pool.acquire(pool_key)) |warm| {
+        if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
             // Verify the parked server is still reachable via a fast loopback check.
             if (warm.port > 0) {
                 if (opencodeHttpReq(a, &oc_http, warm.port, .GET, "/api/location", &warm.opencode_basic, null)) |r| {
@@ -3913,6 +4152,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         warm_pool.applyFastStartupEnv(env);
         try opencode.applyProfileEnv(a, io, daemon.data_dir, env);
         if (oc_route) |r| try env.put("OPENCODE_CONFIG_CONTENT", r.config_content);
+        try spec.skill_plan.applyOpenCode(a, env);
 
         try discover.requireOpenCode2(a, exe, env);
         var secret: [16]u8 = undefined;
@@ -3936,7 +4176,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         });
         const err_f = child.stderr;
         child.stderr = null;
-        const fresh = try warm_pool.createEntry(pool_key, child, err_f);
+        const fresh = try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
         errdefer fresh.killAndDestroy();
         _ = std.base64.standard.Encoder.encode(&fresh.opencode_basic, "opencode:" ++ password);
 
@@ -4112,6 +4352,8 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         }
     }
 
+    var tools = OpenCodeTools{ .a = a, .session = session_id, .sink = .{ .ctx = sink, .emit_fn = LiveSink.onEvent } };
+    defer tools.deinit();
     var part_lens: std.StringHashMapUnmanaged(usize) = .empty;
     defer {
         var it = part_lens.keyIterator();
@@ -4139,8 +4381,9 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         if (parsed.value != .object) continue;
         const ev_type = jsonObjStr(parsed.value.object, "type");
         const props = ocObject(parsed.value.object, "data") orelse continue;
-        if (!std.mem.eql(u8, jsonObjStr(props, "sessionID"), session_id)) continue;
         const eq = std.mem.eql;
+
+        if (try tools.consume(ev_type, props)) continue;
         if (eq(u8, ev_type, "session.inbox.delivered") and std.mem.startsWith(u8, jsonObjStr(props, "inboxID"), opencode.steer_prefix)) {
             // The previous model call can still stream after the POST. Split
             // only once OpenCode actually delivers the new user message.
@@ -4175,20 +4418,6 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
                 slot.value_ptr.* += val.len - offset;
             }
             if (ending) LiveSink.onEvent(sink, .{ .kind = if (reasoning) .reasoning_end else .text_end });
-        } else if (eq(u8, ev_type, "session.tool.input.started")) {
-            LiveSink.onEvent(sink, .{ .kind = .tool_start, .id = jsonObjStr(props, "id"), .title = jsonObjStr(props, "name"), .status = "inProgress" });
-            LiveSink.onEvent(sink, .{ .kind = .stream_pause });
-        } else if (eq(u8, ev_type, "session.tool.success") or eq(u8, ev_type, "session.tool.failed")) {
-            const failed = eq(u8, ev_type, "session.tool.failed");
-            var output = jsonObjStr(ocObject(props, "error"), "message");
-            if (props.get("content")) |arr| if (arr == .array and !failed) {
-                for (arr.array.items) |item| {
-                    if (item != .object) continue;
-                    output = jsonObjStr(item.object, "text");
-                    if (output.len > 0) break;
-                }
-            };
-            LiveSink.onEvent(sink, .{ .kind = .tool_end, .id = jsonObjStr(props, "id"), .text = output, .status = if (failed) "failed" else "completed", .replace = true });
         } else if (eq(u8, ev_type, "session.step.ended")) {
             LiveSink.onEvent(sink, .{ .kind = .stream_pause });
             if (props.get("tokens")) |tv| if (tv == .object) {
@@ -4361,6 +4590,8 @@ pub fn runOpenCodeEphemeral(
         null;
     defer if (oc_route) |r| r.deinit(a);
     if (oc_route) |r| try env.put("OPENCODE_CONFIG_CONTENT", r.config_content);
+    // This ephemeral process generates a title and never runs user skills.
+    try (skills.Plan{ .denied_names = &.{"*"} }).applyOpenCode(a, &env);
     var secret: [16]u8 = undefined;
     try io.randomSecure(&secret);
     const password = std.fmt.bytesToHex(secret, .lower);
@@ -4753,7 +4984,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
 
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| break :blk warm;
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| break :blk warm;
         }
         var env = try probe_env.clone(a);
         defer env.deinit();
@@ -4838,10 +5069,10 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             if (!claude_full) try argv.appendSlice(a, &.{ "--allowedTools", claudeAllowedMcpTools(spec.permission_mode, cua_enabled) });
         }
         const guard_exe: []const u8 = if (has_daemon_mcp) daemon.self_exe else "";
-        if (claude_route) |r| {
-            const merged_json = try buildClaudeSettingsJsonAlloc(a, guard_exe, cua_enabled, r);
+        if (claude_route != null or guard_exe.len > 0 or spec.skill_plan.denied_names.len > 0) {
+            const merged_json = try claudeSettingsWithSkills(a, guard_exe, cua_enabled, claude_route, spec.skill_plan.denied_names);
             defer a.free(merged_json);
-            if (daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
+            if (claude_route != null and daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
                 // Stage route settings in a private 0600 file under `runtime-profiles/claude/`
                 // so credentials override `~/.claude/settings.json` `env` without exposing tokens on argv.
                 claude_settings_arg = try stageClaudeRouteSettingsFileAlloc(a, io, daemon.data_dir, session_hint, merged_json);
@@ -4849,11 +5080,6 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             } else {
                 claude_settings_arg = try a.dupe(u8, merged_json);
                 try argv.appendSlice(a, &.{ "--settings", claude_settings_arg.? });
-            }
-        } else if (guard_exe.len > 0) {
-            claude_settings_arg = buildClaudeDesktopGuardSettingsJsonAlloc(a, guard_exe, cua_enabled) catch null;
-            if (claude_settings_arg) |guard_json| {
-                try argv.appendSlice(a, &.{ "--settings", guard_json });
             }
         }
 
@@ -4870,7 +5096,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -5027,6 +5253,10 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         daemon: *Daemon,
         spec: *const LiveTurnSpec,
         sink: *const LiveSink,
+        fn skillHandoff(p: *anyopaque, al: Allocator) !?[]u8 {
+            const c: *@This() = @ptrCast(@alignCast(p));
+            return buildSessionHandoffPromptAlloc(al, c.daemon, c.spec, c.spec.prompt);
+        }
         fn cancelled(p: *anyopaque) bool {
             const c: *@This() = @ptrCast(@alignCast(p));
             return c.daemon.isRunCancelled(c.spec.run_id) or c.daemon.stopping.load(.acquire) or c.sink.isWatchdogSettled();
@@ -5057,13 +5287,14 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .permission_mode = spec.permission_mode,
         .service_tier = spec.service_tier,
         .session_id = spec.provider_id,
+        .skill_plan = spec.skill_plan,
         .self_exe = daemon.self_exe,
         .thread_id = spec.thread_id,
         .run_id = spec.run_id,
         .settings_json = settings orelse "",
         .shared_codex = spec.shared_codex,
         .steer = &inbox,
-    }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask });
+    }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask, .skill_handoff = Ctx.skillHandoff });
 }
 
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
@@ -5090,7 +5321,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     var reused_warm = false;
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| {
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
                 reused_warm = true;
                 break :blk warm;
             }
@@ -5111,6 +5342,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         try argv.append(a, launch.exe);
         if (launch.prefix_arg) |pa| try argv.append(a, pa);
         try argv.appendSlice(a, &pi_profile.rpc_args);
+        try spec.skill_plan.appendPiArgs(a, &argv);
         if (has_mcp) try argv.appendSlice(a, &pi_profile.mcp_args);
         if (pi_route) |r| try argv.appendSlice(a, &.{ "--provider", r.provider_id });
         if (eff_model.len > 0) try argv.appendSlice(a, &.{ "--model", eff_model });
@@ -5136,7 +5368,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -5393,8 +5625,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
 fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config: ?turn_watchdog.WatchdogConfig) void {
     const a = daemon.allocator;
     defer {
-        spec.deinit(a);
-        a.destroy(spec);
+        spec.destroy(a);
         _ = daemon.active_runs.fetchSub(1, .acq_rel);
     }
 
@@ -5469,10 +5700,20 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
         var model_arena = std.heap.ArenaAllocator.init(a);
         defer model_arena.deinit();
         defer spec.shared_codex = .{};
+        // Queued turns may wait on a workspace or session lock. Take the
+        // latest saved snapshot here, then scan paths outside actor_mu.
+        var extensions_json: ?[]const u8 = null;
+        var skill_error: ?anyerror = null;
         const exe_opt: ?[]u8 = blk: {
             const io = std.Io.Threaded.global_single_threaded.io();
             daemon.actor_mu.lockUncancelable(io);
             const pcopy = a.dupe(u8, daemon.probe_json) catch "";
+            if (daemon.extensions_settings_json) |settings| {
+                extensions_json = model_arena.allocator().dupe(u8, settings) catch |err| failed: {
+                    skill_error = err;
+                    break :failed null;
+                };
+            }
             daemon.actor_mu.unlock(io);
             defer if (pcopy.len > 0) a.free(pcopy);
             for (providers.codex_oauth_shared_agents) |agent| {
@@ -5484,6 +5725,11 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
         };
         if (exe_opt) |exe| {
             defer a.free(exe);
+            spec.skill_plan = skills.resolve(model_arena.allocator(), daemon.data_dir, extensions_json, null, spec.project_path, spec.cwd, rt) catch |err| blk: {
+                skill_error = err;
+                break :blk .{};
+            };
+            defer spec.skill_plan = .{};
 
             // OS sandbox of the agent CLI (Go applySandboxToSpec). Backend "none" keeps the host.
             var sb = agent_sandbox.prepare(a, daemon, spec.thread_id, rt, exe, spec.cwd);
@@ -5525,6 +5771,15 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+            const skill_notice = spec.skill_plan.promptNotice(rt);
+            if (has_workspace_mcp and skill_notice.len > 0 and !session_handoff.isPureControlSlashCommand(original)) {
+                const informed = std.mem.concat(a, u8, &.{ skill_notice, spec.prompt }) catch null;
+                if (informed) |prompt| {
+                    if (expanded) |prev| a.free(prev);
+                    expanded = prompt;
+                    spec.prompt = prompt;
+                }
+            }
             if (has_workspace_mcp and spec.thread_id.len > 0 and spec.role.len == 0 and std.ascii.eqlIgnoreCase(rt, "pi") and std.mem.eql(u8, spec.permission_mode, "full-access")) {
                 if (piWorkspacePrompt(a, spec.prompt) catch null) |with_workspace| {
                     if (expanded) |prompt| a.free(prompt);
@@ -5671,6 +5926,7 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
             var wd_host: WatchdogHost = .{ .a = a, .daemon = daemon, .spec = spec, .sink = &sink };
 
             const run_err: ?anyerror = blk: {
+                if (skill_error) |err| break :blk err;
                 if (sb.err.len > 0) {
                     sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
                     break :blk error.SandboxUnavailable;
@@ -7164,6 +7420,36 @@ test "AgyTranscriptUsageTail streams per-step input/cache/output only for the ac
     try std.testing.expectEqual(@as(i64, 693250), ev2.total_tokens);
     try std.testing.expectEqual(@as(i64, 347500), ev2.context_tokens);
     try std.testing.expect(ev2.cache_known);
+
+    // A prompt reply with its own usage still needs the last activity read.
+    // Test both the standalone reader and the mutex-protected watchdog.
+    for ([_]bool{ false, true }) |use_watchdog| {
+        var wd = turn_watchdog.TurnStallWatchdog.init(a, io, "agy", false, false, .{});
+        defer wd.deinit();
+        const watcher = if (use_watchdog) &wd else null;
+        if (watcher) |w| w.beginAgyTurn(brain_root, sid) else tail.beginTurn(io, brain_root, sid);
+        const last =
+            \\{"type":"PLANNER_RESPONSE","input_tokens":7,"tool_calls":[{"name":"invoke_subagent"}]}
+            \\{"type":"GENERIC","content":"{\"conversationId\":\"155f0218-9066-4eda-93b6-2f79d5518ee6\"}"}
+            \\{"type":"SYSTEM_MESSAGE","content":"[Message] sender=155f0218-9066-4eda-93b6-2f79d5518ee6 content=Done"}
+            \\
+        ;
+        const f = try std.Io.Dir.cwd().openFile(io, transcript_path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, last, (try f.stat(io)).size);
+        var events: std.ArrayList(turn_watchdog.AgySubagentEvent) = .empty;
+        defer {
+            for (events.items) |*ev| ev.deinit(a);
+            events.deinit(a);
+        }
+        tail.drainSubagentEvents(io, watcher, true, a, &events);
+        tail.drainSubagentEvents(io, watcher, true, a, &events);
+        try std.testing.expectEqual(2, events.items.len);
+        try std.testing.expectEqualStrings("Done", events.items[1].summary);
+        const pending = if (watcher) |w| w.pollAgyUsage(false) else tail.poll(io, false);
+        try std.testing.expectEqual(7, pending.?.input_tokens);
+        try std.testing.expect((if (watcher) |w| w.pollAgyUsage(false) else tail.poll(io, false)) == null);
+    }
 }
 
 test "LiveSink counts thinking streaming duration and cumulative Pi output across multi-step turns" {
@@ -7634,15 +7920,16 @@ test "CUA proactive guidance, Claude allowlists, and desktop-input guard hooks" 
         .{ .key = "ANTHROPIC_CUSTOM_HEADERS", .value = "x-opencode-org-id: org-1\nx-opencode-session: ses_thr-1" },
     };
     const sample_strip = [_][]const u8{ "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX" };
-    const route_cfg = try buildClaudeSettingsJsonAlloc(a, "/opt/kephal", true, .{
+    const route_cfg = try claudeSettingsWithSkills(a, "/opt/kephal", true, .{
         .env_vars = &sample_env,
         .strip_env = &sample_strip,
         .upstream_model = "deepseek-v4.1-flash",
-    });
+    }, &.{"blocked-skill"});
     defer a.free(route_cfg);
     const rp = try std.json.parseFromSlice(std.json.Value, a, route_cfg, .{});
     defer rp.deinit();
     try std.testing.expect(rp.value.object.get("hooks") != null);
+    try std.testing.expectEqualStrings("off", rp.value.object.get("skillOverrides").?.object.get("blocked-skill").?.string);
     const renv = rp.value.object.get("env").?.object;
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/anthropic", renv.get("ANTHROPIC_BASE_URL").?.string);
     try std.testing.expectEqualStrings("tok-go", renv.get("ANTHROPIC_AUTH_TOKEN").?.string);
@@ -7857,6 +8144,14 @@ test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and
 
     LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Here is the final answer." });
     LiveSink.onEvent(&sink, .{ .kind = .text_end });
+    LiveSink.onEvent(&sink, .{
+        .kind = .tool_end,
+        .id = "agy-sub-done-child",
+        .title = "subAgentActivity",
+        .text = "{\"kind\":\"completed\",\"agentThreadId\":\"child\"}",
+        .status = "completed",
+        .background = true,
+    });
 
     var waited: usize = 0;
     while (!wd.isSettled() and waited < 100) : (waited += 1) {
@@ -7879,6 +8174,7 @@ test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and
     const tl = try d.store.queryThreadTimelineRaw(pt.value.ID, 0, 50);
     defer a.free(tl);
     try std.testing.expect(std.mem.indexOf(u8, tl, "Here is the final answer.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "subAgentActivity") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "\"Status\":\"interrupted\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "\"Kind\":\"diagnostic\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "\"Title\":\"warning\"") != null);
@@ -8044,6 +8340,66 @@ test "applyDeferredHandoffAlloc preserves leading kephal context prefixes and co
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<session_handoff source_agent=\"Codex\" target_agent=\"Claude Code\">") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Pooled WinHTTP session handle.") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "Now optimize parallel handoff") != null);
+}
+
+test "LiveSink bounds command writes and pause flushes but keeps complete terminal results" {
+    const t = std.testing;
+    const a = t.allocator;
+    const d = try Daemon.init(a, ":memory:", "test", "test", "/tmp/kephal-stream-test");
+    defer d.deinit();
+    try d.store.upsertProject("p", "/repo", "{}");
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "", "{}", "{}");
+    var live: LiveSink = .{ .a = a, .daemon = d, .thread_id = "t", .run_id = "r", .runtime_id = "codex" };
+    defer live.deinit();
+    const sink = core.TurnSink{ .ctx = &live, .emit_fn = LiveSink.onEvent };
+    const chunk: [4096]u8 = @splat(0);
+    sink.emit(.{ .kind = .tool_start, .id = "cmd", .title = "Shell · test", .text = "begin" });
+    for (0..64) |i| {
+        // Simulate slow output as well as bursts flushed on stream pause.
+        if (i % 2 == 0) live.tool_seqs.getPtr("cmd").?.last_persist_ms = -1000;
+        sink.emit(.{ .kind = .tool_update, .id = "cmd", .text = &chunk });
+        if (i % 2 == 1) sink.emit(.{ .kind = .stream_pause });
+        const raw = try d.store.queryThreadTimelineRaw("t", 0, 1);
+        defer d.store.allocator.free(raw);
+        try t.expect(raw.len <= 6 * LiveSink.command_preview_bytes + 512);
+    }
+    sink.emit(.{ .kind = .tool_update, .id = "cmd", .text = "末尾" });
+    sink.emit(.{ .kind = .stream_pause });
+    const current = try d.store.queryThreadTimelineRaw("t", 0, 1);
+    defer d.store.allocator.free(current);
+    const parsed = try shared.protocol.parse([]const shared.protocol.Entry, a, current);
+    defer parsed.deinit();
+    const preview = parsed.value[0];
+    try t.expectEqualStrings("inProgress", preview.Status);
+    try t.expect(preview.Text.len <= LiveSink.command_preview_bytes);
+    try t.expect(std.mem.startsWith(u8, preview.Text, "begin") and std.mem.endsWith(u8, preview.Text, "末尾"));
+    try t.expect(std.mem.indexOf(u8, preview.Text, "\n…\n") != null);
+    sink.emit(.{ .kind = .tool_end, .id = "cmd", .exit_code = 1 });
+    const complete = try d.store.queryThreadTimelineRaw("t", 0, 1);
+    defer d.store.allocator.free(complete);
+    const final = try shared.protocol.parse([]const shared.protocol.Entry, a, complete);
+    defer final.deinit();
+    try t.expectEqualStrings("failed", final.value[0].Status);
+    try t.expectEqualStrings(preview.ID, final.value[0].ID);
+    try t.expectEqual("begin".len + chunk.len * 64 + "末尾".len, final.value[0].Text.len);
+
+    const wide = try a.alloc(u8, "测".len * 5000);
+    defer a.free(wide);
+    for (0..5000) |i| @memcpy(wide[i * "测".len ..][0.."测".len], "测");
+    var buf: [LiveSink.command_preview_bytes]u8 = undefined;
+    const short = LiveSink.commandPreview(wide, &buf);
+    try t.expect(std.unicode.utf8ValidateSlice(short) and short.len <= buf.len);
+    sink.emit(.{ .kind = .tool_start, .id = "cmd2", .title = "Bash", .text = wide });
+    sink.emit(.{ .kind = .tool_end, .id = "cmd2", .text = "authoritative", .replace = true });
+    sink.emit(.{ .kind = .tool_start, .id = "cmd3", .title = "Bash", .text = wide });
+    live.finishOpenTools("interrupted");
+    const rows = try d.store.queryThreadTimelineRaw("t", 0, 2);
+    defer d.store.allocator.free(rows);
+    const end = try shared.protocol.parse([]const shared.protocol.Entry, a, rows);
+    defer end.deinit();
+    try t.expectEqualStrings("authoritative", end.value[0].Text);
+    try t.expectEqualStrings("interrupted", end.value[1].Status);
+    try t.expectEqualStrings(wide, end.value[1].Text);
 }
 
 test "Codex message phases survive coalescing, late completion, SQLite history and timeline deltas" {
@@ -8248,6 +8604,7 @@ test "subagent lifecycle guidance fires once per interactive thread and marks su
 }
 
 test {
+    _ = skills;
     _ = session_handoff;
     _ = turn_watchdog;
 }

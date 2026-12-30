@@ -21,6 +21,7 @@ pub const Options = struct {
     allow_empty_api_key: bool = false,
     extra_headers: []const types.HeaderPair = &.{},
     anthropic_bearer: bool = false,
+    codex_oauth: bool = false,
 };
 
 pub const BuiltRequest = struct {
@@ -111,7 +112,8 @@ pub fn validateOptions(ar: Allocator, c: types.DetectConfig) !ValidationResult {
         .api = api,
         .effort = c.effort,
         .service_tier = tier,
-        .stream = !c.no_stream,
+        .stream = c.codex_oauth or !c.no_stream,
+        .codex_oauth = c.codex_oauth,
         .strict = c.strict,
         .count = count,
         .parallel = parallel,
@@ -323,7 +325,20 @@ pub fn buildRequestAlloc(ar: Allocator, o: Options, prompt: []const u8) !BuildRe
 
         var msg = std.json.ObjectMap.empty;
         try msg.put(ar, "role", jsonStringValue("user"));
-        try msg.put(ar, "content", jsonStringValue(prompt));
+        if (o.codex_oauth) {
+            // The native Codex route expects a streamed Responses request
+            // with instructions. Keep the challenge in one user text part.
+            try body_obj.put(ar, "instructions", jsonStringValue("Follow the user's instructions exactly."));
+            try msg.put(ar, "type", jsonStringValue("message"));
+            var part = std.json.ObjectMap.empty;
+            try part.put(ar, "type", jsonStringValue("input_text"));
+            try part.put(ar, "text", jsonStringValue(prompt));
+            var content = std.json.Array.init(ar);
+            try content.append(.{ .object = part });
+            try msg.put(ar, "content", .{ .array = content });
+        } else {
+            try msg.put(ar, "content", jsonStringValue(prompt));
+        }
         var messages = std.json.Array.init(ar);
         try messages.append(.{ .object = msg });
 

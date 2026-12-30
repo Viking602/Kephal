@@ -1,194 +1,18 @@
 //! Typed, complete-input JSON for timeline records and bounded IPC pages.
-//! Keep Zig's parser for structure, numeric types, field rules and Unicode
-//! escapes. Scan long strings in native vectors and unescape directly into
-//! their final allocation. Skipping an output field allocates no string.
+//! Source is the token adapter for visitors and custom jsonParse methods.
+//! Result memory belongs to the caller, never to scanner scratch.
+//! Recursive typed records allow 128 nested pointer/array edges. Dynamic
+//! and skipped JSON use explicit stacks for deeply nested input.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json = std.json;
 const Scanner = json.Scanner;
-const String = struct {
-    bytes: []const u8,
-    escapes: usize,
-
-    fn escapedByte(ch: u8) u8 {
-        return switch (ch) {
-            'b' => 8,
-            'f' => 12,
-            'r' => '\r',
-            't' => '\t',
-            'n' => '\n',
-            else => ch,
-        };
-    }
-
-    fn decode(s: String, a: Allocator) ![]u8 {
-        if (s.escapes == 0) return a.dupe(u8, s.bytes);
-        const out = try a.alloc(u8, s.bytes.len - s.escapes);
-        var src: usize = 0;
-        var dst: usize = 0;
-        // Copy 32 bytes, patch every escape and shift its suffix left.
-        // At most 64 output bytes are touched. With at least one escape
-        // there are also at least 65 input bytes, even for a pair at 31.
-        // The next block overwrites speculative bytes after the suffix.
-        while (out.len - dst >= 64) {
-            const block: Vec = s.bytes[src..][0..32].*;
-            out[dst..][0..32].* = block;
-            const slashes = mask(block == @as(Vec, @splat('\\')));
-            if (slashes == 0) {
-                src += 32;
-                dst += 32;
-                continue;
-            }
-            var remaining = escapeStarts(slashes);
-            const n = 32 + @as(usize, remaining >> 31);
-            var removed: usize = 0;
-            while (remaining != 0) : (remaining &= remaining - 1) {
-                const k = @ctz(remaining);
-                const pos = dst + k - removed;
-                out[pos] = escapedByte(s.bytes[src + k + 1]);
-                out[pos + 1 ..][0..32].* = s.bytes[src + k + 2 ..][0..32].*;
-                removed += 1;
-            }
-            src += n;
-            dst += n - removed;
-        }
-        while (src < s.bytes.len) : (src += 1) {
-            const ch = s.bytes[src];
-            if (ch == '\\') {
-                src += 1;
-                out[dst] = escapedByte(s.bytes[src]);
-            } else out[dst] = ch;
-            dst += 1;
-        }
-        std.debug.assert(dst == out.len);
-        return out;
-    }
-};
-
-const Vec = @Vector(32, u8);
-fn mask(v: @Vector(32, bool)) u32 {
-    const m: u32 = @bitCast(v);
-    return if (@import("builtin").cpu.arch.endian() == .little) m else @bitReverse(m);
-}
-
-/// Find the first, third and subsequent odd backslashes in each run.
-inline fn escapeStarts(slashes: u32) u32 {
-    // Adding the first bit of a run clears all its set bits. Clear runs
-    // starting at even offsets to pick odd escapes, and vice versa.
-    const even: u32 = 0x55555555;
-    const starts = slashes & ~(slashes << 1);
-    if ((slashes & (slashes << 1) & (slashes << 2)) == 0) {
-        @branchHint(.likely);
-        return starts;
-    }
-    const odd_runs = slashes +% (starts & even);
-    const even_runs = slashes +% (starts & ~even);
-    return slashes & ((odd_runs & ~even) | (even_runs & even));
-}
-
-/// The opening quote is already consumed. Leave the cursor untouched if
-/// std.json must handle a UTF-16 escape (including surrogate validation).
-fn scan(input: []const u8) Scanner.Error!?String {
-    var i: usize = 0;
-    var escapes: usize = 0;
-    var high: u32 = 0;
-    while (input.len - i >= 32) {
-        const block: Vec = input[i..][0..32].*;
-        const quotes = mask(block == @as(Vec, @splat('"')));
-        const slashes = mask(block == @as(Vec, @splat('\\')));
-        const controls = mask(block < @as(Vec, @splat(32)));
-        high |= mask(block >= @as(Vec, @splat(128)));
-        if (slashes == 0) {
-            if (quotes | controls != 0) {
-                i += @ctz(quotes | controls);
-                break;
-            }
-            i += 32;
-            continue;
-        }
-        const starts = escapeStarts(slashes);
-        const ends = (quotes & ~(starts << 1)) | controls;
-        const before = (ends & (0 -% ends)) -% 1;
-        // Handle a trailing backslash with the next block.
-        const pairs = starts & before & 0x7fffffff;
-        const common = slashes | quotes | mask(block == @as(Vec, @splat('n'))) |
-            mask(block == @as(Vec, @splat('r'))) | mask(block == @as(Vec, @splat('t')));
-        var other = (pairs << 1) & ~common;
-        while (other != 0) : (other &= other - 1) {
-            switch (input[i + @ctz(other)]) {
-                '/', 'b', 'f' => {},
-                'u' => return null,
-                else => return error.SyntaxError,
-            }
-        }
-        escapes += @popCount(pairs);
-        if (ends != 0) {
-            i += @ctz(ends);
-            break;
-        }
-        i += 32 - @as(usize, starts >> 31);
-    }
-    while (i < input.len) {
-        switch (input[i]) {
-            '"' => {
-                const bytes = input[0..i];
-                if (high != 0 and !validUtf8(bytes)) return error.SyntaxError;
-                return .{ .bytes = bytes, .escapes = escapes };
-            },
-            '\\' => {
-                i += 1;
-                if (i == input.len) break;
-                switch (input[i]) {
-                    '\\', '"', '/', 'b', 'f', 'n', 'r', 't' => escapes += 1,
-                    'u' => return null,
-                    else => return error.SyntaxError,
-                }
-            },
-            0...31 => return error.SyntaxError,
-            else => |ch| high |= ch >> 7,
-        }
-        i += 1;
-    }
-    return error.UnexpectedEndOfInput;
-}
-
-/// Each leading byte requires 1–3 continuation bytes at fixed distances.
-/// Reserve one input byte for the range check after E0, ED, F0 and F4.
-fn validUtf8(bytes: []const u8) bool {
-    var i: usize = 0;
-    var carry: u64 = 0;
-    while (bytes.len - i > 32) : (i += 32) {
-        const v: Vec = bytes[i..][0..32].*;
-        const high = mask(v >= @as(Vec, @splat(0x80)));
-        if (high == 0 and carry == 0) continue;
-        const lead = mask(v >= @as(Vec, @splat(0xc0)));
-        const three = mask(v >= @as(Vec, @splat(0xe0)));
-        const four = mask(v >= @as(Vec, @splat(0xf0)));
-        const need = carry | (@as(u64, lead) << 1) | (@as(u64, three) << 2) | (@as(u64, four) << 3);
-        if (high ^ lead != @as(u32, @truncate(need))) return false;
-        carry = need >> 32;
-        if (lead != mask(v >= @as(Vec, @splat(0xc2))) or mask(v >= @as(Vec, @splat(0xf5))) != 0) return false;
-        var special = mask(v == @as(Vec, @splat(0xe0))) | mask(v == @as(Vec, @splat(0xed))) |
-            mask(v == @as(Vec, @splat(0xf0))) | mask(v == @as(Vec, @splat(0xf4)));
-        while (special != 0) : (special &= special - 1) {
-            const pos = i + @ctz(special);
-            const next = bytes[pos + 1];
-            switch (bytes[pos]) {
-                0xe0 => if (next < 0xa0) return false,
-                0xed => if (next >= 0xa0) return false,
-                0xf0 => if (next < 0x90) return false,
-                0xf4 => if (next >= 0x90) return false,
-                else => unreachable,
-            }
-        }
-    }
-    // Restart at the lead byte of an unfinished code point for the tail.
-    if (carry != 0) {
-        i -= 1;
-        while (bytes[i] & 0xc0 == 0x80) i -= 1;
-    }
-    return std.unicode.utf8ValidateSlice(bytes[i..]);
-}
+const strings = @import("timeline_json/strings.zig");
+const decoder = @import("timeline_json/decoder.zig");
+pub const String = strings.String;
+pub const Pages = @import("timeline_json/pages.zig");
+pub const enableAcceleration = @import("timeline_json/cpu.zig").enable;
+const Arena = std.heap.ArenaAllocator;
 
 pub const Source = struct {
     scanner: Scanner,
@@ -222,7 +46,7 @@ pub const Source = struct {
         // Only complete string values take this path. Never intercept a
         // partial token or key, whose closing quote requires a colon.
         if (ty != .string or s.state != .value) return null;
-        const result = try scan(s.input[s.cursor + 1 ..]) orelse return null;
+        const result = try strings.scan(s.input[s.cursor + 1 ..]);
         s.cursor += result.bytes.len + 2;
         s.state = .post_value;
         return result;
@@ -230,16 +54,53 @@ pub const Source = struct {
 
     pub fn nextAllocMax(self: *Source, a: Allocator, when: Scanner.AllocWhen, max_len: usize) AllocError!json.Token {
         if (try self.stringValue()) |s| {
-            if (s.bytes.len - s.escapes > max_len) return error.ValueTooLong;
-            if (when == .alloc_if_needed and s.escapes == 0) return .{ .string = s.bytes };
+            if (s.len > max_len) return error.ValueTooLong;
+            if (when == .alloc_if_needed and s.len == s.bytes.len) return .{ .string = s.bytes };
             return .{ .allocated_string = try s.decode(a) };
         }
         return self.scanner.nextAllocMax(a, when, max_len);
     }
 
+    pub fn nextAlloc(self: *Source, a: Allocator, when: Scanner.AllocWhen) AllocError!json.Token {
+        return self.nextAllocMax(a, when, self.scanner.input.len);
+    }
+
     pub fn skipValue(self: *Source) SkipError!void {
-        if (try self.stringValue() != null) return;
-        return self.scanner.skipValue();
+        const s = &self.scanner;
+        const ty = s.peekNextTokenType() catch |err| switch (err) {
+            error.BufferUnderrun => unreachable,
+            else => |e| return e,
+        };
+        switch (ty) {
+            .array_end, .object_end, .end_of_document => return error.SyntaxError,
+            else => {},
+        }
+        if (s.state == .value) {
+            if (try @import("timeline_json/skip.zig").length(s.input[s.cursor..])) |len| {
+                s.cursor += len;
+                s.state = .post_value;
+                return;
+            }
+        }
+        const depth = s.stackHeight();
+        while (true) {
+            if (try self.stringValue() != null) {
+                if (s.stackHeight() == depth) return;
+                continue;
+            }
+            // The scanner still owns punctuation, partial tokens and the
+            // nesting stack. Stop exactly at the end of this value, before
+            // any whitespace or comma belonging to its parent.
+            const token = s.next() catch |err| switch (err) {
+                error.BufferUnderrun => unreachable,
+                else => |e| return e,
+            };
+            switch (token) {
+                .array_end, .object_end, .number, .string, .true, .false, .null => if (s.stackHeight() == depth) return,
+                .end_of_document => return error.UnexpectedEndOfInput,
+                else => {},
+            }
+        }
     }
 };
 
@@ -250,16 +111,170 @@ fn resolve(opts: json.ParseOptions, len: usize) json.ParseOptions {
     return out;
 }
 
+/// One allocation for the arena header and a small message's result bytes.
+/// Additional arena blocks still use the caller's allocator. A Parsed
+/// releases the arena header through its child allocator last.
+const SmallPage = struct {
+    arena: Arena,
+    backing: Allocator,
+    size: usize,
+    extra: std.heap.BufferFirstAllocator,
+
+    const Align = std.mem.Alignment;
+    const table = Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    // Wide records with arrays and dynamic values commonly need small
+    // lists and object maps too. Store the allocator itself with the result
+    // because json.Value.array keeps a copy of its allocator.
+    fn extraSize(comptime T: type) usize {
+        if (@sizeOf(T) < 512) return 0;
+        inline for (@typeInfo(T).@"struct".field_types) |E| {
+            if (E == json.Value or (@typeInfo(E) == .pointer and @typeInfo(E).pointer.size == .slice and
+                @typeInfo(E).pointer.child != u8)) return 3 << 10;
+        }
+        return 0;
+    }
+
+    fn init(comptime T: type, a: Allocator, len: usize) Allocator.Error!*SmallPage {
+        const end = @sizeOf(SmallPage) + len + decoder.compact_spare;
+        const capacity = end + extraSize(T);
+        const mem = a.rawAlloc(capacity, .of(SmallPage), @returnAddress()) orelse return error.OutOfMemory;
+        const self: *SmallPage = @ptrCast(@alignCast(mem));
+        self.* = .{
+            .arena = .init(.{ .ptr = self, .vtable = &table }),
+            .size = capacity,
+            .backing = a,
+            .extra = undefined,
+        };
+        if (comptime extraSize(T) != 0) self.extra = .init(mem[end..capacity], self.arena.allocator());
+        return self;
+    }
+
+    fn storage(self: *SmallPage, comptime T: type) []u8 {
+        return @as([*]u8, @ptrCast(self))[@sizeOf(SmallPage) .. self.size - extraSize(T)];
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: Align, ra: usize) ?[*]u8 {
+        const self: *SmallPage = @ptrCast(@alignCast(ptr));
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ptr: *anyopaque, buf: []u8, alignment: Align, len: usize, ra: usize) bool {
+        const self: *SmallPage = @ptrCast(@alignCast(ptr));
+        return self.backing.rawResize(buf, alignment, len, ra);
+    }
+
+    fn remap(ptr: *anyopaque, buf: []u8, alignment: Align, len: usize, ra: usize) ?[*]u8 {
+        const self: *SmallPage = @ptrCast(@alignCast(ptr));
+        return self.backing.rawRemap(buf, alignment, len, ra);
+    }
+
+    fn free(ptr: *anyopaque, buf: []u8, alignment: Align, ra: usize) void {
+        const self: *SmallPage = @ptrCast(@alignCast(ptr));
+        if (@intFromPtr(buf.ptr) == @intFromPtr(&self.arena)) {
+            self.backing.rawFree(@as([*]u8, @ptrCast(self))[0..self.size], .of(SmallPage), ra);
+        } else self.backing.rawFree(buf, alignment, ra);
+    }
+};
+
+fn newArena(a: Allocator) !*Arena {
+    const arena = try a.create(Arena);
+    arena.* = .init(a);
+    return arena;
+}
+
+fn freeArena(arena: *Arena) void {
+    const backing = arena.child_allocator;
+    arena.deinit();
+    backing.destroy(arena);
+}
+
+/// A single consumer may have several live results. Only a returned arena
+/// may be reused. Keep one idle arena, dropping oversized pages entirely.
+/// The pool must outlive its results and is local to one worker.
+pub const Pool = struct {
+    backing: Allocator,
+    max_idle_bytes: usize,
+    idle: ?*Arena = null,
+
+    pub fn init(backing: Allocator, max_idle_bytes: usize) Pool {
+        return .{ .backing = backing, .max_idle_bytes = max_idle_bytes };
+    }
+
+    pub fn deinit(self: *Pool) void {
+        if (self.idle) |arena| freeArena(arena);
+        self.* = undefined;
+    }
+
+    pub fn idleBytes(self: *const Pool) usize {
+        return if (self.idle) |arena| arena.queryCapacity() else 0;
+    }
+
+    pub fn Result(comptime T: type) type {
+        return struct {
+            value: T,
+            arena: *Arena,
+            pool: *Pool,
+
+            pub fn deinit(self: @This()) void {
+                self.pool.release(self.arena);
+            }
+        };
+    }
+
+    fn release(self: *Pool, arena: *Arena) void {
+        if (self.idle != null or arena.queryCapacity() > self.max_idle_bytes or
+            self.max_idle_bytes == 0 or !arena.reset(.retain_capacity)) return freeArena(arena);
+        self.idle = arena;
+    }
+
+    /// Always copy strings. The caller can release the input immediately.
+    pub fn parseOwned(self: *Pool, comptime T: type, bytes: []const u8, options: json.ParseOptions) !Result(T) {
+        const arena = self.idle orelse try newArena(self.backing);
+        self.idle = null;
+        errdefer freeArena(arena);
+        var opts = options;
+        opts.allocate = .alloc_always;
+        return .{ .pool = self, .arena = arena, .value = try decoder.decode(T, arena.allocator(), bytes, resolve(opts, bytes.len), true, {}) };
+    }
+};
+
+/// With alloc_if_needed (the default), keep the input alive and immutable
+/// until the last use of the result. With alloc_always the result owns it all.
+/// Keep the Parsed header alive for struct roots. A compact record can hold
+/// data next to that header. Array and optional roots retain ordinary arena
+/// storage so AppStore can move a timeline arena out of the Parsed wrapper.
 pub fn parse(comptime T: type, a: Allocator, bytes: []const u8, opts: json.ParseOptions) !json.Parsed(T) {
-    var src = Source.init(a, bytes);
-    defer src.deinit();
-    return json.parseFromTokenSource(T, a, &src, resolve(opts, bytes.len));
+    if (@typeInfo(T) == .@"struct" and decoder.compact(bytes.len) and opts.allocate == .alloc_always) {
+        const page = try SmallPage.init(T, a, bytes.len);
+        errdefer freeArena(&page.arena);
+        const result_alloc = if (comptime SmallPage.extraSize(T) != 0) page.extra.allocator() else page.arena.allocator();
+        return .{
+            .arena = &page.arena,
+            .value = try decoder.decodeBuffer(T, result_alloc, bytes, resolve(opts, bytes.len), true, {}, page.storage(T)),
+        };
+    }
+    const arena = try newArena(a);
+    errdefer freeArena(arena);
+    return .{ .arena = arena, .value = try decoder.decode(T, arena.allocator(), bytes, resolve(opts, bytes.len), true, {}) };
 }
 
 pub fn parseLeaky(comptime T: type, a: Allocator, bytes: []const u8, opts: json.ParseOptions) !T {
-    var src = Source.init(a, bytes);
-    defer src.deinit();
-    return json.parseFromTokenSourceLeaky(T, a, &src, resolve(opts, bytes.len));
+    return decoder.decode(T, a, bytes, resolve(opts, bytes.len), false, {});
+}
+
+/// Decode an owned record directly into a cache. For top-level []const u8
+/// fields, sink.storeString(comptime name, validated_string) must return an
+/// owned or interned slice. Other fields, including nested data, use arena.
+pub fn parseRecordLeaky(comptime T: type, arena: Allocator, bytes: []const u8, options: json.ParseOptions, sink: anytype) !T {
+    var opts = resolve(options, bytes.len);
+    opts.allocate = .alloc_always;
+    return decoder.decode(T, arena, bytes, opts, false, sink);
+}
+
+test {
+    _ = Pages;
+    _ = @import("timeline_json/tests.zig");
 }
 
 test "fast timeline strings agree with std.json across vector edges, UTF-8 and UTF-16" {
@@ -362,9 +377,9 @@ test "validate UTF-8 lead and continuation ranges across vector boundaries" {
         }) |seq| {
             @memset(&bytes, 'a');
             @memcpy(bytes[offset..][0..seq.len], seq);
-            try t.expectEqual(std.unicode.utf8ValidateSlice(&bytes), validUtf8(&bytes));
+            try t.expectEqual(std.unicode.utf8ValidateSlice(&bytes), strings.validUtf8(&bytes));
             const tail = bytes[0 .. offset + seq.len];
-            try t.expectEqual(std.unicode.utf8ValidateSlice(tail), validUtf8(tail));
+            try t.expectEqual(std.unicode.utf8ValidateSlice(tail), strings.validUtf8(tail));
         }
     }
 }

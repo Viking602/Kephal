@@ -117,8 +117,13 @@ pub fn body(c: *w.UiContext, bounds: w.Rect) !void {
     if (s.page == .routines) return routines.paint(c, r, s);
     const item = s.selected() orelse return;
     const top = r.inset(.{ .top = 12, .left = 16, .right = 16 });
-    try c.labelWeight(rect(top.x, top.y, top.w - 320, 30), item.name, 16, .semibold, c.palette.text, false);
-    const tabs = try w.segmentedControl(c, id("tabs"), rect(top.right() - 310, top.y, 232, 30), &.{
+    const btn_s: f32 = w.ControlMetrics.compact;
+    const gap: f32 = w.ControlMetrics.glass_gap;
+    const close_r = rect(top.right() - btn_s, top.y, btn_s, btn_s);
+    const refresh_r = rect(close_r.x - gap - btn_s, top.y, btn_s, btn_s);
+    const tabs_r = rect(refresh_r.x - gap - 232, top.y, 232, btn_s);
+    try c.labelWeight(rect(top.x, top.y, @max(0, tabs_r.x - top.x - 12), btn_s), item.name, 16, .semibold, c.palette.text, false);
+    const tabs = try w.segmentedControl(c, id("tabs"), tabs_r, &.{
         s.tr("Threads", "线程"),
         s.tr("Tasks", "任务"),
         s.tr("Delegate", "派单"),
@@ -132,15 +137,16 @@ pub fn body(c: *w.UiContext, bounds: w.Rect) !void {
         if (s.page == .dispatch) s.tasks.newThread();
         c.requestFrame();
     }
-    if ((try w.iconButton(c, id("refresh"), rect(top.right() - 66, top.y, 30, 30), .refresh, .{
+    if ((try w.iconButton(c, id("refresh"), refresh_r, .refresh, .{
         .tooltip = s.tr("Refresh", "刷新"),
         .disabled = s.data.busy,
     })).clicked) s.emit(.refresh);
-    if ((try w.iconButton(c, id("close"), rect(top.right() - 30, top.y, 30, 30), .x, .{ .tooltip = s.tr("Close", "关闭") })).clicked) {
+    if ((try w.iconButton(c, id("close"), close_r, .x, .{ .tooltip = s.tr("Close", "关闭") })).clicked) {
         s.open = false;
         c.requestFrame();
     }
-    try tasks.paint(c, r.inset(.{ .top = 44 }), s);
+    try c.divider(rect(r.x, r.y + 49, r.w, 1));
+    try tasks.paint(c, r.inset(.{ .top = 50 }), s);
 }
 
 test {

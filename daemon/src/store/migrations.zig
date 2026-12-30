@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sqlite = @import("../c_libs.zig").sqlite;
+const tool_summary = @import("tool_summary.zig");
 const Allocator = std.mem.Allocator;
 
 pub const current_version: i64 = 10;
@@ -506,6 +507,57 @@ pub fn migrate(db: *sqlite.Db, a: Allocator, backup_dir: ?[]const u8) !void {
         \\END;
     );
     try backfillHistoricalRuntimes(db);
+    try indexToolSummaries(db, a);
+}
+
+/// SQLite matches expression indexes syntactically. Keep maintenance and
+/// the index identical, including the legacy empty run_id fallback. A
+/// malformed legacy payload must not prevent the database from opening.
+pub fn timelineRunId(comptime prefix: []const u8) []const u8 {
+    const data = "CAST(" ++ prefix ++ "data AS TEXT)";
+    return "coalesce(nullif(" ++ prefix ++ "run_id,''), CASE WHEN json_valid(" ++ data ++ ") THEN json_extract(" ++ data ++ ",'$.RunID') END, '')";
+}
+
+fn indexToolSummaries(db: *sqlite.Db, a: Allocator) !void {
+    // Reading run_id from the table can traverse every overflow page
+    // because the column follows data.
+    const run_id = comptime timelineRunId("");
+    try execMigration(db, "timeline_run_sizes", "CREATE INDEX IF NOT EXISTS timeline_run_sizes ON timeline(thread_id," ++
+        run_id ++ ",octet_length(data));");
+    // Order the range read by sequence and resolve the summary key and
+    // length without fetching each original command's table page.
+    try execMigration(db, "timeline_summary_lookup", "CREATE INDEX IF NOT EXISTS timeline_summary_lookup ON timeline(thread_id,seq DESC,id,octet_length(data));");
+    // An update from an older writer must also invalidate the projection.
+    try execMigration(db, "timeline_tool_summaries",
+        \\CREATE TABLE IF NOT EXISTS timeline_tool_summaries (
+        \\  entry_id TEXT PRIMARY KEY REFERENCES timeline(id) ON DELETE CASCADE,
+        \\  summary BLOB NOT NULL
+        \\) WITHOUT ROWID;
+        \\CREATE TRIGGER IF NOT EXISTS invalidate_tool_summary AFTER UPDATE OF data ON timeline
+        \\BEGIN
+        \\  DELETE FROM timeline_tool_summaries WHERE entry_id=OLD.id;
+        \\END;
+    );
+    if (try queryInt(db, "SELECT COUNT(*) FROM schema_backfills WHERE name='folded_tool_summaries_v2'") != 0) return;
+    try sqlite.exec(db, "BEGIN IMMEDIATE");
+    errdefer sqlite.exec(db, "ROLLBACK") catch {};
+    // The covering index lets the upgrade skip all ordinary entries.
+    const sql =
+        \\SELECT id,data FROM timeline INDEXED BY timeline_summary_lookup WHERE octet_length(data)>=?
+        \\AND NOT EXISTS(SELECT 1 FROM timeline_tool_summaries WHERE entry_id=timeline.id)
+    ;
+    var stmt: ?*sqlite.Stmt = null;
+    if (sqlite.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+    defer _ = sqlite.sqlite3_finalize(stmt.?);
+    _ = sqlite.sqlite3_bind_int64(stmt.?, 1, tool_summary.threshold);
+    while (true) {
+        switch (sqlite.sqlite3_step(stmt.?)) {
+            sqlite.ROW => try tool_summary.indexSummary(db, a, sqlite.columnSlice(stmt.?, 0), sqlite.columnSlice(stmt.?, 1)),
+            sqlite.DONE => break,
+            else => return error.SqliteStepFailed,
+        }
+    }
+    try sqlite.exec(db, "INSERT OR IGNORE INTO schema_backfills(name) VALUES('folded_tool_summaries_v2'); COMMIT;");
 }
 
 /// One-time idempotent backfill stamping persisted `Runtime` (and `Model` when available)

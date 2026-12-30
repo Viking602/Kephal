@@ -1133,7 +1133,7 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                 const img_h = if (imgs.len > 0) try paintImageRow(c, rect(inner_x, inner.y + text_h + (if (text_h > 0) @as(f32, 6) else 0), inner_w, 0), inner.y + text_h + (if (text_h > 0) @as(f32, 6) else 0), null, imgs, doc_path, images) else 0;
                 const box_h = header_h + text_h + (if (img_h > 0 and text_h > 0) @as(f32, 6) else 0) + img_h + 12;
                 if (y + box_h >= cull.y and y <= cull.bottom()) {
-                    try c.box(rect(area.x, y, area.w, box_h), 7, ui.theme.withAlpha(accent, if (block.alert != null) 0.10 else 0.06));
+                    try c.box(rect(area.x, y, area.w, box_h), 8, ui.theme.withAlpha(accent, if (block.alert != null) 0.10 else 0.06));
                     try c.box(rect(area.x, y + 2, 3, box_h - 4), 1.5, accent);
                     if (block.alert) |a| {
                         try c.labelWeight(rect(inner_x, y + 4, inner_w, 18), alertLabel(lang, a), 11.5, .semibold, accent, false);
@@ -1196,13 +1196,13 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                     const source = (try c.memory(key)).flag;
                     var diagram: Diagram = undefined;
                     const supported = try diagram.prepare(c, code);
-                    const header = rect(area.x, y, area.w, 33);
-                    const copy = rect(header.right() - 32, y + 4, 26, 25);
-                    const track_w: f32 = @min(106, @max(0, copy.x - header.x - 68));
-                    const track = rect(copy.x - track_w - 6, y + 4, track_w, 24);
+                    const header = rect(area.x, y, area.w, 34);
+                    const copy = rect(header.right() - 30, y + 5, 24, 24);
+                    const track_w: f32 = @min(106, @max(0, copy.x - header.x - 70));
+                    const track = rect(copy.x - track_w - 8, y + 5, track_w, 24);
                     if (!header.intersect(cull).isEmpty()) {
                         try c.border(header, 8, p.surface, p.code_border, 1);
-                        try c.labelWeight(header.inset(.{ .left = 10, .right = @min(header.w - 10, track_w + 46) }), "Mermaid", 12, .medium, p.text, false);
+                        try c.labelWeight(header.inset(.{ .left = 10, .right = @min(header.w - 10, track_w + 48) }), "Mermaid", 12, .medium, p.text, false);
                         if (track_w >= 64) {
                             const seg_w = (track_w - 4) / 2;
                             const tiles = [_]w.Rect{ rect(track.x + 2, track.y + 2, seg_w, 20), rect(track.x + 2 + seg_w, track.y + 2, seg_w, 20) };
@@ -1229,9 +1229,9 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                         if ((try w.iconButton(c, w.childId(key, 2), copy, .copy, .{ .tooltip = tr(lang, "Copy code", "复制代码") })).clicked) {
                             if (c.clipboard) |cb| try cb.write(cb.context, code) else if (c.window) |win| try win.clipboardWrite(code);
                         }
-                        if (supported and !source and track.x - header.x > 68 and (try w.iconButton(c, w.childId(key, 3), rect(track.x - 28, y + 4, 24, 24), .maximize_2, .{ .tooltip = tr(lang, "Zoom diagram", "放大图表") })).clicked) (try c.memory(w.childId(key, 4))).flag = true;
+                        if (supported and !source and track.x - header.x > 72 and (try w.iconButton(c, w.childId(key, 3), rect(track.x - 32, y + 5, 24, 24), .maximize_2, .{ .tooltip = tr(lang, "Zoom diagram", "放大图表") })).clicked) (try c.memory(w.childId(key, 4))).flag = true;
                     }
-                    y += 33;
+                    y += 34;
                     if (supported and !source) {
                         const plot = rect(area.x + 12, y + 7, @max(1, area.w - 24), diagram.height(@max(1, area.w - 24)));
                         try c.border(rect(area.x, y, area.w, plot.h + 15), 8, p.code_bg, p.code_border, 1);
@@ -1340,14 +1340,14 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                 const offsets = try tableOffsets(c, cache, block_index, doc, block, col_w);
                 const table_h = offsets[offsets.len - 1];
                 if (y + table_h > cull.y and y < cull.bottom()) {
-                    try c.border(rect(area.x, y, area.w, table_h), 7, p.surface, p.border_subtle, 1);
-                    if (y + offsets[1] > cull.y) try c.box(rect(area.x + 1, y + 1, area.w - 2, offsets[1] - 1), 6, p.surface_raised);
-                    for (1..col_count) |ci| try c.box(rect(area.x + num(ci) * col_w, y, 1, table_h), 0, p.border_subtle);
+                    try c.border(rect(area.x, y, area.w, table_h), 8, p.surface, p.border_subtle, 1);
+                    if (y + offsets[1] > cull.y) try c.box(rect(area.x + 1, y + 1, area.w - 2, offsets[1] - 1), 7, p.surface_raised);
+                    for (1..col_count) |ci| try c.divider(rect(area.x + num(ci) * col_w, y, 1, table_h));
                     // The Markdown parser pads short rows to col_count cells.
                     var row = std.sort.upperBound(f32, offsets[1..], cull.y - y, compareRowTop);
                     while (row + 1 < offsets.len and y + offsets[row] < cull.bottom()) : (row += 1) {
                         const row_top = y + offsets[row];
-                        if (row != 0) try c.box(rect(area.x, row_top, area.w, 1), 0, p.border_subtle);
+                        if (row != 0) try c.divider(rect(area.x, row_top, area.w, 1));
                         const first = row * col_count;
                         const height = offsets[row + 1] - offsets[row];
                         for (cells[first..][0..col_count], first..) |cell, ci| {

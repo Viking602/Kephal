@@ -973,7 +973,7 @@ pub fn contextPillWidth(f: *b.Frame, st: SessionTelemetry) !f32 {
         const peak = try formatPctValue(c.temp(), max_pct, 1, st.context_legacy, false);
         text_w = @max(text_w, try b.tnumWidth(c, peak, 11.5, b.weight(550)));
     }
-    return 7 + 14 + 5.5 + text_w + 8;
+    return 8 + 14 + 5 + text_w + 8;
 }
 
 pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
@@ -995,9 +995,9 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
         const ink = if (hit.focused and c.focus_visible) c.palette.focus else if (s.ctx_pop_open) c.palette.border_strong else b.ui.glass.glassHoverBorder(c.palette);
         try c.border(r, r.h / 2, b.ui.glass.glassHoverBg(c.palette), ink, if (hit.focused and c.focus_visible) 1.5 else 1);
     }
-    const gauge = rect(r.x + 7, r.y + (r.h - 14) / 2, 14, 14);
+    const gauge = rect(r.x + 8, r.y + (r.h - 14) / 2, 14, 14);
     try ringAnimated(c, gauge, fx.display_pct, fx, .composer);
-    const x = gauge.right() + 5.5;
+    const x = gauge.right() + 5;
     const txt_r = rect(x, r.y, @max(0, r.right() - x - 8), r.h);
     const base_ink = if (fx.display_pct >= 60) contextColor(c.palette, fx.display_pct) else b.composer.toolbarInk(c.palette);
     const motion_on = !c.scheduler.reduce_motion and !c.instant_transition;
@@ -1235,8 +1235,8 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const text_w = try b.tnumWidth(c, label, 11, .medium);
     const cache_w = if (hit_label.len > 0) cache_gap + try b.tnumWidth(c, hit_label, 11, .medium) else 0;
     const available = @max(0, edge - header.x - 35);
-    const show_cache = cache_w > 0 and 44 + text_w + cache_w <= available;
-    const width = @min(available, 44 + text_w + (if (show_cache) cache_w else 0));
+    const show_cache = cache_w > 0 and 48 + text_w + cache_w <= available;
+    const width = @min(available, 48 + text_w + (if (show_cache) cache_w else 0));
     if (width < 34) return edge;
     const pill = rect(edge - width, header.y + (header.h - 24) / 2, width, 24);
     s.stats_rect = pill;
@@ -1254,15 +1254,15 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const mark = rect(pill.x + 7, pill.y + 5, 14, 14);
     const orb_rt = if (f.run) |run| b.fallback(run.Runtime, f.thread_model.runtime) else f.thread_model.runtime;
     if (st.running and b.isAnimatingRun(f, f.run)) try b.thinking_orb.paint(f, mark, orb_rt, true) else try c.icon(.activity, mark, p.icon_muted);
-    try b.composer.drawTnumLabel(c, rect(mark.right() + 5, pill.y, @max(0, @min(text_w + 1, pill.w - 42)), pill.h), label, 11, .medium, false, p.text_muted);
+    try b.composer.drawTnumLabel(c, rect(mark.right() + 5, pill.y, @max(0, @min(text_w + 1, pill.w - 46)), pill.h), label, 11, .medium, false, p.text_muted);
     if (show_cache) {
         const x = mark.right() + 6 + text_w;
         try c.label(rect(x, pill.y, 7, pill.h), "·", 11, p.text_subtle, false);
         if (green_dot) try c.box(rect(x + 8, pill.y + 9.75, 4.5, 4.5), 2.25, p.success);
         try b.composer.drawTnumLabel(c, rect(x + cache_gap - 2, pill.y, cache_w - cache_gap + 1, pill.h), hit_label, 11, .medium, false, if (green_dot) p.ok_text else p.text_muted);
     }
-    try b.live_shimmer.paintDownChevron(c, rect(pill.right() - 14, pill.y + 7, 10, 10), try c.tweenInteractive(b.id("header.telemetry.chevron"), if (s.stats_pop_open) 1 else 0, if (s.stats_pop_open) 0.18 else 0.14, if (s.stats_pop_open) .disclosureOpen else .softEase), p.icon_muted);
-    return pill.x - 6;
+    try b.live_shimmer.paintDownChevron(c, rect(pill.right() - 17, pill.y + 7, 10, 10), try c.tweenInteractive(b.id("header.telemetry.chevron"), if (s.stats_pop_open) 1 else 0, if (s.stats_pop_open) 0.18 else 0.14, if (s.stats_pop_open) .disclosureOpen else .softEase), p.icon_muted);
+    return pill.x - 8;
 }
 
 fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color) !void {
@@ -1777,7 +1777,7 @@ test "composer context updates paint only the ring and percentage glyphs" {
     defer store.deinit();
     var f = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{}, .thread = .{ .ID = "context" } };
     const pill = rect(40, 32, 64, 30);
-    const gauge = rect(47, 40, 14, 14);
+    const gauge = rect(48, 40, 14, 14);
     var st = SessionTelemetry{ .context_tokens = 58_000, .context_window = 100_000, .context_percent = 58, .has_data = true };
     for (0..95) |i| {
         try c.beginFrame(480, 200, 2, 1 + @as(f64, @floatFromInt(i)) * 0.02);

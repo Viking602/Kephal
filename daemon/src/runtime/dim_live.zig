@@ -12,6 +12,7 @@
 //! custom provider models through startup.connection (dim_wire.zig).
 
 const std = @import("std");
+const ChildSteps = @import("child_steps.zig");
 const builtin = @import("builtin");
 const core = @import("core.zig");
 const preview = @import("preview.zig");
@@ -64,6 +65,7 @@ pub const Options = struct {
     role: []const u8 = "",
     /// Bound Dim session from an earlier turn. Empty opens a new session.
     session_id: []const u8 = "",
+    skill_plan: @import("skills.zig").Plan = .{},
     /// Kephal executable and thread for the temporary MCP lease. Empty
     /// self_exe skips the lease.
     self_exe: []const u8 = "",
@@ -79,6 +81,9 @@ pub const Options = struct {
 pub const Hooks = struct {
     ctx: *anyopaque,
     cancelled: *const fn (ctx: *anyopaque) bool,
+    /// Dim binds its skill selection when the native session is created.
+    /// Carry the Kephal conversation over if that selection is now stale.
+    skill_handoff: ?*const fn (ctx: *anyopaque, a: Allocator) anyerror!?[]u8 = null,
     /// Shows an approval card and blocks until the user decides. Returns the owned
     /// raw decision, or null when the run is cancelled or the card expires.
     ask: ?*const fn (ctx: *anyopaque, a: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 = null,
@@ -421,6 +426,48 @@ const StreamState = struct {
 
 const ToolInfo = struct { name: []const u8, input: []const u8 };
 
+/// Parent and nested results have the same wire format. The caller chooses
+/// whether the output writer retains the whole result or a bounded preview.
+const ToolResult = struct {
+    raw: ?std.json.ObjectMap,
+    exit_code: ?i32 = null,
+    failed: bool = false,
+
+    fn read(raw: ?std.json.ObjectMap) ToolResult {
+        var result = ToolResult{ .raw = raw };
+        const obj = raw orelse return result;
+        if (obj.get("isError")) |e| result.failed = e == .bool and e.bool;
+        for (getArr(obj, "effects")) |effect| {
+            if (effect != .object or !std.mem.eql(u8, getStr(effect.object, "kind"), "commandRun")) continue;
+            const code = getNum(effect.object, "exitCode") orelse continue;
+            if (result.exit_code == null or code != 0)
+                result.exit_code = @intCast(std.math.clamp(code, std.math.minInt(i32), std.math.maxInt(i32)));
+            if (code != 0) result.failed = true;
+        }
+        return result;
+    }
+
+    fn write(self: ToolResult, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        const obj = self.raw orelse return;
+        var wrote = false;
+        if (obj.get("content")) |content| switch (content) {
+            .string => |s| if (s.len != 0) return out.writeAll(s),
+            .array => |arr| for (arr.items) |item| {
+                if (item != .object) continue;
+                const text = getStr(item.object, "text");
+                if (text.len == 0) continue;
+                if (wrote) try out.writeByte('\n');
+                try out.writeAll(text);
+                wrote = true;
+            },
+            else => {},
+        };
+        if (!wrote) if (obj.get("structuredContent")) |sc| {
+            if (sc != .null) try std.json.Stringify.value(sc, .{}, out);
+        };
+    }
+};
+
 const Turn = struct {
     a: Allocator,
     /// Owns the turn-scoped strings and maps.
@@ -430,6 +477,7 @@ const Turn = struct {
     hooks: Hooks,
     session_id: []const u8 = "",
     branch_id: []const u8 = "main",
+    skill_handoff_prompt: ?[]const u8 = null,
     pending_input: []const u8 = "",
     consumed: bool = false,
     observed: []const u8 = "",
@@ -441,6 +489,10 @@ const Turn = struct {
     text_streams: std.StringHashMapUnmanaged(StreamState) = .empty,
     thinking_streams: std.StringHashMapUnmanaged(StreamState) = .empty,
     tools: std.StringHashMapUnmanaged(ToolInfo) = .empty,
+    /// Nested child steps keyed by root parent tool `call_id` (Dim native subagents).
+    child_steps: std.StringHashMapUnmanaged(ChildSteps) = .empty,
+    /// Maps child `call_id` -> parent `call_id` so multi-level child calls roll up cleanly.
+    child_call_parent: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Tool call ids that update the plan card.
     plan_ids: std.StringHashMapUnmanaged(void) = .empty,
     /// Question card ids already shown (event or request id + ":" + call id).
@@ -537,49 +589,100 @@ const Turn = struct {
         }
         if (!self.tools.contains(id)) self.startTool(id, "", null);
         const info = self.tools.get(id) orelse ToolInfo{ .name = "", .input = "" };
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(self.a);
-        var exit_code: ?i32 = null;
-        var is_error = false;
-        if (result) |r| {
-            if (r.get("content")) |c| switch (c) {
-                .string => |s| out.appendSlice(self.a, s) catch {},
-                .array => |arr| for (arr.items) |item| {
-                    if (item != .object) continue;
-                    const t = getStr(item.object, "text");
-                    if (t.len == 0) continue;
-                    if (out.items.len > 0) out.append(self.a, '\n') catch {};
-                    out.appendSlice(self.a, t) catch {};
-                },
-                else => {},
-            };
-            if (out.items.len == 0) if (r.get("structuredContent")) |sc| if (sc != .null) {
-                const s = std.json.Stringify.valueAlloc(self.a, sc, .{}) catch "";
-                defer if (s.len > 0) self.a.free(s);
-                out.appendSlice(self.a, s) catch {};
-            };
-            if (r.get("isError")) |e| is_error = e == .bool and e.bool;
-            for (getArr(r, "effects")) |eff| {
-                if (eff != .object) continue;
-                if (!std.mem.eql(u8, getStr(eff.object, "kind"), "commandRun")) continue;
-                if (getNum(eff.object, "exitCode")) |ec| exit_code = @intCast(std.math.clamp(ec, std.math.minInt(i32), std.math.maxInt(i32)));
-            }
+        const outcome = ToolResult.read(result);
+        const augmented = if (self.child_steps.getPtr(id)) |cs| cs.encode(self.a, info.input, .{}) catch null else null;
+        defer if (augmented) |bytes| self.a.free(bytes);
+        const input_text = augmented orelse info.input;
+        var body: std.Io.Writer.Allocating = .init(self.a);
+        defer body.deinit();
+        if (input_text.len > 0) {
+            body.writer.writeAll(input_text) catch return;
+            body.writer.writeByte('\n') catch return;
         }
-        const failed = is_error or (exit_code != null and exit_code.? != 0);
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(self.a);
-        if (info.input.len > 0) body.appendSlice(self.a, info.input) catch {};
-        if (info.input.len > 0 and out.items.len > 0) body.append(self.a, '\n') catch {};
-        body.appendSlice(self.a, out.items) catch {};
+        const output_start = body.written().len;
+        outcome.write(&body.writer) catch {};
+        const text = if (body.written().len == output_start) input_text else body.written();
         self.sink.emit(.{
             .kind = .tool_end,
             .id = id,
             .title = firstNonEmpty(info.name, "tool"),
-            .text = body.items,
+            .text = text,
             .replace = true,
-            .status = if (failed) "failed" else "completed",
-            .exit_code = exit_code,
+            .status = if (outcome.failed) "failed" else "completed",
+            .exit_code = outcome.exit_code,
         });
+    }
+
+    fn resolveRootParent(self: *const Turn, parent_call_id: []const u8) []const u8 {
+        var cur = parent_call_id;
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            const next = self.child_call_parent.get(cur) orelse break;
+            if (next.len == 0 or std.mem.eql(u8, next, cur)) break;
+            cur = next;
+        }
+        return cur;
+    }
+
+    fn recordChildCall(self: *Turn, steps: *ChildSteps, parent: []const u8, call: std.json.ObjectMap) bool {
+        const id = getStr(call, "id");
+        if (!(steps.beginTool(self.ar, id, getStr(call, "name"), call.get("input")) catch false)) return false;
+        if (id.len > 0) self.child_call_parent.put(self.ar, self.dup(id), self.dup(parent)) catch {};
+        return true;
+    }
+
+    fn recordChildResult(self: *Turn, steps: *ChildSteps, id: []const u8, result: ?std.json.ObjectMap) bool {
+        const outcome = ToolResult.read(result);
+        // Include the first omitted byte so finishTool can clip a split UTF-8 codepoint.
+        var bytes: [ChildSteps.max_text + 1]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&bytes);
+        outcome.write(&writer) catch {};
+        return steps.finishTool(self.ar, id, writer.buffered(), outcome.failed) catch false;
+    }
+
+    fn emitChildUpdate(self: *Turn, parent_id: []const u8, cs: *const ChildSteps) void {
+        const info = self.tools.get(parent_id) orelse return;
+        const merged = cs.encode(self.a, info.input, .{}) catch return;
+        defer self.a.free(merged);
+        self.sink.emit(.{
+            .kind = .tool_update,
+            .id = parent_id,
+            .title = firstNonEmpty(info.name, "tool"),
+            .text = merged,
+            .replace = true,
+            .status = "running",
+            .background = true,
+        });
+    }
+
+    fn recordChildEvent(self: *Turn, parent_call_id: []const u8, event_type: []const u8, data: ?std.json.ObjectMap) void {
+        const root_parent = self.resolveRootParent(parent_call_id);
+        if (!self.tools.contains(root_parent)) return;
+        const gop = self.child_steps.getOrPut(self.ar, root_parent) catch return;
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.dup(root_parent);
+            gop.value_ptr.* = .{};
+        }
+        const cs = gop.value_ptr;
+        var changed = false;
+
+        if (std.mem.eql(u8, event_type, "step/tool-call")) {
+            for (getArr(data, "calls")) |call| if (call == .object) {
+                changed = self.recordChildCall(cs, root_parent, call.object) or changed;
+            };
+        } else if (std.mem.eql(u8, event_type, "step/tool-use")) {
+            if (getObj(data, "call")) |call| changed = self.recordChildCall(cs, root_parent, call);
+        } else if (std.mem.eql(u8, event_type, "step/tool-completed")) {
+            changed = self.recordChildResult(cs, getStr(data, "call_id"), getObj(data, "result"));
+        } else if (std.mem.eql(u8, event_type, "step/tool-result")) {
+            for (getArr(data, "results")) |row| if (row == .object) {
+                changed = self.recordChildResult(cs, getStr(row.object, "call_id"), getObj(row.object, "result")) or changed;
+            };
+        } else if (std.mem.eql(u8, event_type, "step/thinking") or std.mem.eql(u8, event_type, "step/text")) {
+            const kind: ChildSteps.TextKind = if (std.mem.eql(u8, event_type, "step/thinking")) .reasoning else .assistant;
+            changed = cs.addText(self.ar, kind, getStr(data, "delta"), .delta) catch false;
+        }
+        if (changed) self.emitChildUpdate(root_parent, cs);
     }
 
     fn onUsage(self: *Turn, u: ?std.json.ObjectMap) void {
@@ -653,19 +756,25 @@ const Turn = struct {
     /// Go onTimelineEvent.
     fn onEvent(self: *Turn, branch_raw: []const u8, ev: std.json.ObjectMap) void {
         const branch = firstNonEmpty(branch_raw, self.branch_id);
-        const primary = std.mem.eql(u8, branch, self.branch_id) and getStr(ev, "parent_call_id").len == 0;
+        const parent_call_id = getStr(ev, "parent_call_id");
+        const primary = std.mem.eql(u8, branch, self.branch_id) and parent_call_id.len == 0;
         var type_buf: [128]u8 = undefined;
         const event_type = std.fmt.bufPrint(&type_buf, "{s}/{s}", .{ getStr(ev, "type"), getStr(ev, "name") }) catch return;
         const data = getObj(ev, "data");
         if (primary and self.handleBoundary(event_type, data)) return;
         const active = primary and self.isActive();
         if (std.mem.eql(u8, event_type, "step/tool-call")) {
-            // Child calls can ask questions too; only this turn's own calls get tool rows.
+            // Child calls can ask questions too; only this turn's own calls get top-level tool rows.
             for (getArr(data, "calls")) |c| if (c == .object) {
                 if (active) self.startTool(getStr(c.object, "id"), getStr(c.object, "name"), c.object.get("input"));
                 if (std.mem.eql(u8, getStr(c.object, "name"), "ask_user"))
                     self.askUser(branch, getStr(ev, "id"), getStr(data, "request_id"), c.object);
             };
+            if (parent_call_id.len > 0 and self.isActive()) self.recordChildEvent(parent_call_id, event_type, data);
+            return;
+        }
+        if (parent_call_id.len > 0 and self.isActive()) {
+            self.recordChildEvent(parent_call_id, event_type, data);
             return;
         }
         if (!active) return;
@@ -816,6 +925,58 @@ const Turn = struct {
         if (b.len > 0) self.branch_id = self.dup(b);
     }
 
+    fn staleSkills(self: *Turn, opts: Options, notice: ?[]const u8) !bool {
+        // An unrestricted native session has no marker. A filtered one needs
+        // a fresh selection on both enable and disable, including after restart.
+        if (opts.thread_id.len > 0) {
+            const id = try std.json.Stringify.valueAlloc(self.ar, .{ .sessionId = self.session_id }, .{});
+            if (self.client.call("session.host_config.get", id, 5000)) |config| {
+                defer self.a.free(config);
+                const host = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, config, .{});
+                if (host == .object) {
+                    const saved = getStr(host.object, "appendSystemPrompt");
+                    if (std.mem.startsWith(u8, saved, @import("skills.zig").dim_prefix))
+                        return !std.mem.eql(u8, saved, notice orelse "");
+                }
+            } else |err| if (err != error.DimRpcError) return err;
+        }
+        if (!opts.skill_plan.restricted) return false;
+        const params = try std.json.Stringify.valueAlloc(self.ar, .{ .sessionId = self.session_id, .branchId = self.branch_id }, .{});
+        const raw = try self.client.call("session.skills", params, 5000);
+        defer self.a.free(raw);
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, raw, .{});
+        if (result != .object or !result.object.contains("skills")) return error.InvalidSkillCatalog;
+        for (getArr(result.object, "skills")) |item| {
+            if (item == .object and opts.skill_plan.denies(getStr(item.object, "name"))) return true;
+        }
+        return false;
+    }
+
+    // Native Dim skills.set_enabled changes every session in the product
+    // home. Use the per-session name list and retain enabled plugin skills.
+    fn selectedSkills(self: *Turn, opts: Options) !?[]const []const u8 {
+        if (!opts.skill_plan.restricted) return null;
+        var selected: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (opts.skill_plan.allowed_names) |name| {
+            if (!opts.skill_plan.denies(name)) try selected.put(self.ar, name, {});
+        }
+        const params = try std.json.Stringify.valueAlloc(self.ar, .{ .cwd = opts.cwd }, .{});
+        const raw = try self.client.call("skills.catalog", params, 5000);
+        defer self.a.free(raw);
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, raw, .{ .allocate = .alloc_always });
+        if (result != .object) return error.InvalidSkillCatalog;
+        for (getArr(result.object, "entries")) |item| {
+            if (item != .object) continue;
+            const enabled = item.object.get("enabled") orelse continue;
+            if (enabled != .bool or !enabled.bool) continue;
+            const source = getStr(item.object, "source");
+            if (!std.mem.startsWith(u8, source, "plugin:") and !std.mem.eql(u8, source, "builtin")) continue;
+            const name = getStr(item.object, "name");
+            if (name.len > 0 and !opts.skill_plan.denies(name)) try selected.put(self.ar, name, {});
+        }
+        return selected.keys();
+    }
+
     /// Go openSession: attach to the bound session, else create a new one.
     /// A custom provider model binds through startup.connection (Go
     /// resolveDimCustomModelWithTier).
@@ -833,16 +994,24 @@ const Turn = struct {
         const effort = mapEffort(opts.effort);
         // A custom model runs at the standard tier: the Go tier proxy routes are not ported.
         const tier = if (startup != null) "" else wireTier(opts.service_tier);
+        const notice = try @import("skills.zig").dimNotice(self.ar, opts.skill_plan);
         if (opts.session_id.len > 0) {
             if (self.attach(opts.session_id)) {
-                self.syncPermissions(preset);
-                if (sel) |model| self.syncModel(model, effort, tier, startup) catch |err| {
-                    // The stored model or proxy token may belong to an older
-                    // daemon. Do not submit a shared turn if rebinding failed.
-                    if (shared_codex) return err;
-                };
-                self.restoreQuestions();
-                return;
+                // Compaction belongs to the attached conversation. Resolve
+                // changed skill selections on its next model turn.
+                if (isCompact(opts.prompt) or !try self.staleSkills(opts, notice)) {
+                    self.syncPermissions(preset);
+                    if (sel) |model| self.syncModel(model, effort, tier, startup) catch |err| {
+                        // The stored model or proxy token may belong to an older
+                        // daemon. Do not submit a shared turn if rebinding failed.
+                        if (shared_codex) return err;
+                    };
+                    self.restoreQuestions();
+                    return;
+                }
+                if (self.hooks.skill_handoff) |handoff| self.skill_handoff_prompt = try handoff(self.hooks.ctx, self.ar);
+                self.session_id = "";
+                self.branch_id = "main";
             } else |err| {
                 if (err != error.DimRpcError) return err;
                 // Go isSessionNotFound: fall through and create a new session.
@@ -851,6 +1020,7 @@ const Turn = struct {
         const role = std.mem.trim(u8, opts.role, " \t");
         const no_tools = std.ascii.eqlIgnoreCase(role, "title") or std.ascii.eqlIgnoreCase(role, "reviewer");
         const empty_tools: []const []const u8 = &.{};
+        const selected = try self.selectedSkills(opts);
         var cur_tier = tier;
         const created: []u8 = blk: while (true) {
             const params = try std.json.Stringify.valueAlloc(self.a, .{
@@ -859,6 +1029,8 @@ const Turn = struct {
                 .permissionPolicy = .{ .preset = preset },
                 .modelPreferences = buildPrefs(effort, cur_tier),
                 .tools = if (no_tools) empty_tools else null,
+                .skills = selected,
+                .appendSystemPrompt = notice,
                 .startup = startup,
             }, json_opts);
             defer self.a.free(params);
@@ -1221,6 +1393,11 @@ const McpLease = struct {
     }
 };
 
+fn isCompact(input: []const u8) bool {
+    const prompt = std.mem.trim(u8, input, " \t\r\n");
+    return std.mem.eql(u8, prompt, "/compact") or std.mem.startsWith(u8, prompt, "/compact ");
+}
+
 /// Runs one turn on an open RPC connection. Emits session_bound, deltas, tools,
 /// usage and then completed or failed. A cancelled run returns without a result.
 pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.TurnSink, hooks: Hooks) void {
@@ -1239,9 +1416,9 @@ pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.Tu
     };
     sink.emit(.{ .kind = .session_bound, .id = t.session_id });
     if (hooks.cancelled(hooks.ctx)) return;
-    const prompt = std.mem.trim(u8, opts.prompt, " \t\r\n");
+    if (isCompact(opts.prompt)) return t.runCompact();
+    const prompt = std.mem.trim(u8, t.skill_handoff_prompt orelse opts.prompt, " \t\r\n");
     if (prompt.len == 0) return t.fail("empty user input");
-    if (std.mem.eql(u8, prompt, "/compact") or std.mem.startsWith(u8, prompt, "/compact ")) return t.runCompact();
     t.attachMcp(opts);
     defer t.detachMcp();
     t.submit(prompt) catch |err| {
@@ -1555,6 +1732,70 @@ const ScriptDim = struct {
     }
 };
 
+test "Dim Turn aggregates parent_call_id nested child tool calls into parent _steps" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Rec = struct {
+        a: Allocator,
+        last_update: []u8 = &.{},
+        last_end: []u8 = &.{},
+        fn deinit(self: *@This()) void {
+            if (self.last_update.len > 0) self.a.free(self.last_update);
+            if (self.last_end.len > 0) self.a.free(self.last_end);
+        }
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind == .tool_update and std.mem.eql(u8, ev.id, "p1")) {
+                if (self.last_update.len > 0) self.a.free(self.last_update);
+                self.last_update = self.a.dupe(u8, ev.text) catch &.{};
+            } else if (ev.kind == .tool_end and std.mem.eql(u8, ev.id, "p1")) {
+                if (self.last_end.len > 0) self.a.free(self.last_end);
+                self.last_end = self.a.dupe(u8, ev.text) catch &.{};
+            }
+        }
+        fn cancelled(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var rec: Rec = .{ .a = a };
+    defer rec.deinit();
+    var fake_client: Client = undefined;
+    var turn: Turn = .{
+        .a = a,
+        .ar = arena.allocator(),
+        .client = &fake_client,
+        .sink = .{ .ctx = &rec, .emit_fn = Rec.emit },
+        .hooks = .{ .ctx = &rec, .cancelled = Rec.cancelled },
+        .branch_id = "b1",
+        .observed = "t1",
+        .active = "t1",
+    };
+    const events = [_][]const u8{
+        "{\"type\":\"step\",\"name\":\"tool-call\",\"data\":{\"calls\":[{\"id\":\"p1\",\"name\":\"subagent\",\"input\":{\"prompt\":\"Inspect\"}}]}}",
+        "{\"type\":\"step\",\"name\":\"thinking\",\"parent_call_id\":\"p1\",\"data\":{\"delta\":\"Checking code\"}}",
+        "{\"type\":\"step\",\"name\":\"tool-call\",\"parent_call_id\":\"p1\",\"data\":{\"calls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"input\":{\"path\":\"a.zig\"}}]}}",
+        "{\"type\":\"step\",\"name\":\"tool-completed\",\"parent_call_id\":\"p1\",\"data\":{\"call_id\":\"c1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}}",
+        \\{"type":"step","name":"tool-call","parent_call_id":"p1","data":{"calls":[{"id":"c2","name":"shell"},{"id":"c3","name":"inspect"}]}}
+        ,
+        \\{"type":"step","name":"tool-result","parent_call_id":"p1","data":{"results":[{"call_id":"c2","result":{"content":"bad exit","effects":[{"kind":"commandRun","exitCode":1}]}},{"call_id":"c3","result":{"content":"","structuredContent":{"found":42}}}]}}
+        ,
+        "{\"type\":\"step\",\"name\":\"tool-completed\",\"data\":{\"call_id\":\"p1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Subagent done\"}]}}}",
+    };
+    for (events) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        turn.onEvent("b1", parsed.value.object);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"_stepCount\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "\"_stepCount\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"status\":\"failed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "bad exit") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "{\\\"found\\\":42}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "Subagent done") != null);
+}
+
 const ScriptRecorder = struct {
     a: Allocator,
     kinds: std.ArrayList(core.TurnEventKind) = .empty,
@@ -1698,6 +1939,35 @@ test "dim /compact prompt compacts the session instead of starting a turn" {
     // Compaction runs without a submit and without an MCP lease.
     try std.testing.expect(std.mem.indexOf(u8, log, "session.submit") == null);
     try std.testing.expect(std.mem.indexOf(u8, log, "mcp_temporary") == null);
+}
+
+test "dim /compact keeps the attached session after skill switches change" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var sv: [2]std.c.fd_t = undefined;
+    if (std.c.socketpair(1, 1, 0, &sv) != 0) return error.SocketpairFailed;
+    var fake: ScriptDim = .{ .fd = sv[1] };
+    const th = try std.Thread.spawn(.{}, ScriptDim.run, .{&fake});
+    var rec: ScriptRecorder = .{ .a = a };
+    defer rec.deinit();
+    {
+        var client: Client = .{ .a = a, .conn = .{ .fd = sv[0] } };
+        defer client.deinit();
+        runWithClient(a, &client, .{
+            .session_id = "saved",
+            .prompt = " /compact keep build results ",
+            .cwd = "/repo",
+            .thread_id = "th1",
+            .skill_plan = .{ .restricted = true, .fingerprint = 7 },
+        }, .{ .ctx = &rec, .emit_fn = ScriptRecorder.emit }, .{ .ctx = &rec, .cancelled = ScriptRecorder.cancelled });
+    }
+    th.join();
+    _ = std.c.close(sv[1]);
+    const log = fake.log[0..fake.log_len];
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.attach\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.context.compact\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.create") == null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "session.submit") == null);
 }
 
 test "dim steer that Dim runs after the turn ended continues in a new turn" {

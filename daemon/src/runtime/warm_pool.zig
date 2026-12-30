@@ -133,6 +133,8 @@ pub const WarmEntry = struct {
     opencode_basic: [56]u8 = undefined,
     /// Active native session/thread id already loaded in this process.
     session_id: []u8 = &.{},
+    /// Effective per-thread skill rules installed at process startup.
+    skills_fp: u64 = 0,
     /// For OpenCode: which thread_id's Kephal MCP bridges were already POSTed.
     mcp_thread_id: []u8 = &.{},
     /// For AGY: already-configured model / effort / thought_level configId.
@@ -250,6 +252,21 @@ pub fn createEntry(key: []const u8, child: std.process.Child, stderr_file: ?std.
         .stderr = se,
         .last_used_ms = nowMs(),
     };
+    return entry;
+}
+
+pub fn acquireForSkills(key: []const u8, fingerprint: u64) ?*WarmEntry {
+    const entry = acquire(key) orelse return null;
+    if (entry.skills_fp == fingerprint) return entry;
+    // Restart only this parked process. The provider session is resumed using
+    // its existing ID. An in-flight turn keeps its process until it finishes.
+    entry.killAndDestroy();
+    return null;
+}
+
+pub fn createForSkills(key: []const u8, child: std.process.Child, stderr_file: ?std.Io.File, fingerprint: u64) !*WarmEntry {
+    const entry = try createEntry(key, child, stderr_file);
+    entry.skills_fp = fingerprint;
     return entry;
 }
 

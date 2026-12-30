@@ -52,7 +52,7 @@ fn archived(p: *Pane) !void {
         if (card.intersect(p.view).isEmpty()) return;
         try l.glassCard(c, card);
         const tile = rect(card.x + (card.w - 40) / 2, card.y + 34, 40, 40);
-        try c.border(tile, 10, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.24), 1 / c.scale);
+        try c.border(tile, 12, c.palette.accent_surface, ui.theme.withAlpha(c.palette.accent, 0.24), 1 / c.scale);
         try c.icon(.archive, l.centered(tile, 20, 20), c.palette.accent);
         try c.labelWeight(rect(card.x, tile.bottom() + 10, card.w, 20), s.local("Nothing archived yet", "暂无归档"), 14, .semibold, c.palette.text, true);
         try lines.emitGlyphs(c.scene, card.x * c.scale + (card.w * c.scale - lines.metrics.width) / 2, (tile.bottom() + 40) * c.scale, c.palette.text_muted);
@@ -98,7 +98,7 @@ fn archived(p: *Pane) !void {
         try c.icon(.search, rect(card.x + (card.w - 20) / 2, card.y + 28, 20, 20), c.palette.icon_muted);
         try c.labelWeight(rect(card.x, card.y + 58, card.w, 24), s.local("No matching projects or sessions.", "没有匹配的项目或会话"), 13.5, .semibold, c.palette.text, true);
         const label = s.local("Clear filters", "清除筛选");
-        if (try l.glassButton(c, id("archived.clear"), l.centered(rect(card.x, card.y + 90, card.w, 26), try l.buttonWidth(c, label, null), 26), label, null, true)) {
+        if (try l.glassButton(c, id("archived.clear"), l.centered(rect(card.x, card.y + 90, card.w, 28), try l.buttonWidth(c, label, null), 28), label, null, true)) {
             try editor.setText("");
             c.requestFrame();
         }
@@ -155,7 +155,7 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
     try l.glassCard(c, card);
     if (!header.intersect(p.view).isEmpty()) {
         _ = try l.hoverGlassTween(c, w.childId(key, 777), header_hit.inset(.all(1)), 11, input.hovered and c.pressed == null);
-        if (input.focused and c.focus_visible) try c.border(header_hit, 11, @splat(0), c.palette.focus, 1 / c.scale);
+        try c.focusRing(input.focused, header_hit, 11);
         if (can_restore and try l.glassButton(c, w.childId(key, 3), rect(header.right() - restore_w - 12, header.y + 11, restore_w, 28), restore, .rotate_ccw, true)) {
             try p.f.emit(.{ .project_archive = .{ .id = project.?.ID, .enabled = false } });
         }
@@ -165,14 +165,16 @@ fn archiveGroup(p: *Pane, project: ?m.protocol.Project, threads: []*const Thread
         var body = header_hit.inset(.{ .left = 68, .right = 12 });
         if (threads.len > 0) {
             const count = try p.f.fmt("{d} {s}", .{ threads.len, s.local(if (threads.len == 1) "session" else "sessions", "个会话") });
-            const width = try l.buttonWidth(c, count, null);
+            const cnt_m = try c.text.measure(count, .{ .px = 11 * c.scale, .tnum = true }, 0);
+            const width = @ceil(cnt_m.width / c.scale) + 18;
             try w.badge(c, rect(body.right() - width, header.y + 14, width, 22), count, .neutral);
             body.w = @max(0, body.w - width - 10);
         }
         const path = if (project) |pr| pr.Path else "";
         const title = if (project) |pr| m.fallback(pr.Name, s.local("Local folder", "本地文件夹")) else s.local("Other sessions", "其他会话");
-        try c.labelWeight(if (path.len > 0) rect(body.x, body.y + 4, body.w, 20) else body, title, 13.5, .semibold, c.palette.text, false);
-        if (path.len > 0) try c.label(rect(body.x, body.y + 24, body.w, 16), path, 11.5, c.palette.text_muted, false);
+        const stack_top = body.y + (body.h - 36) * 0.5;
+        try c.labelWeight(if (path.len > 0) rect(body.x, stack_top, body.w, 20) else body, title, 13.5, .semibold, c.palette.text, false);
+        if (path.len > 0) try c.label(rect(body.x, stack_top + 20, body.w, 16), path, 11.5, c.palette.text_muted, false);
     }
     if (!show_body) return;
     std.mem.sort(*const Thread, threads, {}, archiveNewestFirst);

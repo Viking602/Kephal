@@ -368,7 +368,11 @@ pub fn createLocked(d: *Daemon, a: Allocator, command_id: []const u8, p: Delegat
     var wid_buf: [24]u8 = undefined;
     const worker_id = derivedId(&wid_buf, "worker/", command_id);
     const target_token = str(target, "WorkspaceToken");
-    const allocation = try @import("agentic.zig").prepareLocked(d, a, ar, project, worker_id, target_id, "isolated", base_commit, if (eql(str(target, "WorkspaceMode"), "agenticfs")) target_token else null);
+    const allocation = try @import("agentic.zig").prepareLocked(d, a, ar, project, worker_id, target_id, .{
+        .mode = "isolated",
+        .head = base_commit,
+        .expected_parent = if (eql(str(target, "WorkspaceMode"), "agenticfs")) target_token else null,
+    });
     var prepared = allocation.ws;
     defer prepared.deinit(a);
     {
@@ -729,16 +733,7 @@ const Job = struct {
 
 fn startCheckLocked(d: *Daemon, ar: Allocator, t: ObjectMap) ![24]u8 {
     const worker = try loadThread(ar, d, str(t, "WorkerThreadID"));
-    if (str(worker, "Worktree").len == 0) return error.WorkspaceNotFound;
-    return startJobLocked(d, .{
-        .kind = .check,
-        .thread_id = str(worker, "ID"),
-        .task_id = str(t, "ID"),
-        .input = str(t, "Check"),
-        .cwd = str(worker, "Worktree"),
-        .workspace_token = str(worker, "WorkspaceToken"),
-        .base_commit = str(worker, "BaseCommit"),
-    });
+    return startJobLocked(d, try checkSpec(worker, str(t, "Check"), str(t, "ID")));
 }
 
 /// The largest run.check command (Go MaxInput).
@@ -755,7 +750,7 @@ pub fn runCheckLocked(d: *Daemon, a: Allocator, thread_id: []const u8, command: 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const t = try loadThread(arena.allocator(), d, thread_id);
-    const spec = try threadCheckSpec(t, command);
+    const spec = try checkSpec(t, command, "");
     if (try d.advanceThreadQueueLocked(thread_id) == .busy) return queueCheckLocked(d, a, thread_id, command, spec.workspace_token);
     const run_id = try startJobLocked(d, spec);
     const raw = (try d.store.getRunJsonAlloc(&run_id)) orelse return error.NotFound;
@@ -768,24 +763,50 @@ pub fn startQueuedCheckLocked(d: *Daemon, thread_id: []const u8, run_id: []const
     var arena = std.heap.ArenaAllocator.init(d.allocator);
     defer arena.deinit();
     const t = try loadThread(arena.allocator(), d, thread_id);
-    var spec = try threadCheckSpec(t, command);
+    var spec = try checkSpec(t, command, "");
     spec.run_id = run_id;
     spec.created_at = created_at;
     _ = try startJobLocked(d, spec);
 }
 
-fn threadCheckSpec(t: ObjectMap, command: []const u8) !JobSpec {
-    if (str(t, "TaskID").len > 0) return error.Conflict;
-    if (str(t, "Worktree").len == 0 and !eql(str(t, "WorkspaceMode"), "agenticfs")) return error.WorkspaceNotFound;
+/// A task owns its worker's checks. Both task and session checks may activate
+/// a parked workspace from its binding when the job takes its writer lease.
+fn checkSpec(t: ObjectMap, command: []const u8, task_id: []const u8) !JobSpec {
+    if (!eql(str(t, "TaskID"), task_id)) return error.Conflict;
+    const path = str(t, "Worktree");
+    const token = str(t, "WorkspaceToken");
+    if (eql(str(t, "WorkspaceMode"), "agenticfs")) {
+        if (token.len != 64) return error.StaleWorkspaceBinding;
+    } else if (path.len == 0) return error.WorkspaceNotFound;
     return .{
         .kind = .check,
         .thread_id = str(t, "ID"),
-        .task_id = "",
+        .task_id = task_id,
         .input = command,
-        .cwd = str(t, "Worktree"),
-        .workspace_token = str(t, "WorkspaceToken"),
+        .cwd = path,
+        .workspace_token = token,
         .base_commit = str(t, "BaseCommit"),
     };
+}
+
+test "checks require the owning task and a bound workspace or native directory" {
+    const t = std.testing;
+    const token: [64]u8 = @splat('a');
+    var thread: ObjectMap = .empty;
+    defer thread.deinit(t.allocator);
+    try t.expectError(error.WorkspaceNotFound, checkSpec(thread, "verify", ""));
+    try thread.put(t.allocator, "WorkspaceMode", .{ .string = "agenticfs" });
+    try t.expectError(error.StaleWorkspaceBinding, checkSpec(thread, "verify", ""));
+    try thread.put(t.allocator, "WorkspaceToken", .{ .string = &token });
+    const session = try checkSpec(thread, "verify", "");
+    try t.expectEqualStrings(&token, session.workspace_token);
+    try thread.put(t.allocator, "TaskID", .{ .string = "task" });
+    try t.expectError(error.Conflict, checkSpec(thread, "verify", ""));
+    try t.expectError(error.Conflict, checkSpec(thread, "verify", "other"));
+    const owned = try checkSpec(thread, "verify", "task");
+    try t.expectEqualStrings("task", owned.task_id);
+    try t.expectEqualStrings(&token, owned.workspace_token);
+    try t.expectEqualStrings("", owned.cwd);
 }
 
 /// Writes a queued check run (Go store enqueue with Kind "check").

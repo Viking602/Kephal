@@ -19,7 +19,7 @@ const TestApp = struct {
         try Dir.cwd().createDirPath(io(), data);
         const d = try Daemon.init(t.allocator, data, "test", "test", "");
         errdefer d.deinit();
-        const subs = try Subsystems.init(t.allocator, "test", data, "", &d.store);
+        const subs = try Subsystems.init(t.allocator, "test", d.data_dir, "", &d.store);
         subs.attach(d);
         return .{ .a = a, .d = d, .subs = subs };
     }
@@ -71,8 +71,7 @@ test "agenticFS daemon routes create, edit, activate, switch, stale PTY rejectio
         defer app.close();
         try app.seed(src);
         const initial = try app.call("agenticfs.status", "", .{ .ThreadID = "thread" });
-        try t.expect(!field(field(initial, "control"), "enabled").bool);
-        _ = try app.call("agenticfs.configure", "enable", .{ .ThreadID = "thread", .enabled = true });
+        try t.expect(field(field(initial, "control"), "enabled").bool);
         const first = try app.call("agenticfs.new", "new", .{ .ThreadID = "thread" });
         const token = field(field(first, "current"), "WorkspaceToken").string;
         try t.expectEqualStrings("agenticfs", field(first, "backend").string);
@@ -474,6 +473,114 @@ test "agenticFS switching during an agent turn leaves its running lease pinned u
     try t.expectEqualStrings("initial", (try afs.files.read(a, src, "file.txt")).?.bytes);
 }
 
+test "agenticFS automatic isolation keeps Git subdirectories and unsupported trees on worktrees" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = temp.path("afs-compatible-sources");
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    const src = try fs.join(a, root, "project");
+    const data = try fs.join(a, root, "store");
+    const app = try TestApp.start(a, data);
+    defer app.close();
+    try app.seed(src);
+    const sub = try fs.join(a, src, "sub");
+    try Dir.cwd().createDirPath(io(), sub);
+    const nested = try app.call("project.open", "", .{ .Path = sub });
+    const id = field(nested, "ID").string;
+    const isolated = try app.call("thread.create", "subdir", .{ .ProjectID = id, .WorkspaceMode = "isolated" });
+    try t.expectEqualStrings("worktree", field(isolated, "WorkspaceMode").string);
+    try t.expect(try fs.exists(try fs.join(a, field(isolated, "Worktree").string, "file.txt")));
+    try t.expect(!try afs.Project.configured(a, data, id));
+    try t.expectError(error.InvalidProjectRoot, app.call("thread.create", "subdir-strict", .{ .ProjectID = id, .WorkspaceMode = "agenticfs" }));
+    const retry = try app.call("thread.create", "subdir-retry", .{ .ProjectID = id, .WorkspaceMode = "isolated" });
+    try t.expectEqualStrings("worktree", field(retry, "WorkspaceMode").string);
+
+    // A gitlink is enough to test submodule handling without a network clone.
+    const head = try afs.git.cmd(a, src, &.{ "rev-parse", "HEAD" });
+    _ = try afs.git.cmd(a, src, &.{ "update-index", "--add", "--cacheinfo", "160000", head, "vendor" });
+    _ = try afs.git.cmd(a, src, &.{ "commit", "-qm", "gitlink" });
+    _ = try app.call("project.open", "", .{ .Path = src });
+    const fallback = try app.call("thread.create", "gitlink", .{ .ProjectID = "project", .WorkspaceMode = "isolated" });
+    try t.expectEqualStrings("worktree", field(fallback, "WorkspaceMode").string);
+    try t.expect(fallback.object.get("WorkspaceToken") == null);
+    try t.expectError(error.AgenticSubmoduleUnsupported, app.call("thread.create", "strict-gitlink", .{ .ProjectID = "project", .WorkspaceMode = "agenticfs" }));
+    _ = try app.call("agenticfs.configure", "storage-limit", .{ .ProjectID = "project", .max_base_bytes = 1 });
+    try t.expectError(error.AgenticBaseBudgetExceeded, app.call("thread.create", "honor-limit", .{ .ProjectID = "project", .WorkspaceMode = "isolated" }));
+}
+
+test "agenticFS inherited folder preferences preserve local behavior without changing an explicit isolation request" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = temp.path("afs-inherited-folder");
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    const data = try fs.join(a, root, "store");
+    const app = try TestApp.start(a, data);
+    defer app.close();
+    for ([_]Str{ "plain", "unborn" }) |name| {
+        const dir = try fs.join(a, root, name);
+        try Dir.cwd().createDirPath(io(), dir);
+        if (fs.eq(name, "unborn")) try afs.git.initRepo(a, dir, "sha1", false);
+        const project = try app.call("project.open", "", .{ .Path = dir });
+        const id = field(project, "ID").string;
+        _ = try app.call("project.update", try std.mem.concat(a, u8, &.{ "prefer-", name }), .{ .ProjectID = id, .WorkspaceMode = "worktree" });
+        const local = try app.call("thread.create", name, .{ .ProjectID = id });
+        try t.expectEqualStrings(dir, field(local, "Worktree").string);
+        try t.expect(!try afs.Project.configured(a, data, id));
+        try t.expectError(error.CommittedGitRootRequired, app.call("thread.create", try std.mem.concat(a, u8, &.{ "explicit-", name }), .{ .ProjectID = id, .WorkspaceMode = "isolated" }));
+    }
+}
+
+test "agenticFS recovers an unreadable startup switch on a revision-zero enable" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const data = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const obstacle = "agenticfs/control/agenticfs.sqlite";
+    try tmp.dir.createDirPath(t.io, obstacle);
+    const app = try TestApp.start(a, data);
+    defer app.close();
+    const before = try app.call("settings.get", "", struct {}{});
+    try t.expect(!field(field(before, "agenticfs"), "enabled").bool);
+    try tmp.dir.deleteDir(t.io, obstacle);
+    const recovered = try app.call("agenticfs.configure", "repair-control", .{ .enabled = true, .control_revision = 0 });
+    try t.expect(field(field(recovered, "control"), "enabled").bool);
+    try t.expectEqual(0, field(field(recovered, "control"), "revision").integer);
+    const after = try app.call("settings.get", "", struct {}{});
+    try t.expect(field(field(after, "agenticfs"), "enabled").bool);
+}
+
+test "agenticFS relative data directory supports isolation and retains an opt-out on restart" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const relative = try std.fs.path.relativeAlloc(a, cwd, null, cwd, dir);
+    try t.expect(!std.fs.path.isAbsolute(relative));
+    const source = try temp.createDirAlloc(a, t.io, "afs-relative");
+    defer Dir.cwd().deleteTree(t.io, source) catch {};
+    {
+        const app = try TestApp.start(a, relative);
+        defer app.close();
+        try app.seed(source);
+        const first = try app.call("thread.create", "relative-isolation", .{ .ProjectID = "project", .WorkspaceMode = "isolated" });
+        try t.expectEqualStrings("agenticfs", field(first, "WorkspaceMode").string);
+        _ = try app.call("agenticfs.configure", "relative-off", .{ .enabled = false, .control_revision = 0 });
+    }
+    const app = try TestApp.start(a, relative);
+    defer app.close();
+    try t.expect(std.fs.path.isAbsolute(app.d.data_dir));
+    const settings = try app.call("settings.get", "", struct {}{});
+    try t.expect(!field(field(settings, "agenticfs"), "enabled").bool);
+    try t.expectEqual(1, field(field(settings, "agenticfs"), "revision").integer);
+}
+
 test "agenticFS global control works before opening a project and governs old and new projects across restarts" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -481,19 +588,24 @@ test "agenticFS global control works before opening a project and governs old an
     const root = temp.path("afs-all-projects");
     defer Dir.cwd().deleteTree(io(), root) catch {};
     const data = try fs.join(a, root, "store");
-    const cmd = .{ .enabled = true, .control_revision = 0 };
+    const cmd = .{ .enabled = true, .control_revision = 1 };
     {
         const app = try TestApp.start(a, data);
         defer app.close();
         const initial = try app.call("agenticfs.status", "", struct {}{});
-        try t.expect(!field(field(initial, "control"), "enabled").bool);
+        try t.expect(field(field(initial, "control"), "enabled").bool);
+        try t.expectEqual(0, field(field(initial, "control"), "revision").integer);
+        const defaults = try app.call("settings.get", "", struct {}{});
+        try t.expect(field(field(defaults, "agenticfs"), "enabled").bool);
+        try t.expect(!try fs.exists(try fs.join(a, data, "agenticfs/control")));
+        _ = try app.call("agenticfs.configure", "initial-off", .{ .enabled = false, .control_revision = 0 });
         try t.expectError(error.MissingThread, app.call("agenticfs.configure", "unbound", .{ .FromAgent = true, .enabled = true }));
         try t.expectError(error.InvalidWorkspaceRequest, app.call("agenticfs.configure", "mixed", .{ .enabled = true, .native_clone = true }));
         const on = try app.call("agenticfs.configure", "global-on", cmd);
         try t.expectEqualStrings("global", field(on, "scope").string);
         const settings = try app.call("settings.get", "", struct {}{});
         try t.expect(field(field(settings, "agenticfs"), "enabled").bool);
-        try t.expectEqual(1, field(field(settings, "agenticfs"), "revision").integer);
+        try t.expectEqual(2, field(field(settings, "agenticfs"), "revision").integer);
         const saved = try app.call("settings.save", "other-preferences", struct {}{});
         try t.expect(field(field(saved, "agenticfs"), "enabled").bool);
         try t.expect(!try fs.exists(try fs.join(a, data, "agenticfs/projects")));
@@ -522,13 +634,13 @@ test "agenticFS global control works before opening a project and governs old an
         token = field(field(second, "current"), "WorkspaceToken").string;
         try t.expectError(error.StaleWorkspaceBinding, app.call("agenticfs.configure", "wrong", .{ .ThreadID = "thread-b", .FromAgent = true, .enabled = false }));
         try t.expectError(error.AgenticPolicyChanged, app.call("agenticfs.configure", "stale", .{ .enabled = false, .control_revision = 0 }));
-        _ = try app.call("agenticfs.configure", "global-off", .{ .ThreadID = "thread-b", .FromAgent = true, .WorkspaceToken = token, .enabled = false, .control_revision = 1 });
+        _ = try app.call("agenticfs.configure", "global-off", .{ .ThreadID = "thread-b", .FromAgent = true, .WorkspaceToken = token, .enabled = false, .control_revision = 2 });
         const replay = try app.call("agenticfs.configure", "global-on", cmd);
         try t.expect(!field(field(replay, "control"), "enabled").bool);
-        try t.expectEqual(2, field(field(replay, "control"), "revision").integer);
+        try t.expectEqual(3, field(field(replay, "control"), "revision").integer);
         try t.expectError(error.AgenticDisabled, app.call("thread.create", "force", .{ .ProjectID = "project", .WorkspaceMode = "agenticfs" }));
         try t.expectError(error.AgenticDisabled, app.call("agenticfs.new", "once", .{ .ThreadID = "thread", .mode = "agenticfs" }));
-        try t.expectError(error.AgenticPolicyChanged, app.call("agenticfs.new", "old-ui", .{ .ThreadID = "thread", .control_revision = 1 }));
+        try t.expectError(error.AgenticPolicyChanged, app.call("agenticfs.new", "old-ui", .{ .ThreadID = "thread", .control_revision = 2 }));
         const preference = try app.call("project.update", "legacy-on", .{ .ProjectID = "project", .WorkspaceMode = "agenticfs" });
         try t.expectEqualStrings("isolated", field(preference, "WorkspaceMode").string);
         const fallback = try app.call("thread.create", "fallback", .{ .ProjectID = "project" });

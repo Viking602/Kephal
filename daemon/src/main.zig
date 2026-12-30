@@ -60,15 +60,35 @@ fn writeOut(s: []const u8) void {
 }
 
 fn resolveDataDir(a: std.mem.Allocator, exe_path: []const u8, override: []const u8) ![]u8 {
-    if (override.len > 0) return a.dupe(u8, override);
+    if (override.len > 0) return actor.dataDirAlloc(a, override);
     if (std.c.getenv("KEPHAL_DATA_DIR")) |v| {
         const s = std.mem.span(v);
-        if (s.len > 0) return a.dupe(u8, s);
+        if (s.len > 0) return actor.dataDirAlloc(a, s);
     }
     const home_key = if (builtin.os.tag == .windows) "USERPROFILE" else "HOME";
     const home_c = std.c.getenv(home_key) orelse return error.NoHomeDirectory;
     const home = std.mem.span(home_c);
-    return std.fs.path.join(a, &.{ home, if (devChannel(exe_path)) ".kephal-dev" else ".kephal" });
+    if (home.len == 0) return error.NoHomeDirectory;
+    const dir = try std.fs.path.join(a, &.{ home, if (devChannel(exe_path)) ".kephal-dev" else ".kephal" });
+    defer a.free(dir);
+    return actor.dataDirAlloc(a, dir);
+}
+
+test "agenticFS relative CLI profiles resolve before IPC and preserve memory stores" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cwd = try std.process.currentPathAlloc(t.io, a);
+    defer a.free(cwd);
+    const expected = try std.fs.path.resolveAlloc(a, &.{ cwd, "profile" });
+    defer a.free(expected);
+    const dir = try resolveDataDir(a, "kephal", "./sub/../profile");
+    defer a.free(dir);
+    try t.expectEqualStrings(expected, dir);
+    for ([_][]const u8{ "", ":memory:" }) |sentinel| {
+        const unchanged = try actor.dataDirAlloc(a, sentinel);
+        defer a.free(unchanged);
+        try t.expectEqualStrings(sentinel, unchanged);
+    }
 }
 
 fn devChannel(exe: []const u8) bool {
@@ -167,6 +187,7 @@ pub fn main(init: std.process.Init) !void {
     if (raw_args.len >= 2 and std.mem.eql(u8, raw_args[1], "pty-keeper")) {
         std.process.exit(@import("pty/keeper.zig").main(raw_args[2..]));
     }
+    shared.timeline_json.enableAcceleration(init.io);
     // Keep the sentinel type so `free` releases the same length that was allocated.
     const self_exe: [:0]u8 = std.process.executablePathAlloc(std.Io.Threaded.global_single_threaded.io(), a) catch
         try a.dupeSentinel(u8, if (raw_args.len > 0) raw_args[0] else "kephal", 0);
@@ -469,6 +490,11 @@ test {
     _ = runtime.acp;
     _ = runtime.opencode;
     _ = @import("runtime/opencode_test.zig");
+    _ = @import("runtime/codex_history.zig");
+    _ = @import("runtime/agy_history.zig");
+    _ = @import("runtime/claude_history.zig");
+    _ = @import("runtime/opencode_history.zig");
+    _ = @import("runtime/pi_profile.zig");
     _ = @import("runtime/preview.zig");
     _ = @import("runtime/dim_live.zig");
     _ = runtime;

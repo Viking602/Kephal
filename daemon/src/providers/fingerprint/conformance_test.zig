@@ -90,6 +90,81 @@ fn toJsonValue(ar: Allocator, value: anytype) !std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, ar, raw, .{ .allocate = .alloc_always });
 }
 
+test "fingerprint Codex OAuth uses native Responses input without changing generic requests" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const prompt = "1, 2, 3\n继续";
+    for ([_]bool{ true, false }) |codex| {
+        const opts = (try fp.request.validateOptions(ar, .{
+            .base_url = "https://example.invalid/backend-api/codex/responses",
+            .api_key = "test-only",
+            .api = "responses",
+            .model = "demo",
+            .codex_oauth = codex,
+            .no_stream = true,
+        })).ok;
+        const req = (try fp.request.buildRequestAlloc(ar, opts, prompt)).ok;
+        try t.expectEqualStrings(opts.base_url, req.url);
+        const body = (try std.json.parseFromSliceLeaky(std.json.Value, ar, req.body_json, .{})).object;
+        try t.expectEqual(codex, body.get("stream").?.bool);
+        try t.expect(!body.get("store").?.bool);
+        const msg = body.get("input").?.array.items[0].object;
+        try t.expectEqualStrings("user", msg.get("role").?.string);
+        if (codex) {
+            try t.expect(body.get("instructions").?.string.len > 0);
+            const part = msg.get("content").?.array.items[0].object;
+            try t.expectEqualStrings("input_text", part.get("type").?.string);
+            try t.expectEqualStrings(prompt, part.get("text").?.string);
+        } else {
+            try t.expect(!body.contains("instructions"));
+            try t.expectEqualStrings(prompt, msg.get("content").?.string);
+        }
+    }
+}
+
+test "fingerprint Responses follows the actual payload through a proxy and rejects login pages" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const Handler = struct {
+        const numbers = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80";
+        const body = "{\"model\":\"upstream\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"" ++ numbers ++ "\"}]}]}";
+        const stream = "\xef\xbb\xbf: keep-alive\r\n\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ numbers ++ "\"}\r\n\r\n" ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"upstream\",\"status\":\"completed\"}}";
+
+        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+            const reply = http.LoopbackServer.writeResponse;
+            if (std.mem.eql(u8, req.target, "/codex/responses")) return reply(t.allocator, fd, 200, "application/json", stream);
+            if (std.mem.eql(u8, req.target, "/json/responses")) return reply(t.allocator, fd, 200, "text/event-stream", "\xef\xbb\xbf" ++ body);
+            if (std.mem.eql(u8, req.target, "/empty/responses")) return reply(t.allocator, fd, 200, "text/plain", "");
+            if (std.mem.eql(u8, req.target, "/login/responses")) return reply(t.allocator, fd, 200, "text/html", "<html>private-login</html>");
+            if (std.mem.eql(u8, req.target, "/bad/responses")) return reply(t.allocator, fd, 200, "text/plain", "data: {broken}\n\n");
+            return reply(t.allocator, fd, 400, "application/json", "{\"detail\":\"Missing instructions for sk-private\"}");
+        }
+    };
+    var dummy: u8 = 0;
+    var srv = try http.LoopbackServer.start(t.allocator, &dummy, Handler.handle);
+    defer srv.stop();
+
+    for ([_][]const u8{ "codex", "json", "empty", "login", "bad", "detail" }, 0..) |path, i| {
+        const base = try std.fmt.allocPrint(ar, "http://127.0.0.1:{d}/{s}", .{ srv.port, path });
+        const opts = (try fp.request.validateOptions(ar, .{ .base_url = base, .api_key = "sk-private", .model = "test", .api = "responses" })).ok;
+        const sample = try fp.sample.requestSampleAlloc(ar, opts, .{ .id = "r", .expected_count = 80, .prompt = "go" }, null, null);
+        if (i < 2) {
+            try t.expectEqualStrings("complete", sample.state);
+            try t.expectEqual(80, sample.count);
+            try t.expectEqualStrings("upstream", sample.response_model.?);
+            try t.expect(sample.first_byte_ms != null);
+        } else {
+            try t.expectEqualStrings("failed", sample.state);
+            const expected = [_][]const u8{ "empty response", "HTML", "invalid JSON", "HTTP 400: Missing instructions for [REDACTED]" };
+            try t.expect(std.mem.indexOf(u8, sample.@"error".?, expected[i - 2]) != null);
+            try t.expect(std.mem.indexOf(u8, sample.@"error".?, "private") == null);
+        }
+    }
+}
+
 test "fingerprint: loopback SSE truncation, JSON completion, refusal, and HTTP error" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

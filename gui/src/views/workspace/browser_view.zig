@@ -990,12 +990,11 @@ fn paintMoreMenuPopover(c: *C, r: Rect) !void {
         }
     }
     const sep_inset = pad + row_px;
-    const sep_col = ui.theme.dividerColor(p);
     y = inner.y;
     for (items, 0..) |it, i| {
         if (i > 0) {
             if (it.sep) {
-                try c.box(rect(r.x + sep_inset, y + 5, @max(0, r.w - sep_inset * 2), 1), 0.5, sep_col);
+                try c.divider(rect(r.x + sep_inset, y + 5, @max(0, r.w - sep_inset * 2), 1));
                 y += sep_h;
             } else {
                 y += row_gap;
@@ -1031,8 +1030,8 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const show_zoom_pill = present and (@abs(zoom_scale - 1.0) > 0.005 or s.zoom_open);
     const bw_zoom: f32 = if (show_zoom_pill) @min(50, bw * 2) else 0;
     const left = r.x + 6;
-    const y = r.y + 6;
     const h: f32 = 28;
+    const y = if (stacked) r.y + 7 else r.y + (r.h - h) * 0.5;
     const tb_bg = if (is_private) ui.theme.mix(c.palette.toolbar, c.palette.accent, 0.055) else c.palette.toolbar;
     try c.box(r, 0, ui.theme.withAlpha(tb_bg, ui.theme.glassTint(0.46, c.palette.glass_level)));
     try c.divider(rect(r.x, r.bottom() - 1, r.w, 1));
@@ -1047,7 +1046,7 @@ fn toolbar(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     const zoom_x = end - right_btns - bw_zoom;
     const site_w: f32 = bw;
     const addr_left = if (stacked) left + site_w + 2 else left + 3 * bw + site_w + 5;
-    const addr_y = if (stacked) y + 33 else y;
+    const addr_y = if (stacked) y + 32 else y;
     const addr_w = if (stacked) @max(40, r.w - 10 - site_w) else @max(40, zoom_x - addr_left - 4);
     const site_anchor = rect(addr_left - site_w - 2, addr_y, site_w, h);
     const sec = siteSecurityKind(t.url);
@@ -1272,8 +1271,8 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
     const card = rect(bar.x + (bar.w - width) / 2, bar.y + (bar.h - 174) / 2, width, 174);
     var shadow = c.pixels(card);
     shadow[1] += 10 * c.scale;
-    try c.scene.shadow(shadow, 16 * c.scale, p.shadow, 16 * c.scale, c.pixels(card), false);
-    try c.border(card, 16, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
+    try c.scene.shadow(shadow, 12 * c.scale, p.shadow, 16 * c.scale, c.pixels(card), false);
+    try c.border(card, 12, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
     const inner = card.inset(.{ .top = 24, .left = 20, .right = 20, .bottom = 20 });
     const icon: w.IconId = if (is_err) .alert_triangle else if (is_downloading) .download else .globe;
     const icon_tile = rect(inner.x + (inner.w - 46) / 2, inner.y - 4, 46, 46);
@@ -1297,7 +1296,7 @@ fn engineBanner(c: *C, bar: Rect, s: *State, sink: Sink) !void {
         tr(lang, "Starting browser engine…", "正在启动浏览器引擎…")
     else
         tr(lang, "Chromium browser engine is not installed.", "尚未安装内置浏览器引擎。");
-    try c.label(rect(inner.x, inner.y + 46, text_w, 36), msg, 12.5, p.text, true);
+    try c.labelStyled(rect(inner.x, inner.y + 46, text_w, 36), msg, .{ .px = 12.5, .color = p.text, .align_x = .center, .tnum = true, .ellipsis = true });
     if (is_downloading and s.engine.install.total_bytes > 0) {
         const frac: f32 = @floatCast(std.math.clamp(@as(f64, @floatFromInt(s.engine.install.downloaded_bytes)) / @as(f64, @floatFromInt(s.engine.install.total_bytes)), 0, 1));
         try w.progressBar(c, rect(inner.x, inner.bottom() - 5, text_w, 4), frac, .accent);
@@ -1333,9 +1332,10 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
     const head = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ if (dialog.origin.len > 0) dialog.origin else tr(lang, "Page says", "页面提示"), dialog.message });
     try c.labelWeight(rect(badge_r.right() + 7, inner.y, @max(0, inner.right() - badge_r.right() - 7), 20), head, 12.5, .medium, p.text, false);
     const row_y = inner.y + 24;
+    const btn_h: f32 = w.ControlMetrics.compact;
     const raw_cancel_w: f32 = if (is_alert) 0 else 72;
     const raw_ok_w: f32 = 72;
-    const btn_gap: f32 = if (raw_cancel_w > 0) 6 else 0;
+    const btn_gap: f32 = if (raw_cancel_w > 0) w.ControlMetrics.glass_gap else 0;
     const max_btns_w = if (is_prompt) @max(0, inner.w - 68) else inner.w;
     const btn_scale = if (raw_ok_w + raw_cancel_w + btn_gap > max_btns_w and raw_ok_w + raw_cancel_w > 0)
         @max(0, max_btns_w - btn_gap) / (raw_ok_w + raw_cancel_w)
@@ -1343,24 +1343,26 @@ fn dialogBar(c: *C, bar: Rect, s: *State, tab: Record, dialog: shm.BrowserDialog
         1.0;
     const ok_w = raw_ok_w * btn_scale;
     const cancel_w = raw_cancel_w * btn_scale;
-    const ok_x = inner.right() - ok_w - (if (cancel_w > 0) cancel_w + btn_gap else 0);
+    const ok_r = rect(inner.right() - ok_w, row_y, ok_w, btn_h);
+    const cancel_r = rect(ok_r.x - cancel_w - btn_gap, row_y, cancel_w, btn_h);
+    const buttons_left = if (cancel_w > 0) cancel_r.x else ok_r.x;
     if (is_prompt) {
-        const input_w = @max(0, ok_x - inner.x - 8);
+        const input_w = @max(0, buttons_left - inner.x - 8);
         if (input_w >= 24) {
-            const res = try w.textInput(c, dialog_input_id, rect(inner.x, row_y, input_w, 26), &s.dialog_input, .{ .placeholder = tr(lang, "Enter value…", "输入内容…"), .font = .{ .px = 12 } });
+            const res = try w.textInput(c, dialog_input_id, rect(inner.x, row_y, input_w, btn_h), &s.dialog_input, .{ .placeholder = tr(lang, "Enter value…", "输入内容…"), .font = .{ .px = 12 } });
             if (res.submitted and !guarded and was_ready) {
                 sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = s.dialog_input.text() } });
                 return;
             }
         }
     }
-    if ((try w.button(c, if (guarded) w.childId(dialog_ok_id, 0) else dialog_ok_id, rect(ok_x, row_y, ok_w, 26), .{ .variant = .primary, .disabled = guarded, .label = tr(lang, "Confirm", "确认") })).clicked) {
-        sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = if (is_prompt) s.dialog_input.text() else "" } });
-    }
     if (!is_alert) {
-        if ((try w.button(c, dialog_cancel_id, rect(inner.right() - cancel_w, row_y, cancel_w, 26), .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
+        if ((try w.button(c, dialog_cancel_id, cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
             sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = false } });
         }
+    }
+    if ((try w.button(c, if (guarded) w.childId(dialog_ok_id, 0) else dialog_ok_id, ok_r, .{ .variant = .primary, .disabled = guarded, .label = tr(lang, "Confirm", "确认") })).clicked) {
+        sink.emit(.{ .browser_dialog_reply = .{ .tab_id = tab.snapshot.tab_id, .dialog_id = dialog.id, .accept = true, .text = if (is_prompt) s.dialog_input.text() else "" } });
     }
 }
 
@@ -1386,26 +1388,27 @@ fn filePickerBar(c: *C, bar: Rect, s: *State, tab: Record, fp: shm.BrowserFilePi
     const msg = if (fp.name.len > 0) try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ what, fp.name }) else what;
     const raw_cancel: f32 = 72;
     const raw_choose: f32 = 100;
-    const btn_gap: f32 = 6;
+    const btn_gap: f32 = w.ControlMetrics.glass_gap;
+    const btn_h: f32 = w.ControlMetrics.compact;
     const btn_scale = if (raw_cancel + raw_choose + btn_gap > inner.w)
         @max(0, inner.w - btn_gap) / (raw_cancel + raw_choose)
     else
         1.0;
     const cancel_w = raw_cancel * btn_scale;
     const choose_w = raw_choose * btn_scale;
-    const btn_y = if (stacked) inner.bottom() - 26 else inner.y + (inner.h - 26) * 0.5;
-    const cancel_r = rect(inner.right() - cancel_w, btn_y, cancel_w, 26);
-    const choose_r = rect(cancel_r.x - choose_w - btn_gap, btn_y, choose_w, 26);
-    const msg_right = if (stacked) inner.right() else choose_r.x - 8;
+    const btn_y = if (stacked) inner.bottom() - btn_h else inner.y + (inner.h - btn_h) * 0.5;
+    const choose_r = rect(inner.right() - choose_w, btn_y, choose_w, btn_h);
+    const cancel_r = rect(choose_r.x - cancel_w - btn_gap, btn_y, cancel_w, btn_h);
+    const msg_right = if (stacked) inner.right() else cancel_r.x - 8;
     try c.label(rect(badge_r.right() + 7, inner.y, @max(0, msg_right - badge_r.right() - 7), msg_h), msg, 12, p.text, false);
     const choose_label = if (folder) tr(lang, "Choose folder…", "选择文件夹…") else if (save) tr(lang, "Save as…", "另存为…") else tr(lang, "Choose…", "选择…");
-    if ((try w.button(c, file_pick_choose_id, choose_r, .{ .variant = .primary, .label = choose_label })).clicked) {
-        s.answered_picker_id = fp.id;
-        sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = true } });
-        c.requestFrame();
-    } else if ((try w.button(c, file_pick_cancel_id, cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
+    if ((try w.button(c, file_pick_cancel_id, cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
         s.answered_picker_id = fp.id;
         sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = false } });
+        c.requestFrame();
+    } else if ((try w.button(c, file_pick_choose_id, choose_r, .{ .variant = .primary, .label = choose_label })).clicked) {
+        s.answered_picker_id = fp.id;
+        sink.emit(.{ .browser_file_picker = .{ .tab_id = tab.snapshot.tab_id, .picker_id = fp.id, .choose = true } });
         c.requestFrame();
     }
 }
@@ -1436,10 +1439,11 @@ fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPerm
     });
     const can_remember = perm.is_media and perm.origin.len > 0 and std.mem.eql(u8, perm.origin, perm.top_origin) and
         !tab.snapshot.agent_driven and !std.mem.eql(u8, tab.snapshot.context.kind, "private") and s.remember_media != null;
+    const btn_gap: f32 = w.ControlMetrics.glass_gap;
     const raw_deny: f32 = 68;
     const raw_persist: f32 = if (can_remember) 106 else 0;
     const raw_allow: f32 = if (perm.is_media) 96 else 68;
-    const gaps_w: f32 = if (can_remember) 12 else 6;
+    const gaps_w: f32 = if (can_remember) btn_gap * 2 else btn_gap;
     const total_raw = raw_deny + raw_persist + raw_allow;
     const btn_scale = if (total_raw + gaps_w > inner.w and total_raw > 0)
         @max(0, inner.w - gaps_w) / total_raw
@@ -1448,15 +1452,15 @@ fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPerm
     const deny_w = raw_deny * btn_scale;
     const persist_w = raw_persist * btn_scale;
     const allow_w = raw_allow * btn_scale;
-    const btn_h: f32 = 26;
+    const btn_h: f32 = w.ControlMetrics.compact;
     const btn_y = if (stacked) inner.bottom() - btn_h else inner.y + (inner.h - btn_h) * 0.5;
-    const deny_r = rect(inner.right() - deny_w, btn_y, deny_w, btn_h);
-    const remember_r = rect(deny_r.x - persist_w - (if (can_remember) @as(f32, 6) else 0), btn_y, persist_w, btn_h);
-    const allow_r = rect((if (can_remember) remember_r.x else deny_r.x) - allow_w - 6, btn_y, allow_w, btn_h);
-    const msg_right = if (stacked) inner.right() else allow_r.x - 8;
+    const allow_r = rect(inner.right() - allow_w, btn_y, allow_w, btn_h);
+    const remember_r = rect(allow_r.x - persist_w - (if (can_remember) btn_gap else 0), btn_y, persist_w, btn_h);
+    const deny_r = rect((if (can_remember) remember_r.x else allow_r.x) - deny_w - btn_gap, btn_y, deny_w, btn_h);
+    const msg_right = if (stacked) inner.right() else deny_r.x - 8;
     try c.label(rect(badge_r.right() + 7, inner.y, @max(0, msg_right - badge_r.right() - 7), msg_h), msg, 12, p.text, false);
-    if ((try w.button(c, if (guarded) w.childId(perm_allow_id, 0) else perm_allow_id, allow_r, .{ .variant = .primary, .disabled = guarded, .label = if (perm.is_media) tr(lang, "Allow once", "允许一次") else tr(lang, "Allow", "允许") })).clicked) {
-        sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = true } });
+    if ((try w.button(c, perm_deny_id, deny_r, .{ .variant = .ghost, .label = tr(lang, "Deny", "拒绝") })).clicked) {
+        sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = false } });
     }
     if (can_remember) {
         const remember = try w.button(c, if (guarded) w.childId(perm_remember_id, 0) else perm_remember_id, remember_r, .{
@@ -1466,8 +1470,8 @@ fn permissionBar(c: *C, bar: Rect, s: *State, tab: Record, perm: shm.BrowserPerm
         });
         if (remember.clicked) s.remember_media.?(sink.context, .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = true, .persist = true });
     }
-    if ((try w.button(c, perm_deny_id, deny_r, .{ .variant = .ghost, .label = tr(lang, "Deny", "拒绝") })).clicked) {
-        sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = false } });
+    if ((try w.button(c, if (guarded) w.childId(perm_allow_id, 0) else perm_allow_id, allow_r, .{ .variant = .primary, .disabled = guarded, .label = if (perm.is_media) tr(lang, "Allow once", "允许一次") else tr(lang, "Allow", "允许") })).clicked) {
+        sink.emit(.{ .browser_permission_reply = .{ .tab_id = tab.snapshot.tab_id, .request_id = perm.id, .allow = true } });
     }
 }
 
@@ -1492,11 +1496,12 @@ fn paintNewTabPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     if (private) try c.labelWeight(rect(cx, y + 8, col_w, 22), tr(lang, "Private browsing", "隐私浏览"), 17, w.numericWeight(620), p.text, true);
     y += title_h + 16;
     const search_box = rect(cx, y, col_w, 40);
-    try c.border(search_box, 9, p.surface, if (c.layout.focused == newtab_search_id) p.focus else p.border, 1);
-    try c.icon(.search, rect(cx + 11, y + 12.5, 15, 15), p.text_subtle);
+    const search_rad = search_box.h * 0.5;
+    try c.border(search_box, search_rad, p.surface, if (c.layout.focused == newtab_search_id) p.focus else p.border, 1);
+    try c.icon(.search, rect(cx + 14, y + 12.5, 15, 15), p.text_subtle);
     const has_query = std.mem.trim(u8, s.newtab_search.text(), " \t\r\n").len != 0;
     const go = rect(search_box.right() - 34, y + 6, 28, 28);
-    const input = search_box.inset(.{ .left = 26, .right = if (has_query) @as(f32, 38) else 6 });
+    const input = search_box.inset(.{ .left = 30, .right = if (has_query) @as(f32, 38) else 12 });
     const search_res = try w.textInput(c, newtab_search_id, input, &s.newtab_search, .{
         .placeholder = tr(lang, "Search or enter web address", "搜索或输入网址"),
         .font = .{ .px = 13 },
@@ -1524,7 +1529,7 @@ fn paintNewTabPage(c: *C, r: Rect, s: *State, tab: Record, sink: Sink) !void {
     for (shortcuts, 0..) |item, i| {
         const row = rect(x, y, width, 65);
         const hit = try c.control(w.childId(id("newtab.shortcut"), i), row, true);
-        if (hit.hovered) try c.box(row, 9, ui.glass.glassHoverBg(p));
+        if (hit.hovered) try c.box(row, 8, ui.glass.glassHoverBg(p));
         const glyph = rect(x + (width - 32) / 2, y + 6, 32, 32);
         try c.border(glyph, 8, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
         try c.icon(item.icon, glyph.inset(.all(8.5)), if (i < 3) p.accent else if (i == 4) p.text else p.icon_muted);

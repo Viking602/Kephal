@@ -26,7 +26,7 @@
     "protocol": 1,
     "control": {
       "enabled": true,
-      "revision": 1
+      "revision": 0
     },
     "policy": {
       "native_clone": true,
@@ -151,7 +151,7 @@
     {
       "method": "agenticfs.configure",
       "params": {
-        "enabled": true,
+        "enabled": false,
         "control_revision": 0
       }
     },

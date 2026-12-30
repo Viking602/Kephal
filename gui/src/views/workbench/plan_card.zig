@@ -232,7 +232,11 @@ fn planExpandTogglePill(f: *b.Frame, key: u64, r: b.R, open: bool, progress: f32
     const c = f.c;
     const p = c.palette;
     const label = if (open) f.s.tr("Collapse", "收起") else f.s.tr("Expand", "展开");
-    const width = 30 + try b.textWidth(c, label, 11, .medium);
+    const tw = try b.textWidth(c, label, 11, .medium);
+    const pad_x: f32 = 9;
+    const gap: f32 = 4;
+    const chev: f32 = 12;
+    const width = pad_x + tw + gap + chev + pad_x;
     const box = rect(r.right() - width, r.y + (r.h - 24) / 2, width, 24);
     const hovered = header_hit.hovered and box.contains(c.pointer);
     const pressed = header_hit.pressed and box.contains(c.pointer);
@@ -257,8 +261,9 @@ fn planExpandTogglePill(f: *b.Frame, key: u64, r: b.R, open: bool, progress: f32
         press.light,
     );
     const active = hovered or pressed;
-    try c.labelWeight(rect(box.x + 8, box.y, box.w - 22, box.h), label, 11, .medium, if (active) p.text else p.text_muted, false);
-    try b.live_shimmer.paintDownChevron(c, rect(box.right() - 19, box.y + (box.h - 12) / 2, 12, 12), progress, if (active) p.text else p.icon_muted);
+    const start_x = box.x + (box.w - (tw + gap + chev)) * 0.5;
+    try c.labelWeight(rect(start_x, box.y, tw + 1, box.h), label, 11, .medium, if (active) p.text else p.text_muted, false);
+    try b.live_shimmer.paintDownChevron(c, rect(start_x + tw + gap, box.y + (box.h - chev) / 2, chev, chev), progress, if (active) p.text else p.icon_muted);
     return box.x;
 }
 
@@ -270,7 +275,7 @@ fn inlineHeaderContent(f: *b.Frame, r: b.R, plan: PlanData, open: bool) !void {
     const running = plan.isTaskRunning(f);
     const tile_color = if (plan.failed > 0 or cancelled) p.danger else if (plan.allDone()) p.success else p.accent;
     const tile = rect(r.x, r.y + (r.h - 22) / 2, 22, 22);
-    try c.border(tile, 6.5, alpha(tile_color, if (p.dark) 0.18 else 0.11), alpha(tile_color, if (p.dark) 0.30 else 0.24), 1);
+    try c.border(tile, 6, alpha(tile_color, if (p.dark) 0.18 else 0.11), alpha(tile_color, if (p.dark) 0.30 else 0.24), 1);
     if (plan.allDone()) {
         try c.icon(.check, tile.inset(.all(4.5)), tile_color);
     } else if (cancelled) {

@@ -112,6 +112,16 @@ pub const Subscriber = struct {
     thread_id: []u8,
 };
 
+/// Resolve disk profiles before creating the IPC endpoint or opening any stores.
+/// Embedded callers may also select a non-persistent store.
+pub fn dataDirAlloc(a: Allocator, dir: []const u8) ![]u8 {
+    if (dir.len == 0 or std.mem.eql(u8, dir, ":memory:") or std.fs.path.isAbsolute(dir))
+        return a.dupe(u8, dir);
+    const cwd = try std.process.currentPathAlloc(workspace.sharedProcIo(), a);
+    defer a.free(cwd);
+    return std.fs.path.resolveAlloc(a, &.{ cwd, dir });
+}
+
 pub const Daemon = struct {
     allocator: Allocator,
     /// Live child processes share one spawn mutex and an allocator for argv, cwd and env.
@@ -121,6 +131,7 @@ pub const Daemon = struct {
     /// Read under actor_mu. New allocations also verify this durable revision
     /// just before publication, outside the actor.
     agenticfs: shared.protocol.AgenticFSControl = .{},
+    agenticfs_control_unavailable: bool = false,
     version: []const u8,
     build_id: []u8,
     self_exe: []u8,
@@ -186,22 +197,22 @@ pub const Daemon = struct {
     pub fn init(a: Allocator, data_dir: []const u8, version: []const u8, build_id: []const u8, self_exe: []const u8) !*Daemon {
         const self = try a.create(Daemon);
         errdefer a.destroy(self);
-        const dir_copy = try a.dupe(u8, data_dir);
+        const dir_copy = try dataDirAlloc(a, data_dir);
         errdefer a.free(dir_copy);
         const bid_copy = try a.dupe(u8, build_id);
         errdefer a.free(bid_copy);
         const exe_copy = try a.dupe(u8, self_exe);
         errdefer a.free(exe_copy);
-        var st = try Store.open(a, data_dir);
+        var st = try Store.open(a, dir_copy);
         errdefer st.close();
         st.reconcileOrphanedRunsOnStartup();
-        const def_settings = try config_store.load(a, data_dir, try st.cachedProjects());
+        const def_settings = try config_store.load(a, dir_copy, try st.cachedProjects());
         errdefer a.free(def_settings);
         // The disk catalog can supply models and account metadata. Availability is
         // verified against this process's environment on the first probe.
-        const def_probe = loadProbeMapJsonAlloc(a, data_dir) catch try a.dupe(u8, "{}");
+        const def_probe = loadProbeMapJsonAlloc(a, dir_copy) catch try a.dupe(u8, "{}");
         errdefer a.free(def_probe);
-        const rm = try relay_mod.RelayManager.init(a, data_dir, def_settings);
+        const rm = try relay_mod.RelayManager.init(a, dir_copy, def_settings);
         errdefer rm.deinit();
 
         self.* = .{
@@ -1136,34 +1147,6 @@ pub const Daemon = struct {
         if (atts.len > 0) a.free(atts);
     }
 
-    fn dupeOwnedAttachmentsAlloc(a: Allocator, atts: []const rt_core.OwnedAttachment) ![]rt_core.OwnedAttachment {
-        if (atts.len == 0) return &.{};
-        var out = try a.alloc(rt_core.OwnedAttachment, atts.len);
-        var filled: usize = 0;
-        errdefer {
-            for (out[0..filled]) |*att| att.deinit(a);
-            a.free(out);
-        }
-        for (atts, 0..) |att, i| {
-            const id = try a.dupe(u8, att.id);
-            errdefer a.free(id);
-            const name = try a.dupe(u8, att.name);
-            errdefer a.free(name);
-            const path = try a.dupe(u8, att.path);
-            errdefer a.free(path);
-            const mime = try a.dupe(u8, att.mime_type);
-            out[i] = .{
-                .id = id,
-                .name = name,
-                .path = path,
-                .mime_type = mime,
-                .size_bytes = att.size_bytes,
-            };
-            filled = i + 1;
-        }
-        return out;
-    }
-
     fn appendAskReply(a: Allocator, rb: *shared.json_raw.RawBuilder, first: *bool, reply: ?shared.protocol.QuestionReply) !void {
         const value = reply orelse return;
         const raw = try std.json.Stringify.valueAlloc(a, value, .{});
@@ -1414,6 +1397,47 @@ pub const Daemon = struct {
 
         const effective_rt = if (rt.len > 0) rt else "codex";
 
+        // Prepare everything owned by the worker before publishing a
+        // running turn. A failed copy cannot leave a workerless lease.
+        const worker_spec = if (spawn_worker) blk: {
+            const prefixed = if (prov_id.len == 0 and proj_id.len > 0)
+                try self.buildWorkspacePromptPrefixAlloc(a, proj_id, text)
+            else
+                null;
+            defer if (prefixed) |value| a.free(value);
+            const prompt = prefixed orelse text;
+            // Project settings can be keyed by a different path than the
+            // active worktree. Preserve both for the worker's skill scan.
+            const project_path = if (proj_id.len > 0 and (logical or worktree_str.len > 0))
+                try self.store.resolveWorkspaceDirAlloc(proj_id, "")
+            else
+                null;
+            defer if (project_path) |value| a.free(value);
+            break :blk try executor.LiveTurnSpec.create(a, .{
+                .thread_id = thread_id,
+                .run_id = run_id,
+                .writer_id = &writer_hex,
+                .epoch = epoch,
+                .runtime = effective_rt,
+                .model = model,
+                .effort = effort,
+                .permission_mode = perm,
+                .service_tier = tier,
+                .role = jsonGetStr(t_obj, "Role"),
+                .provider_id = prov_id,
+                .cwd = cwd_opt orelse "",
+                .project_path = project_path orelse "",
+                .workspace_token = workspace_token,
+                .prompt = prompt,
+                .user_offset = prompt.len - text.len,
+                .attachments = attachments,
+                .created_at = created,
+                .started_at = iso_now,
+                .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
+            });
+        } else null;
+        errdefer if (worker_spec) |spec| spec.destroy(a);
+
         // Reserve per-thread single-writer lease BEFORE persisting/spawning.
         {
             const lease_key = try a.dupe(u8, thread_id);
@@ -1496,57 +1520,13 @@ pub const Daemon = struct {
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true, .timeline = true }, thread_id, .run_upsert, run_json);
 
-        if (spawn_worker) {
-            // If this thread belongs to a multi-folder Workspace and this is the initial turn,
-            // prepend a concise folder map so every runtime knows all bound subfolders immediately.
-            var prompt_text: []u8 = undefined;
-            if (prov_id.len == 0) {
-                const pid_for_ws = jsonGetStr(t_obj, "ProjectID");
-                if (pid_for_ws.len > 0) {
-                    if (try self.buildWorkspacePromptPrefixAlloc(a, pid_for_ws, text)) |prefixed| {
-                        prompt_text = prefixed;
-                    } else {
-                        prompt_text = try a.dupe(u8, text);
-                    }
-                } else {
-                    prompt_text = try a.dupe(u8, text);
-                }
-            } else {
-                prompt_text = try a.dupe(u8, text);
-            }
-            const spec = try a.create(executor.LiveTurnSpec);
-            errdefer {
-                a.free(prompt_text);
-                a.destroy(spec);
-            }
-            spec.* = .{
-                .thread_id = try a.dupe(u8, thread_id),
-                .run_id = try a.dupe(u8, run_id),
-                .writer_id = try a.dupe(u8, &writer_hex),
-                .epoch = epoch,
-                .runtime = try a.dupe(u8, if (rt.len > 0) rt else "codex"),
-                .model = try a.dupe(u8, model),
-                .effort = try a.dupe(u8, effort),
-                .permission_mode = try a.dupe(u8, perm),
-                .service_tier = try a.dupe(u8, tier),
-                .role = try a.dupe(u8, jsonGetStr(t_obj, "Role")),
-                .provider_id = try a.dupe(u8, prov_id),
-                .cwd = try a.dupe(u8, cwd_opt orelse ""),
-                .workspace_token = try a.dupe(u8, workspace_token),
-                .prompt = prompt_text,
-                .user_offset = prompt_text.len - text.len,
-                .attachments = try dupeOwnedAttachmentsAlloc(a, attachments),
-                .created_at = try a.dupe(u8, created),
-                .started_at = try a.dupe(u8, iso_now),
-                .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
-            };
+        if (worker_spec) |spec| {
             _ = self.active_runs.fetchAdd(1, .acq_rel);
             if (std.Thread.spawn(shared.worker_thread, runWorkerEntry, .{ self, spec })) |worker_thr| {
                 worker_thr.detach();
             } else |_| {
                 _ = self.active_runs.fetchSub(1, .acq_rel);
-                spec.deinit(a);
-                a.destroy(spec);
+                spec.destroy(a);
                 _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
                 // Mark failed, append a visible timeline error, and broadcast RunFinished so
                 // neither the thread lease nor clients stay stuck on worker thread spawn failure.
@@ -2274,6 +2254,7 @@ pub const Daemon = struct {
 
     /// Broadcast a coalesced `PUSH_DELTA` frame directly to all persistent v2 subscribers!
     pub fn broadcastDelta(self: *Daemon, cutoff_seq: i64, mask: shared.frame.DomainMask, thread_id: []const u8, patch_kind: shared.frame.PatchKind, raw_patch: []const u8) void {
+        if (self.subscribers.items.len == 0) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         var enc: shared.frame.PushDeltaEncoder = .{};
         defer enc.deinit(self.allocator);
@@ -2325,6 +2306,7 @@ pub const Daemon = struct {
             "providers.fetch_models",
             "providers.detect_magpie",
             "extensions.skill.read",
+            "tool.skill_catalog",
             "extensions.pi_market.search",
             "tool.session_messages",
             "shutdown",
@@ -2446,26 +2428,24 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
     }
 
-    fn codexParent(self: *Daemon, a: Allocator, io: std.Io, run_id: []const u8) ![]const u8 {
-        // First turns may not have persisted a ProviderID yet. Copy the live
-        // binding while protected, and release both locks before any file I/O.
+    fn nativeParent(self: *Daemon, a: Allocator, io: std.Io, run_id: []const u8) !Store.NativeParent {
+        // First turns may not have persisted a ProviderID yet. Never hold
+        // the control lock across a SQLite query or any transcript I/O.
+        var live: Store.NativeParent = .{};
         {
             self.pid_mu.lockUncancelable(io);
             defer self.pid_mu.unlock(io);
             if (self.active_controls.getPtr(run_id)) |ctrl| {
-                if (ctrl.target != .codex) return "";
-                return a.dupe(u8, ctrl.codex_thread_id);
+                live.runtime = @tagName(ctrl.target);
+                if (ctrl.codex_thread_id.len > 0) {
+                    live.provider_id = try a.dupe(u8, ctrl.codex_thread_id);
+                    if (ctrl.target != .claude) return live;
+                }
             }
         }
-        const raw = blk: {
-            self.actor_mu.lockUncancelable(io);
-            defer self.actor_mu.unlock(io);
-            break :blk (try self.store.getRunJsonAlloc(run_id)) orelse return "";
-        };
-        defer self.allocator.free(raw);
-        const Binding = struct { Runtime: []const u8 = "", ProviderID: []const u8 = "" };
-        const run = try std.json.parseFromSliceLeaky(Binding, a, raw, shared.protocol.parse_options);
-        return if (std.mem.eql(u8, run.Runtime, "codex")) run.ProviderID else "";
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        return self.store.nativeParent(a, run_id, live);
     }
 
     fn historyPage(store: *Store, h: shared.protocol.HistoryParams) !RpcResult {
@@ -2525,13 +2505,19 @@ pub const Daemon = struct {
             const params = try shared.protocol.parse(shared.protocol.HistoryParams, a, params_json);
             defer params.deinit();
             const h = params.value;
-            if (h.CodexParentRunID) |run_id| {
+            if (h.NativeParentRunID orelse h.CodexParentRunID) |run_id| {
                 if (run_id.len == 0 or h.ThreadID.len == 0 or h.Compact or (h.Whole orelse false)) return error.InvalidParams;
                 var scratch = std.heap.ArenaAllocator.init(a);
                 defer scratch.deinit();
                 const temp = scratch.allocator();
-                const parent = try self.codexParent(temp, io, run_id);
-                const page = try @import("../runtime/codex_history.zig").history(temp, io, self.data_dir, parent, h);
+                const parent = try self.nativeParent(temp, io, run_id);
+                const settings = if (std.mem.eql(u8, parent.runtime, "claude")) try self.snapshotSettingsJsonAlloc() else null;
+                defer if (settings) |snap| self.allocator.free(snap);
+                const page = try @import("../runtime/native_history.zig").read(temp, .{
+                    .io = io,
+                    .data_dir = self.data_dir,
+                    .settings_json = settings orelse "",
+                }, parent, h);
                 return .{ .codec = .json, .body = try std.json.Stringify.valueAlloc(a, page, .{ .emit_null_optional_fields = false }) };
             }
             if (is_v2 and (h.Whole orelse false)) {
@@ -3704,7 +3690,12 @@ pub const Daemon = struct {
             const tid = tid_buf[0..24];
 
             const parent_token = jsonGetStr(p_obj, "ParentWorkspaceToken");
-            const allocation = try agentic.prepareLocked(self, a, pp.arena.allocator(), proj_obj, tid, raw_parent, eff_ws_mode, proj_commit, if (parent_token.len > 0) parent_token else null);
+            const allocation = try agentic.prepareLocked(self, a, pp.arena.allocator(), proj_obj, tid, raw_parent, .{
+                .mode = eff_ws_mode,
+                .head = proj_commit,
+                .inherited = norm_ws_in.len == 0,
+                .expected_parent = if (parent_token.len > 0) parent_token else null,
+            });
             const ws = allocation.ws;
             defer ws.deinit(a);
 
@@ -7295,6 +7286,19 @@ test "native Codex child history verifies the run, skips inherited context and r
     const unchanged = try Check.page(d, query);
     defer unchanged.deinit();
     try t.expect(unchanged.value.Entries == null and unchanged.value.CodexBytes == data.len);
+    // A previous refresh token must not mask a request for an older range.
+    query.Before = rows[3].Seq;
+    query.Limit = 2;
+    const older = try Check.page(d, query);
+    defer older.deinit();
+    try t.expect(older.value.HasOlder);
+    try t.expectEqualDeep(rows[1..3], older.value.Entries.?);
+    query.Before = older.value.Entries.?[0].Seq;
+    const first = try Check.page(d, query);
+    defer first.deinit();
+    try t.expect(!first.value.HasOlder);
+    try t.expectEqualDeep(rows[0..1], first.value.Entries.?);
+    query.Before = 0;
     try d.store.upsertRun("other", "t", "completed", 2,
         \\{"ID":"other","Runtime":"codex","ProviderID":"not-parent"}
     , "{}");
@@ -7302,6 +7306,52 @@ test "native Codex child history verifies the run, skips inherited context and r
     const other = try Check.page(d, query);
     defer other.deinit();
     try t.expect(other.value.Entries == null and other.value.CodexBytes == null);
+
+    // Runs without their own session must not borrow the current provider
+    // after switching runtimes, even if its ID happens to match the file.
+    try d.store.upsertRun("old", "t", "completed", 4,
+        \\{"ID":"old","ThreadID":"t","Runtime":"codex"}
+    , "{}");
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "",
+        \\{"ID":"t","Runtime":"claude","ProviderID":"parent"}
+    , "{}");
+    query.NativeParentRunID = "old";
+    const switched = try Check.page(d, query);
+    defer switched.deinit();
+    try t.expect(switched.value.Entries == null and switched.value.NativeBytes == null);
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "",
+        \\{"ID":"t","Runtime":"claude","ProviderID":"different","RuntimeSessions":{"codex":"parent"}}
+    , "{}");
+    query.NativeKnownBytes = 0;
+    const resumed = try Check.page(d, query);
+    defer resumed.deinit();
+    try t.expectEqualDeep(rows[2..4], resumed.value.Entries.?);
+    try t.expectEqual(data.len, resumed.value.NativeBytes.?);
+
+    // NativeParentRunID also routes AGY subagent transcripts by parent session ownership.
+    const agy_child = "155f0218-9066-4eda-93b6-2f79d5518ee6";
+    try d.store.upsertRun("agy-run", "t", "completed", 3,
+        \\{"ID":"agy-run","Runtime":"agy","ProviderID":"3f3095ca-54e1-4064-af15-ac39a0d57597"}
+    , "{}");
+    const agy_logs = "runtime-profiles/agy/state/brain/" ++ agy_child ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(t.io, agy_logs);
+    const agy_data =
+        \\{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-29T14:37:23Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=3f3095ca-54e1-4064-af15-ac39a0d57597 content=Inspect UI\n</SYSTEM_MESSAGE>"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T14:37:25Z","content":"UI looks clean."}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = agy_logs ++ "/transcript.jsonl", .data = agy_data });
+    var agy_q = shared.protocol.HistoryParams{ .ThreadID = agy_child, .NativeParentRunID = "agy-run" };
+    const agy_page = try Check.page(d, agy_q);
+    defer agy_page.deinit();
+    const agy_rows = agy_page.value.Entries orelse return error.MissingAgyDispatchHistory;
+    try t.expectEqual(@as(usize, 2), agy_rows.len);
+    try t.expectEqualStrings("Inspect UI", agy_rows[0].Text);
+    try t.expectEqualStrings("UI looks clean.", agy_rows[1].Text);
+    try t.expectEqual(@as(u64, agy_data.len), agy_page.value.NativeBytes.?);
+    agy_q.NativeKnownBytes = agy_data.len;
+    const agy_same = try Check.page(d, agy_q);
+    defer agy_same.deinit();
+    try t.expect(agy_same.value.Entries == null and agy_same.value.NativeBytes == agy_data.len);
 }
 
 test "interactive auth uses the selected Claude and DimAgent profiles" {

@@ -134,32 +134,42 @@ fn row(c: *C, i: usize, area: Rect) !void {
     else
         try fmt(ar, "{s} {s} · {s}", .{ s.tr("Last trigger", "上次触发"), job.last_local, last });
     try c.icon(.clock, rect(r.x + 2, r.y + 5, 18, 18), if (active or running) p.accent else p.icon_muted);
-    const name = rect(r.x + 30, r.y, r.w - 248, 27);
+    const btn_h: f32 = w.ControlMetrics.compact;
+    const btn_gap: f32 = w.ControlMetrics.glass_gap;
+    const del_r = rect(r.right() - btn_h, r.y, btn_h, btn_h);
+    const edit_r = rect(del_r.x - btn_gap - btn_h, r.y, btn_h, btn_h);
+    var next_right = edit_r.x - btn_gap;
+    const pause_w: f32 = 68;
+    const pause_r = rect(next_right - pause_w, r.y, pause_w, btn_h);
+    if (job.state != .finished) next_right = pause_r.x - btn_gap;
+    const run_w: f32 = 86;
+    const run_r = rect(next_right - run_w, r.y, run_w, btn_h);
+    const name = rect(r.x + 30, r.y, @max(0, run_r.x - (r.x + 30) - btn_gap), btn_h);
     try c.labelWeight(name, job.name, 14, .semibold, p.text, false);
     if (c.layout.focus_trap == null and name.contains(c.pointer)) try w.tooltip(c, name, job.prompt);
     const schedule = if (job.state == .finished) s.tr("One-time task", "单次任务") else try cadence(s, ar, job);
-    try c.label(rect(name.x, r.y + 30, r.w - 35, 21), try fmt(ar, "{s}  ·  {s}", .{ schedule, status }), 13, p.text, false);
+    try c.labelStyled(rect(name.x, r.y + 30, r.w - 35, 21), try fmt(ar, "{s}  ·  {s}", .{ schedule, status }), .{ .px = 13, .color = p.text, .tnum = true, .ellipsis = true });
     const result = rect(name.x, r.y + 54, r.w - 35, 20);
-    try c.label(result, last_run, 12, if (failed) p.warning else p.text_muted, false);
+    try c.labelStyled(result, last_run, .{ .px = 12, .color = if (failed) p.warning else p.text_muted, .tnum = true, .ellipsis = true });
     if (c.layout.focus_trap == null and eq(u8, job.last_status, "completed") and job.last_result.len != 0 and result.contains(c.pointer)) try w.tooltip(c, result, job.last_result);
-    if ((try w.button(c, w.childId(key, 0), rect(r.right() - 216, r.y, 86, 30), .{
+    if ((try w.button(c, w.childId(key, 0), run_r, .{
         .label = s.tr("Run now", "立即运行"),
         .variant = .ghost,
         .disabled = running or s.data.busy,
     })).clicked) s.emit(.{ .routine = .{ .action = .run, .value = job } });
-    if (job.state != .finished and (try w.button(c, w.childId(key, 1), rect(r.right() - 132, r.y, 68, 30), .{
+    if (job.state != .finished and (try w.button(c, w.childId(key, 1), pause_r, .{
         .label = if (active) s.tr("Pause", "暂停") else s.tr("Resume", "恢复"),
         .variant = .ghost,
         .disabled = s.data.busy,
     })).clicked) s.emit(.{ .routine = .{ .action = if (active) .pause else .@"resume", .value = job } });
-    if ((try w.iconButton(c, w.childId(key, 2), rect(r.right() - 62, r.y, 30, 30), .pencil, .{
+    if ((try w.iconButton(c, w.childId(key, 2), edit_r, .pencil, .{
         .tooltip = s.tr("Edit routine", "编辑例行任务"),
         .disabled = s.data.busy,
     })).clicked) {
         try s.routines.open(job);
         c.requestFrame();
     }
-    if ((try w.iconButton(c, w.childId(key, 3), rect(r.right() - 30, r.y, 30, 30), .trash, .{
+    if ((try w.iconButton(c, w.childId(key, 3), del_r, .trash, .{
         .tooltip = s.tr("Delete routine", "删除例行任务"),
         .disabled = s.data.busy,
     })).clicked) {
@@ -177,18 +187,19 @@ fn fields(c: *C, r: Rect, s: *bot.State) !void {
     const x = r.x + label;
     const width = r.w - label;
     const gap: f32 = if (r.h < 275) 42 else 52;
+    const field_h: f32 = w.ControlMetrics.regular;
     const names = [_]Str{ s.tr("Name", "任务名称"), s.tr("Schedule", "执行方式"), if (f.interval()) s.tr("Duration", "时长") else s.tr("Local time", "本机时间"), s.tr("Instructions", "任务内容") };
-    for (names, 0..) |name, i| try c.label(rect(r.x, r.y + @as(f32, @floatFromInt(i)) * gap, label - 6, 34), name, 13, p.text_muted, false);
+    for (names, 0..) |name, i| try c.label(rect(r.x, r.y + @as(f32, @floatFromInt(i)) * gap, label - 6, field_h), name, 13, p.text_muted, false);
     if (f.focus_name) {
         f.focus_name = false;
         c.layout.focused = id("bot.routine.name");
     }
-    _ = try w.textInput(c, id("bot.routine.name"), rect(x, r.y, width, 34), &f.name, .{
+    _ = try w.textInput(c, id("bot.routine.name"), rect(x, r.y, width, field_h), &f.name, .{
         .placeholder = s.tr("e.g. Project digest", "例如，项目进展简报"),
         .font = .{ .px = 13 },
         .read_only = s.data.busy,
     });
-    const kind = try w.segmentedControl(c, id("bot.routine.kind"), rect(x, r.y + gap, width, 34), &.{
+    const kind = try w.segmentedControl(c, id("bot.routine.kind"), rect(x, r.y + gap, width, field_h), &.{
         s.tr("After", "延时一次"),
         s.tr("Once at", "指定时间"),
         s.tr("Interval", "每隔"),
@@ -208,7 +219,7 @@ fn fields(c: *C, r: Rect, s: *bot.State) !void {
     }
     const when_y = r.y + 2 * gap;
     const unit_width: f32 = if (f.interval() or f.kind == .weekly) 132 else 0;
-    _ = try w.textInput(c, id("bot.routine.when"), rect(x, when_y, width - unit_width, 34), &f.when, .{
+    _ = try w.textInput(c, id("bot.routine.when"), rect(x, when_y, width - unit_width, field_h), &f.when, .{
         .placeholder = if (f.interval()) s.tr("Amount", "输入数值") else if (f.kind == .at) "YYYY-MM-DD HH:MM" else "HH:MM",
         .font = .{ .px = 13 },
         .read_only = s.data.busy,
@@ -216,7 +227,7 @@ fn fields(c: *C, r: Rect, s: *bot.State) !void {
     if (unit_width != 0) {
         const selected = if (f.interval()) &f.unit else &f.day;
         const options: []const Str = if (f.interval()) &.{ s.tr("Seconds", "秒"), s.tr("Minutes", "分钟"), s.tr("Hours", "小时") } else weekdays(s);
-        const pick = try w.dropdown(c, id("bot.routine.unit"), rect(r.right() - 124, when_y, 124, 34), options, selected.*, &f.menu);
+        const pick = try w.dropdown(c, id("bot.routine.unit"), rect(r.right() - 124, when_y, 124, field_h), options, selected.*, &f.menu);
         if (pick.changed and !s.data.busy) selected.* = pick.index;
     }
     _ = try w.textArea(c, id("bot.routine.prompt"), rect(x, r.y + 3 * gap, width, r.h - 3 * gap), &f.prompt, .{
@@ -236,16 +247,22 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
         .edit => if (f.target.len == 0) s.tr("Create routine", "创建例行任务") else s.tr("Edit routine", "编辑例行任务"),
         .remove => s.tr("Delete routine?", "删除例行任务？"),
     };
-    try c.box(rect(r.x, r.y, 34, 34), 10, p.accent_surface);
-    try c.icon(.clock, rect(r.x + 7, r.y + 7, 20, 20), p.accent);
-    try c.labelWeight(rect(r.x + 45, r.y, r.w - 265, 34), try fmt(c.temp(), "{s}  ·  {s}", .{ heading, item.name }), 17, .semibold, p.text, false);
-    if ((try w.iconButton(c, id("bot.routines.close"), rect(r.right() - 32, r.y, 32, 32), .x, .{ .tooltip = s.tr("Close", "关闭") })).clicked) {
+    const ctrl_h: f32 = w.ControlMetrics.regular;
+    const ctrl_gap: f32 = w.ControlMetrics.glass_gap;
+    const close_r = rect(r.right() - ctrl_h, r.y, ctrl_h, ctrl_h);
+    const add_w: f32 = 156;
+    const add_r = rect(close_r.x - ctrl_gap - add_w, r.y, add_w, ctrl_h);
+    try c.box(rect(r.x, r.y, ctrl_h, ctrl_h), 10, p.accent_surface);
+    try c.icon(.clock, rect(r.x + 7, r.y + 7, 18, 18), p.accent);
+    const title_right = if (f.mode == .list) add_r.x - 10 else close_r.x - 10;
+    try c.labelWeight(rect(r.x + 42, r.y, @max(0, title_right - (r.x + 42)), ctrl_h), try fmt(c.temp(), "{s}  ·  {s}", .{ heading, item.name }), 17, .semibold, p.text, false);
+    if ((try w.iconButton(c, id("bot.routines.close"), close_r, .x, .{ .tooltip = s.tr("Close", "关闭") })).clicked) {
         s.open = false;
         c.requestFrame();
     }
     const hint = s.tr("Uses local time and your model quota. Results appear in this chat.", "按本机时间执行，使用此 Bot 的模型额度，结果会发到当前对话。");
     if (f.mode == .list) {
-        if ((try w.button(c, id("bot.routines.add"), rect(r.right() - 202, r.y, 156, 34), .{
+        if ((try w.button(c, id("bot.routines.add"), add_r, .{
             .label = s.tr("Create routine", "创建例行任务"),
             .leading = .plus,
             .variant = .primary,
@@ -269,15 +286,17 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
     const oversized = job.name.len > 160 or job.prompt.len > bot.max_message_bytes;
     const invalid = if (f.interval()) job.seconds < (if (job.kind == .every) @as(i64, 10) else 1) or job.seconds > 366 * 86400 else job.time.len != (if (job.kind == .at) @as(usize, 16) else 5);
     const note = if (oversized) s.tr("Name or instructions too long.", "名称不能超过 160 字节，任务内容不能超过 32 KB。") else if (invalid and job.kind == .at) s.tr("Format YYYY-MM-DD HH:MM", "请按 YYYY-MM-DD HH:MM 填写未来时间") else if (invalid and f.interval()) s.tr("Minimum 1 s once or 10 s repeating. Maximum 366 days.", "延时最短 1 秒，重复间隔最短 10 秒，最长 366 天。") else if (invalid) s.tr("Use 24-hour time HH:MM", "请使用 24 小时制 HH:MM") else hint;
-    const y = r.bottom() - 34;
+    const y = r.bottom() - ctrl_h;
     if (!remove) try c.label(rect(r.x, y - 44, r.w, 23), note, 12, if (oversized or invalid) p.warning else p.text_muted, false);
     try w.divider(c, rect(r.x, y - 12, r.w, 1), false);
-    if ((try w.button(c, id("bot.routine.cancel"), rect(r.right() - 192, y, 82, 34), .{ .label = s.tr("Cancel", "取消"), .disabled = s.data.busy })).clicked) {
+    const confirm_r = rect(r.right() - 100, y, 100, ctrl_h);
+    const cancel_r = rect(confirm_r.x - ctrl_gap - 82, y, 82, ctrl_h);
+    if ((try w.button(c, id("bot.routine.cancel"), cancel_r, .{ .label = s.tr("Cancel", "取消"), .disabled = s.data.busy })).clicked) {
         if (s.data.state.routines.len == 0) s.open = false else f.showList();
         if (s.data.error_message.len != 0) s.emit(.refresh);
         c.requestFrame();
     }
-    if ((try w.button(c, id("bot.routine.confirm"), rect(r.right() - 100, y, 100, 34), .{
+    if ((try w.button(c, id("bot.routine.confirm"), confirm_r, .{
         .label = if (remove) s.tr("Delete", "确认删除") else if (f.target.len == 0) s.tr("Create", "创建") else s.tr("Save", "保存"),
         .variant = if (remove) .danger else .primary,
         .disabled = s.data.busy or (!remove and (oversized or invalid or job.name.len == 0 or job.prompt.len == 0)),

@@ -209,15 +209,16 @@ pub fn header(f: *b.Frame, r: b.R, live_glass: bool) !void {
     const tw = @min(r.w * 0.46, 2 + try b.textWidth(c, item.name, 13.5, .semibold));
     const pill_h: f32 = @min(30, inner_h);
     const pill_r = pill_h / 2;
-    const pill = rect(r.x + (r.w - tw - 44) / 2, inner_y + (inner_h - pill_h) * 0.5, tw + 44, pill_h);
+    const av: f32 = @min(20, @max(14, pill_h - 10));
+    const pill_w = 6 + av + 7 + tw + 11;
+    const pill = rect(r.x + (r.w - pill_w) / 2, inner_y + (inner_h - pill_h) * 0.5, pill_w, pill_h);
     const hit = try c.control(b.id("bot.identity"), pill, true);
     try b.ui.glass.paintLiquidButton(c, pill, pill_r, .glass, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
-    const av: f32 = @min(20, @max(14, pill_h - 10));
     try avatar(f, rect(pill.x + 6, pill.y + (pill.h - av) * 0.5, av, av), item);
-    try c.labelWeight(rect(pill.x + 12 + av, pill.y, tw, pill.h), item.name, 13.5, .semibold, b.ui.glass.buttonInk(p, .glass, false), false);
+    try c.labelWeight(rect(pill.x + 6 + av + 7, pill.y, tw, pill.h), item.name, 13.5, .semibold, b.ui.glass.buttonInk(p, .glass, false), false);
     if (hit.clicked) try f.emit(.toggle_workspace_pane);
     if (hit.hovered) try w.tooltip(c, pill, s.tr("Bot details", "Bot 详情"));
-    const btn_sz: f32 = @min(30, inner_h);
+    const btn_sz: f32 = @min(w.ControlMetrics.compact, inner_h);
     const btn_y = inner_y + (inner_h - btn_sz) * 0.5;
     const copy = rect(r.right() - btn_sz - 12, btn_y, btn_sz, btn_sz);
     if ((try w.iconButton(c, b.id("bot.copy.chat"), copy, .copy, .{
@@ -232,7 +233,7 @@ pub fn header(f: *b.Frame, r: b.R, live_glass: bool) !void {
         }
         try f.emit(.{ .copy_text = chat.items });
     }
-    if (!s.bot_details_visible and try panelButton(c, b.id("bot.settings"), rect(copy.x - btn_sz - 4, btn_y, btn_sz, btn_sz), .settings, s.tr("Bot settings", "Bot 设置"))) try f.emit(.{ .bot_panel = .settings });
+    if (!s.bot_details_visible and try panelButton(c, b.id("bot.settings"), rect(copy.x - btn_sz - w.ControlMetrics.glass_gap, btn_y, btn_sz, btn_sz), .settings, s.tr("Bot settings", "Bot 设置"))) try f.emit(.{ .bot_panel = .settings });
 }
 
 pub fn welcome(f: *b.Frame, r: b.R) !void {
@@ -345,7 +346,7 @@ fn detailRow(c: *b.C, i: usize, area: b.R) !void {
         title = b.fallback(thread.title, s.tr("Untitled thread", "未命名线程"));
         subtitle = thread.agent;
         const hit = try c.control(b.keyId(b.id("bot.source"), thread.id), tile, true);
-        if (hit.hovered or hit.focused) try c.box(tile, 9, p.surface_hover);
+        if (hit.hovered or hit.focused) try c.box(tile, 8, p.surface_hover);
         if (hit.clicked) try f.emit(.{ .select_thread = .{ .project = thread.project_id, .thread = thread.id } });
     } else {
         const a = f.bot_activity[i];
@@ -360,7 +361,7 @@ fn detailRow(c: *b.C, i: usize, area: b.R) !void {
         icon = if (waiting) .circle_pause else if (running) .history else if (issue) .x else if (a.start.routine_id.len != 0) .clock else .check;
         const hit = try c.control(b.keyId(b.id("bot.activity.turn"), a.start.id), tile, true);
         if (hit.hovered or hit.focused) {
-            try c.box(tile, 9, p.surface_hover);
+            try c.box(tile, 8, p.surface_hover);
             try w.tooltip(c, tile, try std.fmt.allocPrint(c.temp(), "{s}\n{s}", .{ title, subtitle }));
         }
         if (hit.clicked) {
@@ -396,8 +397,8 @@ pub fn details(f: *b.Frame, r: b.R) !void {
     try c.scene.pushClip(c.pixels(inner), 13 * c.scale);
     defer c.scene.popClip() catch unreachable;
     const x = r.x + r.w / 2;
-    if (try panelButton(c, b.id("bot.info.settings"), rect(r.x + 12, r.y + 11, 34, 34), .settings, s.tr("Bot settings", "Bot 设置"))) try f.emit(.{ .bot_panel = .settings });
-    if (try panelButton(c, b.id("bot.info.close"), rect(r.right() - 46, r.y + 11, 34, 34), .x, s.tr("Close details", "关闭详情"))) try f.emit(.toggle_workspace_pane);
+    if (try panelButton(c, b.id("bot.info.settings"), rect(r.x + 12, r.y + 12, 32, 32), .settings, s.tr("Bot settings", "Bot 设置"))) try f.emit(.{ .bot_panel = .settings });
+    if (try panelButton(c, b.id("bot.info.close"), rect(r.right() - 44, r.y + 12, 32, 32), .x, s.tr("Close details", "关闭详情"))) try f.emit(.toggle_workspace_pane);
     const small = r.h < 560;
     const size: f32 = if (small) 48 else 64;
     const top = r.y + if (small) @as(f32, 34) else 60;
@@ -435,10 +436,12 @@ pub fn details(f: *b.Frame, r: b.R) !void {
         const jobs = s.bots.state.routines;
         const first = if (jobs.len == 0) null else jobs[0];
         const heading = if (first == null) s.tr("Suggestions", "建议") else try std.fmt.allocPrint(c.temp(), "{s}  {d}", .{ s.tr("Routines", "例行任务"), jobs.len });
-        try c.labelWeight(rect(content.x + 6, content.y, content.w - 74, 24), heading, 12, .medium, p.text_muted, false);
-        if (first != null and (try w.button(c, b.id("bot.manage.routines"), rect(content.right() - 70, content.y - 3, 74, 30), .{
+        const manage_lbl = s.tr("Manage", "管理");
+        const manage_w = @ceil(24 + try b.textWidth(c, manage_lbl, 12, b.weight(560)));
+        try c.labelWeight(rect(content.x + 6, content.y, @max(0, content.w - manage_w - 10), 28), heading, 12, .medium, p.text_muted, false);
+        if (first != null and (try w.button(c, b.id("bot.manage.routines"), rect(content.right() - manage_w, content.y, manage_w, 28), .{
             .variant = .ghost,
-            .label = s.tr("Manage", "管理"),
+            .label = manage_lbl,
         })).clicked) try f.emit(.{ .bot_panel = .routines });
         const ready = !item.invalidated and item.model.model_id.len != 0;
         const card = rect(content.x, content.y + 32, content.w, if (first != null) 54 else 46);
@@ -461,13 +464,15 @@ pub fn details(f: *b.Frame, r: b.R) !void {
         section_y = card.bottom() + 15;
         f.bot_activity = try activities(c.temp(), s.bots.state);
     }
-    const section = rect(content.x + 6, section_y, content.w - 12, 30);
+    const section = rect(content.x + 6, section_y, content.w - 6, 28);
     const caption = if (s.bot_library) s.tr("Project threads", "项目线程") else s.tr("Recent activity", "最近动态");
-    try c.labelWeight(section.inset(.{ .right = 72 }), caption, 12, .medium, p.text_muted, false);
+    const tasks_lbl = if (s.bot_library) s.tr("Browse", "查看全部") else s.tr("Delegated", "派单记录");
+    const tasks_w = @ceil(24 + try b.textWidth(c, tasks_lbl, 12, b.weight(560)));
+    try c.labelWeight(rect(section.x, section.y, @max(0, section.w - tasks_w - 6), section.h), caption, 12, .medium, p.text_muted, false);
     const panel: Panel = if (s.bot_library) .threads else .tasks;
-    if ((try w.button(c, b.id("bot.open.tasks"), rect(section.right() - 70, section.y, 76, 30), .{
+    if ((try w.button(c, b.id("bot.open.tasks"), rect(content.right() - tasks_w, section.y, tasks_w, 28), .{
         .variant = .ghost,
-        .label = if (s.bot_library) s.tr("Browse", "查看全部") else s.tr("Delegated", "派单记录"),
+        .label = tasks_lbl,
     })).clicked) try f.emit(.{ .bot_panel = panel });
     const count = if (s.bot_library) s.bots.state.threads.len else f.bot_activity.len;
     const list = rect(content.x, section.bottom() + 4, content.w + 6, @max(0, content.bottom() - section.bottom() - 4));

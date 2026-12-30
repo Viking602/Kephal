@@ -5,6 +5,8 @@ const Str = []const u8;
 
 pub const Event = enum { none, delegate, peer, control, wait, status };
 
+pub const agySpawnBody = @import("shared").agy_transcript.spawnBody;
+
 // Runtimes differ in case, underscore and hyphen spelling (filePath/File_Path).
 pub fn nameIs(s: Str, expected: Str) bool {
     if (std.mem.startsWith(u8, s, "_") != std.mem.startsWith(u8, expected, "_")) return false;
@@ -103,6 +105,23 @@ fn activityEvent(text: Str) Event {
     };
 }
 
+fn swarmEvent(text: Str) Event {
+    const Swarm = struct { action: Str = "" };
+    var bytes: [512]u8 = undefined;
+    var stack = std.heap.FixedBufferAllocator.init(&bytes);
+    // ACP appends output to the call. Read exactly one argument object,
+    // leaving both plain output and any subsequent JSON untouched.
+    var scanner = std.json.Scanner.initCompleteInput(stack.allocator(), text);
+    defer scanner.deinit();
+    const sw = std.json.innerParse(Swarm, stack.allocator(), &scanner, .{
+        .ignore_unknown_fields = true,
+        .max_value_len = text.len,
+        .allocate = .alloc_if_needed,
+    }) catch return .control;
+    if (nameIs(sw.action, "add")) return .delegate;
+    return .control;
+}
+
 pub fn classify(kind: Str, title: Str, text: Str) Event {
     if (std.mem.eql(u8, kind, "subagent")) return .delegate;
     if (std.mem.eql(u8, kind, "peer") or std.mem.eql(u8, kind, "handoff")) return .peer;
@@ -112,13 +131,14 @@ pub fn classify(kind: Str, title: Str, text: Str) Event {
     if (std.mem.startsWith(u8, title, "Shell · ")) return .none;
     const op = operation(title, text);
     if (nameIs(op, "subAgentActivity")) return activityEvent(text);
+    if (nameIs(op, "swarm")) return swarmEvent(text);
     const collab = std.ascii.startsWithIgnoreCase(op, "collab:");
     const name = if (collab) op["collab:".len..] else op;
-    if (oneOf(name, &.{ "agent", "task", "spawn_agent", "delegate_task", "subagent", "subagent_start", "invoke_subagent", "run_subagent", "spawn_subagent" })) return .delegate;
+    if (oneOf(name, &.{ "agent", "task", "spawn_agent", "delegate_task", "subagent", "subagent_start", "invoke_subagent", "run_subagent", "spawn_subagent", "run_workflow" })) return .delegate;
     if (oneOf(name, &.{ "send_message", "message_send" })) return .peer;
     if (oneOf(name, &.{ "wait", "wait_agent", "subagent_wait" })) return .wait;
     if (nameIs(name, "subagent_status")) return .status;
-    if (collab or oneOf(name, &.{ "list_agents", "subagent_cancel", "subagent_close", "subagent_followup", "close_agent", "manage_subagents", "send_input", "taskoutput" })) return .control;
+    if (collab or oneOf(name, &.{ "list_agents", "subagent_cancel", "subagent_close", "subagent_followup", "close_agent", "resume_agent", "manage_subagents", "define_subagent", "send_input", "taskoutput" })) return .control;
     return .none;
 }
 
@@ -146,5 +166,14 @@ test "only tool identities can delegate, never command text, output, argument na
     try expect(Event.status, classify("tool", "mcp__kephal__subagent_status", ""));
     try expect(Event.control, classify("tool", "mcp__kephal__subagent_close", ""));
     try expect(Event.control, classify("tool", "manage_subagents", "{\"Action\":\"kill\",\"ConversationIds\":[\"c1\"]}"));
+    try expect(Event.delegate, classify("tool", "swarm", "{\"action\":\"add\",\"name\":\"worker\",\"brief\":\"Check\"}"));
+    try expect(Event.delegate, classify("tool", "swarm", "{\"action\":\"add\",\"brief\":\"nested } brace\"}\nstarted"));
+    try expect(Event.delegate, classify("tool", "swarm", "{\"action\":\"add\"}\n{\"action\":\"kill\"}"));
+    try expect(Event.control, classify("tool", "swarm", "{\"action\":\"kill\"}\n{\"action\":\"add\"}"));
+    try expect(Event.control, classify("tool", "swarm", "{\"action\":\nnot-json"));
+    try expect(Event.control, classify("tool", "swarm", "{\"action\":\"kill\",\"name\":\"worker\"}"));
+    try expect(Event.delegate, classify("tool", "run_workflow", "{\"Description\":\"Audit\"}"));
+    try expect(Event.control, classify("tool", "define_subagent", "{\"Name\":\"reviewer\"}"));
+    try expect(Event.control, classify("tool", "resume_agent", "{\"id\":\"c1\"}"));
     try expect(Event.none, classify("tool", "call_mcp_tool", "{\"Arguments\":"));
 }

@@ -4,11 +4,11 @@ const std = @import("std");
 const shared = @import("shared");
 const profile = @import("codex_profile.zig");
 const wire = shared.protocol;
+const native = @import("native_history.zig");
+const bounded = native.bounded;
 const A = std.mem.Allocator;
 const Str = []const u8;
 const field = shared.fields.string;
-const max_bytes = 8 * 1024 * 1024;
-const max_rows = 240;
 
 fn same(x: Str, y: Str) bool {
     return std.mem.eql(u8, x, y);
@@ -70,21 +70,16 @@ fn visibleText(a: A, v: std.json.Value) !Str {
     return out.items;
 }
 
-fn bounded(raw: Str, limit: usize) Str {
-    if (raw.len <= limit) return raw;
-    var end = limit;
-    while (end > 0 and raw[end] & 0xc0 == 0x80) end -= 1;
-    return raw[0..end];
-}
-
 // Borrow the tail buffer and the request arena. Only parse response items,
 // since event_msg repeats the same text and calls in another format.
-fn project(a: A, body: Str, agent_path: Str, id: Str, limit: usize, truncated: bool) !wire.History {
+fn project(a: A, window: native.Window, id: Str) ![]wire.Entry {
     var entries: std.ArrayList(wire.Entry) = .empty;
     var tools: std.StringHashMapUnmanaged(usize) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, body, '\n');
+    var lines = std.mem.tokenizeScalar(u8, window.body, '\n');
     const Record = struct { timestamp: Str = "", type: Str, payload: std.json.Value };
     while (lines.next()) |line| {
+        const first = entries.items.len;
+        defer window.number(line, entries.items[first..]);
         if (std.mem.indexOf(u8, line, "\"response_item\"") == null) continue;
         const row = std.json.parseFromSliceLeaky(Record, a, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_if_needed }) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -108,7 +103,6 @@ fn project(a: A, body: Str, agent_path: Str, id: Str, limit: usize, truncated: b
             .ThreadID = id,
             .Runtime = "codex",
             .ID = field(p, "id"),
-            .Seq = @intCast(entries.items.len + 1),
             .StartedAt = row.timestamp,
             .Status = "completed",
         };
@@ -116,10 +110,10 @@ fn project(a: A, body: Str, agent_path: Str, id: Str, limit: usize, truncated: b
             const role = field(p, "role");
             if (same(kind, "agent_message")) {
                 // Only include messages addressed to this child or authored by it.
-                if (agent_path.len == 0) continue;
-                if (same(field(p, "recipient"), agent_path)) {
+                if (window.agent_path.len == 0) continue;
+                if (same(field(p, "recipient"), window.agent_path)) {
                     e.Kind = "input";
-                } else if (same(field(p, "author"), agent_path)) {
+                } else if (same(field(p, "author"), window.agent_path)) {
                     e.Kind = "assistant";
                 } else continue;
             } else if (same(role, "assistant")) {
@@ -142,8 +136,7 @@ fn project(a: A, body: Str, agent_path: Str, id: Str, limit: usize, truncated: b
         } else continue;
         try entries.append(a, e);
     }
-    const start = entries.items.len -| limit;
-    return .{ .Entries = entries.items[start..], .HasOlder = truncated or start > 0 };
+    return entries.items;
 }
 
 fn read(a: A, io: std.Io, file: std.Io.File, parent: Str, params: wire.HistoryParams) !wire.History {
@@ -154,7 +147,7 @@ fn read(a: A, io: std.Io, file: std.Io.File, parent: Str, params: wire.HistoryPa
     // Bound its allocation separately and stream past inherited records below.
     var first = std.Io.Writer.Allocating.init(a);
     defer first.deinit();
-    _ = try r.streamDelimiterLimit(&first.writer, '\n', .limited(max_bytes));
+    _ = try r.streamDelimiterLimit(&first.writer, '\n', .limited(native.max_bytes));
     if (r.bufferedLen() == 0) return .{};
     r.toss(1);
     const header = std.json.parseFromSliceLeaky(Header, a, first.written(), shared.protocol.parse_options) catch return .{};
@@ -162,25 +155,16 @@ fn read(a: A, io: std.Io, file: std.Io.File, parent: Str, params: wire.HistoryPa
     const spawn = meta.source.subagent.thread_spawn;
     if (!same(header.type, "session_meta") or !same(meta.id, params.ThreadID) or
         !same(spawn.parent_thread_id, parent) or !same(meta.parent_thread_id orelse parent, parent)) return .{};
-    if (params.CodexKnownBytes == size) return .{ .CodexBytes = size };
-    // This ordinal counts JSONL records *after* the outer session_meta.
-    // Never guess where a copied parent conversation ends.
+    const verified = native.Verified{ .params = params, .revision = size };
+    // Check fork metadata before allowing a cache hit.
     const inherited = meta.subagent_history_start_ordinal orelse if (meta.forked_from_id != null) return .{} else 0;
+    if (verified.cached()) |hit| return hit;
     for (0..inherited) |_| _ = try r.discardDelimiterInclusive('\n');
-    const from = reader.logicalPos();
-    const start = @max(from, size -| max_bytes);
-    if (start >= size) return .{};
-    const bytes = try a.alloc(u8, @intCast(size - start));
-    const n = try file.readPositionalAll(io, bytes, start);
-    const body = if (start > from) bytes[(std.mem.indexOfScalar(u8, bytes[0..n], '\n') orelse return .{}) + 1 .. n] else bytes[0..n];
-    const limit: usize = if (params.Limit > 0) @intCast(@min(max_rows, params.Limit)) else max_rows;
-    var page = try project(a, body, spawn.agent_path, meta.id, limit, start > from);
-    page.CodexBytes = start + n;
-    return page;
+    return verified.jsonl(a, io, file, reader.logicalPos(), spawn.agent_path, project);
 }
 
 pub fn history(a: A, io: std.Io, data_dir: Str, parent: Str, params: wire.HistoryParams) !wire.History {
-    if (!validId(params.ThreadID) or parent.len == 0 or same(params.ThreadID, parent)) return .{};
+    if (!validId(params.ThreadID) or !native.validPair(parent, params.ThreadID)) return .{};
     const file = openRollout(a, io, data_dir, params.ThreadID) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => return .{},
         else => return err,

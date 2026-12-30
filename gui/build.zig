@@ -477,6 +477,22 @@ pub fn build(b: *std.Build) void {
     }
     b.step("perf-bench", "Run automated CPU and live-GPU performance benchmarks").dependOn(&run_bench.step);
 
+    const snapshot_mod = b.createModule(.{
+        .root_source_file = b.path("src/snapshot_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    if (os_tag == .macos) addMacOsSdk(b, snapshot_mod, macos_sdk);
+    snapshot_mod.addImport("app", app_mod.import_table.get("app").?);
+    snapshot_mod.addImport("shared", shared.module("shared"));
+    const snapshot_exe = b.addExecutable(.{ .name = "kephal-snapshot-bench", .root_module = snapshot_mod });
+    const snapshot_run = b.addRunArtifact(snapshot_exe);
+    snapshot_run.stdio = .inherit;
+    if (b.option([]const u8, "history-snapshot-dir", "Directory of synthetic frames from daemon bench-history")) |dir|
+        snapshot_run.addArg(dir);
+    b.step("bench-snapshot", "Replay synthetic v2 frames through local IPC, GUI decode and store merge").dependOn(&snapshot_run.step);
+
     const mem_mod = b.createModule(.{
         .root_source_file = b.path("src/memory_bench.zig"),
         .target = target,

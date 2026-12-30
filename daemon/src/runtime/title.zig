@@ -590,6 +590,8 @@ fn runCodexTitle(a: Allocator, exe: []const u8, data_dir: []const u8, model: []c
         "-c",
         "features.hooks=false",
         "-c",
+        "skills.include_instructions=false",
+        "-c",
         sqlite_home,
     };
 
@@ -813,6 +815,7 @@ fn runClaudeTitle(a: Allocator, exe: []const u8, model: []const u8, cwd: []const
         "stream-json",
         "--verbose",
         "--no-session-persistence",
+        "--disable-slash-commands",
         "--permission-mode",
         "plan",
         "--strict-mcp-config",

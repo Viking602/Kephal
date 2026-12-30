@@ -143,9 +143,7 @@ fn dropBorrow(db: afs.Db, base: Base) !void {
         std.mem.indexOfNone(u8, base.ref[prefix.len..][0..32], "0123456789abcdef") != null)
         return error.UnknownBaseOwner;
     const path = base.source.path;
-    if (try fs.inode(path) != base.source.inode or try fs.inode(base.source.common_dir) != base.source.common_inode or
-        !eq(try git.cmd(db.a, path, &.{ "rev-parse", "--path-format=absolute", "--git-common-dir" }), base.source.common_dir))
-        return error.AgenticBaseUnavailable;
+    try base.source.checkBorrowedRoot(db.a);
     if ((try git.run(db.a, path, &.{ "symbolic-ref", "-q", base.ref })).exit_code != 1) return error.UnknownBaseOwner;
     const ref = try git.run(db.a, path, &.{ "rev-parse", "-q", "--verify", base.ref });
     if (ref.exit_code == 1) return; // Already released before interruption.

@@ -2396,17 +2396,20 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
     const p = c.palette;
     const lang = s.language;
     const is_pr = s.hub_tab == .pull_requests;
-    try w.badge(c, rect(r.x + 10, r.y + 8, 52, 18), item.status.label(lang), item.status.tone());
+    const status_lbl = item.status.label(lang);
+    const status_w: f32 = @max(48, @ceil((try c.text.measure(status_lbl, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 14);
+    try w.badge(c, rect(r.x + 10, r.y + 8, status_w, 18), status_lbl, item.status.tone());
 
     // Right-side status chips on row 1 (CI check summary + Current branch)
     var right_x = r.right() - 10;
+    const title_x = r.x + 10 + status_w + 8;
     if (is_pr and item.check_summary.len > 0 and !std.ascii.eqlIgnoreCase(item.check_summary, "none")) {
         const ci_fail = std.ascii.eqlIgnoreCase(item.check_summary, "fail") or std.ascii.eqlIgnoreCase(item.check_summary, "failure");
         const ci_pass = std.ascii.eqlIgnoreCase(item.check_summary, "pass") or std.ascii.eqlIgnoreCase(item.check_summary, "success");
         const ci_lbl = if (ci_fail) tr(lang, "Failed", "失败") else if (ci_pass) tr(lang, "Checks ✓", "检查 ✓") else tr(lang, "Pending", "进行中");
         const ci_tone: w.Tone = if (ci_fail) .danger else if (ci_pass) .success else .warning;
         const ci_w: f32 = @ceil((try c.text.measure(ci_lbl, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 12;
-        if (right_x - ci_w > r.x + 140) {
+        if (right_x - ci_w > title_x + 72) {
             right_x -= ci_w;
             try w.badge(c, rect(right_x, r.y + 8, ci_w, 18), ci_lbl, ci_tone);
             right_x -= 4;
@@ -2415,14 +2418,14 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
     if (is_pr and item.is_current_branch) {
         const cur_lbl = tr(lang, "Current branch", "当前分支");
         const cur_w: f32 = @ceil((try c.text.measure(cur_lbl, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 12;
-        if (right_x - cur_w > r.x + 140) {
+        if (right_x - cur_w > title_x + 72) {
             right_x -= cur_w;
             try w.badge(c, rect(right_x, r.y + 8, cur_w, 18), cur_lbl, .accent);
             right_x -= 6;
         }
     }
 
-    try c.labelStyled(rect(r.x + 68, r.y + 5, @max(0, right_x - (r.x + 68)), 22), item.title, .{ .px = 13, .weight = w.numericWeight(560), .color = p.text, .ellipsis = true });
+    try c.labelStyled(rect(title_x, r.y + 5, @max(0, right_x - title_x), 22), item.title, .{ .px = 13, .weight = w.numericWeight(560), .color = p.text, .ellipsis = true });
 
     // Row 2: PR branch + diff delta (or Issue labels)
     const has_branch = is_pr and item.head_ref.len > 0;
@@ -2495,10 +2498,10 @@ pub fn checkStatus(ch: protocol.GitHubCheck) Status {
 fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
-    try c.border(r.inset(.all(6)), 10, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
+    try c.border(r.inset(.all(6)), 12, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1);
     const inner = r.inset(.all(14));
-    try c.labelWeight(rect(inner.x, inner.y, inner.w - 30, 24), tr(lang, "Create Pull Request", "创建拉取请求"), 14.5, .semibold, p.text, false);
-    if ((try w.iconButton(c, ids.pr_create_cancel, rect(inner.right() - 26, inner.y, 26, 26), .x, .{ .tooltip = tr(lang, "Close", "关闭") })).clicked) {
+    try c.labelWeight(rect(inner.x, inner.y, inner.w - 36, 28), tr(lang, "Create Pull Request", "创建拉取请求"), 14.5, .semibold, p.text, false);
+    if ((try w.iconButton(c, ids.pr_create_cancel, rect(inner.right() - 28, inner.y, 28, 28), .x, .{ .tooltip = tr(lang, "Close", "关闭") })).clicked) {
         s.create_pr_open = false;
         c.requestFrame();
         return;
@@ -2603,7 +2606,7 @@ fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail
             const card_h: f32 = 72 + hunk_h + comments_h;
             const card = rect(area.x, y, area.w, card_h);
             if (card.bottom() >= area.y and card.y <= area.bottom()) {
-                try c.border(card, 9, p.surface, if (th.IsResolved) p.border_subtle else ui.theme.withAlpha(p.warning, 0.45), 1);
+                try c.border(card, 12, p.surface, if (th.IsResolved) p.border_subtle else ui.theme.withAlpha(p.warning, 0.45), 1);
                 const loc = try std.fmt.allocPrint(c.temp(), "{s}:{d}", .{ th.Path, if (th.Line > 0) th.Line else th.OriginalLine });
                 try c.labelStyled(rect(card.x + 8, card.y + 6, @max(0, card.w - 110), 20), loc, .{ .px = 11.5, .mono = true, .color = p.accent });
                 const res_id = w.childId(id("hub.thread.resolve"), ti);
@@ -2614,7 +2617,7 @@ fn paintPRConversation(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail
                 var ty = card.y + 30;
                 if (th.DiffHunk.len > 0) {
                     const hr = rect(card.x + 8, ty, card.w - 16, 38);
-                    try c.box(hr, 5, p.code_bg);
+                    try c.box(hr, 6, p.code_bg);
                     try c.labelStyled(hr.inset(.symmetric(6, 4)), th.DiffHunk, .{ .px = 11, .mono = true, .color = p.text_muted });
                     ty += 42;
                 }
@@ -2668,9 +2671,9 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
             fail_count,
             tr(lang, "failed", "失败"),
         });
-        try c.labelWeight(rect(area.x, y + 4, @max(0, area.w - 154), 22), sum_txt, 12.5, .medium, if (fail_count > 0) p.danger else p.success, false);
+        try c.labelStyled(rect(area.x, y + 3, @max(0, area.w - 156), 22), sum_txt, .{ .px = 12.5, .weight = .medium, .color = if (fail_count > 0) p.danger else p.success, .tnum = true, .ellipsis = true });
         if (fail_count > 0) {
-            if ((try w.button(c, ids.agent_fix_all, rect(area.right() - 148, y, 148, 26), .{ .variant = .primary, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体一键修复") })).clicked) {
+            if ((try w.button(c, ids.agent_fix_all, rect(area.right() - 148, y, 148, 28), .{ .variant = .primary, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体一键修复") })).clicked) {
                 sink.emit(.{ .github_agent_fix = .{ .pr_number = pr.Number, .kind = .check } });
             }
         }
@@ -2696,7 +2699,7 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
                 }
                 c.requestFrame();
             }
-            try c.border(card, 9, if (hit.hovered) ui.glass.glassHoverBg(p) else ui.glass.glassCardFill(p), if (failed) ui.theme.withAlpha(p.danger, 0.45) else ui.glass.glassCardBorder(p), 1);
+            try c.border(card, 12, if (hit.hovered) ui.glass.glassHoverBg(p) else ui.glass.glassCardFill(p), if (failed) ui.theme.withAlpha(p.danger, 0.45) else ui.glass.glassCardBorder(p), 1);
             const tone: w.Tone = if (failed) .danger else if (passed) .success else .warning;
             const icon: w.IconId = if (failed) .circle_alert else if (passed) .check_circle else .clock;
             try c.icon(icon, rect(card.x + 10, card.y + 16, 16, 16), if (failed) p.danger else if (passed) p.success else p.warning);
@@ -2704,7 +2707,7 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
             const sub = if (ch.Workflow.len > 0) ch.Workflow else ch.Summary;
             try c.label(rect(card.x + 32, card.y + 26, @max(0, card.w - 172), 18), if (sub.len > 0) sub else ch.Status, 11, p.text_muted, false);
             if (failed) {
-                if ((try w.button(c, w.childId(id("pr.check.fix"), ci), rect(card.right() - 128, card.y + 12, 120, 26), .{ .variant = .accent_pill, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体修复") })).clicked) {
+                if ((try w.button(c, w.childId(id("pr.check.fix"), ci), rect(card.right() - 128, card.y + 11, 120, 28), .{ .variant = .accent_pill, .leading = .sparkles, .label = tr(lang, "Fix with Agent", "智能体修复") })).clicked) {
                     sink.emit(.{ .github_agent_fix = .{ .pr_number = pr.Number, .check_name = ch.Name, .run_id = ch.RunID, .kind = .check } });
                 }
             } else {
@@ -2713,7 +2716,7 @@ fn paintPRChecksTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, s
             }
             if (expanded) {
                 const log_r = rect(card.x + 8, card.y + 52, card.w - 16, 88);
-                try c.box(log_r, 6, p.code_bg);
+                try c.box(log_r, 8, p.code_bg);
                 const text = if (log_res) |lr|
                     (if (lr.Error.len > 0) lr.Error else if (lr.Log.len > 0) lr.Log else tr(lang, "Empty log output.", "日志输出为空。"))
                 else
@@ -2748,7 +2751,7 @@ fn paintPRFilesTab(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, si
         const row = rect(area.x, y, area.w, 34);
         if (row.bottom() >= area.y and row.y <= area.bottom()) {
             const hit = try c.control(w.childId(id("pr.file"), fi), row, true);
-            if (hit.hovered) try c.box(row, 6, ui.glass.glassHoverBg(p));
+            if (hit.hovered) try c.box(row, 8, ui.glass.glassHoverBg(p));
             if (hit.clicked) sink.emit(.{ .open_file = f.Path });
             const st = if (f.Status.len > 0) f.Status[0..1] else "M";
             const tone: w.Tone = switch (st[0]) {
@@ -2887,18 +2890,20 @@ fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !R
         .checks => tr(lang, "Back", "返回"),
     };
     const compact = nav.w < 398;
-    const back_w = if (compact) @as(f32, 26) else 28 + (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = .medium }, 0)).width / c.scale;
-    const back = rect(nav.x - 4, nav.y + 1, back_w, 26);
+    const btn_h: f32 = w.ControlMetrics.compact;
+    const btn_gap: f32 = w.ControlMetrics.glass_gap;
+    const back_w = if (compact) btn_h else 28 + (try c.text.measure(label, .{ .px = 12 * c.scale, .weight = .medium }, 0)).width / c.scale;
+    const back = rect(nav.x - 4, nav.y, back_w, btn_h);
     const hit = try c.control(ids.detail_back, back, true);
-    if (hit.hovered) try c.box(back, 7, c.palette.surface_hover);
-    try c.icon(.chevron_left, rect(back.x + 4, back.y + 6, 14, 14), c.palette.text_muted);
+    if (hit.hovered) try c.box(back, 8, c.palette.surface_hover);
+    try c.icon(.chevron_left, rect(back.x + (if (compact) @as(f32, 7) else 4), back.y + 7, 14, 14), c.palette.text_muted);
     if (!compact) try c.labelWeight(back.inset(.{ .left = 21 }), label, 12, .medium, c.palette.text_muted, false);
-    try c.labelStyled(rect(back.right() + 5, nav.y, @min(72, @max(0, nav.right() - back.right() - 137)), 28), try std.fmt.allocPrint(c.temp(), "#{d}", .{key.number}), .{ .px = 12, .mono = true, .weight = .medium, .color = c.palette.text_muted });
+    try c.labelStyled(rect(back.right() + 6, nav.y, @min(72, @max(0, nav.right() - back.right() - 152)), btn_h), try std.fmt.allocPrint(c.temp(), "#{d}", .{key.number}), .{ .px = 12, .mono = true, .weight = .medium, .color = c.palette.text_muted, .tnum = true });
     if (key.kind == .checks) return nav.inset(.{ .top = 34 });
     var x = nav.right();
     if (key.kind == .issues) {
-        x -= 28;
-        const more = rect(x, nav.y, 28, 28);
+        x -= btn_h;
+        const more = rect(x, nav.y, btn_h, btn_h);
         const more_hit = try w.iconButton(c, ids.issue_more, more, .ellipsis, .{ .tooltip = tr(lang, "More", "更多") });
         if (more_hit.clicked) s.issue_more = !s.issue_more;
         if (s.issue_more or w.popoverMounted(c, ids.issue_menu)) {
@@ -2916,32 +2921,35 @@ fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !R
                 } else sink.emit(.{ .github_close = key });
             }
         }
+        x -= btn_gap;
     }
-    x -= 30;
-    const refresh = rect(x, nav.y, 28, 28);
     const load = s.detail_load;
-    if (load.status == .loading) {
-        const delay = load.started + 0.12 - c.now;
-        if (delay > 0 and load.started > 0) {
-            try c.region(ids.hub_loading, refresh, false, .default);
-            c.scheduleWake(delay);
-        } else {
-            _ = try w.button(c, ids.hub_loading, refresh, .{ .variant = .ghost, .loading = true });
-        }
-    } else if (load.status == .failed) {
+    if (load.status == .failed) {
         const width: f32 = if (compact) 54 else 120;
-        x -= width - 28;
-        if ((try w.button(c, ids.hub_retry, rect(x, nav.y, width, 28), .{ .label = if (compact) tr(lang, "Retry", "重试") else tr(lang, "Failed · Retry", "加载失败 · 重试"), .variant = .secondary })).clicked) sink.emit(.{ .github_detail = key });
-    } else if ((try w.iconButton(c, ids.hub_refresh, refresh, .refresh, .{ .tooltip = tr(lang, "Refresh", "刷新") })).clicked) sink.emit(.{ .github_detail = key });
-    if (item.url.len != 0 and x - back.right() > 110) {
-        x -= 30;
-        if ((try w.iconButton(c, id("hub.open"), rect(x, nav.y, 28, 28), .external_link, .{ .tooltip = tr(lang, "Open on GitHub", "在 GitHub 打开") })).clicked) try ui.platform.openUrl(s.allocator, item.url);
+        x -= width;
+        if ((try w.button(c, ids.hub_retry, rect(x, nav.y, width, btn_h), .{ .label = if (compact) tr(lang, "Retry", "重试") else tr(lang, "Failed · Retry", "加载失败 · 重试"), .variant = .secondary })).clicked) sink.emit(.{ .github_detail = key });
+    } else {
+        x -= btn_h;
+        const refresh = rect(x, nav.y, btn_h, btn_h);
+        if (load.status == .loading) {
+            const delay = load.started + 0.12 - c.now;
+            if (delay > 0 and load.started > 0) {
+                try c.region(ids.hub_loading, refresh, false, .default);
+                c.scheduleWake(delay);
+            } else {
+                _ = try w.button(c, ids.hub_loading, refresh, .{ .variant = .ghost, .loading = true });
+            }
+        } else if ((try w.iconButton(c, ids.hub_refresh, refresh, .refresh, .{ .tooltip = tr(lang, "Refresh", "刷新") })).clicked) sink.emit(.{ .github_detail = key });
     }
-    const narrow = compact or x - back.right() < 182;
+    if (item.url.len != 0 and x - back.right() > 118) {
+        x -= btn_gap + btn_h;
+        if ((try w.iconButton(c, id("hub.open"), rect(x, nav.y, btn_h, btn_h), .external_link, .{ .tooltip = tr(lang, "Open on GitHub", "在 GitHub 打开") })).clicked) try ui.platform.openUrl(s.allocator, item.url);
+    }
+    const narrow = compact or x - back.right() < 190;
     if (key.kind == .pull_requests) {
         const watched = s.watched_prs.contains(key.number);
         const text = if (watched) tr(lang, "Watching", "监控中") else tr(lang, "Watch", "监控");
-        const toggle = if (narrow) try w.iconButton(c, ids.watch_pr, rect(x - 30, nav.y, 28, 28), .eye, .{ .active = watched, .tooltip = text }) else try w.button(c, ids.watch_pr, rect(x - 98, nav.y, 92, 28), .{ .variant = if (watched) .accent_pill else .subtle, .leading = .eye, .label = text });
+        const toggle = if (narrow) try w.iconButton(c, ids.watch_pr, rect(x - btn_gap - btn_h, nav.y, btn_h, btn_h), .eye, .{ .active = watched, .tooltip = text }) else try w.button(c, ids.watch_pr, rect(x - btn_gap - 92, nav.y, 92, btn_h), .{ .variant = if (watched) .accent_pill else .subtle, .leading = .eye, .label = text });
         if (toggle.clicked) {
             if (watched) _ = s.watched_prs.remove(key.number) else try s.watched_prs.put(s.allocator, key.number, {});
             sink.emit(.{ .github_watch_pr = .{ .number = key.number, .watch = !watched } });
@@ -2949,7 +2957,7 @@ fn detailNav(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, sink: Sink) !R
         }
     } else {
         const text = tr(lang, "Work on Issue", "处理议题");
-        const work = if (narrow) try w.iconButton(c, id("issue.work"), rect(x - 30, nav.y, 28, 28), .sparkles, .{ .tooltip = text }) else try w.button(c, id("issue.work"), rect(x - 128, nav.y, 122, 28), .{ .leading = .sparkles, .label = text, .variant = .accent_pill });
+        const work = if (narrow) try w.iconButton(c, id("issue.work"), rect(x - btn_gap - btn_h, nav.y, btn_h, btn_h), .sparkles, .{ .tooltip = text }) else try w.button(c, id("issue.work"), rect(x - btn_gap - 122, nav.y, 122, btn_h), .{ .leading = .sparkles, .label = text, .variant = .accent_pill });
         if (work.clicked) sink.emit(.{ .github_agent_fix = .{ .pr_number = key.number, .kind = .issue } });
     }
     return nav.inset(.{ .top = 35 });
@@ -3061,7 +3069,7 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
             else => 118,
         };
         const tw = @min(area.right() - x, if (i == 2) preferred else @min(preferred, area.w / 3));
-        tile.* = rect(x + 1, area.y + 3, @max(0, tw - 2), area.h - 6);
+        tile.* = rect(x + 1, area.y + 3, @max(0, tw - 2), @max(0, area.h - 10));
         x += tw;
     }
     const enabled: usize = if (available) tiles.len else 1;
@@ -3080,11 +3088,11 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
         if (i >= enabled) _ = try c.control(w.childId(ids.pr_detail_tabs, i), tab, false);
         const active = choice.index == i;
         if (!active and hit.hovered and c.pressed == null) try c.box(tab, tab.h / 2, hov_bg);
-        if (hit.focused and c.focus_visible) try c.border(tab, tab.h / 2, @splat(0), p.focus, 1 / c.scale);
+        try c.focusRing(hit.focused, tab, tab.h / 2);
         const content_mark = c.scene.items.items.len;
         const content_clip = c.scene.clips.items.len;
         const color = if (active or hit.hovered) p.text else p.text_muted;
-        try c.labelWeight(tab, text, 12.5, if (active) .semibold else .medium, color, true);
+        try c.labelStyled(tab, text, .{ .px = 12.5, .weight = if (active) .semibold else .medium, .align_x = .center, .color = color, .tnum = true, .ellipsis = true });
         choice.lens.magnify(c, tab, content_mark, content_clip);
     }
     var end = area.right();
@@ -3315,17 +3323,18 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
         s.selected_item = null;
     }
     const new_pr_w: f32 = if (s.hub_tab == .pull_requests) @min(86, r.w * 0.25) else 0;
-    const refresh_w: f32 = 30;
+    const hub_btn_h: f32 = w.ControlMetrics.compact;
+    const hub_gap: f32 = w.ControlMetrics.glass_gap;
     const show_checks = s.hub_tab == .checks;
     if (s.hub_tab != .issues and (show_checks or s.checks.len > 0)) {
-        if ((try w.button(c, w.childId(ids.hub_tabs, 2), rect(r.x + 8, r.y + 7, @min(116, r.w * 0.35), 28), .{ .variant = .ghost, .label = if (show_checks) tr(lang, "Back to PRs", "返回 PR") else tr(lang, "CI checks", "CI 检查") })).clicked) {
+        if ((try w.button(c, w.childId(ids.hub_tabs, 2), rect(r.x + 8, r.y + 7, @min(116, r.w * 0.35), hub_btn_h), .{ .variant = .ghost, .label = if (show_checks) tr(lang, "Back to PRs", "返回 PR") else tr(lang, "CI checks", "CI 检查") })).clicked) {
             s.hub_tab = if (show_checks) .pull_requests else .checks;
             s.create_pr_open = false;
             s.hub_list.scrollTo(0);
             c.requestFrame();
         }
     }
-    const refresh = rect(r.right() - 8 - refresh_w - (if (new_pr_w > 0) new_pr_w + 4 else 0), r.y + 6, refresh_w, 30);
+    const refresh = rect(r.right() - 8 - hub_btn_h - (if (new_pr_w > 0) new_pr_w + hub_gap else 0), r.y + 7, hub_btn_h, hub_btn_h);
     const list_load: HubLoad = if (show_checks) .{} else s.listLoad(s.hub_tab).*;
     if (s.items().len != 0 and list_load.status == .loading) {
         _ = try w.button(c, ids.hub_loading, refresh, .{ .variant = .ghost, .loading = true });
@@ -3336,7 +3345,7 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
         sink.emit(.{ .github_refresh = s.hub_tab });
     }
     if (new_pr_w > 0) {
-        if ((try w.button(c, ids.new_pr, rect(r.right() - 8 - new_pr_w, r.y + 6, new_pr_w, 30), .{ .variant = if (s.create_pr_open) .secondary else .primary, .leading = .plus, .label = tr(lang, "New PR", "新建 PR") })).clicked) {
+        if ((try w.button(c, ids.new_pr, rect(r.right() - 8 - new_pr_w, r.y + 7, new_pr_w, hub_btn_h), .{ .variant = if (s.create_pr_open) .secondary else .primary, .leading = .plus, .label = tr(lang, "New PR", "新建 PR") })).clicked) {
             s.create_pr_open = !s.create_pr_open;
             if (s.create_pr_open and s.pr_head.text().len == 0 and s.log.current_branch.len > 0) {
                 try s.pr_head.setText(s.log.current_branch);
@@ -3410,6 +3419,7 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
         sink.emit(.{ .github_query = .{ .kind = s.hub_tab, .state = @tagName(s.hub_state), .query = std.mem.trim(u8, s.hub_search.text(), " \t\r\n") } });
     }
 
+    try c.divider(rect(r.x, f_top + 33, r.w, 1));
     const body = rect(r.x, f_top + 34, r.w, @max(0, r.bottom() - (f_top + 34)));
     if (s.create_pr_open) {
         try paintCreatePRForm(c, body, s, sink);

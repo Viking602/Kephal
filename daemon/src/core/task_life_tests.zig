@@ -66,6 +66,29 @@ const Runner = struct {
     gate: std.atomic.Value(bool) = .init(true),
     worker_turns: std.atomic.Value(u32) = .init(0),
 
+    fn runFixture(self: *Runner, d: *Daemon, spec: *executor.LiveTurnSpec) !void {
+        // The hook replaces the executor. Follow its actual checkout path
+        // before touching files, including for a parked AgenticFS worker.
+        try @import("agentic.zig").prepareTurn(d, spec);
+        const raw = blk: {
+            d.actor_mu.lockUncancelable(io());
+            defer d.actor_mu.unlock(io());
+            break :blk try d.store.getThreadJsonAlloc(spec.thread_id) orelse return error.NotFound;
+        };
+        defer d.store.allocator.free(raw);
+        const thread = try std.json.parseFromSlice(std.json.Value, d.allocator, raw, .{});
+        defer thread.deinit();
+        if (field(thread, "TaskID").len == 0) return;
+        try std.testing.expect(spec.cwd.len > 0 and !std.mem.eql(u8, spec.cwd, spec.project_path));
+        var waited: u32 = 0;
+        while (!self.gate.load(.acquire) and waited < 4000) : (waited += 1) sleepMs(5);
+        const n = self.worker_turns.fetchAdd(1, .acq_rel) + 1;
+        try writeFile(spec.cwd, "fixture.txt", "integration ready\n");
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "round-{d}.txt", .{n});
+        try writeFile(spec.cwd, name, "done\n");
+    }
+
     fn turn(ctx: ?*anyopaque, d: *Daemon, spec: *executor.LiveTurnSpec) void {
         const self: *Runner = @ptrCast(@alignCast(ctx.?));
         defer {
@@ -73,16 +96,10 @@ const Runner = struct {
             d.allocator.destroy(spec);
             _ = d.active_runs.fetchSub(1, .acq_rel);
         }
-        const worker = std.mem.indexOf(u8, spec.cwd, "worktrees") != null;
-        if (worker) {
-            var waited: u32 = 0;
-            while (!self.gate.load(.acquire) and waited < 4000) : (waited += 1) sleepMs(5);
-            const n = self.worker_turns.fetchAdd(1, .acq_rel) + 1;
-            writeFile(spec.cwd, "fixture.txt", "integration ready\n") catch {};
-            var name_buf: [32]u8 = undefined;
-            const name = std.fmt.bufPrint(&name_buf, "round-{d}.txt", .{n}) catch "round.txt";
-            writeFile(spec.cwd, name, "done\n") catch {};
-        }
+        const state: []const u8 = if (self.runFixture(d, spec)) |_| "completed" else |err| blk: {
+            std.debug.print("task fixture failed: {s}\n", .{@errorName(err)});
+            break :blk "failed";
+        };
         {
             d.actor_mu.lockUncancelable(io());
             defer d.actor_mu.unlock(io());
@@ -91,10 +108,10 @@ const Runner = struct {
                 if (std.json.parseFromSlice(std.json.Value, d.allocator, raw, .{})) |p| {
                     defer p.deinit();
                     var v = p.value;
-                    v.object.put(p.arena.allocator(), "State", .{ .string = "completed" }) catch {};
+                    v.object.put(p.arena.allocator(), "State", .{ .string = state }) catch {};
                     if (std.json.Stringify.valueAlloc(d.allocator, v, .{})) |json| {
                         defer d.allocator.free(json);
-                        d.store.updateRunJson(spec.run_id, "completed", json) catch {};
+                        d.store.updateRunJson(spec.run_id, state, json) catch {};
                         _ = d.store.emitEvent("RunFinished", "test", spec.thread_id, spec.run_id, @intCast(spec.epoch), null) catch {};
                     } else |_| {}
                 } else |_| {}
@@ -106,7 +123,7 @@ const Runner = struct {
 
 const Env = struct {
     a: Allocator,
-    root: []u8,
+    root: [:0]u8,
     front: []u8,
     back: []u8,
     d: *Daemon,
@@ -115,16 +132,17 @@ const Env = struct {
     source: []u8 = &.{},
     target: []u8 = &.{},
 
+    fn createRoot(a: Allocator) ![:0]u8 {
+        // Native workspaces reject Git ancestors. The build cache lives in
+        // the source checkout on CI, so keep the daemon data outside it.
+        return @import("../test_tmp.zig").createDirAlloc(a, io(), "task-life");
+    }
+
     fn create(a: Allocator) !*Env {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const base = try tmp.dir.realPathFileAlloc(io(), ".", a);
-        defer a.free(base);
-        // tmp.cleanup removes the random dir; the env owns a sibling dir.
-        const root = try std.fmt.allocPrint(a, "{s}-life", .{base});
-        errdefer a.free(root);
         const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io(), root);
+        const root = try createRoot(a);
+        errdefer a.free(root);
+        errdefer cwd.deleteTree(io(), root) catch {};
         const data = try std.fs.path.join(a, &.{ root, "data" });
         defer a.free(data);
         try cwd.createDirPath(io(), data);
@@ -151,10 +169,12 @@ const Env = struct {
         d.settings_json = settings;
 
         const env = try a.create(Env);
+        errdefer a.destroy(env);
         env.* = .{ .a = a, .root = root, .front = front, .back = back, .d = d, .subs = subs };
         d.turn_runner_hook = Runner.turn;
         d.turn_runner_hook_ctx = &env.runner;
         env.source = try env.session(front, "Front");
+        errdefer a.free(env.source);
         env.target = try env.session(back, "Back");
         return env;
     }
@@ -267,11 +287,37 @@ fn intField(p: std.json.Parsed(std.json.Value), key: []const u8) i64 {
 
 const check_cmd = "grep -qx 'integration ready' fixture.txt";
 
+test "task fixture roots remain independent when an earlier fixture is still present" {
+    const t = std.testing;
+    const cwd = std.Io.Dir.cwd();
+    const first = try Env.createRoot(t.allocator);
+    defer t.allocator.free(first);
+    defer cwd.deleteTree(io(), first) catch {};
+    const second = try Env.createRoot(t.allocator);
+    defer t.allocator.free(second);
+    defer cwd.deleteTree(io(), second) catch {};
+    try t.expect(!std.mem.eql(u8, first, second));
+    try cwd.access(io(), first, .{});
+    try cwd.access(io(), second, .{});
+}
+
 test "handoff task runs queued -> implementing -> verifying -> ready -> accepted" {
+    try verifyHandoff(true);
+}
+
+test "a handoff still verifies a Git worktree when AgenticFS is disabled" {
+    try verifyHandoff(false);
+}
+
+fn verifyHandoff(managed: bool) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     const env = try Env.create(a);
     defer env.destroy();
+    if (!managed) {
+        const off = try env.call("agenticfs.configure", "disable", .{ .enabled = false });
+        off.deinit();
+    }
     env.runner.gate.store(false, .release);
 
     const request = .{ .SourceThreadID = env.source, .TargetThreadID = env.target, .Title = "Integration", .Request = "Complete the fixture", .Contract = "fixed contract", .Check = check_cmd, .WakeSource = true };
@@ -312,6 +358,9 @@ test "handoff task runs queued -> implementing -> verifying -> ready -> accepted
     defer ev.deinit();
     try std.testing.expectEqualStrings("verification", field(ev, "Kind"));
     try std.testing.expect(std.mem.indexOf(u8, field(ev, "Content"), "\"Passed\":true") != null);
+    const evidence = try std.json.parseFromSlice(std.json.Value, a, field(ev, "Content"), .{});
+    defer evidence.deinit();
+    try std.testing.expectEqual(@as(usize, if (managed) 64 else 0), field(evidence, "WorkspaceToken").len);
 
     // Mailbox: the request reached the target, the result reached the source,
     // and the source got one wake turn.
@@ -373,7 +422,9 @@ test "Claude review requests a revision, the worker revises, and the task become
     // revision that the review requests then waits in the queue.
     try env.waitState(id, "reviewing");
     env.runner.gate.store(false, .release);
-    const busy = try env.call("run.send", "", .{ .ThreadID = worker, .Text = "Unrelated question" });
+    const current = try env.query("SELECT data FROM threads WHERE id=?", worker);
+    defer current.deinit();
+    const busy = try env.call("run.send", "", .{ .ThreadID = worker, .WorkspaceToken = field(current, "WorkspaceToken"), .Text = "Unrelated question" });
     defer busy.deinit();
     try writeFile(env.root, "go", "1\n");
     try env.waitState(id, "queued");
@@ -511,5 +562,9 @@ test "run.check refuses the worker session of a task" {
     defer created.deinit();
     const id = field(created, "ID");
     try env.waitState(id, "ready");
-    try std.testing.expectError(error.Conflict, env.call("run.check", "", .{ .ThreadID = field(created, "WorkerThreadID"), .Text = "true" }));
+    const worker = field(created, "WorkerThreadID");
+    const current = try env.query("SELECT data FROM threads WHERE id=?", worker);
+    defer current.deinit();
+    try std.testing.expectError(error.StaleWorkspaceBinding, env.call("run.check", "", .{ .ThreadID = worker, .Text = "true" }));
+    try std.testing.expectError(error.Conflict, env.call("run.check", "", .{ .ThreadID = worker, .WorkspaceToken = field(current, "WorkspaceToken"), .Text = "true" }));
 }

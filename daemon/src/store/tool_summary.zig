@@ -1,13 +1,17 @@
-//! A wire-only projection of finished tool results. Keep the stored bytes
-//! and every unrecognized field. Never truncate commands, plans, interactive
-//! prompts, delegations or edit payloads used to build other cards.
+//! Display projections are opt-in. Keep the original bytes in the timeline.
+//! Only a settled Shell command with an equivalent workbench label can
+//! defer its full script. Plans, interactions and edit payloads stay intact.
 const std = @import("std");
 const shared = @import("shared");
+const sqlite = @import("../c_libs.zig").sqlite;
 const Allocator = std.mem.Allocator;
-pub const threshold = 4 << 10;
+pub const threshold = 1 << 10;
+const output_threshold = 4 << 10;
+const shell = shared.shell_preview.title_prefix;
+pub const oversized = shared.karc.window_bytes;
 
 const Field = enum { ID, Seq, Kind, Status, Title, Text, OutputHead, OutputTail, DetailDeferred };
-const Range = struct { start: usize, end: usize, text: bool };
+const Range = struct { start: usize, end: usize, field: Field };
 
 fn string(raw: []const u8) []const u8 {
     if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return "";
@@ -56,6 +60,17 @@ fn header(raw: []const u8) []const u8 {
     return "";
 }
 
+// A long script can dwarf stdout. Preserve the shell wrapper and its
+// complete display command. Check the resulting label with the same parser
+// the GUI uses, including quoted pipelines and setup commands.
+fn commandLabel(a: Allocator, encoded: []const u8) !?[]const u8 {
+    if (encoded.len > oversized) return null;
+    const title = try shared.timeline_json.parseLeaky([]const u8, a, encoded, .{});
+    if (title.len < threshold) return null;
+    const short = try shared.shell_preview.compactTitle(a, title, 512) orelse return null;
+    return try std.json.Stringify.valueAlloc(a, short, .{});
+}
+
 /// Returning null passes the original record through. Scan complete tokens,
 /// not substrings in user-controlled JSON. Nested keys and output containing
 /// an escaped "Status" cannot turn a running tool into a finished one.
@@ -66,7 +81,9 @@ fn project(a: Allocator, raw: []const u8) !?[]u8 {
     if (try src.next() != .object_begin) return null;
     var seen: std.enums.EnumSet(Field) = .empty;
     var title: []const u8 = "";
-    var large: [3]Range = undefined;
+    var command: ?[]const u8 = null;
+    var running = false;
+    var large: [4]Range = undefined;
     var count: usize = 0;
     while (true) {
         const key = try src.next();
@@ -82,14 +99,25 @@ fn project(a: Allocator, raw: []const u8) !?[]u8 {
         const value = raw[start..end];
         switch (field) {
             .Kind => if (!std.mem.eql(u8, value, "\"tool\"")) return null,
-            .Status => if (!oneOf(string(value), &.{ "completed", "complete", "failed", "error", "cancelled", "canceled", "done", "success", "succeeded" })) return null,
+            .Status => {
+                const status = string(value);
+                running = oneOf(status, &.{ "running", "inProgress" });
+                if (!running and !oneOf(status, &.{ "completed", "complete", "failed", "error", "cancelled", "canceled", "interrupted", "done", "success", "succeeded" })) return null;
+            },
             .ID => if (string(value).len == 0) return null,
             .Seq => if (ty != .number or (std.fmt.parseInt(i64, value, 10) catch return null) <= 0) return null,
-            .Title => title = string(value),
+            .Title => {
+                title = string(value);
+                if (title.len >= threshold and std.mem.startsWith(u8, title, shell)) {
+                    command = value;
+                    large[count] = .{ .start = start, .end = end, .field = field };
+                    count += 1;
+                }
+            },
             .DetailDeferred => return null,
             .Text, .OutputHead, .OutputTail => {
-                if (ty != .string or value.len < threshold + 2) continue;
-                large[count] = .{ .start = start + 1, .end = end - 1, .text = field == .Text };
+                if (ty != .string or value.len <= 2) continue;
+                large[count] = .{ .start = start + 1, .end = end - 1, .field = field };
                 count += 1;
             },
         }
@@ -97,12 +125,27 @@ fn project(a: Allocator, raw: []const u8) !?[]u8 {
     const close = src.scanner.cursor - 1;
     if (count == 0 or try src.next() != .end_of_document or isSubagentResult(title)) return null;
     for ([_]Field{ .Kind, .Status, .Seq, .ID }) |field| if (!seen.contains(field)) return null;
+    // Older releases could leave a giant command marked inProgress after
+    // a crash. Preserve its status and fetch the original only on expansion.
+    if (running and (raw.len <= oversized or !isOutput(title))) return null;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const label = if (!running and command != null) try commandLabel(scratch.allocator(), command.?) else null;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
     var pos: usize = 0;
     for (large[0..count]) |r| {
-        const args = if (r.text) header(raw[r.start..r.end]) else "";
-        if (r.text and !isOutput(title) and !(args.len != 0 and std.mem.indexOf(u8, title, " / ") != null)) continue;
+        if (r.field == .Title) {
+            const short = label orelse continue;
+            try buf.appendSlice(a, raw[pos..r.start]);
+            try buf.appendSlice(a, short);
+            pos = r.end;
+            continue;
+        }
+        // Once a script is deferred, its result is fetched in the same read.
+        if (label == null and r.end - r.start < output_threshold) continue;
+        const args = if (r.field == .Text) header(raw[r.start..r.end]) else "";
+        if (r.field == .Text and !isOutput(title) and !(args.len != 0 and std.mem.indexOf(u8, title, " / ") != null)) continue;
         try buf.appendSlice(a, raw[pos..r.start]);
         try buf.appendSlice(a, args);
         pos = r.end;
@@ -118,6 +161,22 @@ pub fn summary(a: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+}
+
+/// SQLite materializes a selected BLOB before sqlite3_step returns. Read
+/// oversized tools from a separate summary table to avoid overflow pages.
+pub fn indexSummary(db: *sqlite.Db, a: Allocator, id: []const u8, raw: []const u8) !void {
+    if (raw.len < threshold) return;
+    const small = try summary(a, raw) orelse return;
+    defer a.free(small);
+    if (small.len > oversized or (raw.len <= oversized and small.len + 512 > raw.len)) return;
+    const sql = "INSERT OR REPLACE INTO timeline_tool_summaries(entry_id,summary) VALUES(?,?)";
+    var stmt: ?*sqlite.Stmt = null;
+    if (sqlite.sqlite3_prepare_v2(db, sql, -1, &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+    defer _ = sqlite.sqlite3_finalize(stmt.?);
+    try sqlite.bindText(stmt.?, 1, id);
+    try sqlite.bindBlob(stmt.?, 2, small);
+    if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
 }
 
 test "summary keeps arguments and nested fields, and only folds completed large tools" {
@@ -184,5 +243,26 @@ test "large Kephal delegation results keep child IDs and reports in timeline sum
         const projected = try summary(a, raw);
         defer if (projected) |bytes| a.free(bytes);
         try std.testing.expect(projected == null);
+    }
+}
+
+test "only equivalent settled shell labels can defer a long script" {
+    const t = std.testing;
+    const a = t.allocator;
+    const filler: [1800]u8 = @splat('x');
+    const body = "bash -lc 'umask 077; export LONG=" ++ filler ++ "; cd /src && rg name'";
+    for ([_][]const u8{ shell ++ body, "File " ++ body, shell ++ filler, shell ++ body }, 0..) |title, i| {
+        const status: []const u8 = if (i == 3) "inProgress" else "completed";
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .ID = "id", .Seq = 3, .Kind = "tool", .Title = title, .Status = status, .Text = "small" }, .{});
+        defer a.free(raw);
+        const compact = try summary(a, raw);
+        defer if (compact) |bytes| a.free(bytes);
+        if (i == 0) {
+            const row = try shared.protocol.parse(shared.protocol.Entry, a, compact.?);
+            defer row.deinit();
+            try t.expectEqualStrings(shell ++ "bash -lc rg name", row.value.Title);
+            try t.expect(row.value.DetailDeferred == true);
+            try t.expect(try summary(a, compact.?) == null);
+        } else try t.expect(compact == null);
     }
 }

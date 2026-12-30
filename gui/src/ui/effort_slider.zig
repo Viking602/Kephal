@@ -449,8 +449,8 @@ fn modeControl(c: *C, id: u64, area: Rect, o: anytype, fallback: usize) !Mode {
     const ink = mix(p.text_muted, persistentInk(p), t);
     // The entire row is clickable, but only the switch and its label carry color.
     try c.divider(rect(area.x, area.y, area.w, 1));
-    try c.labelWeight(rect(area.x, area.y, 20, area.h), "∞", 18, .medium, ink, true);
-    try c.labelWeight(rect(area.x + 25, area.y, @max(0, area.w - 65), area.h), o.mode_label, 12, .medium, ink, false);
+    try c.icon(.infinity, rect(area.x + 2, area.y + (area.h - 16) * 0.5, 16, 16), ink);
+    try c.labelWeight(rect(area.x + 24, area.y, @max(0, area.w - 64), area.h), o.mode_label, 12, .medium, ink, false);
     const track = rect(area.right() - 33, area.y + area.h / 2 - 9, 32, 18);
     const off = alpha(p.text_muted, 0.28);
     if (t == 0 or theme.system_high_contrast) {

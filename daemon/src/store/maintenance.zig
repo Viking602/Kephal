@@ -459,7 +459,7 @@ fn pruneNonTaskSnapshots(pass: Pass) !i64 {
 }
 
 const settled_states = "('completed','failed','interrupted','cancelled')";
-const entry_run_id = "COALESCE(NULLIF(tl.run_id,''), json_extract(CAST(tl.data AS TEXT),'$.RunID'), '')";
+const entry_run_id = @import("migrations.zig").timelineRunId("tl.");
 
 /// Packs the hot timeline rows of settled runs into zstd `timeline_chunks` rows.
 fn compactSettledRuns(a: Allocator, pass: Pass, rep: *Report) !void {
@@ -475,10 +475,15 @@ fn compactSettledRuns(a: Allocator, pass: Pass, rep: *Report) !void {
         targets.deinit(a);
     }
     {
-        const s = try Stmt.init(db, "SELECT DISTINCT tl.thread_id, " ++ entry_run_id ++ " AS rid FROM timeline tl JOIN runs r ON r.id = " ++ entry_run_id ++
-            " WHERE r.state IN " ++ settled_states ++ " AND " ++ entry_run_id ++ " <> '' LIMIT ?");
+        // Reject oversized runs before reading, parsing and joining their
+        // output on every idle pass. Apply LIMIT after filtering so they
+        // cannot starve smaller runs. packRun checks the merged size too.
+        const s = try Stmt.init(db, "SELECT tl.thread_id, " ++ entry_run_id ++ " AS rid FROM timeline tl INDEXED BY timeline_run_sizes JOIN runs r ON r.id = " ++ entry_run_id ++
+            " WHERE r.state IN " ++ settled_states ++ " AND " ++ entry_run_id ++ " <> '' GROUP BY tl.thread_id, " ++ entry_run_id ++
+            " HAVING sum(octet_length(tl.data)+1)-1 <= ? LIMIT ?");
         defer s.deinit();
-        s.int(1, compact_max_runs);
+        s.int(1, max_chunk_raw_bytes);
+        s.int(2, compact_max_runs);
         while (try s.step()) {
             const tid = try a.dupe(u8, s.colSlice(0));
             errdefer a.free(tid);
@@ -803,6 +808,7 @@ fn listCandidates(a: Allocator, st: *Store, cutoff_iso: []const u8, limit: i64) 
         \\  AND COALESCE(NULLIF(json_extract(CAST(t.data AS TEXT),'$.LastActiveAt'),''), t.last_active_at, '') < ?
         \\  AND COALESCE(json_extract(CAST(t.data AS TEXT),'$.TaskID'), '') = ''
         \\  AND COALESCE(json_extract(CAST(t.data AS TEXT),'$.Role'), '') = ''
+        \\  AND NOT EXISTS(SELECT 1 FROM timeline tl INDEXED BY timeline_run_sizes WHERE tl.thread_id=t.id AND octet_length(tl.data)>=?)
         \\  AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.thread_id = t.id AND r.state IN ('queued','dispatching','running','cancelling','needs_reconcile'))
         \\  AND NOT EXISTS(SELECT 1 FROM tasks tk WHERE (tk.source_thread_id=t.id OR tk.target_thread_id=t.id OR tk.worker_thread_id=t.id) AND json_extract(CAST(tk.data AS TEXT),'$.State') IN ('queued','running','verifying','reviewing','needs_reconcile'))
         \\ORDER BY COALESCE(NULLIF(json_extract(CAST(t.data AS TEXT),'$.LastActiveAt'),''), t.last_active_at, '') ASC
@@ -811,7 +817,8 @@ fn listCandidates(a: Allocator, st: *Store, cutoff_iso: []const u8, limit: i64) 
     const s = try Stmt.init(st.db, sql);
     defer s.deinit();
     try s.text(1, cutoff_iso);
-    s.int(2, limit);
+    s.int(2, archive.max_frame_raw);
+    s.int(3, limit);
     var ids: std.ArrayList([]u8) = .empty;
     errdefer {
         for (ids.items) |id| a.free(id);
@@ -1105,6 +1112,26 @@ test "maintenance rejects stale chunks and staged archives after a foreground wr
     mu.lockUncancelable(t.io);
     defer mu.unlock(t.io);
     try t.expectEqual(1, yieldVacuum(&mu));
+}
+
+test "maintenance skips oversized runs and archive frames before reading their payload" {
+    const t = std.testing;
+    var st = try Store.open(t.allocator, ":memory:");
+    defer st.close();
+    try seed(&st);
+    // Invalid JSON makes the test fail if the pass invokes json_set on
+    // an entry which could never fit into a chunk or archive frame.
+    try testExec(&st, std.fmt.comptimePrint("UPDATE timeline SET data=zeroblob({d}) WHERE id='e1'", .{archive.max_frame_raw}));
+    var report: Report = .{};
+    try compactSettledRuns(t.allocator, .{ .st = &st }, &report);
+    try t.expectEqual(1, report.compacted_runs);
+    try t.expectEqual(2, try countRows(&st, "SELECT count(*) FROM timeline WHERE run_id='r1'"));
+    const candidates = try listCandidates(t.allocator, &st, "2026-10-01", 4);
+    defer {
+        for (candidates) |id| t.allocator.free(id);
+        t.allocator.free(candidates);
+    }
+    try t.expectEqual(0, candidates.len);
 }
 
 test "maintenance compacts settled runs into chunks and the readers still see them" {

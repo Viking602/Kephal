@@ -83,7 +83,7 @@ pub fn activate(p: Project, expected: Binding) !Lease {
         base.check(p.db) catch return error.AgenticBaseUnavailable;
         try afs.cache.requireSpace(p, base.bytes);
         if (try fs.exists(destination)) return error.WorkspaceBusy;
-        const stage = try fmt(p.a, "{s}.preparing-{s}", .{ destination, try fs.newId(p.a) });
+        const stage = try fs.stagingPath(p.a, destination);
         _ = try Dir.cwd().createDirPathStatus(io(), std.fs.path.dirname(stage).?, fs.private_dir);
         try Dir.cwd().createDir(io(), stage, fs.private_dir);
         defer Dir.cwd().deleteTree(io(), stage) catch {};

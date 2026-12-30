@@ -98,14 +98,14 @@ test "tweens sample their easing and converge at the exact endpoint" {
     try equal(@as(f64, 1), curve.sample(3));
 }
 
-test "settled settings suppresses workbench frames until the modal closes" {
+test "a fully opaque cover suppresses only workbench frames until uncovered" {
     var scheduler = motion.FrameScheduler.init(std.testing.allocator);
     defer scheduler.deinit();
     const orb = 431;
     const settings = 77;
     try scheduler.register(orb, .workbench, true);
     try expect(scheduler.frameRequested());
-    scheduler.modal_occludes_workbench = true;
+    scheduler.workbench_occluded = true;
     try scheduler.register(settings, .overlay, true);
     try expect(scheduler.isPaused(.workbench));
     try expect(!scheduler.isPaused(.overlay));
@@ -115,7 +115,7 @@ test "settled settings suppresses workbench frames until the modal closes" {
         scheduler.setActive(settings, entrance.step(0.125));
     }
     try expect(!scheduler.frameRequested());
-    scheduler.modal_occludes_workbench = false;
+    scheduler.workbench_occluded = false;
     try expect(scheduler.frameRequested());
     scheduler.reduce_motion = true;
     try expect(scheduler.isPaused(.overlay));
@@ -127,7 +127,7 @@ test "settled settings suppresses workbench frames until the modal closes" {
 test "scheduler handles moving, canceling and reusing an animation ID" {
     var guard = motion.OccludedMotionGuard.init(std.testing.allocator);
     defer guard.deinit();
-    guard.modal_occludes_workbench = true;
+    guard.workbench_occluded = true;
     try guard.register(1, .workbench, true);
     try guard.register(1, .overlay, true);
     try expect(guard.frameRequested());
@@ -141,7 +141,7 @@ test "scheduler handles moving, canceling and reusing an animation ID" {
     try expect(guard.frameRequested());
     guard.unregister(2);
     guard.unregister(2);
-    guard.modal_occludes_workbench = false;
+    guard.workbench_occluded = false;
     try expect(!guard.frameRequested());
 }
 

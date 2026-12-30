@@ -168,12 +168,25 @@ fn paintConfirmHeader(c: *w.UiContext, inner: w.Rect, icon: w.IconId, badge_col:
     try c.icon(icon, layout.centered(badge, 15, 15), badge_col);
     try c.labelWeight(rect(badge.right() + 10, inner.y, @max(0, inner.right() - badge.right() - 10), 28), title, 15, w.numericWeight(640), c.palette.text, false);
 }
+fn paintWrappedConfirmText(c: *w.UiContext, box: w.Rect, text: m.Str, px: f32, weight: w.FontWeight, ink: w.Color, tnum: bool) !void {
+    if (text.len == 0 or box.isEmpty()) return;
+    var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), text, .{ .px = px * c.scale, .weight = weight, .tnum = tnum }, @max(1, box.w * c.scale), .word, false);
+    defer lines_ref.deinit();
+    var lines = lines_ref.get().*;
+    const line_h = px * 1.45;
+    lines.line_height = line_h * c.scale;
+    const content_h = layout.num(lines.metrics.line_count) * line_h;
+    const top_y = box.y + @max(@as(f32, 0), (box.h - content_h) * 0.5);
+    try c.scene.pushClip(c.pixels(box), 0);
+    defer c.scene.popClip() catch unreachable;
+    try lines.emitGlyphs(c.scene, box.x * c.scale, top_y * c.scale, ink);
+}
 fn shutdownDialog(c: *w.UiContext, r: w.Rect) !void {
     const f = m.Frame.get(c);
     const s = f.s;
     const inner = r.inset(.all(20));
     try paintConfirmHeader(c, inner, .power, c.palette.danger, s.local("Stop daemon & quit?", "停止后端服务并退出？"));
-    try c.label(rect(inner.x, inner.y + 38, inner.w, 36), s.local("Active runs and terminals will close.", "正在运行的任务与终端将关闭。"), 12.5, c.palette.text_muted, false);
+    try paintWrappedConfirmText(c, rect(inner.x, inner.y + 38, inner.w, 36), s.local("Active runs and terminals will close.", "正在运行的任务与终端将关闭。"), 12.5, .regular, c.palette.text_muted, false);
     const actions = rect(inner.x, inner.bottom() - w.ControlMetrics.regular, inner.w, w.ControlMetrics.regular);
     if (try layout.glassButton(c, m.id("shutdown.cancel"), layout.column(actions, 0, 2, 8), s.tr(.cancel), null, true)) {
         s.confirm_shutdown = false;
@@ -197,7 +210,7 @@ fn restartDialog(c: *w.UiContext, r: w.Rect) !void {
     try paintConfirmHeader(c, inner, .refresh_cw, tone_col, s.local("Restart backend daemon?", "确认重启后端服务？"));
     if (busy) {
         const warn_r = rect(inner.x, inner.y + 40, inner.w, 42);
-        try c.border(warn_r, 9, c.palette.warning_surface, ui.theme.withAlpha(c.palette.warning, 0.34), 1 / c.scale);
+        try c.border(warn_r, 8, c.palette.warning_surface, ui.theme.withAlpha(c.palette.warning, 0.34), 1 / c.scale);
         const msg = try f.fmt("{s} ({s}: {d}, {s}: {d}, {s}: {d})", .{
             s.local("Restarting interrupts active work.", "重启会中断运行中的任务和终端。"),
             s.local("Runs", "任务"),
@@ -207,9 +220,9 @@ fn restartDialog(c: *w.UiContext, r: w.Rect) !void {
             s.local("Jobs", "作业"),
             active_jobs,
         });
-        try c.labelWeight(warn_r.inset(.symmetric(12, 0)), msg, 12, .medium, c.palette.warning, false);
+        try paintWrappedConfirmText(c, warn_r.inset(.symmetric(12, 4)), msg, 12, .medium, c.palette.warning, true);
     } else {
-        try c.label(rect(inner.x, inner.y + 40, inner.w, 42), s.local("The background daemon will restart briefly to apply runtime updates.", "后台服务将短暂重启以应用运行时更新。"), 12.5, c.palette.text_muted, false);
+        try paintWrappedConfirmText(c, rect(inner.x, inner.y + 40, inner.w, 42), s.local("The background daemon will restart briefly to apply runtime updates.", "后台服务将短暂重启以应用运行时更新。"), 12.5, .regular, c.palette.text_muted, false);
     }
     const actions = rect(inner.x, inner.bottom() - w.ControlMetrics.regular, inner.w, w.ControlMetrics.regular);
     if (try layout.glassButton(c, m.id("restart.cancel"), layout.column(actions, 0, 2, 8), s.tr(.cancel), null, true)) {
@@ -241,7 +254,7 @@ fn projectRemoveDialog(c: *w.UiContext, r: w.Rect) !void {
         m.fallback(proj.Name, proj.Path),
         s.local("Local files will be kept.", "本地文件会保留。"),
     });
-    try c.label(rect(inner.x, inner.y + 38, inner.w, 38), body_txt, 12.5, c.palette.text_muted, false);
+    try paintWrappedConfirmText(c, rect(inner.x, inner.y + 38, inner.w, 38), body_txt, 12.5, .regular, c.palette.text_muted, false);
     const actions = rect(inner.x, inner.bottom() - w.ControlMetrics.regular, inner.w, w.ControlMetrics.regular);
     if (try layout.glassButton(c, m.id("project.remove.cancel"), layout.column(actions, 0, 2, 8), s.tr(.cancel), null, true)) {
         s.project_confirm_delete = null;
@@ -264,7 +277,7 @@ fn providerDeleteDialog(c: *w.UiContext, r: w.Rect) !void {
         pname,
         s.local("Saved credentials and custom models will be removed.", "保存的凭据与自定义模型配置将被移除。"),
     });
-    try c.label(rect(inner.x, inner.y + 38, inner.w, 42), body_txt, 12.5, c.palette.text_muted, false);
+    try paintWrappedConfirmText(c, rect(inner.x, inner.y + 38, inner.w, 42), body_txt, 12.5, .regular, c.palette.text_muted, false);
     const actions = rect(inner.x, inner.bottom() - w.ControlMetrics.regular, inner.w, w.ControlMetrics.regular);
     if (try layout.glassButton(c, m.id("provider.delete.cancel"), layout.column(actions, 0, 2, 8), s.tr(.cancel), null, true)) {
         s.clearProviderConfirmDelete();
@@ -639,7 +652,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
             if (!active and hover_a > 0.005) {
                 try layout.hoverGlassAlpha(c, row, 8, if (entry.input.pressed) @min(1.0, hover_a * 1.18) else hover_a);
             }
-            if (entry.input.focused and c.focus_visible) try c.border(row, 8, @splat(0), pal.focus, 1 / c.scale);
+            try c.focusRing(entry.input.focused, row, 8);
             const icon = if (icons_only) layout.centered(row, 15, 15) else rect(row.x + 10, row.y + (row.h - 15) / 2, 15, 15);
             const icon_ink = ui.theme.mix(ui.theme.mix(pal.icon_muted, pal.text, ht * 0.45), pal.accent, cov);
             try c.icon(entry.tab.icon(), icon, icon_ink);
@@ -651,7 +664,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
                     const bw = @min(row.w * 0.34, @max(18, 6 + measured.width / c.scale));
                     const badge = rect(row.right() - 8 - bw, row.y + 8, bw, 18);
                     const badge_ink = if (meta.tone == .warning) pal.warning else if (active or meta.tone == .accent) pal.accent else if (meta.tone == .online) pal.success else pal.text_subtle;
-                    try c.labelStyled(badge, meta.text, .{ .px = 11, .mono = true, .weight = .medium, .color = badge_ink, .align_x = .right });
+                    try c.labelStyled(badge, meta.text, .{ .px = 11, .mono = true, .weight = .medium, .tnum = true, .color = badge_ink, .align_x = .right });
                     right += bw + 6;
                 }
                 const label_ink = ui.theme.mix(pal.text_muted, pal.text, @max(cov, ht * 0.65));
@@ -667,7 +680,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
 
 fn railFooter(f: *m.Frame, r: w.Rect) !void {
     const c = f.c;
-    try c.divider(rect(r.x, r.y, r.w, 1 / c.scale));
+    try c.divider(rect(r.x, r.y, r.w, 1));
     const back_lbl = f.s.local("Back", "返回");
     const back_m = try c.text.measure(back_lbl, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
     const back_w = @min(@max(56, r.w - 58), @ceil(back_m.width / c.scale) + 14.5 + 5.5 + 20);
@@ -798,7 +811,14 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
         @ceil((try c.text.measure(label, .{ .px = 11.5 * c.scale, .weight = .medium }, 0)).width / c.scale) + 20 + (if (collapse_w > 0) collapse_w + 8 else 0)
     else if (s.tab == .projects and s.selected_project != null)
         try layout.buttonWidth(c, s.local("Add project", "添加项目"), .plus)
-    else if (s.tab == .cli_terminal or s.tab == .model_providers) 248 else 0;
+    else if (s.tab == .model_providers)
+        (if (s.new_provider != null)
+            try layout.buttonWidth(c, s.local("Close", "关闭"), .x)
+        else
+            (try layout.buttonWidth(c, s.local("Add provider", "添加供应商"), .plus)) +
+                w.ControlMetrics.glass_gap +
+                (try layout.buttonWidth(c, s.local("Refresh models", "刷新模型"), .refresh)))
+    else if (s.tab == .cli_terminal) 260 else 0;
     const tool_w = @min(desired_tool_w, pane.body.w * 0.56);
     const text_width = pane.body.w - (if (tool_w > 0) tool_w + 16 else 0);
     const title = pane.spacedRow(25, if (s.tab == .about) @as(f32, 0) else 5);
@@ -1262,7 +1282,8 @@ test "agenticFS switch is global, clickable with no project and absent for a leg
         try tester.frame();
         try t.expect(Host.region(tester.ctx) == null);
         host.state.data.agenticfs = .{};
-        for ([_]bool{ true, false }) |enabled| {
+        try t.expect(host.state.data.agenticfs.?.enabled);
+        for ([_]bool{ false, true }) |enabled| {
             try tester.frame();
             const r = Host.region(tester.ctx) orelse return error.MissingAgenticFSSwitch;
             try t.expect(r.x >= 0 and r.y >= 0 and r.right() <= @as(f32, @floatFromInt(size[0])) and r.bottom() <= @as(f32, @floatFromInt(size[1])));

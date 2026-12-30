@@ -33,6 +33,41 @@ test "agenticFS rollback and reopen keep the last full-synchronous root and dedu
     try t.expectEqual(1, (try db.keys("blob")).len);
 }
 
+test "agenticFS inventory leaves missing storage untouched and reopens a released owner" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = temp.path("afs-inventory");
+    try Dir.cwd().createDir(io(), root, fs.private_dir);
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    try t.expectError(error.FileNotFound, Db.tryExisting(a, root));
+    try t.expect(!try fs.exists(try fs.join(a, root, "owner.lock")));
+    try t.expect(!try fs.exists(try fs.join(a, root, "agenticfs.sqlite")));
+    {
+        const db = try Db.open(a, root);
+        defer db.close();
+        try db.put("root", "current", "saved");
+    }
+    const inventory = try Db.tryExisting(a, root);
+    defer inventory.close();
+    try t.expectEqualStrings("saved", (try inventory.get(Str, "root", "current")).?);
+}
+
+test "agenticFS staging uses short unique siblings outside the published namespace" {
+    const destination = try fs.join(t.allocator, "bases", &fs.hash("long id"));
+    defer t.allocator.free(destination);
+    const first = try fs.stagingPath(t.allocator, destination);
+    defer t.allocator.free(first);
+    const second = try fs.stagingPath(t.allocator, destination);
+    defer t.allocator.free(second);
+    try t.expect(!fs.eq(first, second));
+    for ([_]Str{ first, second }) |stage| {
+        try t.expectEqualStrings("bases", std.fs.path.dirname(stage).?);
+        try t.expect(stage.len < destination.len);
+        try t.expect(std.fs.path.basename(stage)[0] == '.');
+    }
+}
+
 test "agenticFS portable names and links" {
     for ([_]Str{ ".git/config", "a/.GiT/hooks", "GIT~1", "../test", "a//b", "b.", "COM1.txt", "C:\\data", "/etc", "a/./b", "a/b\u{0301}" }) |path|
         try t.expectError(error.InvalidAgenticPath, fs.validate(path));
@@ -153,6 +188,7 @@ test "agenticFS 100 forks share one protected base, no directories, no source wr
     {
         const p = try Project.open(a, f.data, "example", f.src);
         defer p.close();
+        try setControl(f, false);
         try t.expectError(error.AgenticDisabled, p.create(first));
         try setControl(f, true);
         var policy = try p.configure(.{ .protection = .copy, .max_base_bytes = 4 });
@@ -1636,7 +1672,7 @@ test "agenticFS one durable control gates every project without inheriting legac
     const a = arena.allocator();
     const f = try Fixture.init(a, "afs-control");
     defer f.deinit();
-    try t.expectEqual(afs.feature.State{}, try afs.feature.read(a, f.data));
+    try t.expectEqual(afs.feature.State{ .enabled = true, .revision = 0 }, try afs.feature.read(a, f.data));
     try t.expect(!try fs.exists(try fs.join(a, f.data, "agenticfs")));
     const p = try Project.open(a, f.data, "a", f.src);
     defer p.close();
@@ -1645,16 +1681,17 @@ test "agenticFS one durable control gates every project without inheriting legac
     try p.db.put("meta", "policy", .{ .enabled = true, .native_clone = false, .revision = 8 });
     try other.db.put("meta", "policy", .{ .enabled = false });
     const create: afs.New = .{ .thread_id = "t", .request_id = "new" };
+    try setControl(f, false);
     try t.expectError(error.AgenticDisabled, p.create(create));
     try t.expect(!(try p.policy()).native_clone and (try p.policy()).revision == 8);
     try t.expectEqual(9, (try p.configure(try p.policy())).revision);
     {
         const db = try afs.feature.open(a, f.data);
         defer db.close();
-        try t.expectEqual(afs.feature.State{ .enabled = true, .revision = 1 }, try afs.feature.set(db, true, 0, "enable", "host"));
-        try t.expectError(error.OperationIdReused, afs.feature.set(db, false, 0, "enable", "host"));
+        try t.expectEqual(afs.feature.State{ .enabled = true, .revision = 2 }, try afs.feature.set(db, true, 1, "enable", "host"));
+        try t.expectError(error.OperationIdReused, afs.feature.set(db, false, 1, "enable", "host"));
         try t.expectError(error.AgenticPolicyChanged, afs.feature.set(db, false, 0, "lost", "host"));
-        try t.expectEqual(1, (try afs.feature.set(db, true, null, "same", "host")).revision);
+        try t.expectEqual(2, (try afs.feature.set(db, true, null, "same", "host")).revision);
     }
     const first = try p.create(create);
     const second = try other.create(create);
@@ -1662,7 +1699,7 @@ test "agenticFS one durable control gates every project without inheriting legac
     {
         const db = try afs.feature.open(a, f.data);
         defer db.close();
-        try t.expectEqual(afs.feature.State{ .enabled = false, .revision = 2 }, try afs.feature.set(db, true, 0, "enable", "host"));
+        try t.expectEqual(afs.feature.State{ .enabled = false, .revision = 3 }, try afs.feature.set(db, true, 1, "enable", "host"));
     }
     const next: afs.New = .{ .thread_id = "t", .request_id = "fork" };
     try t.expectError(error.AgenticDisabled, p.create(next));
@@ -1670,11 +1707,11 @@ test "agenticFS one durable control gates every project without inheriting legac
     try t.expectEqualStrings(first.workspace.id, (try p.binding("t")).workspace_id);
     try t.expectEqualStrings(second.workspace.id, (try other.binding("t")).workspace_id);
     try setControl(f, true);
-    try t.expectError(error.AgenticPolicyChanged, afs.feature.guard(a, f.data, 1));
-    try t.expectError(error.AgenticPolicyChanged, p.create(.{ .thread_id = "t", .request_id = "race", .expected_control = 1 }));
+    try t.expectError(error.AgenticPolicyChanged, afs.feature.guard(a, f.data, 2));
+    try t.expectError(error.AgenticPolicyChanged, p.create(.{ .thread_id = "t", .request_id = "race", .expected_control = 2 }));
     try t.expectEqual(1, (try p.list()).len);
     try t.expect((try afs.feature.read(a, f.data)).enabled);
-    try t.expect(!(try afs.feature.read(a, try fs.join(a, f.data, "another-kephal"))).enabled);
+    try t.expect((try afs.feature.read(a, try fs.join(a, f.data, "another-kephal"))).enabled);
 }
 
 test "agenticFS independent loose and packed bases contain only the exact tip, even on detached HEAD" {

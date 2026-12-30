@@ -10,7 +10,7 @@ const Q = b.p.AskUserQuestion;
 const rect = b.rect;
 
 fn fadePaused(c: *const b.C) bool {
-    return !c.scheduler.window_visible or (c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench);
+    return !c.scheduler.isVisible(c.layer.motion_layer);
 }
 
 const Answer = struct {

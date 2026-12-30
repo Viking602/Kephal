@@ -237,18 +237,20 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
     const s = f.s;
     const pal = c.palette;
     const now = nowSeconds();
-    const inner = r.inset(.all(18));
+    const inner = r.inset(.all(20));
     const cards = ctx.quota.reset_cards orelse &.{};
 
     // Header
-    try c.icon(.rotate_ccw, rect(inner.x, inner.y + 4, 18, 18), pal.accent);
+    const badge_r = rect(inner.x, inner.y, 28, 28);
+    try c.border(badge_r, 8, alpha(pal.accent, if (pal.dark) 0.18 else 0.12), alpha(pal.accent, 0.32), 1 / c.scale);
+    try c.icon(.rotate_ccw, l.centered(badge_r, 15, 15), pal.accent);
     const credits_label = try f.fmt("{s} ×{d}", .{ s.local("Credits", "可用重置"), @max(0, ctx.quota.reset_credits) });
-    const credits_m = try c.text.measure(credits_label, .{ .px = 11 * c.scale }, 0);
+    const credits_m = try c.text.measure(credits_label, .{ .px = 11 * c.scale, .tnum = true }, 0);
     const credits_w = @min(140, @max(64, @ceil(credits_m.width / c.scale) + 16));
-    try c.labelWeight(rect(inner.x + 26, inner.y, inner.w - credits_w - 34, 26), s.local("Reset Codex quota", "重置 Codex 配额"), 16, .semibold, pal.text, false);
-    try w.badge(c, rect(inner.right() - credits_w, inner.y + 3, credits_w, 20), credits_label, .accent);
+    try c.labelWeight(rect(badge_r.right() + 10, inner.y, @max(0, inner.right() - badge_r.right() - 10 - credits_w - 8), 28), s.local("Reset Codex quota", "重置 Codex 配额"), 15, w.numericWeight(640), pal.text, false);
+    try w.badge(c, rect(inner.right() - credits_w, inner.y + 4, credits_w, 20), credits_label, .accent);
 
-    var y = inner.y + 34;
+    var y = inner.y + 38;
     const desc = s.local("Choose an available reset card to restore eligible Codex usage limits. Retries reuse the same idempotency key.", "选择一张可用的重置卡以恢复符合条件的 Codex 用量限额。重试将复用同一幂等键，避免重复消耗。");
     var desc_lines = try c.text.layoutLines(c.temp(), desc, .{ .px = 12 * c.scale }, @max(1, inner.w * c.scale), .word, false);
     defer desc_lines.deinit();
@@ -287,15 +289,16 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
             const row_id = w.childId(id("usage.reset.card"), i);
             const row_in = try c.control(row_id, row_r, avail);
             if (active) {
-                try ui.glass.paintGlassRowHighlight(c, row_r, 9, 1, 1);
+                try ui.glass.paintGlassRowHighlight(c, row_r, 12, 1, 1);
             } else {
-                try c.border(row_r, 9, ui.glass.glassControlBg(pal, false), pal.border_subtle, 1 / c.scale);
-                if (avail) _ = try l.hoverGlassTween(c, w.childId(row_id, 777), row_r, 9, row_in.hovered and c.pressed == null);
+                try c.border(row_r, 12, ui.glass.glassControlBg(pal, false), pal.border_subtle, 1 / c.scale);
+                if (avail) _ = try l.hoverGlassTween(c, w.childId(row_id, 777), row_r, 12, row_in.hovered and c.pressed == null);
             }
             const title = m.fallback(card.title, s.local("Codex Reset Card", "Codex 重置卡"));
-            try c.labelWeight(rect(row_r.x + 12, row_r.y + 6, row_r.w - 110, 18), title, 13, .semibold, if (avail) pal.text else pal.text_subtle, false);
+            const text_top = row_r.y + (row_r.h - 36) * 0.5;
+            try c.labelWeight(rect(row_r.x + 12, text_top, row_r.w - 110, 18), title, 13, .semibold, if (avail) pal.text else pal.text_subtle, false);
             const exp_str = if (card.expires_at > 0) try resetLabel(f, card.expires_at) else s.local("No expiration", "永久有效");
-            try c.label(rect(row_r.x + 12, row_r.y + 25, row_r.w - 110, 16), m.fallback(exp_str, card.id), 11.5, pal.text_muted, false);
+            try c.labelStyled(rect(row_r.x + 12, text_top + 20, row_r.w - 110, 16), m.fallback(exp_str, card.id), .{ .px = 11.5, .tnum = true, .color = pal.text_muted });
             const status_txt = if (m.equal(card.status, "redeemed"))
                 s.local("Used", "已使用")
             else if (m.equal(card.status, "redeeming"))
@@ -306,7 +309,7 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
                 s.local("Selected", "已选择")
             else
                 s.local("Available", "可用");
-            try w.badge(c, rect(row_r.right() - 88, row_r.y + 14, 76, 20), status_txt, if (active) .accent else if (avail) .success else .neutral);
+            try w.badge(c, rect(row_r.right() - 88, row_r.y + (row_r.h - 20) * 0.5, 76, 20), status_txt, if (active) .accent else if (avail) .success else .neutral);
             if (row_in.clicked and avail) {
                 s.setSelectedResetCard(card.id);
                 c.requestFrame();
@@ -316,7 +319,7 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
         y = list.bottom() + 5;
     } else {
         const empty_r = rect(inner.x, y, inner.w, 44);
-        try c.border(empty_r, 9, pal.surface, pal.border_subtle, 1 / c.scale);
+        try c.border(empty_r, 12, pal.surface, pal.border_subtle, 1 / c.scale);
         try c.label(empty_r.inset(.symmetric(12, 0)), s.local("Card details unavailable — Codex will pick an available reset card.", "未获取到重置卡明细，将由 Codex 自动选择可用重置卡。"), 12, pal.text_muted, false);
         y += 52;
     }
@@ -328,23 +331,24 @@ fn resetModalBody(c: *w.UiContext, r: w.Rect) !void {
         try c.label(rect(inner.x, y, inner.w, 18), s.data.codex_reset_error, 12, pal.danger, false);
     }
 
-    // Footer buttons
-    const foot = rect(inner.x, inner.bottom() - 30, inner.w, 30);
+    // Footer buttons (32 DIP regular dialog actions, 8 DIP gap)
+    const foot_h = w.ControlMetrics.regular;
+    const foot = rect(inner.x, inner.bottom() - foot_h, inner.w, foot_h);
     const ref_lbl = s.local("Refresh", "刷新");
     const refresh_w = @min(120, try l.buttonWidth(c, ref_lbl, .refresh));
-    if (try l.glassButton(c, id("usage.reset.refresh"), rect(foot.x, foot.y + 1, refresh_w, 28), ref_lbl, .refresh, !s.data.codex_reset_busy)) {
+    if (try l.glassButton(c, id("usage.reset.refresh"), rect(foot.x, foot.y, refresh_w, foot_h), ref_lbl, .refresh, !s.data.codex_reset_busy)) {
         try f.emit(.refresh_usage);
     }
     const cancel_lbl = s.tr(.cancel);
     const confirm_lbl = s.local("Confirm reset", "确认重置");
     const cancel_w = @max(72, try l.buttonWidth(c, cancel_lbl, null));
     const confirm_w = @max(112, try l.buttonWidth(c, confirm_lbl, .rotate_ccw));
-    if (try l.glassButton(c, id("usage.reset.cancel"), rect(foot.right() - confirm_w - cancel_w - 8, foot.y + 1, cancel_w, 28), cancel_lbl, null, true)) {
+    if (try l.glassButton(c, id("usage.reset.cancel"), rect(foot.right() - confirm_w - cancel_w - w.ControlMetrics.glass_gap, foot.y, cancel_w, foot_h), cancel_lbl, null, true)) {
         s.clearResetAttempt();
         c.requestFrame();
     }
     const can_confirm = !s.data.codex_reset_busy and ctx.quota.reset_credits > 0 and (cards.len == 0 or available_count > 0);
-    if (try l.accentButton(c, id("usage.reset.confirm"), rect(foot.right() - confirm_w, foot.y + 1, confirm_w, 28), confirm_lbl, .rotate_ccw, can_confirm)) {
+    if (try l.accentButton(c, id("usage.reset.confirm"), rect(foot.right() - confirm_w, foot.y, confirm_w, foot_h), confirm_lbl, .rotate_ccw, can_confirm)) {
         const chosen_card = try c.temp().dupe(u8, s.selectedResetCard());
         const key_copy = try c.temp().dupe(u8, nonce);
         s.confirm_reset_open = false;
@@ -418,7 +422,7 @@ pub fn paint(p: *Pane) !void {
         const res = try w.glassModal(c, c.viewport, modal_r, .{
             .id = id("usage.reset.modal"),
             .open = &s.confirm_reset_open,
-            .radius = 16,
+            .radius = 14,
             .dialog_material = true,
             .content = resetModalBody,
         });
@@ -865,7 +869,7 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
             lcount += 1;
         }
         if (bk_write > 0) {
-            legend[lcount] = .{ .col = pal.accent2, .txt = try f.fmt("{s} {s}", .{ s.local("Write", "缓存写"), try tokenCount(f, bk_write) }) };
+            legend[lcount] = .{ .col = pal.warning, .txt = try f.fmt("{s} {s}", .{ s.local("Write", "缓存写"), try tokenCount(f, bk_write) }) };
             lcount += 1;
         }
         if (bk_in > 0) {
@@ -2521,7 +2525,7 @@ fn telemetry(p: *Pane) !void {
     for (metrics, 0..) |metric, i| {
         if (i % cols == 0) {
             row = p.spacedRow(row_h, if (i + cols == metrics.len) 16 else 10);
-            if (!row.intersect(p.view).isEmpty()) try l.glassCardRadius(c, row, 14);
+            if (!row.intersect(p.view).isEmpty()) try l.glassCardRadius(c, row, 12);
         }
         const tile = l.column(row, i % cols, cols, 10);
         if (tile.intersect(p.view).isEmpty()) continue;
@@ -2547,7 +2551,7 @@ fn telemetry(p: *Pane) !void {
             try paintTokenStackedBar(c, rect(body.x, val_r.bottom() + 3, body.w, 3), v.cache_read_tokens, v.cache_write_tokens, v.input_tokens, v.output_tokens);
         }
         if (i == 0 and stats != null) {
-            try lines.emitGlyphs(c.scene, body.x * c.scale, (val_r.bottom() + 10) * c.scale, pal.text_muted);
+            try lines.emitGlyphs(c.scene, body.x * c.scale, (val_r.bottom() + 8) * c.scale, pal.text_muted);
         } else try c.labelStyled(rect(body.x, val_r.bottom() + 8, body.w, 18), if (stats != null) metric.detail else "—", .{ .px = 11, .tnum = true, .color = pal.text_muted });
     }
 }

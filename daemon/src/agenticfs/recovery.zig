@@ -330,7 +330,7 @@ pub fn exportSource(p: Project, b: afs.Binding, request_id: Str, new_files: []co
     const base = try p.baseOf(w);
     try base.check(p.db);
     const path = try std.fs.path.join(p.a, &.{ p.db.root, "exports", try fs.digest(p.a, request_id) });
-    const temp = try std.fmt.allocPrint(p.a, "{s}.preparing-{s}", .{ path, try fs.newId(p.a) });
+    const temp = try fs.stagingPath(p.a, path);
     defer Dir.cwd().deleteTree(io(), temp) catch {};
     if (try fs.exists(path)) return error.ExportOutcomeUnknown;
     const separate = separateIndex(w, base);

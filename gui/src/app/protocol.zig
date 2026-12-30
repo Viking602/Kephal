@@ -27,6 +27,8 @@ pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = tru
 
 /// The returned arena owns every string, including unescaped input strings.
 pub fn parse(comptime T: type, allocator: std.mem.Allocator, json: String) !std.json.Parsed(T) {
+    if (T == ?[]const DaemonEvent or T == ?[]const Entry or T == ThreadMarkers or T == History or T == Snapshot)
+        return @import("shared").timeline_json.parse(T, allocator, json, parse_options);
     return std.json.parseFromSlice(T, allocator, json, parse_options);
 }
 
@@ -1086,13 +1088,18 @@ pub const EditRunParams = struct {
     Attachments: ?[]const Attachment = null,
 };
 
+pub const RuntimeCommandsParams = wire.RuntimeCommandsParams;
+pub const SkillCatalogParams = wire.SkillCatalogParams;
+pub const SkillCatalog = wire.SkillCatalog;
 pub const HistoryParams = wire.HistoryParams;
 
 pub const History = struct {
     CodexBytes: ?u64 = null,
+    NativeBytes: ?u64 = null,
     Entries: ?[]const Entry = null,
     HasOlder: bool = false,
     HasNewer: ?bool = null,
+    /// Native child pages without renderable rows may still have older data.
     Before: ?i64 = null,
 };
 

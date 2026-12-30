@@ -213,7 +213,9 @@ pub const OccludedMotionGuard = struct {
     entries: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
     active_counts: [2]usize = .{ 0, 0 },
     reduce_motion: bool = false,
-    modal_occludes_workbench: bool = false,
+    /// Only a fully opaque cover can hide the workbench. Input modality and
+    /// keyboard focus do not imply that the layer has disappeared.
+    workbench_occluded: bool = false,
     window_focused: bool = true,
     window_visible: bool = true,
 
@@ -249,15 +251,20 @@ pub const OccludedMotionGuard = struct {
         if (entry.active) guard.active_counts[@backingInt(entry.layer)] -= 1;
     }
 
+    pub fn isVisible(guard: *const OccludedMotionGuard, layer: Layer) bool {
+        return guard.window_visible and (layer != .workbench or !guard.workbench_occluded);
+    }
+
     pub fn isPaused(guard: *const OccludedMotionGuard, layer: Layer) bool {
-        return !guard.window_visible or guard.reduce_motion or (layer == .workbench and guard.modal_occludes_workbench);
+        return guard.reduce_motion or !guard.isVisible(layer);
+    }
+
+    pub fn layerRequested(guard: *const OccludedMotionGuard, layer: Layer) bool {
+        return !guard.isPaused(layer) and guard.active_counts[@backingInt(layer)] != 0;
     }
 
     pub fn frameRequested(guard: *const OccludedMotionGuard) bool {
-        inline for (.{ Layer.workbench, Layer.overlay }) |layer| {
-            if (!guard.isPaused(layer) and guard.active_counts[@backingInt(layer)] != 0) return true;
-        }
-        return false;
+        return guard.layerRequested(.workbench) or guard.layerRequested(.overlay);
     }
 };
 

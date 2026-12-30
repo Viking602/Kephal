@@ -1,0 +1,7 @@
+package codec
+import mjson "github.com/MoeForge/moego/json"
+type Engine struct {
+    Marshal func(any)([]byte,error)
+    Unmarshal func([]byte,any)error
+}
+var Use = Engine{mjson.Marshal,mjson.Unmarshal}

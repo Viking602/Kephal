@@ -13,7 +13,7 @@ pub const codec_raw = format.codec_raw;
 pub const codec_zstd = format.codec_zstd;
 pub const target_frame_raw = format.target_frame_raw;
 pub const FrameIndexEntry = format.FrameIndexEntry;
-const max_frame_raw = 16 << 20;
+pub const max_frame_raw = 16 << 20;
 
 test "history writer rolls over at the row limit, validates ranges and enforces its budget" {
     const t = std.testing;
@@ -272,7 +272,7 @@ pub fn readIndex(a: Allocator, io: std.Io, f: std.Io.File, file_len: u64) ![]Fra
     if (try f.readPositionalAll(io, idx_buf, idx_off) != idx_len) return error.CorruptKarc;
     if (archiveCrc(idx_buf) != idx_crc) return error.CorruptKarc;
 
-    const parsed_idx = try std.json.parseFromSlice([]const FrameIndexEntry, a, idx_buf, .{ .ignore_unknown_fields = true });
+    const parsed_idx = try @import("shared").timeline_json.parse([]const FrameIndexEntry, a, idx_buf, .{ .ignore_unknown_fields = true });
     defer parsed_idx.deinit();
     if (parsed_idx.value.len != std.mem.readInt(u32, hdr[8..12], .little)) return error.CorruptKarc;
     var end: u64 = header_size;
@@ -286,12 +286,123 @@ pub fn readIndex(a: Allocator, io: std.Io, f: std.Io.File, file_len: u64) ![]Fra
     return a.dupe(FrameIndexEntry, parsed_idx.value);
 }
 
+/// A display projection belongs to the same immutable file and frame as its
+/// compressed bytes. Never cache a query's range, hot edits or enriched rows.
+/// Full-detail requests always use the original payload.
+pub const Projection = struct {
+    pub const Row = struct { seq: i64, id: []const u8, raw: []const u8, source_len: usize };
+    // Published frames are immutable. The cache holds one reference, and
+    // a page can hold another until it has merged and serialized the rows.
+    refs: std.atomic.Value(usize) = .init(1),
+    arena: std.heap.ArenaAllocator,
+    rows: std.ArrayList(Row) = .empty,
+    source_bytes: usize = 0,
+    stored: usize = 0,
+    complete: bool = true,
+
+    fn create(a: Allocator) ?*Projection {
+        const frame = a.create(Projection) catch return null;
+        frame.* = .{ .arena = .init(a) };
+        return frame;
+    }
+
+    fn retain(self: *Projection) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn cost(self: *const Projection) usize {
+        return @sizeOf(Projection) + self.arena.queryCapacity();
+    }
+
+    fn release(self: *Projection) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const a = self.arena.child_allocator;
+        self.arena.deinit();
+        a.destroy(self);
+    }
+
+    /// A page may finish after the cache lock has been released, even
+    /// after replacement of the entire archive. Only pin under that lock.
+    /// Bound the lifetime extension per query to one cache's worth of data.
+    pub const Pins = struct {
+        frames: [ReadCache.max_frames]*Projection = undefined,
+        count: usize = 0,
+        bytes: usize = 0,
+
+        pub fn pin(self: *Pins, frame: *Projection) bool {
+            const size = frame.cost();
+            if (self.count == self.frames.len or size > ReadCache.budget - self.bytes) return false;
+            frame.retain();
+            self.frames[self.count] = frame;
+            self.count += 1;
+            self.bytes += size;
+            return true;
+        }
+
+        pub fn deinit(self: *Pins) void {
+            for (self.frames[0..self.count]) |frame| frame.release();
+            self.* = .{};
+        }
+    };
+
+    pub fn remember(self: *Projection, row: Row) void {
+        std.debug.assert(self.complete and self.refs.load(.monotonic) == 1);
+        // Large unabridged frames are a poor trade for compressed cache
+        // space. Failure to populate this optional index never fails a read.
+        self.stored += row.id.len + row.raw.len + @sizeOf(Row);
+        if (self.stored > ReadCache.budget / 16) {
+            self.complete = false;
+            return;
+        }
+        const a = self.arena.allocator();
+        self.rows.ensureUnusedCapacity(a, 1) catch {
+            self.complete = false;
+            return;
+        };
+        const data = a.alloc(u8, row.id.len + row.raw.len) catch {
+            self.complete = false;
+            return;
+        };
+        @memcpy(data[0..row.id.len], row.id);
+        @memcpy(data[row.id.len..], row.raw);
+        self.rows.appendAssumeCapacity(.{ .id = data[0..row.id.len], .seq = row.seq, .raw = data[row.id.len..], .source_len = row.source_len });
+        self.source_bytes += row.source_len;
+    }
+};
+
+/// Optional benchmark counters. Normal daemon reads do not sample the clock.
+pub const ReadStats = struct {
+    frames: usize = 0,
+    projected_hits: usize = 0,
+    read_bytes: usize = 0,
+    decoded_bytes: usize = 0,
+    read_ns: i64 = 0,
+    decode_ns: i64 = 0,
+    rows_ns: i64 = 0,
+
+    fn now(io: std.Io) i64 {
+        return @intCast(std.Io.Clock.awake.now(io).toNanoseconds());
+    }
+};
+
 /// One shared budget for the active archive, regardless of runtime. Archives
 /// are replaced atomically. Check the opened file, not the path before open.
 /// A busy reader must never block a snapshot on the actor.
 pub const ReadCache = struct {
-    const Slot = struct { offset: u64, payload: []u8 };
+    const Slot = struct {
+        offset: u64,
+        payload: []u8,
+        projection: ?*Projection = null,
+
+        fn release(self: Slot, a: Allocator) usize {
+            const cost = self.payload.len + if (self.projection) |p| p.cost() else 0;
+            if (self.projection) |p| p.release();
+            a.free(self.payload);
+            return cost;
+        }
+    };
     const budget = 2 << 20;
+    const max_frames = 32;
     mutex: std.Io.Mutex = .init,
     path: []u8 = &.{},
     stat: ?std.Io.File.Stat = null,
@@ -299,9 +410,10 @@ pub const ReadCache = struct {
     ordered: bool = false,
     blocks: std.ArrayList(Slot) = .empty, // oldest first
     used: usize = 0,
+    stats: ?*ReadStats = null,
 
     pub fn deinit(self: *ReadCache, a: Allocator) void {
-        for (self.blocks.items) |slot| a.free(slot.payload);
+        for (self.blocks.items) |slot| _ = slot.release(a);
         self.blocks.deinit(a);
         a.free(self.index);
         a.free(self.path);
@@ -319,12 +431,12 @@ pub const ReadCache = struct {
             prev.ctime.toNanoseconds() == st.ctime.toNanoseconds() and std.mem.eql(u8, self.path, path);
     }
 
-    fn find(self: *ReadCache, offset: u64) ?[]u8 {
+    fn find(self: *ReadCache, offset: u64) ?*Slot {
         for (self.blocks.items, 0..) |slot, i| {
             if (slot.offset == offset) {
                 const hit = self.blocks.orderedRemove(i);
                 self.blocks.appendAssumeCapacity(hit);
-                return hit.payload;
+                return &self.blocks.items[self.blocks.items.len - 1];
             }
         }
         return null;
@@ -332,16 +444,64 @@ pub const ReadCache = struct {
 
     fn keep(self: *ReadCache, a: Allocator, offset: u64, payload: []u8) bool {
         if (payload.len > budget / 2) return false;
-        while (self.blocks.items.len >= 32 or self.used + payload.len > budget) {
-            const evicted = self.blocks.orderedRemove(0);
-            self.used -= evicted.payload.len;
-            a.free(evicted.payload);
+        while (self.blocks.items.len >= max_frames or self.used + payload.len > budget) {
+            self.used -= self.blocks.orderedRemove(0).release(a);
         }
         self.blocks.append(a, .{ .offset = offset, .payload = payload }) catch return false;
         self.used += payload.len;
         return true;
     }
+
+    /// find and keep both put the current frame at the back of the LRU.
+    fn keepProjection(self: *ReadCache, a: Allocator, projection: *Projection) void {
+        const cost = projection.cost();
+        if (cost > budget / 8) return;
+        while (self.used + cost > budget) {
+            if (self.blocks.items.len == 1) return;
+            self.used -= self.blocks.orderedRemove(0).release(a);
+        }
+        const current = &self.blocks.items[self.blocks.items.len - 1];
+        std.debug.assert(current.projection == null);
+        projection.retain();
+        current.projection = projection;
+        self.used += cost;
+    }
 };
+
+test "pinned frame survives eviction, respects both limits and releases on the last reader" {
+    const t = std.testing;
+    const a = t.allocator;
+    var cache: ReadCache = .{};
+    defer cache.deinit(a);
+    const payload = try a.dupe(u8, "compressed");
+    if (!cache.keep(a, 1, payload)) {
+        a.free(payload);
+        return error.NotCached;
+    }
+    {
+        const frame = Projection.create(a) orelse return error.OutOfMemory;
+        defer frame.release();
+        frame.remember(.{ .seq = 8, .id = "row", .raw = "{}", .source_len = 100 });
+        cache.keepProjection(a, frame);
+    }
+    const p = cache.find(1).?.projection.?;
+    var first: Projection.Pins = .{};
+    defer first.deinit();
+    var last: Projection.Pins = .{};
+    defer last.deinit();
+    try t.expect(first.pin(p));
+    for (0..ReadCache.max_frames) |_| try t.expect(last.pin(p));
+    try t.expect(!last.pin(p));
+    var full = Projection.Pins{ .bytes = ReadCache.budget - p.cost() + 1 };
+    try t.expect(!full.pin(p));
+    try t.expectEqual(0, full.count);
+    cache.deinit(a);
+    try t.expectEqual(0, cache.used);
+    first.deinit();
+    try t.expectEqual(ReadCache.max_frames, p.refs.load(.acquire));
+    try t.expectEqualStrings("row", p.rows.items[0].id);
+    try t.expectEqualStrings("{}", p.rows.items[0].raw);
+}
 
 pub const RangeLimit = struct {
     rows: usize = 0,
@@ -497,40 +657,86 @@ pub fn visitRangeFromFile(
         if (fe.max_seq <= after_seq or fe.min_seq >= before_seq) continue;
         if (fe.raw_len > max_frame_raw or fe.comp_len > 32 << 20) return error.HistoryTooLarge;
 
-        const hit = if (cache) |c| c.find(fe.offset) else null;
-        const comp_buf = hit orelse try a.alloc(u8, fe.comp_len);
-        var borrowed = hit != null;
-        defer if (!borrowed) a.free(comp_buf);
-        if (!borrowed and try f.readPositionalAll(io, comp_buf, fe.offset) != fe.comp_len) return error.CorruptKarc;
-        const decoded = if (fe.codec == codec_zstd) try c_libs.zstd.decompressAlloc(a, comp_buf, max_frame_raw) else null;
-        defer if (decoded) |buf| a.free(buf);
-        const raw = decoded orelse comp_buf;
-        // Cached compressed bytes are immutable and entered this cache only
-        // after the checksum passed for this exact file version and frame.
-        if (raw.len != fe.raw_len or (!borrowed and archiveCrc(raw) != fe.crc32)) return error.CorruptKarc;
-        if (!borrowed and fe.codec == codec_zstd) {
-            if (cache) |c| borrowed = c.keep(a, fe.offset, comp_buf);
-        }
-
-        var frame_lines: usize = 0;
-        var frame_bytes: usize = 0;
-        var lines = std.mem.splitScalar(u8, raw, '\n');
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \r\t");
-            if (trimmed.len == 0) continue;
-            try visitor.onLine(trimmed);
-            frame_lines += 1;
-            frame_bytes += trimmed.len;
-        }
+        const counts = try visitFrame(a, io, f, fe, cache, visitor);
         // Only count frames strictly interior to (after_seq, before_seq) toward early stop
         // so boundary frames with out-of-range rows never truncate the requested page.
         if (fe.min_seq > after_seq and fe.max_seq < before_seq) {
-            guaranteed_count += frame_lines;
-            guaranteed_bytes += frame_bytes;
+            guaranteed_count += counts.rows;
+            guaranteed_bytes += counts.bytes;
         }
         if (limit.rows > 0 and guaranteed_count >= limit.rows) break;
         if (limit.bytes > 0 and guaranteed_count > 1 and guaranteed_bytes > limit.bytes) break;
     }
+}
+
+const FrameCounts = struct { rows: usize, bytes: usize };
+
+fn visitFrame(a: Allocator, io: std.Io, f: std.Io.File, fe: FrameIndexEntry, cache: ?*ReadCache, visitor: anytype) !FrameCounts {
+    const project = comptime @hasDecl(@TypeOf(visitor.*), "onProjectedRows");
+    const stats = if (cache) |c| c.stats else null;
+    const start = if (stats != null) ReadStats.now(io) else 0;
+    if (stats) |m| m.frames += 1;
+    const hit = if (cache) |c| c.find(fe.offset) else null;
+    if (project and visitor.summaries and hit != null) {
+        if (hit.?.projection) |p| {
+            try visitor.onProjectedRows(p);
+            if (stats) |m| {
+                m.projected_hits += 1;
+                m.rows_ns += ReadStats.now(io) - start;
+            }
+            return .{ .rows = p.rows.items.len, .bytes = p.source_bytes };
+        }
+    }
+
+    const comp_buf = if (hit) |slot| slot.payload else try a.alloc(u8, fe.comp_len);
+    var borrowed = hit != null;
+    defer if (!borrowed) a.free(comp_buf);
+    if (!borrowed and try f.readPositionalAll(io, comp_buf, fe.offset) != fe.comp_len) return error.CorruptKarc;
+    const loaded = if (stats != null) ReadStats.now(io) else 0;
+    if (stats) |m| {
+        if (!borrowed) m.read_bytes += fe.comp_len;
+        m.read_ns += loaded - start;
+    }
+    const decoded = if (fe.codec == codec_zstd) try c_libs.zstd.decompressAlloc(a, comp_buf, max_frame_raw) else null;
+    defer if (decoded) |buf| a.free(buf);
+    const raw = decoded orelse comp_buf;
+    // Cached bytes entered this cache only after the checksum passed for
+    // this exact file version and frame.
+    if (raw.len != fe.raw_len or (!borrowed and archiveCrc(raw) != fe.crc32)) return error.CorruptKarc;
+    if (!borrowed and fe.codec == codec_zstd) {
+        if (cache) |c| borrowed = c.keep(a, fe.offset, comp_buf);
+    }
+    const unpacked = if (stats != null) ReadStats.now(io) else 0;
+    if (stats) |m| {
+        if (decoded != null) m.decoded_bytes += raw.len;
+        m.decode_ns += unpacked - loaded;
+    }
+
+    const capture = project and visitor.summaries and borrowed and fe.raw_len <= format.target_frame_raw * 2;
+    const projection = if (capture) Projection.create(a) else null;
+    defer if (projection) |p| p.release();
+    var counts: FrameCounts = .{ .rows = 0, .bytes = 0 };
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \r\t");
+        if (trimmed.len == 0) continue;
+        if (project and projection != null and projection.?.complete) {
+            try visitor.onSummaryLine(trimmed, projection);
+        } else try visitor.onLine(trimmed);
+        counts.rows += 1;
+        counts.bytes += trimmed.len;
+    }
+    // Use the same immutable rows on the first read and subsequent hits.
+    // An incomplete capture was already flushed by the visitor. It never
+    // becomes a cache entry, even when the omitted row was out of range.
+    if (project and projection != null and projection.?.complete) {
+        const p = projection.?;
+        try visitor.onProjectedRows(p);
+        if (p.rows.items.len == counts.rows and p.source_bytes == counts.bytes)
+            cache.?.keepProjection(a, p);
+    }
+    if (stats) |m| m.rows_ns += ReadStats.now(io) - unpacked;
+    return counts;
 }
 
 test "binary frame lookup respects exclusive bounds and sparse sequence numbers" {

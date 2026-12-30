@@ -193,7 +193,7 @@ pub fn parseIndex(a: Allocator, karc_bytes: []const u8) !std.json.Parsed([]const
     const idx_slice = karc_bytes[idx_off..][0..idx_len];
     if (archiveCrc(idx_slice) != idx_crc) return error.CorruptKarc;
 
-    const parsed = try std.json.parseFromSlice([]const FrameIndexEntry, a, idx_slice, .{ .ignore_unknown_fields = true });
+    const parsed = try @import("timeline_json.zig").parse([]const FrameIndexEntry, a, idx_slice, .{ .ignore_unknown_fields = true });
     errdefer parsed.deinit();
     if (parsed.value.len != std.mem.readInt(u32, karc_bytes[8..12], .little)) return error.CorruptKarc;
     for (parsed.value) |fe| {

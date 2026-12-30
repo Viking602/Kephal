@@ -115,7 +115,7 @@ pub const StudioState = struct {
     /// Forward native events here before UiContext.platformEvent. A true
     /// result consumes the event. Widget input handles left drag and wheel.
     pub fn handlePlatformEvent(s: *StudioState, c: *g.C, event: ui.platform.Event) bool {
-        if (s.mode != .dag_canvas or s.dag.editor_page != 0 or s.painted_mode != .dag_canvas or c.scheduler.modal_occludes_workbench) {
+        if (s.mode != .dag_canvas or s.dag.editor_page != 0 or s.painted_mode != .dag_canvas or c.has_modal or c.layout.focus_trap != null) {
             s.dag.middle = null;
             return false;
         }

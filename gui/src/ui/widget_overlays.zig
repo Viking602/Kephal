@@ -14,7 +14,7 @@ pub const ModalOptions = struct {
     id: u64 = 0x4d4f44414c,
     open: ?*bool = null,
     content: ?w.View = null,
-    radius: f32 = 18,
+    radius: f32 = 14,
     dismiss_outside: bool = true,
     scrim_alpha: ?f32 = null,
     scrim_color: ?w.Color = null,
@@ -845,9 +845,8 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        const pad_l = @min(@as(f32, 15), @max(11, anchor.h * 0.44));
-        const pad_r = @min(@as(f32, 13), @max(10, anchor.h * 0.38));
-        var content = anchor.inset(.{ .left = pad_l, .right = pad_r });
+        const pad_x = @min(@as(f32, 13), @max(10, anchor.h * 0.39));
+        var content = anchor.inset(.symmetric(pad_x, 0));
         const label = if (selected < options.len) options[selected] else "";
         if (selected < options.len) if (icons.mark(selected, label)) |mark| {
             const side: f32 = 13.5;
@@ -863,7 +862,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
         for (c.events.items) |e| if (e.target == id and e.input == .key and e.input.key.code == .down) {
             next_open = true;
         };
-        const chev_r = rect(anchor.right() - pad_r - chev, anchor.y + (anchor.h - chev) / 2, chev, chev);
+        const chev_r = rect(anchor.right() - pad_x - chev, anchor.y + (anchor.h - chev) / 2, chev, chev);
         const chev_rot = try c.tweenInteractive(
             w.childId(id, 0xC4E7),
             if (next_open) 1 else 0,
@@ -1104,12 +1103,14 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                         if (!scrollable) try c.scene.popClip();
                     }
                 }
+                const has_sel_stretch = selected < options.len;
+                const stretch_right_reserve: f32 = if (has_sel_stretch) menu_row_px + 20 else menu_row_px;
                 for (vis_first..vis_end) |i| {
                     const vis_idx = @min(vis_count - 1, i - vis_first);
                     const tile = rect(r.x + pad, list_clip_r.y + num(i) * step_h - scroll_y, row_w, row_h);
                     const row_first = c.scene.items.items.len;
                     const row_clip = c.scene.clips.items.len;
-                    var label_r = rect(tile.x + menu_row_px, tile.y, @max(0, tile.w - menu_row_px - 32), tile.h);
+                    var label_r = rect(tile.x + menu_row_px, tile.y, @max(0, tile.w - menu_row_px - stretch_right_reserve), tile.h);
                     const icons = dropdown_icons orelse DropdownIcons.plain;
                     if (icons.mark(i, options[i])) |mark| {
                         try mark.paint(c, rect(label_r.x, tile.y + (row_h - menu_icon_size) / 2, menu_icon_size, menu_icon_size));
@@ -1246,35 +1247,62 @@ pub const SubMenuResult = struct {
 const RichMenuMetrics = struct {
     w: f32,
     h: f32,
-    has_icon: bool,
+    icon_col: f32 = 0,
+    shortcut_col: f32 = 0,
+
+    const glyph_space = 22;
+    const shortcut_gap = 12;
+
+    fn paintRow(self: RichMenuMetrics, c: *C, tile: Rect, it: RichMenuItem) !void {
+        const base_ink = if (it.danger) c.palette.danger else c.palette.text;
+        const ink = if (it.enabled) base_ink else theme.withAlpha(base_ink, base_ink[3] * 0.40);
+        const tx_start = tile.x + menu_row_px;
+        if (it.icon) |ic| {
+            try c.icon(ic, rect(tx_start, tile.y + (menu_row_h - menu_icon_size) / 2, menu_icon_size, menu_icon_size), ink);
+        }
+        const tx = tx_start + self.icon_col;
+        const shortcut_col_w = @min(self.shortcut_col, @max(0, tile.right() - menu_row_px - tx));
+        const right_w: f32 = if (it.children.len > 0 or it.checked)
+            glyph_space
+        else if (it.shortcut.len > 0)
+            shortcut_col_w + shortcut_gap
+        else
+            0;
+        try c.labelWeight(rect(tx, tile.y, @max(0, tile.right() - menu_row_px - right_w - tx), tile.h), it.label, 13, .medium, ink, false);
+        if (it.children.len > 0) {
+            try c.icon(.chevron_right, rect(tile.right() - menu_row_px - 13, tile.y + (menu_row_h - 13) / 2, 13, 13), theme.withAlpha(ink, ink[3] * 0.52));
+        } else if (it.checked) {
+            try c.icon(.check, rect(tile.right() - menu_row_px - 14, tile.y + (menu_row_h - 14) / 2, 14, 14), ink);
+        } else if (it.shortcut.len > 0 and shortcut_col_w > 0) {
+            const sc_ink = theme.withAlpha(ink, ink[3] * 0.48);
+            try c.labelStyled(rect(tile.right() - menu_row_px - shortcut_col_w, tile.y, shortcut_col_w, tile.h), it.shortcut, .{ .px = 12, .color = sc_ink, .align_x = .right });
+        }
+    }
 };
 
 fn measureRichMenu(c: *C, items: []const RichMenuItem, min_w: f32) !RichMenuMetrics {
-    var has_icon = false;
-    for (items) |it| {
-        if (it.icon != null) {
-            has_icon = true;
-            break;
+    var metrics = RichMenuMetrics{ .w = min_w, .h = menu_pad * 2 };
+    var plain_w: f32 = 0;
+    var shortcut_label_w: f32 = 0;
+    for (items, 0..) |it, i| {
+        if (it.icon != null) metrics.icon_col = menu_icon_size + menu_icon_gap;
+        if (i > 0) metrics.h += if (it.separator_before) menu_sep_h else menu_row_gap;
+        metrics.h += menu_row_h;
+        const lw = (try c.text.measure(it.label, .{ .px = 13 * c.scale, .weight = .medium }, 0)).width / c.scale;
+        if (it.children.len > 0 or it.checked) {
+            plain_w = @max(plain_w, lw + RichMenuMetrics.glyph_space);
+        } else if (it.shortcut.len > 0) {
+            const sw = (try c.text.measure(it.shortcut, .{ .px = 12 * c.scale }, 0)).width / c.scale;
+            metrics.shortcut_col = @max(metrics.shortcut_col, 32, @ceil(sw) + 2);
+            shortcut_label_w = @max(shortcut_label_w, lw);
+        } else {
+            plain_w = @max(plain_w, lw);
         }
     }
-    const icon_col: f32 = if (has_icon) menu_icon_size + menu_icon_gap else 0;
-    var content_w: f32 = min_w;
-    var total_h: f32 = menu_pad * 2;
-    for (items, 0..) |it, i| {
-        if (i > 0) total_h += if (it.separator_before) menu_sep_h else menu_row_gap;
-        total_h += menu_row_h;
-        const lw = (try c.text.measure(it.label, .{ .px = 13 * c.scale, .weight = .medium }, 0)).width / c.scale;
-        const trailing_w: f32 = if (it.children.len > 0)
-            26
-        else if (it.checked)
-            26
-        else if (it.shortcut.len > 0)
-            (try c.text.measure(it.shortcut, .{ .px = 12 * c.scale }, 0)).width / c.scale + 26
-        else
-            0;
-        content_w = @max(content_w, menu_pad * 2 + menu_row_px * 2 + icon_col + lw + trailing_w);
-    }
-    return .{ .w = @ceil(content_w), .h = total_h, .has_icon = has_icon };
+    // The widest shortcut and widest label sharing its column can belong to different rows.
+    const paired_w = if (metrics.shortcut_col == 0) 0 else shortcut_label_w + RichMenuMetrics.shortcut_gap + metrics.shortcut_col;
+    metrics.w = @ceil(@max(min_w, menu_pad * 2 + menu_row_px * 2 + metrics.icon_col + @max(plain_w, paired_w)));
+    return metrics;
 }
 
 fn richMenuRowY(items: []const RichMenuItem, target_idx: usize) f32 {
@@ -1681,15 +1709,13 @@ pub fn richContextMenuWithSub(c: *C, id: u64, anchor: Rect, items: []const RichM
         }
     }
 
-    const icon_col: f32 = if (metrics.has_icon) menu_icon_size + menu_icon_gap else 0;
     const sep_inset: f32 = menu_pad + menu_row_px;
-    const sep_col = theme.dividerColor(c.palette);
 
     y = r.y + menu_pad;
     for (items, 0..) |it, i| {
         if (i > 0) {
             if (it.separator_before) {
-                try c.box(rect(r.x + sep_inset, y + 5, @max(0, r.w - sep_inset * 2), 1), 0.5, sep_col);
+                try c.divider(rect(r.x + sep_inset, y + 5, @max(0, r.w - sep_inset * 2), 1));
                 y += menu_sep_h;
             } else {
                 y += menu_row_gap;
@@ -1698,30 +1724,7 @@ pub fn richContextMenuWithSub(c: *C, id: u64, anchor: Rect, items: []const RichM
         const tile = rect(r.x + menu_pad, y, r.w - menu_pad * 2, menu_row_h);
         const row_first = c.scene.items.items.len;
         const row_clip = c.scene.clips.items.len;
-        const base_ink = if (it.danger) c.palette.danger else c.palette.text;
-        const ink = if (it.enabled) base_ink else theme.withAlpha(base_ink, base_ink[3] * 0.40);
-        const tx_start = tile.x + menu_row_px;
-        if (it.icon) |ic| {
-            try c.icon(ic, rect(tx_start, tile.y + (menu_row_h - menu_icon_size) / 2, menu_icon_size, menu_icon_size), ink);
-        }
-        const tx = tx_start + icon_col;
-        const right_w: f32 = if (it.children.len > 0)
-            22
-        else if (it.checked)
-            22
-        else if (it.shortcut.len > 0)
-            62
-        else
-            0;
-        try c.labelWeight(rect(tx, tile.y, @max(0, tile.right() - menu_row_px - right_w - tx), tile.h), it.label, 13, .medium, ink, false);
-        if (it.children.len > 0) {
-            try c.icon(.chevron_right, rect(tile.right() - menu_row_px - 13, tile.y + (menu_row_h - 13) / 2, 13, 13), theme.withAlpha(ink, ink[3] * 0.52));
-        } else if (it.checked) {
-            try c.icon(.check, rect(tile.right() - menu_row_px - 14, tile.y + (menu_row_h - 14) / 2, 14, 14), ink);
-        } else if (it.shortcut.len > 0) {
-            const sc_ink = theme.withAlpha(ink, ink[3] * 0.48);
-            try c.labelStyled(rect(tile.right() - menu_row_px - 58, tile.y, 58, tile.h), it.shortcut, .{ .px = 12, .color = sc_ink, .align_x = .right });
-        }
+        try metrics.paintRow(c, tile, it);
         if (opts.stagger_rows) t.applyRow(c, r, anchor, i, items.len, row_first, row_clip);
         y += menu_row_h;
     }
@@ -1800,33 +1803,18 @@ pub fn richContextMenuWithSub(c: *C, id: u64, anchor: Rect, items: []const RichM
                 try c.border(shl_r, menu_row_rad, @splat(0), theme.withAlpha(c.palette.focus, 0.75 * sub_hl.alpha), 1 / c.scale);
             }
         }
-        const sub_icon_col: f32 = if (sub_m.has_icon) menu_icon_size + menu_icon_gap else 0;
         sy = sub_r.y + menu_pad;
         for (sub_items, 0..) |cit, ci| {
             if (ci > 0) {
                 if (cit.separator_before) {
-                    try c.box(rect(sub_r.x + sep_inset, sy + 5, @max(0, sub_r.w - sep_inset * 2), 1), 0.5, sep_col);
+                    try c.divider(rect(sub_r.x + sep_inset, sy + 5, @max(0, sub_r.w - sep_inset * 2), 1));
                     sy += menu_sep_h;
                 } else {
                     sy += menu_row_gap;
                 }
             }
             const ctile = rect(sub_r.x + menu_pad, sy, sub_r.w - menu_pad * 2, menu_row_h);
-            const cbase_ink = if (cit.danger) c.palette.danger else c.palette.text;
-            const cink = if (cit.enabled) cbase_ink else theme.withAlpha(cbase_ink, cbase_ink[3] * 0.40);
-            const ctx_start = ctile.x + menu_row_px;
-            if (cit.icon) |ic| {
-                try c.icon(ic, rect(ctx_start, ctile.y + (menu_row_h - menu_icon_size) / 2, menu_icon_size, menu_icon_size), cink);
-            }
-            const ctx = ctx_start + sub_icon_col;
-            const cright_w: f32 = if (cit.checked) 22 else if (cit.shortcut.len > 0) 62 else 0;
-            try c.labelWeight(rect(ctx, ctile.y, @max(0, ctile.right() - menu_row_px - cright_w - ctx), ctile.h), cit.label, 13, .medium, cink, false);
-            if (cit.checked) {
-                try c.icon(.check, rect(ctile.right() - menu_row_px - 14, ctile.y + (menu_row_h - 14) / 2, 14, 14), cink);
-            } else if (cit.shortcut.len > 0) {
-                const sc_ink = theme.withAlpha(cink, cink[3] * 0.48);
-                try c.labelStyled(rect(ctile.right() - menu_row_px - 58, ctile.y, 58, ctile.h), cit.shortcut, .{ .px = 12, .color = sc_ink, .align_x = .right });
-            }
+            try sub_m.paintRow(c, ctile, cit);
             sy += menu_row_h;
         }
         if (sub_p < 0.999) {
@@ -1945,6 +1933,22 @@ test "corner overlays release input on close and replay their entrance after set
             try expect(t.ctx.root.children.items.len == 0 and !t.frameRequested());
         }
     }
+}
+
+test "rich menus measure shortcut and label columns across rows" {
+    const t = std.testing;
+    const tester = try @import("tester.zig").Tester.init(t.allocator, 640, 360, false);
+    defer tester.deinit();
+    const long = "Open in a separate workspace";
+    const chord = "Ctrl+Alt+Shift+Enter";
+    const mixed = try measureRichMenu(tester.ctx, &.{
+        .{ .label = long, .shortcut = "F2" },
+        .{ .label = "Go", .shortcut = chord },
+    }, 0);
+    const paired = try measureRichMenu(tester.ctx, &.{.{ .label = long, .shortcut = chord }}, 0);
+    try t.expectEqual(paired.w, mixed.w);
+    const checked = try measureRichMenu(tester.ctx, &.{.{ .label = "Go", .checked = true, .shortcut = chord }}, 0);
+    try t.expectEqual(0, checked.shortcut_col);
 }
 
 test "rich context menu focuses its first row when sampling its entrance grows the memory map" {

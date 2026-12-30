@@ -165,7 +165,7 @@ pub fn paint(p: *Pane) !void {
         } else {
             const first_item = c.scene.items.items.len;
             const first_clip = c.scene.clips.items.len;
-            _ = try p.toggleAt(id("cua.enabled"), master_r, comp.config.enabled);
+            _ = try p.toggleAtEnabled(id("cua.enabled"), master_r, comp.config.enabled, false);
             c.scene.applyPoseAndOpacity(first_item, first_clip, 0, 0, 1, 1, 0, 0, 0.42);
         }
     }
@@ -300,7 +300,7 @@ pub fn paint(p: *Pane) !void {
             if (i % perm_cols == 0) prow = p.spacedRow(118, 12);
             const card = l.column(prow, i % perm_cols, perm_cols, 12);
             if (card.intersect(p.view).isEmpty()) continue;
-            try c.border(card, 10, subcard_fill, c.palette.border_subtle, 1 / c.scale);
+            try c.border(card, 12, subcard_fill, c.palette.border_subtle, 1 / c.scale);
             const inner = card.inset(.symmetric(14, 13));
             const plbl = permLabel(s, item.state, item.stale);
             const pw = @min(inner.w * 0.48, try pillWidth(c, plbl, 10.5, 7));
@@ -329,8 +329,8 @@ pub fn paint(p: *Pane) !void {
                 try f.emit(.computer_refresh);
             }
             const guide_lbl = s.local("Open CuaDriver permission guide", "打开 CuaDriver 权限指南");
-            const gw = @min(@max(0, pbtn_r.w - rw - 10), try l.buttonWidth(c, guide_lbl, .external_link));
-            if (gw >= 80 and try l.glassButton(c, id("cua.perm_guide"), rect(pbtn_r.x + rw + 10, pbtn_r.y, gw, 28), guide_lbl, .external_link, true)) {
+            const gw = @min(@max(0, pbtn_r.w - rw - w.ControlMetrics.glass_gap), try l.buttonWidth(c, guide_lbl, .external_link));
+            if (gw >= 80 and try l.glassButton(c, id("cua.perm_guide"), rect(pbtn_r.x + rw + w.ControlMetrics.glass_gap, pbtn_r.y, gw, 28), guide_lbl, .external_link, true)) {
                 try f.emit(.{ .open_url = "https://github.com/trycua/cua" });
             }
         }
@@ -345,6 +345,7 @@ pub fn paint(p: *Pane) !void {
     const det_r = p.spacedRow(32, if (details_open) 4 else 6);
     if (!det_r.intersect(p.view).isEmpty()) {
         const det_in = try c.control(id("cua.details.toggle"), det_r, true);
+        try c.focusRing(det_in.focused, det_r, 8);
         if (det_in.clicked) {
             s.cua_details_open = !s.cua_details_open;
             details_open = s.cua_details_open or auto_open_details;

@@ -84,7 +84,7 @@ const DigitFont = struct {
         };
         const sig = std.hash.Wyhash.hash(0x64676674, std.mem.asBytes(&sig_data));
         if (self.sig == sig) return;
-        const spec: ui.text.FontSpec = .{ .px = px_dip * c.scale, .mono = mono };
+        const spec: ui.text.FontSpec = .{ .px = px_dip * c.scale, .mono = mono, .tnum = true };
         var sample = try c.text.shapeSingleLine("0", spec);
         defer sample.deinit();
         self.ascent = sample.ascent;
@@ -1327,11 +1327,11 @@ fn paintTreeContextMenu(c: *C, s: *State, sink: Sink) !void {
 fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     const p = c.palette;
     const inset = r.inset(.all(6));
-    const refresh_size: f32 = 26;
-    const refresh_gap: f32 = 6;
+    const refresh_size: f32 = w.ControlMetrics.compact;
+    const refresh_gap: f32 = w.ControlMetrics.glass_gap;
     const show_refresh = inset.w >= refresh_size + refresh_gap + 40;
     const filter_w = if (show_refresh) @max(0, inset.w - refresh_size - refresh_gap) else inset.w;
-    const filter_rect = rect(inset.x, inset.y, filter_w, 28);
+    const filter_rect = rect(inset.x, inset.y, filter_w, refresh_size);
     const has_q = s.filter.text().len > 0;
     const result = try w.textInput(c, ids.filter, filter_rect, &s.filter, .{
         .placeholder = tr(s.ui_language, "Filter files…", "筛选文件…"),
@@ -1354,7 +1354,7 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
     }
     const refresh_first = c.scene.items.items.len;
     if (show_refresh) {
-        const refresh_rect = rect(inset.right() - refresh_size, inset.y + 1, refresh_size, refresh_size);
+        const refresh_rect = rect(inset.right() - refresh_size, inset.y, refresh_size, refresh_size);
         if ((try w.iconButton(c, ids.tree_refresh, refresh_rect, .refresh, .{
             .tooltip = tr(s.ui_language, "Refresh", "刷新"),
             .disabled = !s.has_workspace or s.files_refreshing,
@@ -1531,14 +1531,14 @@ fn paintTree(c: *C, r: Rect, s: *State, sink: Sink, nav_settled: bool) !void {
                 if (row_hot) row_hovered = row_id;
                 if (hit.focused) row_focused = row_id;
                 if (ctx_target) {
-                    try c.border(item, 7, ui.glass.glassHoverBg(p), ui.theme.withAlpha(p.accent, 0.45), 1);
+                    try c.border(item, 8, ui.glass.glassHoverBg(p), ui.theme.withAlpha(p.accent, 0.45), 1);
                 } else if (is_located and locate_pulse > 0.005) {
                     const fill_a: f32 = (if (p.dark) @as(f32, 0.22) else 0.16) * locate_pulse;
                     const edge_a: f32 = (if (p.dark) @as(f32, 0.68) else 0.52) * locate_pulse;
-                    try c.border(item, 7, ui.theme.withAlpha(p.accent, fill_a), ui.theme.withAlpha(p.accent, edge_a), 1 / c.scale);
+                    try c.border(item, 8, ui.theme.withAlpha(p.accent, fill_a), ui.theme.withAlpha(p.accent, edge_a), 1 / c.scale);
                 } else if (!selected and row_hot) {
                     const hover_start = c.scene.items.items.len;
-                    try c.box(item, 7, ui.glass.glassHoverBg(p));
+                    try c.box(item, 8, ui.glass.glassHoverBg(p));
                     c.scene.markFileOverlay(hover_start, false);
                 }
                 if (c.contextClick(row_id) orelse c.contextClick(cp_id)) |pt| {
@@ -2114,18 +2114,19 @@ fn paintImagePreview(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try std.fmt.bufPrint(&dim_buf, "{d} × {d} px", .{ s.image_tex_w, s.image_tex_h })
     else
         tr(s.ui_language, "Image file", "图片文件");
-    try c.label(rect(bar.x + 12, bar.y, @max(0, bar.w - 250), bar.h), dim_str, 12, p.text_muted, false);
+    try c.labelStyled(rect(bar.x + 12, bar.y, @max(0, bar.w - 252), bar.h), dim_str, .{ .px = 12, .color = p.text_muted, .tnum = true, .ellipsis = true });
     const open_r = rect(bar.right() - 128, bar.y + 7, 120, 28);
     if ((try w.button(c, ids.image_open_ext, open_r, .{ .variant = .primary, .leading = .external_link, .label = tr(s.ui_language, "Open", "外部打开") })).clicked)
         sink.emit(.{ .open_external_file = s.path });
-    const rev_r = rect(open_r.x - 108, bar.y + 7, 102, 28);
+    const rev_r = rect(open_r.x - 8 - 102, bar.y + 7, 102, 28);
     if ((try w.button(c, ids.image_reveal, rev_r, .{ .variant = .secondary, .leading = .folder_open, .label = tr(s.ui_language, "Reveal", "显示位置") })).clicked)
         sink.emit(.{ .reveal_file = s.path });
 }
 
 fn backButton(c: *C, bar: Rect, id: u64, lang: ws.Language) !bool {
     const width: f32 = if (lang == .zh_CN) 94 else 72;
-    return (try w.button(c, id, rect(bar.x + 4, bar.y + 5, width, bar.h - 10), .{
+    const bh: f32 = w.ControlMetrics.compact;
+    return (try w.button(c, id, rect(bar.x + 6, bar.y + (bar.h - bh) * 0.5, width, bh), .{
         .variant = .ghost,
         .leading = .arrow_left,
         .label = tr(lang, "Back", "返回列表"),
@@ -2552,7 +2553,7 @@ pub fn paintDiff(c: *C, r: Rect, view: *DiffView, file_index: usize, split: bool
                 }
             }
         }
-        try c.box(rect(r.x + half, r.y, 1, r.h), 0, p.border_strong);
+        try c.divider(rect(r.x + half, r.y, 1, r.h));
     }
     const diff_end = c.scene.items.items.len;
     if (rows.active or scroll_changed) {
@@ -2676,7 +2677,7 @@ fn changedEntries(c: *C, r: Rect, s: *State, sink: Sink, files: []const rich.dif
         const hot = !suppress_hover and hit.hovered;
         if (hot) row_hovered = row_id;
         if (hit.focused and c.focus_visible) row_focused = row_id;
-        if (i != s.selected_change and hot) try c.box(bounds, 7, ui.glass.glassHoverBg(p));
+        if (i != s.selected_change and hot) try c.box(bounds, 8, ui.glass.glassHoverBg(p));
         const badge = rect(bounds.x + 4, bounds.y + 11, 19, 19);
         const status_str = if (ch.Status.len > 0) ch.Status[0..1] else "M";
         const tone: w.Tone = switch (status_str[0]) {
@@ -2809,13 +2810,14 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
             }
         }
         const header = try std.fmt.allocPrint(c.temp(), "{d} {s}", .{ count, tr(s.ui_language, "changed files", "个已更改文件") });
-        const hw = (try c.text.measure(header, .{ .px = 12 * c.scale, .weight = w.numericWeight(540) }, 0)).width / c.scale;
-        try c.labelWeight(rect(r.x + 12, r.y, hw + 2, 40), header, 12, w.numericWeight(540), c.palette.text_muted, false);
+        const hw = (try c.text.measure(header, .{ .px = 12 * c.scale, .weight = w.numericWeight(540), .tnum = true }, 0)).width / c.scale;
+        try c.labelStyled(rect(r.x + 12, r.y, hw + 2, 40), header, .{ .px = 12, .weight = w.numericWeight(540), .color = c.palette.text_muted, .tnum = true });
         const add = try std.fmt.allocPrint(c.temp(), "+{d}", .{added});
-        const aw = (try c.text.measure(add, .{ .px = 11.5 * c.scale, .weight = w.numericWeight(560), .mono = true }, 0)).width / c.scale;
-        try c.labelStyled(rect(r.x + 20 + hw, r.y, aw + 1, 40), add, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560), .color = c.palette.diff_add });
-        try c.labelStyled(rect(r.x + 26 + hw + aw, r.y, 70, 40), try std.fmt.allocPrint(c.temp(), "-{d}", .{removed}), .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560), .color = c.palette.diff_del });
-        if ((try w.iconButton(c, ids.changes + 100, rect(r.right() - 36, r.y + 7, 26, 26), .refresh, .{ .tooltip = tr(s.ui_language, "Refresh", "刷新"), .disabled = s.refresh_changes == null or s.refreshing })).clicked) if (s.refresh_changes) |refresh| refresh(sink.context);
+        const aw = (try c.text.measure(add, .{ .px = 11.5 * c.scale, .weight = w.numericWeight(560), .mono = true, .tnum = true }, 0)).width / c.scale;
+        try c.labelStyled(rect(r.x + 20 + hw, r.y, aw + 1, 40), add, .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560), .color = c.palette.diff_add, .tnum = true });
+        try c.labelStyled(rect(r.x + 26 + hw + aw, r.y, 70, 40), try std.fmt.allocPrint(c.temp(), "-{d}", .{removed}), .{ .px = 11.5, .mono = true, .weight = w.numericWeight(560), .color = c.palette.diff_del, .tnum = true });
+        if ((try w.iconButton(c, ids.changes + 100, rect(r.right() - 36, r.y + 6, 28, 28), .refresh, .{ .tooltip = tr(s.ui_language, "Refresh", "刷新"), .disabled = s.refresh_changes == null or s.refreshing })).clicked) if (s.refresh_changes) |refresh| refresh(sink.context);
+        if (!s.refreshing) try c.divider(rect(r.x, r.y + 39, r.w, 1));
         if (s.refreshing) {
             const bar = rect(r.x, r.y + 40, r.w, 2);
             try c.box(bar, 1, ui.theme.withAlpha(c.palette.accent, if (c.palette.dark) 0.14 else 0.08));
@@ -2851,12 +2853,13 @@ pub fn paintChanges(c: *C, r: Rect, s: *State, sink: Sink) !void {
         try c.fileIcon(path, rect(title.x, title.y + 12, 16, 16));
         try c.labelWeight(title.inset(.{ .left = 22 }), basename(path), 12.5, .medium, c.palette.text, false);
     }
-    const selector = try w.segmentedControl(c, ids.layout, rect(main.right() - selector_w - 4, main.y + 6, selector_w, 28), &.{ tr(s.ui_language, "Unified", "统一视图"), tr(s.ui_language, "Split", "分栏视图") }, @intFromBool(s.split));
+    const selector = try w.segmentedControl(c, ids.layout, rect(main.right() - selector_w - 6, main.y + 6, selector_w, 28), &.{ tr(s.ui_language, "Unified", "统一视图"), tr(s.ui_language, "Split", "分栏视图") }, @intFromBool(s.split));
     if (selector.changed) {
         s.split = selector.index == 1;
         s.diff.scroll = 0;
         sink.emit(.{ .toggle_diff_split = s.split });
     }
+    try c.divider(rect(main.x, main.y + 39, main.w, 1));
     const body = rect(main.x, main.y + 40, main.w, @max(0, main.h - 40));
     const current_files = if (s.diff.patch) |patch| patch.files else &.{};
     const index = if (lazy) for (current_files, 0..) |f, i| {

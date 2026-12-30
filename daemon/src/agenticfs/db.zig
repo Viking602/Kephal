@@ -33,18 +33,8 @@ fn acquire(a: A, root: Str, existing: bool) !Db {
     _ = try fs.inode(root);
     const cwd = std.Io.Dir.cwd();
     const lock = try fs.join(a, root, "owner.lock");
-    const guard = while (true) {
-        break cwd.openFile(io(), lock, .{ .mode = .read_write, .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = existing }) catch |err| {
-            if (existing or err != error.FileNotFound) return err;
-            break cwd.createFile(io(), lock, .{ .exclusive = true, .lock = .exclusive, .permissions = fs.private_file }) catch |create_err| {
-                if (create_err == error.PathAlreadyExists) continue;
-                return create_err;
-            };
-        };
-    };
+    const guard = try fs.acquireLock(cwd, lock, if (existing) .inventory else .owner);
     errdefer guard.close(io());
-    const lock_stat = try guard.stat(io());
-    if (lock_stat.kind != .file or lock_stat.nlink != 1) return error.InvalidProjectRoot;
     const canonical = try fs.canonical(a, root);
     for ([_]Str{ "agenticfs.sqlite", "agenticfs.sqlite-wal", "agenticfs.sqlite-shm", "agenticfs.sqlite-journal" }) |name| {
         const st = cwd.statFile(io(), try fs.join(a, canonical, name), .{ .follow_symlinks = false }) catch |err| {

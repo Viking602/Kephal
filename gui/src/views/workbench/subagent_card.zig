@@ -37,12 +37,31 @@ fn runtimeFrom(e: b.p.Entry, model: []const u8) []const u8 {
     const operation = b.p.agent_events.operation(e.Title, e.Text);
     if (b.contains(model, "claude") or b.contains(model, "sonnet") or b.contains(model, "opus") or b.contains(model, "haiku")) return "claude";
     if (b.contains(model, "gpt") or b.contains(model, "codex") or std.ascii.startsWithIgnoreCase(operation, "collab:") or t.oneOf(operation, &.{ "spawn_agent", "subAgentActivity" })) return "codex";
-    if (t.nameIs(operation, "invoke_subagent")) return "agy";
+    if (t.oneOf(operation, &.{ "invoke_subagent", "swarm", "run_workflow" })) return "agy";
     if (b.contains(model, "gemini")) return "gemini";
+    if (e.Runtime.len > 0) {
+        const canonical = b.p.canonicalRuntimeId(e.Runtime);
+        if (canonical.len > 0) return canonical;
+    }
     if (t.oneOf(e.Title, &.{ "agent", "task" })) return "claude";
     if (t.oneOf(e.Title, &.{ "codex", "agy", "dim", "pi", "opencode", "claude", "research" })) return e.Title;
-    if (e.Runtime.len > 0) return b.p.canonicalRuntimeId(e.Runtime);
     return "";
+}
+
+/// True when `e` represents a native runtime subagent whose local conversation
+/// transcript can be queried through the daemon `history` RPC (Codex, AGY, Claude, OpenCode).
+pub fn isNativeHistoryEntry(e: b.p.Entry) bool {
+    const op = b.p.agent_events.operation(e.Title, e.Text);
+    return t.oneOf(op, &.{
+        "subAgentActivity",
+        "collab:spawnAgent",
+        "spawn_agent",
+        "invoke_subagent",
+        "swarm",
+        "run_workflow",
+        "agent",
+        "task",
+    });
 }
 
 fn statusOf(status: []const u8, live: bool) Status {
@@ -180,8 +199,11 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         e.Text);
     const args = doc.args;
     const target = t.field(args, &.{"target"});
+    const op = b.p.agent_events.operation(e.Title, e.Text);
+    const is_agy_spawn = t.oneOf(op, &.{ "invoke_subagent", "swarm", "run_workflow" });
     const raw_result = b.fallback(e.OutputTail, b.fallback(doc.trailing, e.OutputHead));
-    const raw_root = if (raw_result.len > 0) (try t.payload(a, raw_result)).root else V.null;
+    const body = if (is_agy_spawn) b.p.agent_events.agySpawnBody(raw_result) orelse raw_result else raw_result;
+    const raw_root = if (body.len > 0) (try t.payload(a, body)).root else V.null;
     var child = try childRecord(a, doc.root);
     if (child == .null) child = try childRecord(a, args);
     if (child == .null and raw_root != .null) child = try childRecord(a, raw_root);
@@ -216,11 +238,12 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         try steps.ensureTotalCapacity(a, available);
         for (list.array.items) |item| steps.appendAssumeCapacity(try childStep(a, item));
     }
+    const is_spawn_ack = raw_root != .null and t.string(raw_root, &.{ "conversationId", "logAbsoluteUri" }).len > 0 and output(raw_root, 0).len == 0;
     var summary = output(child, 0);
     if (summary.len == 0) summary = output(t.field(args, &.{ "final_summary", "summary" }), 0);
     // A background spawn can have an empty Output. Its enclosing JSON is
     // an acknowledgement and must never appear as an assistant message.
-    if (summary.len == 0 and child == .null) {
+    if (summary.len == 0 and child == .null and !is_spawn_ack) {
         summary = output(t.field(args, &.{ "output", "result", "response" }), 0);
         if (summary.len == 0) summary = output(t.field(doc.root, &.{ "result", "output", "error", "contentItems" }), 0);
         if (summary.len == 0) summary = if (raw_root == .null) try t.outputText(a, raw_result) else output(raw_root, 0);
@@ -228,21 +251,41 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
     if (summary.len == 0 and doc.root == .null and !b.same(e.Kind, "subagent")) summary = e.Text;
     const states = t.field(doc.root, &.{"agentsStates"});
     const receivers = t.field(doc.root, &.{"receiverThreadIds"});
-    const receiver = if (receivers == .array and receivers.array.items.len == 1 and receivers.array.items[0] == .string)
+    const receiver = if (receivers == .array and receivers.array.items.len >= 1 and receivers.array.items[0] == .string)
         receivers.array.items[0].string
     else if (states == .object and states.object.count() == 1)
         states.object.keys()[0]
     else
         t.string(recipient, &.{ "threadId", "id" });
-    const child_state = t.string(child, &.{ "state", "status" });
-    const state = b.fallback(child_state, b.fallback(e.Status, t.string(args, &.{ "status", "state" })));
+    const child_state = b.fallback(t.string(child, &.{ "state", "status" }), t.string(args, &.{ "state", "status" }));
+    const state = b.fallback(child_state, e.Status);
     const actual_model = b.fallback(t.string(child, &.{"model"}), b.fallback(model, t.string(doc.root, &.{"model"})));
     const named = b.fallback(role, b.fallback(t.string(recipient, &.{ "agentRole", "role" }), t.string(child, &.{ "agentRole", "role", "title" })));
     const activity = t.nameIs(e.Title, "subAgentActivity");
-    const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:") or activity;
+    const native_spawn = std.ascii.startsWithIgnoreCase(e.Title, "collab:") or activity or is_agy_spawn;
     const closed = t.field(child, &.{"closed"});
+    const resolved_agent_id = b.fallback(
+        t.string(child, &.{ "id", "agentId", "agent_id" }),
+        b.fallback(
+            t.string(raw_root, &.{ "agentId", "agent_id", "conversationId" }),
+            t.string(args, &.{ "agentId", "agent_id", "conversationId" }),
+        ),
+    );
+    const resolved_thread_id = b.fallback(
+        t.string(child, &.{ "threadId", "childThreadId", "workerThreadId" }),
+        b.fallback(
+            t.string(args, &.{ "agentThreadId", "childThreadId", "workerThreadId", "threadId", "conversationId", "agentId", "agent_id" }),
+            b.fallback(
+                t.string(doc.root, &.{ "childThreadId", "workerThreadId", "threadId", "conversationId", "agentId", "agent_id" }),
+                b.fallback(t.string(raw_root, &.{ "childThreadId", "workerThreadId", "threadId", "conversationId", "agentId", "agent_id" }), receiver),
+            ),
+        ),
+    );
+    const async_active = live and ((is_agy_spawn and resolved_thread_id.len > 0 and summary.len == 0) or
+        (native_spawn and receiver.len > 0 and child_state.len == 0 and summary.len == 0) or
+        t.oneOf(child_state, &.{ "running", "in_progress", "async_launched", "active" }));
     return .{
-        .agent_id = b.fallback(t.string(child, &.{ "id", "agentId" }), t.string(raw_root, &.{ "agentId", "conversationId" })),
+        .agent_id = resolved_agent_id,
         .closed = closed == .bool and closed.bool,
         .runtime = b.fallback(t.string(child, &.{ "agent", "runtime" }), b.fallback(runtime, runtimeFrom(e, actual_model))),
         .name = name,
@@ -254,7 +297,7 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         else if (activity)
             // The tool ends when creation is acknowledged, before the child finishes.
             statusOf("running", live)
-        else if (live and native_spawn and receiver.len > 0 and child_state.len == 0 and summary.len == 0)
+        else if (async_active)
             .running
         else
             statusOf(state, live and (e.EndedAt.len == 0 or child_state.len > 0)),
@@ -264,16 +307,7 @@ pub fn parseAgent(a: A, e: b.p.Entry, live: bool, include_steps: bool) !Subagent
         .summary = summary,
         .started_at = b.fallback(t.string(child, &.{"startedAt"}), e.StartedAt),
         .ended_at = b.fallback(t.string(child, &.{ "endedAt", "finishedAt" }), if (native_spawn or child_state.len > 0) "" else e.EndedAt),
-        .thread_id = b.fallback(
-            t.string(child, &.{ "threadId", "childThreadId", "workerThreadId" }),
-            b.fallback(
-                t.string(args, &.{ "agentThreadId", "childThreadId", "workerThreadId", "threadId" }),
-                b.fallback(
-                    t.string(doc.root, &.{ "childThreadId", "workerThreadId", "threadId" }),
-                    b.fallback(t.string(raw_root, &.{ "childThreadId", "workerThreadId", "threadId" }), receiver),
-                ),
-            ),
-        ),
+        .thread_id = resolved_thread_id,
         .run_id = b.fallback(t.string(child, &.{"runId"}), t.string(raw_root, &.{"runId"})),
     };
 }
@@ -309,14 +343,27 @@ pub const Reports = struct {
         }
     }
 
+    fn reopenIds(self: *Reports, a: A, ids: V, index: usize) !void {
+        if (ids != .array) return;
+        for (ids.array.items) |id| {
+            if (id == .string) try self.mark(a, id.string, index, false);
+        }
+    }
+
     fn nativeClose(self: *Reports, a: A, temp: A, row: b.p.Entry, op: []const u8, i: usize) !void {
         if (statusOf(row.Status, true) != .completed) return;
         const doc = try t.payload(temp, row.Text);
         if (t.nameIs(op, "manage_subagents")) {
             if (t.nameIs(t.string(doc.args, &.{"action"}), "kill"))
                 try self.closeIds(a, t.field(doc.args, &.{"conversationIds"}), i);
+        } else if (t.nameIs(op, "swarm")) {
+            if (t.nameIs(t.string(doc.args, &.{"action"}), "kill"))
+                try self.mark(a, t.string(doc.args, &.{"name"}), i, true);
         } else if (t.nameIs(op, "collab:closeAgent")) {
             try self.closeIds(a, t.field(doc.root, &.{"receiverThreadIds"}), i);
+        } else if (t.oneOf(op, &.{ "collab:resumeAgent", "resume_agent", "collab:sendInput", "send_input" })) {
+            try self.reopenIds(a, t.field(doc.root, &.{"receiverThreadIds"}), i);
+            try self.mark(a, t.string(doc.args, &.{ "agentId", "target", "id" }), i, false);
         } else {
             try self.mark(a, t.string(doc.args, &.{ "agentId", "target", "id" }), i, true);
         }
@@ -334,11 +381,18 @@ pub const Reports = struct {
             const event = row.agentEvent();
             if (event != .wait and event != .status and event != .control) continue;
             const op = b.p.agent_events.operation(row.Title, row.Text);
-            if (event == .control and !t.oneOf(op, &.{ "subagent_close", "subagent_cancel", "subagent_followup", "close_agent", "collab:closeAgent", "manage_subagents" })) continue;
+            if (event == .control and !t.oneOf(op, &.{ "subagent_close", "subagent_cancel", "subagent_followup", "close_agent", "collab:closeAgent", "collab:resumeAgent", "resume_agent", "collab:sendInput", "send_input", "manage_subagents", "swarm", "taskoutput" })) continue;
             sig = b.keyId(b.keyId(b.keyId(b.keyId(sig, row.Status), row.Text), row.OutputHead), row.OutputTail);
             if (event == .control and ((row.ExitCode orelse 0) != 0 or statusOf(row.Status, true) == .failed)) continue;
-            if (event == .control and t.oneOf(op, &.{ "close_agent", "collab:closeAgent", "manage_subagents" })) {
+            if (event == .control and t.oneOf(op, &.{ "close_agent", "collab:closeAgent", "collab:resumeAgent", "resume_agent", "collab:sendInput", "send_input", "manage_subagents", "swarm" })) {
                 try self.nativeClose(a, temp, row, op, i);
+                continue;
+            }
+            if (t.nameIs(op, "taskoutput")) {
+                const doc = try t.payload(temp, row.Text);
+                const id = t.string(doc.args, &.{ "task_id", "taskId", "agent_id", "agentId", "id" });
+                if (id.len > 0) try self.sources.put(a, key(row.RunID, id), .{ .index = i });
+                sig = b.keyId(sig, row.EndedAt);
                 continue;
             }
             if (t.nameIs(row.Title, "subAgentActivity")) {
@@ -372,24 +426,64 @@ pub const Reports = struct {
         self.signature = sig;
     }
 
+    fn applyTaskOutput(a: A, row: b.p.Entry, doc: t.Payload, live: bool, data: *SubagentData) !void {
+        const raw = t.trim(b.fallback(row.OutputTail, b.fallback(doc.trailing, row.OutputHead)));
+        const result = (try t.payload(a, raw)).root;
+        const task = t.field(result, &.{"task"});
+        const state_fields = &.{ "status", "state" };
+        const retrieval = t.string(result, &.{"retrieval_status"});
+        const pending = t.oneOf(retrieval, &.{ "not_ready", "timeout", "timed_out", "pending", "running" });
+        const state = b.fallback(t.string(task, state_fields), if (pending) "" else t.string(result, state_fields));
+        const block = t.field(doc.args, &.{"block"});
+        const blocking = block == .null or (block == .bool and block.bool);
+
+        // The query can finish before its target. Older blocking calls return
+        // only the final text, whereas a poll needs an explicit child state.
+        const plain_reply = result == .null and raw.len > 0 and raw[0] != '{' and raw[0] != '[' and
+            !t.oneOf(raw, &.{ "not_ready", "timeout", "running", "pending" });
+        const status = if (blocking and plain_reply and statusOf(row.Status, true) == .completed)
+            .completed
+        else
+            statusOf(state, true);
+        const txt = if (result == .null) try t.outputText(a, raw) else b.fallback(output(task, 0), output(result, 0));
+        data.summary = b.fallback(txt, data.summary);
+        if (status == .running or status == .waiting) {
+            // A stale poll cannot restart an archived conversation.
+            if (live) {
+                data.status = status;
+                data.ended_at = "";
+            }
+            return;
+        }
+        data.status = status;
+        data.ended_at = b.fallback(t.string(task, &.{ "endedAt", "finishedAt" }), b.fallback(row.EndedAt, data.ended_at));
+    }
+
     pub fn resolve(self: *const Reports, a: A, entries: []const b.p.Entry, run: []const u8, live: bool, data: *SubagentData) !void {
         var latest: ?Source = null;
-        for ([_][]const u8{ data.agent_id, data.thread_id }) |id| {
+        for ([_][]const u8{ data.agent_id, data.thread_id, data.name }) |id| {
             if (id.len == 0) continue;
             const source = self.sources.get(b.keyId(b.id("child.closed"), id)) orelse continue;
             if (latest == null or latest.?.index < source.index) latest = source;
         }
         if (latest) |source| data.closed = source.closed;
         if (data.thread_id.len == 0 or data.status == .failed) return;
-        const index = (self.sources.get(key(run, data.thread_id)) orelse return).index;
+        const src = self.sources.get(key(run, data.thread_id)) orelse
+            (if (data.agent_id.len > 0) self.sources.get(key(run, data.agent_id)) else @as(?Source, null)) orelse
+            return;
+        const index = src.index;
         if (index >= entries.len) return;
         const row = entries[index];
-        const root = (try t.payload(a, row.Text)).root;
+        const doc = try t.payload(a, row.Text);
+        const root = doc.root;
         if (t.nameIs(row.Title, "subAgentActivity")) {
             data.status = statusOf(t.string(root, &.{"kind"}), live);
             data.summary = b.fallback(output(root, 0), data.summary);
             data.ended_at = b.fallback(row.EndedAt, row.StartedAt);
             return;
+        }
+        if (t.nameIs(b.p.agent_events.operation(row.Title, row.Text), "taskoutput")) {
+            return applyTaskOutput(a, row, doc, live, data);
         }
         const states = t.field(root, &.{"agentsStates"});
         const state = if (states == .object) states.object.get(data.thread_id) orelse return else blk: {
@@ -896,15 +990,16 @@ const SideItem = struct {
     parent_run_id: []const u8 = "",
 };
 
-// Native Codex agents have a provider thread ID but no Kephal thread.
-// They are read-only here. Never enable follow-ups against a provider ID.
+// Native runtime agents (Codex, AGY, Claude, OpenCode) have a provider child ID
+// without a persisted Kephal thread. They are read-only here; never send follow-ups
+// against a provider ID.
 fn wantConversation(f: *const b.Frame, item: SideItem) void {
     const d = &f.s.subagent_drawer;
     const id = item.data.thread_id;
     if (childThread(f, id)) |th| return d.setWantedChildThread(th.ID);
     if (id.len == 0 or b.same(id, f.store.active_thread) or item.parent_run_id.len == 0 or item.parent_run_id.len > d.native_run_buf.len) return;
     const e = f.store.timeline[item.entry_index orelse return];
-    if (!t.nameIs(e.Title, "subAgentActivity") and !t.nameIs(e.Title, "collab:spawnAgent")) return;
+    if (!isNativeHistoryEntry(e)) return;
     d.setWantedChildThread(id);
     @memcpy(d.native_run_buf[0..item.parent_run_id.len], item.parent_run_id);
     d.native_run_len = item.parent_run_id.len;
@@ -1653,7 +1748,7 @@ fn paintPanelBody(f: *b.Frame, panel: b.R, show_close: bool) !void {
             const empty_hint = if (d.native_run_len == 0) "" else if (!f.store.connected)
                 f.s.tr("Reconnect to load this subagent’s conversation.", "重新连接后可加载子智能体对话。")
             else if (d.child_unavailable and b.same(d.child_thread_id, active.data.thread_id))
-                f.s.tr("The local Codex conversation is unavailable.", "本地 Codex 子会话记录不可用。")
+                f.s.tr("The local subagent conversation is unavailable.", "本地子智能体会话记录不可用。")
             else if (!b.same(d.child_thread_id, active.data.thread_id))
                 f.s.tr("Loading subagent conversation…", "正在加载子智能体对话…")
             else
@@ -1740,17 +1835,14 @@ pub fn openModalForKey(f: *b.Frame, key: u64) void {
     const items = collectItemsIncluding(f, f.c.temp(), key) catch return;
     for (items) |it| {
         if (it.key != key) continue;
-        const is_codex_native = if (it.entry_index) |ei|
-            (t.nameIs(f.store.timeline[ei].Title, "subAgentActivity") or t.nameIs(f.store.timeline[ei].Title, "collab:spawnAgent"))
-        else
-            false;
+        const is_native = if (it.entry_index) |ei| isNativeHistoryEntry(f.store.timeline[ei]) else false;
         openModalForNode(f, .{
             .key = it.key,
             .parent_thread_id = f.store.active_thread,
             .parent_title = b.fallback(f.thread.Title, f.s.tr("New thread", "新会话")),
             .child_thread_id = it.data.thread_id,
             .closed = it.data.closed,
-            .native_run_id = if (is_codex_native and childThread(f, it.data.thread_id) == null) it.parent_run_id else "",
+            .native_run_id = if (is_native and childThread(f, it.data.thread_id) == null) it.parent_run_id else "",
             .entry_index = it.entry_index,
             .runtime = b.fallback(it.data.runtime, f.thread.Runtime),
             .label = it.label,
@@ -2945,4 +3037,181 @@ test "agent list opens first, selects a child, sends a follow-up and returns to 
     try tester.frame();
     _ = try View.region(tester, b.w.childId(b.id("subagent.list.row"), inline_key));
     try testing.expectEqual(0, work.subagent_drawer.selected_key);
+}
+
+test "AGY invoke_subagent parses embedded conversationId, tracks async completion, kills cleanly, and requests native history" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    var store = try b.Store.init(a, "agy-native");
+    defer store.deinit();
+    try store.select("p", "parent");
+    store.connected = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const tester = try b.ui.tester.Tester.init(a, 920, 660, true);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    tester.setView(drawAgentTestChat, &f);
+
+    const header =
+        \\{"Threads":[{"ID":"parent","ProjectID":"p","Runtime":"agy"}],"Runs":[{"ID":"r1","ThreadID":"parent","State":"running"}],
+    ;
+    const spawn_text =
+        \\{"Prompt":"Audit settings","Role":"Settings Auditor","TypeName":"research"}
+        \\Created At: 2026-12-29T22:37:20+08:00
+        \\Created the following subagent:
+        \\{"conversationId":"155f0218-9066-4eda-93b6-2f79d5518ee6","logAbsoluteUri":"file:///tmp/t.jsonl"}
+    ;
+    const snap1 = try std.fmt.allocPrint(a,
+        \\{s}"CutoffSeq":2,"Timeline":[
+        \\{{"ID":"q","RunID":"r1","Seq":1,"Kind":"input","Text":"Audit"}},
+        \\{{"ID":"inv","RunID":"r1","Seq":2,"Kind":"tool","Runtime":"agy","Title":"invoke_subagent","Status":"completed","EndedAt":"2026-12-29T14:37:23Z","Text":{f}}}
+        \\]}}
+    , .{ header, std.json.fmt(spawn_text, .{}) });
+    defer a.free(snap1);
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, snap1), "parent");
+    try tester.frame();
+
+    const live_items = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(@as(usize, 1), live_items.len);
+    try testing.expectEqualStrings("agy", live_items[0].data.runtime);
+    try testing.expectEqualStrings("155f0218-9066-4eda-93b6-2f79d5518ee6", live_items[0].data.thread_id);
+    try testing.expectEqual(Status.running, live_items[0].data.status);
+    try testing.expectEqualStrings("", live_items[0].data.summary);
+
+    // Opening the AGY child arms native_run + wantedChildThread for agy_history.
+    openModalForKey(&f, live_items[0].key);
+    try testing.expectEqualStrings("155f0218-9066-4eda-93b6-2f79d5518ee6", work.subagent_drawer.wantedChildThread());
+    try testing.expectEqualStrings("r1", work.subagent_drawer.wantedNativeRun());
+    try testing.expect(work.subagent_drawer.native_running);
+
+    // Completion subAgentActivity transitions status to completed and sets summary.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\"CutoffSeq":3,"TimelineDelta":true,"Timeline":[
+        \\{"ID":"done","RunID":"r1","Seq":3,"Kind":"tool","Runtime":"agy","Title":"subAgentActivity","Status":"completed","EndedAt":"2026-12-29T14:40:00Z","Text":"{\"type\":\"subAgentActivity\",\"runtime\":\"agy\",\"kind\":\"completed\",\"agentThreadId\":\"155f0218-9066-4eda-93b6-2f79d5518ee6\",\"message\":\"Settings verified.\"}"}]}
+    ), "parent");
+    try tester.frame();
+    const done_items = try collectItems(&f, tester.ctx.temp());
+    try testing.expectEqual(@as(usize, 1), done_items.len);
+    try testing.expectEqual(Status.completed, done_items[0].data.status);
+    try testing.expectEqualStrings("Settings verified.", done_items[0].data.summary);
+
+    // manage_subagents kill matches conversationId and closes the child cleanly.
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a, header ++
+        \\"CutoffSeq":4,"TimelineDelta":true,"Timeline":[
+        \\{"ID":"kill","RunID":"r1","Seq":4,"Kind":"tool","Runtime":"agy","Title":"manage_subagents","Status":"completed","Text":"{\"Action\":\"kill\",\"ConversationIds\":[\"155f0218-9066-4eda-93b6-2f79d5518ee6\"]}"}]}
+    ), "parent");
+    try tester.frame();
+    try testing.expectEqual(@as(usize, 0), (try collectItems(&f, tester.ctx.temp())).len);
+}
+
+test "subagent replies keep prose containing JSON and unmatched opening braces" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const braces = try a.alloc(u8, 16384);
+    for (braces, 0..) |*byte, i| byte.* = if (i % 2 == 0) ' ' else '{';
+    for ([_][]const u8{
+        "Audit complete.\n{\"enabled\":true}\nNo changes required.",
+        "Example:\nCreated the following subagent:\n{\"conversationId\":\"example\"}",
+        try std.mem.concat(a, u8, &.{ "prefix", braces }),
+    }) |reply| {
+        const result = try parseAgent(a, .{
+            .Kind = "tool",
+            .Title = "invoke_subagent",
+            .Text = "{\"Prompt\":\"audit\"}",
+            .OutputTail = reply,
+            .Status = "completed",
+        }, true, false);
+        try std.testing.expectEqualStrings(reply, result.summary);
+        try std.testing.expectEqualStrings("", result.thread_id);
+    }
+}
+
+test "completed TaskOutput polls do not finish a running Claude agent" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .RunID = "r", .Title = "Agent", .Status = "completed", .Text = "{\"agentId\":\"worker\",\"state\":\"running\"}" },
+        .{ .Kind = "tool", .RunID = "r", .Title = "TaskOutput", .Status = "completed", .EndedAt = "poll end", .Text = "{\"task_id\":\"worker\",\"block\":false}" },
+    };
+    var reports = Reports{};
+    var data = try parseAgent(a, entries[0], true, false);
+    for ([_][]const u8{
+        "",
+        "partial log",
+        "{\"status\":\"running\"}",
+        "{\"retrieval_status\":\"timeout\"}",
+        "{\"retrieval_status\":\"not_ready\",\"status\":\"success\"}",
+        "{\"status\":\"completed\",\"task\":{\"status\":\"running\",\"output\":\"working\"}}",
+    }) |reply| {
+        entries[1].OutputTail = reply;
+        try reports.update(a, a, &entries, 0);
+        try reports.resolve(a, &entries, "r", true, &data);
+        try testing.expectEqual(Status.running, data.status);
+        try testing.expectEqualStrings("", data.ended_at);
+    }
+    try testing.expectEqualStrings("working", data.summary);
+    var archived = try parseAgent(a, entries[0], false, false);
+    try reports.resolve(a, &entries, "r", false, &archived);
+    try testing.expectEqual(Status.interrupted, archived.status);
+    try testing.expectEqualStrings("", archived.ended_at);
+    entries[1].OutputTail =
+        \\{"retrieval_status":"success","task":{"status":"completed","output":"report","finishedAt":"child end"}}
+    ;
+    try reports.update(a, a, &entries, 1);
+    try reports.resolve(a, &entries, "r", true, &data);
+    try testing.expectEqual(Status.completed, data.status);
+    try testing.expectEqualStrings("child end", data.ended_at);
+    try testing.expectEqualStrings("report", data.summary);
+}
+
+test "OpenCode task keeps opencode runtime, Claude TaskOutput resolves async Agent, and Codex resumeAgent reopens closed child" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. OpenCode `task` must not be misattributed to Claude.
+    const oc = try parseAgent(a, .{
+        .Kind = "tool",
+        .Runtime = "opencode",
+        .Title = "task",
+        .Text = "{\"prompt\":\"Check router\",\"childThreadId\":\"ses_child_1\"}",
+        .Status = "running",
+    }, true, false);
+    try testing.expectEqualStrings("opencode", oc.runtime);
+    try testing.expectEqualStrings("ses_child_1", oc.thread_id);
+    try testing.expect(isNativeHistoryEntry(.{ .Kind = "tool", .Runtime = "opencode", .Title = "task" }));
+
+    // 2. Claude async Agent stays running until TaskOutput resolves it.
+    const claude_entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .RunID = "rc", .Runtime = "claude", .Title = "Agent", .Status = "completed", .EndedAt = "2026-12-29T10:00:05Z", .Text = "{\"description\":\"Audit\",\"agentId\":\"a9f21b\",\"state\":\"running\"}\nAgent launched." },
+        .{ .Kind = "tool", .RunID = "rc", .Runtime = "claude", .Title = "TaskOutput", .Status = "completed", .EndedAt = "2026-12-29T10:01:00Z", .Text = "{\"task_id\":\"a9f21b\"}\nAudit report ready." },
+    };
+    var cl = try parseAgent(a, claude_entries[0], true, false);
+    try testing.expectEqual(Status.running, cl.status);
+    try testing.expectEqualStrings("a9f21b", cl.thread_id);
+    var reports = Reports{};
+    try reports.update(a, a, &claude_entries, 0);
+    try reports.resolve(a, &claude_entries, "rc", true, &cl);
+    try testing.expectEqual(Status.completed, cl.status);
+    try testing.expectEqualStrings("Audit report ready.", cl.summary);
+
+    // 3. Codex collab:resumeAgent reopens a previously closed native subagent.
+    const codex_entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .Title = "collab:closeAgent", .Status = "completed", .Text = "{\"receiverThreadIds\":[\"cx1\"]}" },
+        .{ .Kind = "tool", .Title = "collab:resumeAgent", .Status = "completed", .Text = "{\"receiverThreadIds\":[\"cx1\"]}" },
+    };
+    var cx_reports = Reports{};
+    var cx = try parseAgent(a, .{ .Kind = "tool", .Title = "collab:spawnAgent", .Text = "{\"receiverThreadIds\":[\"cx1\"]}" }, true, false);
+    try cx_reports.update(a, a, codex_entries[0..1], 0);
+    try cx_reports.resolve(a, codex_entries[0..1], "r", true, &cx);
+    try testing.expect(cx.closed);
+    try cx_reports.update(a, a, &codex_entries, 1);
+    try cx_reports.resolve(a, &codex_entries, "r", true, &cx);
+    try testing.expect(!cx.closed);
 }

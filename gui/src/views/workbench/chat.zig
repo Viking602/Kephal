@@ -650,19 +650,76 @@ fn cachedToolMeta(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry, live: b
 // switches, without retaining command text, history arenas or UI state.
 // Plans and subagents still need the full path even when folded.
 fn foldedToolEdit(f: *b.Frame, scratch: std.mem.Allocator, e: b.p.Entry) !?bool {
-    if (e.Text.len > 8192 or e.OutputHead.len + e.OutputTail.len > 8192) return null;
+    // An explicit Shell title owns the invocation. Its output cannot turn
+    // it into another operation and need not be hashed or tokenized here.
+    const shell = b.app.shell_preview.title_prefix;
+    const command = b.same(e.Kind, "tool") and std.mem.startsWith(u8, e.Title, shell);
+    if (!command and (e.Text.len > 8192 or e.OutputHead.len + e.OutputTail.len > 8192)) return null;
     var key = b.id("chat.folded.tool");
-    for ([_][]const u8{ e.Kind, e.Title, e.Text, e.OutputHead, e.OutputTail }) |field| key = b.keyId(key, field);
+    key = b.keyId(b.keyId(key, e.Kind), e.Title);
+    if (!command) {
+        for ([_][]const u8{ e.Text, e.OutputHead, e.OutputTail }) |field| key = b.keyId(key, field);
+    }
     const edits = &f.s.timeline.folded_edits;
     if (edits.get(key)) |edit| return edit;
-    if (e.isSubagentEntry()) return null;
-    const info = try tools.classifyIn(scratch, e);
-    if (info.is_plan_update) return null;
-    const edit = info.category == .edit;
+    const edit = if (command) try tools.foldedShellEdit(scratch, e.Title[shell.len..]) else blk: {
+        if (e.isSubagentEntry()) return null;
+        const info = try tools.classifyIn(scratch, e);
+        if (info.is_plan_update) return null;
+        break :blk info.category == .edit;
+    };
     if (edits.count() >= 4096) edits.clearRetainingCapacity();
     try edits.put(f.s.allocator, key, edit);
     return edit;
 }
+
+// A short tail can belong to either a short conversation or a long one.
+// Remember only the resting extent, never message data or a previous scroll
+// position. A new tail, changed thread or reflow requires a fresh measurement.
+const SessionHeights = struct {
+    const Saved = struct { key: u64, height: f64 };
+    slots: [b.Store.preview_capacity]?Saved = @splat(null),
+    next: usize = 0,
+
+    fn keyFor(f: *const b.Frame) ?u64 {
+        const s = &f.s.timeline;
+        if (f.store.timeline.len == 0 or f.thread.LastActiveAt.len == 0 or !b.same(f.thread.ID, f.store.active_thread)) return null;
+        // Thread switches discard these choices. Only the default layout
+        // describes the same rows when a partial tail is shown again.
+        if (s.expanded.count() != 0 or s.step_choice.count() != 0 or s.turn_folds.count() != 0 or
+            s.inspected.count() != 0 or s.plan_expanded.count() != 0 or s.changes_expanded.count() != 0 or
+            s.diff_files_expanded.count() != 0 or s.live_collapsed.count() != 0 or s.hooks_expanded.count() != 0)
+            return null;
+        const last = f.store.timeline[f.store.timeline.len - 1];
+        var h = std.hash.Wyhash.init(s.layout_sig);
+        h.update(f.thread.ID);
+        h.update(std.mem.asBytes(&f.thread.Epoch));
+        h.update(std.mem.asBytes(&f.s.auto_fold));
+        h.update(std.mem.asBytes(&last.Seq));
+        h.update(std.mem.asBytes(&s.top_pad));
+        h.update(f.thread.LastActiveAt);
+        h.update(last.ID);
+        return h.final();
+    }
+
+    fn get(self: *const SessionHeights, key: u64) ?f64 {
+        for (self.slots) |slot| {
+            if (slot != null and slot.?.key == key) return slot.?.height;
+        }
+        return null;
+    }
+
+    fn remember(self: *SessionHeights, key: u64, height: f64) void {
+        for (&self.slots) |*slot| {
+            if (slot.* != null and slot.*.?.key == key) {
+                slot.*.?.height = height;
+                return;
+            }
+        }
+        self.slots[self.next] = .{ .key = key, .height = height };
+        self.next = (self.next + 1) % self.slots.len;
+    }
+};
 
 pub const State = struct {
     segments: std.ArrayList(Segment) = .empty,
@@ -698,7 +755,6 @@ pub const State = struct {
     live_turn_key: ?u64 = null,
     layout_sig: u64 = 0,
     observed_start: f64 = 0,
-    displayed_seconds: i64 = 0,
     usage: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     list: b.core.virtual_list.VirtualList,
     streams: std.AutoHashMapUnmanaged(u64, stream.StreamPacer) = .empty,
@@ -738,6 +794,7 @@ pub const State = struct {
     revision: ?u64 = null,
     thread: ?u64 = null,
     loading_since: ?f64 = null,
+    session_heights: SessionHeights = .{},
     first_seq: ?i64 = null,
     history_slot: bool = false,
     top_pad: f32 = 0,
@@ -757,6 +814,7 @@ pub const State = struct {
         top_pad: f32 = 0,
         paint_above: f32 = 0,
         paint_below: f32 = 0,
+        full_height: ?f64 = null,
         total: usize = 0,
     } = .{},
     live_row_painted: bool = false,
@@ -819,6 +877,17 @@ pub const State = struct {
         list.setStickToBottom(true);
         return .{ .list = list, .ask = .init(a), .queue_edit = try QueueEdit.init(a) };
     }
+    // Empty and underfilled pages share one deadline from selection. An
+    // arriving page redraws immediately, with a single wake for a slow read.
+    fn waitingForHistory(s: *State, c: *b.C) bool {
+        const start = s.loading_since orelse c.now;
+        s.loading_since = start;
+        const delay = start + 0.12 - c.now;
+        if (delay <= 0) return false;
+        c.scheduleRefresh(delay);
+        return true;
+    }
+
     fn prependRows(s: *State, count: usize) !void {
         s.segment_keys_dirty = true;
         // Top padding and the paging control belong to slot zero, even as
@@ -3421,16 +3490,12 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     } else try c.region(g.key, head, false, .default);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
-    var seconds = @divTrunc(g.duration_us, 1000000);
-    if (g.live) {
-        const s = &f.s.timeline;
-        if (!c.scheduler.modal_occludes_workbench) s.displayed_seconds = @intFromFloat(@max(0, c.now - s.observed_start));
-        seconds = s.displayed_seconds;
-    }
+    const seconds: i64 = if (g.live)
+        @intFromFloat(@max(0, c.now - f.s.timeline.observed_start))
+    else
+        @divTrunc(g.duration_us, 1000000);
     const open = if (g.live) !f.s.timeline.live_collapsed.contains(g.key) else f.s.timeline.expanded.contains(g.key);
     try turnLine(f, g, head, if (g.runtime != .unknown) g.runtime.id() else assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
-    // The shell clock is frozen behind Settings. The live heading must
-    // still finish its entrance and release its frame request.
     const age = c.now - f.s.timeline.header_start;
     if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
         const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
@@ -3640,6 +3705,7 @@ fn inspectDeferred(f: *b.Frame, key: u64, area: b.R, cache: anytype, read_path: 
     }
     const page = cache.outputPage() orelse return 28;
     const field = switch (page.field) {
+        .command => f.s.tr("Command", "命令"),
         .text => f.s.tr("Text", "正文"),
         .head => f.s.tr("Output start", "输出开头"),
         .tail => f.s.tr("Output end", "输出结尾"),
@@ -4901,6 +4967,59 @@ test "thread switch frees large parallel row caches and reuses short ones" {
     try std.testing.expect(s.row_heights.capacity() > 0 and s.row_heights.count() == 0);
 }
 
+test "a slow partial history appears at the top once without waiting again" {
+    const a = std.testing.allocator;
+    var store = try b.Store.init(a, "cold");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Seq":50,"ID":"msg","Kind":"assistant","Text":"Done"}]}
+    ), "a");
+    store.loading_older = true;
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const t = try b.ui.tester.Tester.init(a, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var f = b.Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+    t.setView(ChatTestView.draw, &f);
+    try t.frame();
+    const s = &work.timeline;
+    try std.testing.expectEqual(0, s.rows_painted);
+    try std.testing.expectApproxEqAbs(t.ctx.now + 0.12, t.ctx.next_wake_at, 0.001);
+    try t.advance(130);
+    try std.testing.expect(s.rows_painted > 0);
+    try std.testing.expectEqual(0, s.paint_offset);
+    try std.testing.expect(s.loading_since == null);
+    try std.testing.expectEqual(0, t.ctx.next_wake_at);
+    try t.advance(16);
+    try std.testing.expect(s.rows_painted > 0);
+    try std.testing.expectEqual(0, s.paint_offset);
+    try std.testing.expect(s.loading_since == null);
+}
+
+// Visit a different thread between the full history and its cached tail.
+// The selected store owns the same entries throughout the simulated refresh.
+fn revisitTail(tester: *b.ui.tester.Tester, f: *b.Frame, tail: *b.Store) !void {
+    const a = std.testing.allocator;
+    var other = try b.Store.init(a, "other");
+    defer other.deinit();
+    try other.select("p", "b");
+    try other.applySnapshot(try b.p.parse(b.p.Snapshot, a,
+        \\{"Threads":[{"ID":"b","ProjectID":"p"}],"Timeline":[{"Seq":1,"ID":"b","Kind":"input","Text":"Other"}]}
+    ), "b");
+    f.store = &other;
+    defer f.store = tail;
+    try tester.advance(16);
+    try std.testing.expectEqual(@as(f32, 0), f.s.timeline.paint_offset);
+    f.store = tail;
+    tail.loading_older = true;
+    try tester.advance(16);
+    try std.testing.expect(f.s.timeline.rows_painted != 0);
+}
+
 test "a complete prefix merges a tool-heavy turn without a pager before or after publication" {
     const a = std.testing.allocator;
     var store = try b.Store.init(a, "test");
@@ -4908,7 +5027,7 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     store.connected = true;
     try store.select("p", "a");
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
-        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"unchanged"}],"HasOlder":true,"Timeline":[
         \\{"Seq":5000,"ID":"live","Kind":"tool","RunID":"run","Title":"shell","Text":"pwd","Status":"completed"},
         \\{"Seq":5001,"ID":"msg","Kind":"assistant","RunID":"run","Text":"Done"}]}
     ), "a");
@@ -4922,13 +5041,13 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try t.frame();
     const s = &work.timeline;
     try std.testing.expect(!s.history_slot and !showHistoryRetry(&f));
-    // The partial page stays pinned while the earlier tools load.
+    // A cold tail with no known origin must not flash at the composer.
     const turn = turnKey("a", "run");
-    const pending_y = s.paint_offset + s.top_pad + 12;
-    try std.testing.expect(s.paint_offset > 0);
-    try t.wheel(300, pending_y, -60);
+    try std.testing.expectEqual(0, s.paint_offset);
+    try std.testing.expectEqual(0, s.rows_painted);
+    try std.testing.expect(!ChatTestView.visible(t, turn));
     try t.advance(16);
-    try std.testing.expectEqual(turn, t.hitIdAt(300, pending_y));
+    try std.testing.expectEqual(0, s.rows_painted);
 
     const Source = struct {
         pub fn read(_: @This(), before: i64) !std.json.Parsed(b.p.History) {
@@ -4952,6 +5071,27 @@ test "a complete prefix merges a tool-heavy turn without a pager before or after
     try std.testing.expectEqual(0, s.list.maxScroll());
     try std.testing.expectEqual(0, s.paint_offset);
     const header_y: f32 = @floatCast(s.list.rowOffset(1) + 12);
+    try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
+    try revisitTail(t, &f, &store);
+    try std.testing.expectApproxEqAbs(header_y, s.paint_offset + s.top_pad + 12, 0.5);
+    try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
+    const saved = SessionHeights.keyFor(&f).?;
+    try std.testing.expect(s.session_heights.get(saved) != null);
+    for ([_]*Set{ &s.expanded, &s.plan_expanded, &s.changes_expanded, &s.diff_files_expanded, &s.hooks_expanded, &s.live_collapsed }) |choices| {
+        try choices.put(a, turn, {});
+        try std.testing.expect(SessionHeights.keyFor(&f) == null);
+        try std.testing.expect(choices.remove(turn));
+        try std.testing.expectEqual(saved, SessionHeights.keyFor(&f).?);
+    }
+    f.thread.Epoch += 1;
+    try std.testing.expect(s.session_heights.get(SessionHeights.keyFor(&f).?) == null);
+    f.thread.Epoch -= 1;
+    s.layout_sig ^= 1;
+    try std.testing.expect(s.session_heights.get(SessionHeights.keyFor(&f).?) == null);
+    s.layout_sig ^= 1;
+    f.store = &view;
+    view.dirty_chat += 1;
+    try t.advance(16);
     try std.testing.expectEqual(turn, t.hitIdAt(300, header_y));
     for ([_]f32{ -60, 60 }) |dy| {
         try t.trackpad(300, header_y, dy);
@@ -5275,7 +5415,7 @@ test "a partial turn keeps its receipt and bottom position when older history ar
     store.connected = true;
     try store.select("p", "a");
     try store.applySnapshot(try b.p.parse(b.p.Snapshot, a,
-        \\{"Threads":[{"ID":"a","ProjectID":"p"}],"HasOlder":true,"Timeline":[
+        \\{"Threads":[{"ID":"a","ProjectID":"p","LastActiveAt":"unchanged"}],"HasOlder":true,"Timeline":[
         \\{"Seq":50,"ID":"call","RunID":"r","Kind":"tool","Title":"shell","Status":"completed","Text":"pwd"},
         \\{"Seq":50,"ID":"other-usage-ctx","RunID":"other","Kind":"usage"},
         \\{"Seq":50,"ID":"r-usage-ctx","RunID":"r","Kind":"usage","Text":"{\"output_tokens\":72}"},
@@ -5292,9 +5432,9 @@ test "a partial turn keeps its receipt and bottom position when older history ar
     const s = &work.timeline;
     try t.expectEqual(1, s.usage.count());
     try t.expectEqual(2, s.usage.get(4).?);
-    try t.expect(s.paint_offset > 0);
+    try t.expectEqual(0, s.rows_painted);
     const height = s.list.rowHeight(s.list.itemCount() - 2);
-    const y = s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y + s.paint_offset;
+    const y = s.list.rowOffset(s.list.itemCount() - 2) + s.list.viewport_h - s.list.totalHeight();
     const Source = struct {
         pub fn read(_: @This(), _: i64) !std.json.Parsed(b.p.History) {
             return b.p.parse(b.p.History, t.allocator,
@@ -5315,6 +5455,13 @@ test "a partial turn keeps its receipt and bottom position when older history ar
     try t.expectEqual(0, s.arrival_times.count());
     try t.expect(s.list.scroll_y > 0 and s.paint_offset == 0);
     try t.expectEqual(height, s.list.rowHeight(s.list.itemCount() - 2));
+    try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
+    try revisitTail(tester, &f, &store);
+    try t.expect(s.paint_offset > 0);
+    try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) + s.paint_offset, 0.5);
+    f.store = &view;
+    view.dirty_chat += 1;
+    try tester.advance(16);
     try t.expectApproxEqAbs(y, s.list.rowOffset(s.list.itemCount() - 2) - s.list.scroll_y, 0.5);
 }
 
@@ -8502,7 +8649,14 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
     defer lines.deinit();
     const line_h: f32 = 13.5 * 1.55;
     const body_h = b.num(lines.lines.items.len) * line_h;
-    var y = pane.y + (pane.h - (44 + 14 + 28 + 14 + body_h + 22 + 34)) / 2;
+    const label = f.s.tr("Open project", "打开项目");
+    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, .medium));
+    const term_label = f.s.tr("Open terminal", "打开终端");
+    const term_w = @min(width, 48.5 + try b.textWidth(c, term_label, 13, .medium));
+    const gap: f32 = w.ControlMetrics.glass_gap;
+    const side_by_side = button_w + gap + term_w <= width;
+    const btn_block_h: f32 = if (side_by_side) 36 else 36 + gap + 36;
+    var y = pane.y + (pane.h - (44 + 14 + 28 + 14 + body_h + 22 + btn_block_h)) / 2;
     try c.kephalMark(rect(cx - 44, y, 88, 44));
     y += 58;
     try c.labelWeight(rect(cx - width / 2, y, width, 28), f.s.tr("Open a local project", "打开本地项目"), 22, b.weight(650), p.text, true);
@@ -8511,12 +8665,6 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
         try c.label(rect(cx - width / 2, y, width, line_h), body[ln.from..ln.to], 13.5, p.text_muted, true);
         y += line_h;
     }
-    const label = f.s.tr("Open project", "打开项目");
-    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, .medium));
-    const term_label = f.s.tr("Open terminal", "打开终端");
-    const term_w = @min(width, 46 + try b.textWidth(c, term_label, 13, .medium));
-    const gap: f32 = 10;
-    const side_by_side = button_w + gap + term_w <= width;
     const total_w = button_w + gap + term_w;
     const button = if (side_by_side)
         rect(cx - total_w / 2, y + 22, button_w, 36)
@@ -8571,8 +8719,8 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        try c.icon(.terminal, rect(term_btn.x + 13, term_btn.y + (term_btn.h - 14.5) * 0.5, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
-        try c.labelWeight(rect(term_btn.x + 33, term_btn.y, @max(0, term_btn.w - 46), term_btn.h), term_label, 13, .medium, p.text, false);
+        try c.icon(.terminal, rect(term_btn.x + 14, term_btn.y + (term_btn.h - 14.5) * 0.5, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
+        try c.labelWeight(rect(term_btn.x + 34.5, term_btn.y, @max(0, term_btn.w - 48.5), term_btn.h), term_label, 13, .medium, p.text, false);
     }
     if (thit.clicked) try f.emit(.{ .set_surface = .cli });
 }
@@ -8594,7 +8742,13 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
 
     // "Switch project ⌄" sculpted Liquid Glass pill
     const sw_lbl = f.s.tr("Switch project", "切换项目");
-    const sw_w = @min(col_w * 0.65, 56 + try b.textWidth(c, sw_lbl, 12.5, .medium));
+    const sw_tw = try b.textWidth(c, sw_lbl, 12.5, .medium);
+    const sw_pad: f32 = 11;
+    const sw_icon: f32 = 13.5;
+    const sw_gap_l: f32 = 5.5;
+    const sw_gap_r: f32 = 4.5;
+    const sw_chev: f32 = 11.5;
+    const sw_w = @min(col_w * 0.65, sw_pad * 2 + sw_icon + sw_gap_l + sw_tw + sw_gap_r + sw_chev);
     const proj_r = rect(cx - sw_w / 2, y, sw_w, 30);
     const p_hit = try c.control(b.id("welcome.project"), proj_r, true);
     {
@@ -8602,9 +8756,13 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
         defer press.apply(c, proj_r);
         press.trackPointer(c, proj_r);
         try b.ui.glass.paintSelectPill(c, proj_r, p_hit.hovered, false, p_hit.focused, false, press.lean(c, proj_r), std.math.clamp(press.amount, 0, 1), press.light);
-        try c.icon(.folder_git, rect(proj_r.x + 11, proj_r.y + 8.25, 13.5, 13.5), b.ui.glass.buttonInk(p, .subtle, false));
-        try c.labelWeight(rect(proj_r.x + 29, proj_r.y, @max(0, proj_r.w - 49), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
-        try c.icon(.chevron_down, rect(proj_r.right() - 19, proj_r.y + 9.25, 11.5, 11.5), b.ui.theme.withAlpha(p.text, 0.56));
+        const avail_tw = @max(0, proj_r.w - (sw_pad * 2 + sw_icon + sw_gap_l + sw_gap_r + sw_chev));
+        const shown_tw = @min(avail_tw, sw_tw);
+        const content_w = sw_icon + sw_gap_l + shown_tw + sw_gap_r + sw_chev;
+        const start_x = proj_r.x + (proj_r.w - content_w) * 0.5;
+        try c.icon(.folder_git, rect(start_x, proj_r.y + (proj_r.h - sw_icon) * 0.5, sw_icon, sw_icon), b.ui.glass.buttonInk(p, .subtle, false));
+        try c.labelWeight(rect(start_x + sw_icon + sw_gap_l, proj_r.y, @min(avail_tw + 1, shown_tw + 1), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
+        try c.icon(.chevron_down, rect(start_x + sw_icon + sw_gap_l + shown_tw + sw_gap_r, proj_r.y + (proj_r.h - sw_chev) * 0.5, sw_chev, sw_chev), b.ui.theme.withAlpha(p.text, 0.56));
     }
     if (f.s.machines.host != null) {
         try b.remote.projectMenu(f, proj_r, p_hit.clicked);
@@ -8776,10 +8934,10 @@ const WelcomeTag = struct {
     px: f32 = 11.5,
     weight: w.FontWeight,
     height: f32 = 24,
-    radius: f32 = 7,
-    padding: f32 = 8,
-    gap: f32 = 6,
-    glyph: f32 = 13,
+    radius: f32 = 12,
+    padding: f32 = 9,
+    gap: f32 = 5,
+    glyph: f32 = 12.5,
 };
 fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
     const c = f.c;
@@ -8788,7 +8946,7 @@ fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
     const model = b.composer.selection(f);
     var tags: std.ArrayList(WelcomeTag) = .empty;
     const branch = f.branchHead().name;
-    try tags.append(c.temp(), .{ .label = b.fallback(branch, f.s.tr("Local folder", "本地文件夹")), .icon = if (branch.len > 0) .git_branch else .folder, .kind = .branch, .ink = p.text_muted, .fill = p.surface, .border = p.border_subtle, .weight = .regular, .px = 12, .height = 22, .radius = 3, .gap = 5, .glyph = 12 });
+    try tags.append(c.temp(), .{ .label = b.fallback(branch, f.s.tr("Local folder", "本地文件夹")), .icon = if (branch.len > 0) .git_branch else .folder, .kind = .branch, .ink = p.text_muted, .fill = p.surface, .border = p.border_subtle, .weight = .regular, .px = 11.5, .glyph = 12 });
     const catalog = try @import("model_catalog.zig").Catalog.init(f, model, false);
     const catalog_row = catalog.find(model);
     const model_label = if (catalog_row) |m| b.fallback(m.label, m.choice.model) else model.model;
@@ -8799,11 +8957,11 @@ fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
             const persistent = b.same(effort, "persistent");
             const highlighted = persistent or b.same(effort, "ultra");
             const accent = if (persistent) b.ui.effort_slider.persistentInk(p) else b.ui.theme.hex(if (p.dark) 0xF472B6 else 0xBE185D);
-            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = .brain, .ink = if (highlighted) accent else p.text, .border = if (highlighted) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (highlighted) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .gap = 5, .glyph = 12.5 });
+            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = if (persistent) .infinity else .brain, .ink = if (highlighted) accent else p.text, .border = if (highlighted) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (highlighted) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .glyph = 12.5 });
         }
         const perm = b.composer.findPermissionMode(b.composer.activePermissionMode(f));
         const auto = b.same(perm.id, "auto") or b.same(perm.id, "auto-accept-edits");
-        try tags.append(c.temp(), .{ .kind = .permission, .label = f.s.tr(perm.en, perm.zh), .icon = if (b.same(perm.id, "full-access")) .shield_off else perm.icon, .ink = if (auto) p.accent else p.text_muted, .border = if (auto) b.ui.theme.withAlpha(p.accent, 0.32) else p.border_subtle, .fill = if (auto) p.accent_surface else p.surface, .px = 10.5, .weight = b.weight(550), .height = 20, .radius = 10, .padding = 7, .gap = 4, .glyph = 11 });
+        try tags.append(c.temp(), .{ .kind = .permission, .label = f.s.tr(perm.en, perm.zh), .icon = if (b.same(perm.id, "full-access")) .shield_off else perm.icon, .ink = if (auto) p.accent else p.text_muted, .border = if (auto) b.ui.theme.withAlpha(p.accent, 0.32) else p.border_subtle, .fill = if (auto) p.accent_surface else p.surface, .px = 11, .weight = b.weight(550), .glyph = 12 });
     }
     if (t.Worktree.len > 0) try tags.append(c.temp(), .{ .label = t.Worktree, .kind = .worktree, .ink = p.text_subtle, .border = p.border_subtle, .fill = p.surface, .weight = .regular, .px = 11, .gap = 4, .glyph = 22 });
     var widths: [5]f32 = undefined;
@@ -8890,16 +9048,6 @@ const Anchor = struct {
         list.target_y = std.math.clamp(desired + anchor.pending_scroll, 0, limit);
     }
 };
-// Keep the same motion policy for preparation, pre-measurement and paint.
-// A final delta may outlive its run while the glyphs and footer settle.
-fn liveBackdrop(f: *b.Frame) bool {
-    const c = f.c;
-    if (!f.s.settings_open or !c.scheduler.modal_occludes_workbench or
-        c.scheduler.isPaused(.overlay) or c.instant_transition or
-        !f.store.connected or f.store.timeline_pending or f.s.needs_reconcile) return false;
-    const s = &f.s.timeline;
-    return if (f.run != null) b.runAllowsMotion(f, f.run, .stream) else s.run_key != null or s.isCompletionAnimating(c.now);
-}
 
 fn threadKey(f: *const b.Frame) u64 {
     return b.keyId(b.id("chat.thread"), f.store.active_thread);
@@ -8922,9 +9070,6 @@ pub fn snapSession(f: *const b.Frame) bool {
 }
 
 pub fn prepare(f: *b.Frame) !?Anchor {
-    const layer = f.c.layer;
-    layer.live_backdrop = liveBackdrop(f);
-    defer layer.live_backdrop = false;
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
@@ -8937,12 +9082,14 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         }
     }
     const key = threadKey(f);
-    if (!f.store.timeline_pending) s.loading_since = null;
+    if (!f.store.timeline_pending and !f.store.has_older) s.loading_since = null;
     if (s.thread != key) {
         // Discard a previous send even if this page has no bubbles to paint.
         if (s.launch != null and snapSession(f)) s.launch = null;
         s.loading_since = null;
         s.resetHistoryRows(f.s.allocator);
+        s.painted_scroll_y = null;
+        s.scroll_cache_origin = 0;
         s.list.setStickToBottom(true);
         s.thread = key;
         s.tail_at = -10;
@@ -9005,7 +9152,6 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.tail_at = if (s.known_seeded and s.list.following_bottom and motionAllowed(f) and !f.c.scheduler.reduce_motion) f.c.now else -10;
         s.header_start = f.c.now;
         s.observed_start = f.c.now;
-        s.displayed_seconds = 0;
         if (f.run) |run| if (timestamp(b.fallback(run.StartedAt, run.CreatedAt))) |us| {
             if (f.s.now_unix > 0) s.observed_start -= @floatFromInt(@max(0, f.s.now_unix - @divTrunc(us, 1000000)));
         };
@@ -10444,10 +10590,11 @@ fn beforePaintList(c: *b.C, r: b.R, list: *b.core.virtual_list.VirtualList, padd
         try measureListRow(f, width, ctx.top_pad, ctx.total, hist_off, down, &budget, true, scrolling_up and down == vis_after.first);
         covered += list.rowHeight(down);
     }
-    // Pin a partial page to the composer only while older rows are missing.
-    // historyView clears has_older once it includes the cached prefix.
-    if (f.store.has_older and !s.history_slot and list.following_bottom and !f.s.bot_active)
-        s.paint_offset = @floatCast(@max(0, r.h - list.totalHeight()));
+    // HasOlder says nothing about the height of the missing rows once tools
+    // fold. Only align a partial page to a *known* end of the conversation.
+    if (ctx.full_height) |height| {
+        if (list.following_bottom) s.paint_offset = @floatCast(@max(0, @min(height, r.h) - list.totalHeight()));
+    }
 }
 
 // Pre-measure active streaming tail rows (reasoning + assistant), live unfold
@@ -10659,17 +10806,17 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
 fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
     const c = f.c;
     const p = c.palette;
-    const bar = rect(r.x + 12, r.y + 6, @max(0, r.w - 24), 34);
-    try c.border(bar, 10, b.ui.theme.withAlpha(p.warning, 0.10), b.ui.theme.withAlpha(p.warning, 0.28), 1);
-    try c.icon(.archive, rect(bar.x + 11, bar.y + 10, 14, 14), p.warning);
-    if (f.s.machines.host != null) return c.labelWeight(bar.inset(.{ .left = 31 }), f.s.tr("Archived session", "已归档会话"), 12.5, .medium, p.text, false);
+    const bar = rect(r.x + 12, r.y + 4, @max(0, r.w - 24), 36);
+    try c.border(bar, 12, b.ui.theme.withAlpha(p.warning, 0.10), b.ui.theme.withAlpha(p.warning, 0.28), 1);
+    try c.icon(.archive, rect(bar.x + 12, bar.y + (bar.h - 14) / 2, 14, 14), p.warning);
+    if (f.s.machines.host != null) return c.labelWeight(bar.inset(.{ .left = 34 }), f.s.tr("Archived session", "已归档会话"), 12.5, .medium, p.text, false);
     const btn_lbl = f.s.tr("Unarchive", "取消归档");
-    const btn_w = 24 + try b.textWidth(c, btn_lbl, 12, .medium);
-    const btn_r = rect(bar.right() - btn_w - 6, bar.y + 4, btn_w, 26);
+    const btn_w = @ceil(44 + try b.textWidth(c, btn_lbl, 12, b.weight(560)));
+    const btn_r = rect(bar.right() - btn_w - 6, bar.y + (bar.h - 28) / 2, btn_w, 28);
     if ((try w.button(c, b.id("chat.unarchive"), btn_r, .{ .label = btn_lbl, .leading = .rotate_ccw, .variant = .secondary })).clicked) {
         try f.emit(.{ .unarchive_thread = .{ .ThreadID = f.thread.ID } });
     }
-    try c.labelWeight(rect(bar.x + 31, bar.y, @max(0, btn_r.x - bar.x - 38), bar.h), f.s.tr("This session is archived.", "此会话已归档，可随时恢复。"), 12.5, .medium, p.text, false);
+    try c.labelWeight(rect(bar.x + 34, bar.y, @max(0, btn_r.x - bar.x - 42), bar.h), f.s.tr("This session is archived.", "此会话已归档，可随时恢复。"), 12.5, .medium, p.text, false);
 }
 
 // The list accepts wheel events across the pane, but the messages occupy a
@@ -10793,9 +10940,6 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
 
 pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
     const c = f.c;
-    const layer = c.layer;
-    layer.live_backdrop = liveBackdrop(f);
-    defer layer.live_backdrop = false;
     const s = &f.s.timeline;
     s.releaseBubbleLayouts();
     s.wanted_details = .empty;
@@ -10834,14 +10978,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         try s.list.setItemCount(0);
         s.row_keys.clearRetainingCapacity();
         if (f.store.timeline_pending) {
-            // Give fast switches a frame to resolve without flashing a label.
-            // Wake only once for a slow read, then rely on the IPC completion.
-            const start = s.loading_since orelse c.now;
-            s.loading_since = start;
-            const delay = start + 0.12 - c.now;
-            if (delay > 0) {
-                c.scheduleWake(delay);
-            } else if (f.store.connected) {
+            if (!s.waitingForHistory(c) and f.store.connected) {
                 try c.label(rect(r.x, r.y + (r.h - 22) / 2, r.w, 22), f.s.tr("Loading conversation…", "正在加载会话…"), 13, p.text_muted, true);
             }
         } else if (!has_docked_asks) {
@@ -10888,6 +11025,18 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
         layoutTurnFolds(f, col_w, c.scale, r.h);
         if (active_anchor) |anchor| anchor.restore(&s.list);
         b.chat_navigator.resolvePendingJump(f);
+        const idle_history = total != 0 and !s.history_slot and !has_docked_asks and !has_recovery and !s.show_now and
+            q_rows == 0 and f.run == null and !f.s.bot_active and f.s.machines.host == null;
+        var full_height: ?f64 = null;
+        if (idle_history and f.store.has_older and s.list.following_bottom and s.list.totalHeight() < r.h) {
+            if (SessionHeights.keyFor(f)) |key| full_height = s.session_heights.get(key);
+            // Keep an unknown tail offscreen only while its first read is
+            // pending. A slow read falls back to the regular top inset.
+            const reading = f.store.connected and (f.store.bootstrap_hydrated or f.store.refresh_snapshot or
+                f.store.pending_snapshot != null or f.store.loading_older);
+            if (full_height == null and s.painted_scroll_y == null and reading and s.waitingForHistory(c)) return;
+        }
+        s.loading_since = null;
         const list_first_item = c.scene.items.items.len;
         b.chat_navigator.advance(f);
         if (!f.s.bot_active) try b.chat_navigator.handleInput(f, r);
@@ -10920,6 +11069,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             .top_pad = top_pad,
             .paint_above = paint_above,
             .paint_below = bottom_inset,
+            .full_height = full_height,
             .total = total,
         };
         {
@@ -11072,13 +11222,14 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
             }
         }
         s.painted_scroll_y = s.list.scroll_y;
+        if (idle_history and !f.store.has_older and !f.store.bootstrap_hydrated and s.measurements.items.len == 0 and !s.history_moving) {
+            if (SessionHeights.keyFor(f)) |key| s.session_heights.remember(key, s.list.totalHeight());
+        }
         if (!f.s.bot_active) try b.chat_navigator.paint(f, r);
     }
     for (s.measurements.items) |m| measurePaintedRow(s, m);
     if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
-    if (s.measurements.items.len > 0) {
-        if (layer.live_backdrop) c.animateAmbient() else if (!c.scheduler.isPaused(.workbench)) c.requestFrame();
-    }
+    if (s.measurements.items.len > 0 and !c.paused()) c.requestFrame();
     const remaining = s.list.maxScroll() - s.list.scroll_y;
     const want_bottom = !s.list.following_bottom and remaining > 40 and r.h >= 38;
     const show_bottom = if (want_bottom or c.state.contains(b.id("chat.bottom.show")))

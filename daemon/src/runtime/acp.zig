@@ -16,6 +16,7 @@ const ToolState = struct {
     err_text: []u8 = &.{},
     exit_code: ?i32 = null,
     is_plan: bool = false,
+    invocation_seen: bool = false,
 
     fn deinit(self: *ToolState, a: Allocator) void {
         if (self.name.len > 0) a.free(self.name);
@@ -49,6 +50,9 @@ pub const AcpAdapter = struct {
     pool: core.ProcessPool,
     approvals: core.ApprovalGate = .{},
     tools: std.StringHashMapUnmanaged(ToolState) = .empty,
+    // The tools map owns the IDs and the latest arguments. The transcript
+    // supplies child IDs in launch order, excluding rejected launches.
+    pending_invocations: std.ArrayList([]const u8) = .empty,
 
     pub fn init(a: Allocator, exe: []const u8) !AcpAdapter {
         return .{
@@ -60,6 +64,7 @@ pub const AcpAdapter = struct {
 
     pub fn deinit(self: *AcpAdapter) void {
         self.resetTurnState();
+        self.pending_invocations.deinit(self.allocator);
         self.tools.deinit(self.allocator);
         self.pool.deinit();
         self.approvals.deinit(self.allocator);
@@ -67,12 +72,39 @@ pub const AcpAdapter = struct {
     }
 
     pub fn resetTurnState(self: *AcpAdapter) void {
+        self.pending_invocations.clearRetainingCapacity();
         var it = self.tools.iterator();
         while (it.next()) |kv| {
             self.allocator.free(kv.key_ptr.*);
             kv.value_ptr.deinit(self.allocator);
         }
         self.tools.clearRetainingCapacity();
+    }
+
+    pub fn awaitingChild(self: *const AcpAdapter) bool {
+        return self.pending_invocations.items.len > 0;
+    }
+
+    /// Both slices are valid until the next tool update or turn reset.
+    pub fn takeInvocation(self: *AcpAdapter) ?struct { tool_id: []const u8, input_json: []const u8 } {
+        if (!self.awaitingChild()) return null;
+        const id = self.pending_invocations.orderedRemove(0);
+        return .{ .tool_id = id, .input_json = self.tools.get(id).?.input };
+    }
+
+    fn trackInvocation(self: *AcpAdapter, id: []const u8, tool: *ToolState, status: []const u8) void {
+        if (!tool.invocation_seen and !std.ascii.eqlIgnoreCase(tool.name, "invoke_subagent")) return;
+        if (std.mem.eql(u8, status, "failed") or std.mem.eql(u8, status, "interrupted")) {
+            for (self.pending_invocations.items, 0..) |pending, i| {
+                if (std.mem.eql(u8, pending, id)) {
+                    _ = self.pending_invocations.orderedRemove(i);
+                    break;
+                }
+            }
+        } else if (!tool.invocation_seen) {
+            self.pending_invocations.append(self.allocator, id) catch return;
+        }
+        tool.invocation_seen = true;
     }
 
     pub fn buildPromptRequestAlloc(self: *const AcpAdapter, id: i64, session_id: []const u8, prompt: []const u8) ![]u8 {
@@ -254,6 +286,7 @@ pub const AcpAdapter = struct {
         defer a.free(body);
 
         const mapped_status = normalizeToolStatus(st.status, st.exit_code);
+        self.trackInvocation(gop.key_ptr.*, st, mapped_status);
         const is_done = std.mem.eql(u8, mapped_status, "completed") or
             std.mem.eql(u8, mapped_status, "failed") or
             std.mem.eql(u8, mapped_status, "interrupted");
@@ -812,6 +845,40 @@ test "Standalone fallback ACP protocol handles AGY thought, message, tool detail
     try std.testing.expectEqual(@as(usize, 1), rec.msgs);
     try std.testing.expectEqual(@as(usize, 5), rec.tools);
     try std.testing.expectEqual(@as(usize, 1), rec.perms);
+}
+
+test "ACP matches only viable invocations to transcript children and keeps the latest arguments" {
+    const t = std.testing;
+    var adapter = try AcpAdapter.init(t.allocator, "agy");
+    defer adapter.deinit();
+    const sink = core.TurnSink{ .ctx = &adapter, .emit_fn = struct {
+        fn ignore(_: *anyopaque, _: core.TurnEvent) void {}
+    }.ignore };
+    const updates = [_][]const u8{
+        \\{"sessionUpdate":"tool_call","toolCallId":"a","name":"invoke_subagent","rawInput":{"prompt":"old"}}
+        ,
+        \\{"sessionUpdate":"tool_call","toolCallId":"b","_meta":{"toolName":"invoke_subagent"}}
+        ,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed"}
+        ,
+        \\{"sessionUpdate":"tool_call","toolCallId":"c","name":"invoke_subagent","status":"cancelled"}
+        ,
+        \\{"sessionUpdate":"tool_call_update","toolCallId":"b","rawInput":{"prompt":"new"},"status":"completed"}
+        ,
+    };
+    for (updates) |update| {
+        const line = try std.mem.concat(t.allocator, u8, &.{ "{\"method\":\"session/update\",\"params\":{\"update\":", update, "}}" });
+        defer t.allocator.free(line);
+        try adapter.handleAcpLine(line, sink);
+    }
+    const next = adapter.takeInvocation().?;
+    try t.expectEqualStrings("b", next.tool_id);
+    try t.expectEqualStrings("{\"prompt\":\"new\"}", next.input_json);
+    try t.expect(!adapter.awaitingChild());
+    try adapter.handleAcpLine(
+        \\{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed"}}}
+    , sink);
+    try t.expect(adapter.takeInvocation() == null);
 }
 
 test "ACP tool rows keep a name from name or kind and carry rawInput as the entry text" {

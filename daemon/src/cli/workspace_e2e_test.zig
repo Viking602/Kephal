@@ -40,7 +40,7 @@ test "agenticFS CLI and stdio MCP create once, reject old grants, disable and ke
     _ = try afs.git.cmd(a, root, &.{ "add", "file.txt" });
     _ = try afs.git.cmd(a, root, &.{ "commit", "-qm", "initial" });
     try env.startDaemon(&.{"--exit-with-parent"}, .pipe);
-    try t.expect(!field(field(try workspace(a, &env, "", &.{"status"}), "control"), "enabled").bool);
+    try t.expect(field(field(try workspace(a, &env, "", &.{"status"}), "control"), "enabled").bool);
     const enabled = try workspace(a, &env, "", &.{"enable"});
     try t.expectEqualStrings("global", field(enabled, "scope").string);
     try t.expect(field(field(enabled, "control"), "enabled").bool);

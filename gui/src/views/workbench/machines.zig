@@ -191,13 +191,13 @@ pub fn heading(f: *b.Frame, device: ?Choice, r: b.R) !void {
     const cy = r.y + r.h / 2;
     const active = !local and v.host != null and b.same(v.host.?.peer_id, item.peer_id);
     const ink = if (active) c.palette.accent else c.palette.icon_muted;
-    try c.icon(if (open) .chevron_down else .chevron_right, rect(r.x, cy - 6, 12, 12), ink);
-    try c.icon(.monitor, rect(r.x + 12, cy - 7.5, 15, 15), ink);
-    if (item.online) try c.box(rect(r.x + 23, cy + 2, 5, 5), 2.5, c.palette.ok_text);
+    try c.icon(if (open) .chevron_down else .chevron_right, rect(r.x + 6, cy - 6, 12, 12), ink);
+    try c.icon(.monitor, rect(r.x + 19, cy - 7.5, 15, 15), ink);
+    if (item.online) try c.box(rect(r.x + 30, cy + 2, 5, 5), 2.5, c.palette.ok_text);
     const cached = if (item.group) |g| g.snapshot != null and g.failed and (!active or v.fetching or v.offline) else false;
     const detail = if (local) "" else if (!connected) s.tr("Enable", "启用") else if (!paired) s.tr("Connect", "连接") else if (cached) s.tr("Cached", "已缓存") else if (!item.control) s.tr("Read only", "只读") else "";
     const width: f32 = if (detail.len == 0) 0 else 10 + try b.textWidth(c, detail, 11.5, .regular);
-    try c.labelStyled(r.inset(.{ .left = 33, .right = width + 6 }), item.name, .{ .px = 13, .weight = .medium, .color = if (active) c.palette.accent else c.palette.text_muted, .ellipsis = true });
+    try c.labelStyled(r.inset(.{ .left = 40, .right = width + 6 }), item.name, .{ .px = 13, .weight = .medium, .color = if (active) c.palette.accent else c.palette.text_muted, .ellipsis = true });
     if (detail.len > 0) try c.label(rect(r.right() - width, r.y, width, r.h), detail, 11.5, if (!paired or !connected) c.palette.accent else c.palette.text_muted, false);
     if (!hit.clicked) return;
     if (local) {
@@ -240,7 +240,7 @@ pub fn request(f: *b.Frame, r: b.R, p: t.Match) !void {
     const s = f.s;
     const c = f.c;
     const key = b.keyId(b.id("machine.request"), p.request_id);
-    try c.box(r, 11, c.palette.surface_raised);
+    try c.box(r, 12, c.palette.surface_raised);
     const body = r.inset(.symmetric(10, 0));
     try c.labelWeight(rect(body.x, r.y + 5, body.w, 21), p.name, 13, .semibold, c.palette.text, false);
     const detail = if (p.denied) s.tr("Request declined", "对方已拒绝连接") else if (p.outgoing) s.tr("Confirm on the other computer", "请在对方电脑上确认") else s.tr("Check the code on both screens", "请核对两端的验证码");
@@ -250,11 +250,11 @@ pub fn request(f: *b.Frame, r: b.R, p: t.Match) !void {
         try c.label(rect(body.x, r.y + 72, body.w, 18), s.tr("Allows reading and controlling", "允许读取和控制本机所有会话"), 11.5, c.palette.warning, false);
         try c.label(rect(body.x, r.y + 89, body.w, 18), s.tr("all current and future sessions.", "包括之后新建的会话。"), 11.5, c.palette.warning, false);
     }
-    const button = rect(body.x, r.bottom() - 38, if (p.outgoing) body.w else (body.w - 6) / 2, 29);
+    const button = rect(body.x, r.bottom() - 38, if (p.outgoing) body.w else (body.w - w.ControlMetrics.glass_gap) / 2, w.ControlMetrics.compact);
     var args = t.MatchParams{ .mode = p.mode, .device_id = p.device_id, .node_id = p.node_id, .request_id = p.request_id, .action = if (p.outgoing) .cancel else .deny };
     if ((try w.button(c, w.childId(key, 1), button, .{ .label = if (p.denied) s.tr("Dismiss", "知道了") else if (p.outgoing) s.tr("Cancel", "取消") else s.tr("Deny", "拒绝"), .disabled = s.machines.busy })).clicked)
         try emit(f, .{ .match = args });
-    if (!p.outgoing and (try w.button(c, w.childId(key, 2), rect(button.right() + 6, button.y, button.w, button.h), .{ .label = s.tr("Allow", "允许"), .variant = .primary, .disabled = s.machines.busy })).clicked) {
+    if (!p.outgoing and (try w.button(c, w.childId(key, 2), rect(button.right() + w.ControlMetrics.glass_gap, button.y, button.w, button.h), .{ .label = s.tr("Allow", "允许"), .variant = .primary, .disabled = s.machines.busy })).clicked) {
         args.action = .allow;
         try emit(f, .{ .match = args });
     }

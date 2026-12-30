@@ -16,6 +16,7 @@ pub const files_diff = @import("files_diff.zig");
 pub const git_github = @import("git_github.zig");
 pub const terminal_view = @import("terminal_view.zig");
 pub const browser_view = @import("browser_view.zig");
+const handoffs = @import("handoffs.zig");
 
 pub const WorkspaceTab = @import("app").prefs.WorkspaceTab;
 
@@ -307,7 +308,6 @@ pub const WorkspaceState = struct {
     expanded: bool = false,
     close_requested: bool = false,
     handoffs_scroll: f32 = 0,
-    handoffs_content_h: f32 = 0,
     subagent_count: usize = 0,
     subagent_running: bool = false,
     paint_subagents: ?*const fn (?*anyopaque, *w.UiContext, w.Rect) anyerror!void = null,
@@ -556,7 +556,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
     const highlight = try c.slidingHighlight(w.childId(launcher_menu_id, 99), hover_rect, c.focus_visible);
     if (highlight.alpha > 0) {
         const hl_r = w.rect(x + highlight.r.x, y + highlight.r.y, highlight.r.w, highlight.r.h);
-        try ui.glass.paintGlassRowHighlight(c, hl_r, 11, 0, highlight.alpha);
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 0, highlight.alpha);
     }
     for (entries, 0..) |entry, i| {
         const row = w.rect(x, y, width, 54);
@@ -1047,185 +1047,6 @@ test "subagents panel tab has unique dock ID, appears in Add Panel launcher, and
     try t.expect(hook.got_rect.w > 300 and hook.got_rect.h > 500);
 }
 
-fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void {
-    const p = c.palette;
-    const lang = state.language;
-    const hdr = w.rect(r.x, r.y, r.w, 38);
-    try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
-    try c.divider(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1));
-    const title = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ tr(lang, "Handoffs", "移交"), state.tasks.len });
-    try c.labelWeight(w.rect(hdr.x + 12, hdr.y, hdr.w - 138, hdr.h), title, 12, w.numericWeight(560), p.text_muted, false);
-    const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 118, hdr.y + 6, 108, 26), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });
-    if (action.clicked) if (state.delegate_task) |delegate| delegate(state.sink.context);
-
-    const body = w.rect(r.x, hdr.bottom(), r.w, @max(0, r.bottom() - hdr.bottom()));
-    if (body.isEmpty()) return;
-    if (state.tasks.len == 0) {
-        _ = try w.emptyState(c, body, .git_fork, tr(lang, "No handoffs yet", "暂无任务移交"), tr(lang, "Delegated tasks and Claude review findings appear here.", "跨会话委派的任务与审查结果将显示在此处。"), "");
-        return;
-    }
-
-    const scroll_id = std.hash.Wyhash.hash(0, "workspace.handoffs.scroll");
-    const prev_wheel = c.layer.wheel;
-    const prev_clip = c.layer.clip;
-    c.layer.wheel = scroll_id;
-    c.layer.clip = prev_clip.intersect(body);
-    defer {
-        c.layer.wheel = prev_wheel;
-        c.layer.clip = prev_clip;
-    }
-    try c.region(scroll_id, body, false, .default);
-    const inner = body.inset(.all(12));
-    const max_opt: ?f32 = if (state.handoffs_content_h > 0) @max(0, state.handoffs_content_h - inner.h) else null;
-    const hres = try c.smoothScroll(scroll_id, &state.handoffs_scroll, max_opt, .{});
-    const painted_scroll = hres.snapped;
-    try c.scene.pushClip(c.pixels(body), 0);
-    defer c.scene.popClip() catch unreachable;
-    const first_item = c.scene.items.items.len;
-    const first_clip = c.scene.clips.items.len;
-
-    var y = inner.y - painted_scroll;
-    const start_y = y;
-
-    const stages_en = [_][]const u8{ "Queued", "Impl", "Verify", "Review", "Ready" };
-    const stages_zh = [_][]const u8{ "排队", "实现", "校验", "审查", "就绪" };
-
-    for (state.tasks, 0..) |task, ti| {
-        // Match linked review
-        var linked_review: ?protocol.Review = null;
-        for (state.reviews) |rev| {
-            if ((task.ReviewID.len > 0 and std.mem.eql(u8, rev.ID, task.ReviewID)) or std.mem.eql(u8, rev.TaskID, task.ID)) {
-                linked_review = rev;
-                break;
-            }
-        }
-        const findings: []const protocol.Finding = if (linked_review) |rev| (rev.Verdict.findings orelse &.{}) else &.{};
-        const findings_h: f32 = if (findings.len > 0) 24 + ui.scene.number(@min(findings.len, 6)) * 26 else 0;
-        const info_txt = if (task.Detail.len > 0) task.Detail else if (task.Check.len > 0) task.Check else if (task.Contract.len > 0) task.Contract else task.Request;
-        var info_layout = try c.text.layoutLines(c.temp(), info_txt, .{ .px = 12 * c.scale }, @max(1, (inner.w - 24) * c.scale), .word, false);
-        defer info_layout.deinit();
-        info_layout.line_height = 17.0 * c.scale;
-        const info_lines = @min(@max(1, info_layout.lines.items.len), 4);
-        const info_h: f32 = ui.scene.number(info_lines) * 17.0 + 4;
-        const card_h: f32 = 114 + info_h + findings_h;
-        const card = w.rect(inner.x, y, inner.w, card_h);
-        if (!card.intersect(body).isEmpty()) {
-            const st_idx = protocol.taskPipelineStage(task.State);
-            const is_blocked = std.ascii.eqlIgnoreCase(task.State, "blocked") or std.ascii.eqlIgnoreCase(task.State, "reconcile");
-            const is_done = std.ascii.eqlIgnoreCase(task.State, "accepted") or std.ascii.eqlIgnoreCase(task.State, "ready");
-            const border_col = if (is_done) ui.theme.withAlpha(p.success, 0.45) else if (is_blocked) ui.theme.withAlpha(p.warning, 0.45) else ui.glass.glassCardBorder(p);
-            try c.border(card, 11, ui.glass.glassCardFill(p), border_col, 1);
-
-            // Title row + Attempt + State pill
-            const tile_tone: w.Tone = if (is_done) .success else if (is_blocked) .warning else .accent;
-            const tile_ink = if (is_done) p.success else if (is_blocked) p.warning else p.accent;
-            const tile_bg = if (is_done) p.success_surface else if (is_blocked) p.warning_surface else p.accent_surface;
-            try c.border(w.rect(card.x + 10, card.y + 10, 24, 24), 7, tile_bg, ui.theme.withAlpha(tile_ink, 0.30), 1);
-            try c.icon(.bot, w.rect(card.x + 15.75, card.y + 15.75, 12.5, 12.5), tile_ink);
-            try c.labelWeight(w.rect(card.x + 42, card.y + 10, @max(0, card.w - 205), 22), if (task.Title.len > 0) task.Title else task.ID, 13.5, .semibold, p.text, false);
-            var att_buf: [32]u8 = undefined;
-            const att = try std.fmt.bufPrint(&att_buf, "{s} {d}", .{ tr(lang, "Attempt", "尝试"), @max(@as(i64, 1), task.Attempt) });
-            try w.badge(c, w.rect(card.right() - 156, card.y + 12, 68, 19), att, .neutral);
-            try w.badge(c, w.rect(card.right() - 82, card.y + 12, 72, 19), if (task.State.len > 0) task.State else "queued", tile_tone);
-
-            // 5-stage pipeline strip
-            const seg_gap: f32 = 3;
-            const seg_w = (card.w - 20 - seg_gap * 4) / 5;
-            const pipe_y = card.y + 42;
-            for (0..5) |si| {
-                const sx = card.x + 10 + ui.scene.number(si) * (seg_w + seg_gap);
-                const reached = st_idx >= @as(i32, @intCast(si));
-                const active = st_idx == @as(i32, @intCast(si));
-                const bar_col = if (is_blocked and si == 2) p.warning else if (st_idx >= 5 or (reached and !active)) p.success else if (active) p.accent else p.border_subtle;
-                const bar = w.rect(sx, pipe_y, seg_w, 3);
-                if (active) {
-                    const q = c.pixels(bar);
-                    try c.scene.gradient(q, 1.5 * c.scale, false, .{ q[0], 0, q[0] + q[2], 0 }, &.{ .{ .at = 0, .color = p.send_grad[0] }, .{ .at = 1, .color = p.send_grad[1] } });
-                } else try c.box(bar, 1.5, bar_col);
-                const lbl = if (lang == .zh_CN) stages_zh[si] else stages_en[si];
-                const lbl_col = if (active) p.accent else if (reached) p.text_muted else p.text_subtle;
-                try c.labelWeight(w.rect(sx, pipe_y + 6, seg_w, 16), lbl, 9.5, w.numericWeight(480), lbl_col, true);
-            }
-
-            // Detail / Contract / Check summary (wrapped up to 4 lines)
-            if (info_txt.len > 0) {
-                const info_clip = w.rect(card.x + 12, card.y + 68, card.w - 24, info_h);
-                const ic = c.layer.clip;
-                c.layer.clip = ic.intersect(info_clip);
-                try c.scene.pushClip(c.pixels(info_clip), 0);
-                try info_layout.emitGlyphs(c.scene, info_clip.x * c.scale, info_clip.y * c.scale, p.text_muted);
-                c.scene.popClip() catch unreachable;
-                c.layer.clip = ic;
-            }
-
-            // Review findings if any
-            var ay = card.y + 72 + info_h;
-            if (findings.len > 0) {
-                const verdict_txt = if (linked_review) |rev| rev.Verdict.decision else "";
-                const rev_hdr = try std.fmt.allocPrint(c.temp(), "{s} ({d}) {s}", .{ tr(lang, "Review Findings", "审查发现"), findings.len, verdict_txt });
-                try c.labelWeight(w.rect(card.x + 12, ay, card.w - 24, 20), rev_hdr, 11.5, .medium, p.warning, false);
-                ay += 22;
-                for (findings[0..@min(findings.len, 6)], 0..) |fnd, fi| {
-                    const fr = w.rect(card.x + 12, ay, card.w - 24, 22);
-                    const loc = try std.fmt.allocPrint(c.temp(), "{s}:{d}", .{ fnd.file, fnd.line });
-                    const loc_w = @min(160, ui.scene.number(loc.len) * 6.5 + 14);
-                    const fid = w.childId(std.hash.Wyhash.hash(ti, "ws.finding"), fi);
-                    const fhit = try c.control(fid, w.rect(fr.x, fr.y, loc_w, 20), fnd.file.len > 0);
-                    try c.box(w.rect(fr.x, fr.y, loc_w, 20), 5, if (fhit.hovered) p.accent_surface else p.surface);
-                    try c.labelStyled(w.rect(fr.x + 5, fr.y, loc_w - 10, 20), loc, .{ .px = 11, .mono = true, .color = p.accent });
-                    if (fhit.clicked and fnd.file.len > 0) {
-                        state.sink.emit(.{ .open_file_line = .{ .path = fnd.file, .line = fnd.line } });
-                    }
-                    try c.label(w.rect(fr.x + loc_w + 8, fr.y, @max(0, fr.w - loc_w - 8), 20), fnd.issue, 11.5, p.text_muted, false);
-                    ay += 26;
-                }
-            }
-
-            // Action strip
-            var bx = card.x + 10;
-            const act_y = card.bottom() - 34;
-            const is_ready = std.ascii.eqlIgnoreCase(task.State, "ready");
-            const is_reviewing = std.ascii.eqlIgnoreCase(task.State, "reviewing");
-            if (is_ready) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.accept"), ti), w.rect(bx, act_y, 82, 26), .{ .variant = .primary, .label = tr(lang, "Accept", "接受") })).clicked)
-                    state.sink.emit(.{ .task_accept = task.ID });
-                bx += 88;
-            }
-            if (is_ready or is_reviewing) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.revise"), ti), w.rect(bx, act_y, 98, 26), .{ .variant = .secondary, .label = tr(lang, "Revise", "请求修改") })).clicked)
-                    state.sink.emit(.{ .task_request_revision = task.ID });
-                bx += 104;
-            }
-            const rev_id = if (task.ReviewID.len > 0) task.ReviewID else if (linked_review) |rev| rev.ID else "";
-            if (rev_id.len > 0) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.review"), ti), w.rect(bx, act_y, 96, 26), .{ .variant = .subtle, .label = tr(lang, "View review", "查看审查") })).clicked)
-                    state.sink.emit(.{ .task_open_review = rev_id });
-                bx += 102;
-            }
-            if (task.WorkerThreadID.len > 0) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.worker"), ti), w.rect(bx, act_y, 88, 26), .{ .variant = .subtle, .label = tr(lang, "Worker", "查看执行") })).clicked)
-                    state.sink.emit(.{ .task_open_worker = task.WorkerThreadID });
-                bx += 94;
-            }
-            if (!std.ascii.eqlIgnoreCase(task.State, "accepted") and !std.ascii.eqlIgnoreCase(task.State, "cancelled")) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.cancel"), ti), w.rect(card.right() - 78, act_y, 68, 26), .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked)
-                    state.sink.emit(.{ .task_cancel = task.ID });
-            }
-        }
-        y += card_h + 10;
-    }
-
-    const content_h = y - start_y;
-    state.handoffs_content_h = content_h;
-    const max_scroll = @max(0, content_h - inner.h);
-    if (state.handoffs_scroll > max_scroll) {
-        const dy = (painted_scroll - max_scroll) * c.scale;
-        if (@abs(dy) > 0.01) c.scene.applyPoseAndOpacity(first_item, first_clip, 0, dy, 1, 1, 0, 0, 1);
-        state.handoffs_scroll = max_scroll;
-        c.requestFrame();
-    }
-}
-
 pub fn paint(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState) !void {
     return paintWorkspace(c, bounds, state, false);
 }
@@ -1298,7 +1119,7 @@ fn paintWorkspace(c: *w.UiContext, bounds: w.Rect, state: *WorkspaceState, on_gl
             try terminal_view.paintOnGlass(c, pane, &state.terminal, state.sink);
         } else try terminal_view.paint(c, pane, &state.terminal, state.sink),
         .browser => try browser_view.paintDocked(c, pane, &state.browser, state.sink, state.runs, state.browser_threads),
-        .handoffs => try paintHandoffsPanel(c, pane, state),
+        .handoffs => try handoffs.paint(c, pane, state),
         .subagents => if (state.paint_subagents) |paint_fn| {
             try paint_fn(state.sink.context, c, pane);
         } else {

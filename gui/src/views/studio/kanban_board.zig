@@ -468,7 +468,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
         var q = c.pixels(r);
         q[1] += (3.0 + 2.0 * hover_t) * c.scale;
         const sh_col = if (selected) g.theme.withAlpha(c.palette.accent, 0.14 + 0.04 * hover_t) else g.theme.withAlpha(c.palette.shadow, 0.12 * hover_t);
-        try c.scene.shadow(q, 11 * c.scale, sh_col, (6.0 + 3.0 * hover_t) * c.scale, c.pixels(r), false);
+        try c.scene.shadow(q, 12 * c.scale, sh_col, (6.0 + 3.0 * hover_t) * c.scale, c.pixels(r), false);
     }
     const card_bd = if (dragging)
         c.palette.accent
@@ -476,7 +476,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
         g.theme.withAlpha(c.palette.accent, 0.75)
     else
         g.theme.mix(c.palette.border_subtle, c.palette.border_strong, hover_t);
-    try c.border(r, 11, c.palette.surface_raised, card_bd, if (selected or dragging) 1.5 else 1 / c.scale);
+    try c.border(r, 12, c.palette.surface_raised, card_bd, if (selected or dragging) 1.5 else 1 / c.scale);
     const pad: f32 = if (r.w + 14 < 236) 10 else 12;
     const x = r.x + pad;
     const inner = r.w - pad * 2;
@@ -499,7 +499,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     if (!compact) try c.labelWeight(pill.inset(.{ .left = 20.5, .right = 4 }), agent, 10.5, .medium, c.palette.text_muted, false);
     if (!compact and it.workflow.len > 0 and !std.mem.eql(u8, it.workflow, "direct_cli")) {
         const chip = rect(badge.right() + 5, y + 1, @min(@max(0, pill.x - badge.right() - 10), 11 + (try c.text.measure(it.workflow, .{ .px = 9.5 * c.scale, .mono = true }, 0)).width / c.scale), 18);
-        try c.box(chip, 5, c.palette.surface);
+        try c.box(chip, 6, c.palette.surface);
         try c.labelStyled(chip.inset(.symmetric(5.5, 0)), it.workflow, .{ .px = 9.5, .mono = true, .color = c.palette.text_subtle, .ellipsis = true });
     }
     y += 27;
@@ -515,7 +515,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
             const lw = @min(inner, 10 + (try c.text.measure(label, .{ .px = 9.5 * c.scale }, 0)).width / c.scale);
             if (lx + lw > x + inner) break;
             const tr_r = rect(lx, y, lw, 17);
-            try c.border(tr_r, 4.5, g.theme.surfaceFor(c.palette, .keycap), c.palette.border_subtle, 1);
+            try c.border(tr_r, 6, g.theme.surfaceFor(c.palette, .keycap), c.palette.border_subtle, 1);
             try c.label(tr_r.inset(.symmetric(4, 0)), label, 9.5, c.palette.text_muted, true);
             lx += lw + 4;
         }
@@ -573,18 +573,20 @@ fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !boo
     }
     try g.panel(c, r);
     const inner = r.inset(.all(12));
-    try c.labelWeight(rect(inner.x, inner.y, inner.w - 28, 24), tr(lang, "Card inspector", "卡片详情"), 13.5, .semibold, c.palette.text, false);
-    if (try g.iconButton(c, g.id("board.insp.close"), rect(inner.right() - 26, inner.y, 26, 24), .x, tr(lang, "Close", "关闭"))) {
+    const close_r = rect(inner.right() - 28, inner.y, 28, 28);
+    const del_r = rect(close_r.x - 8 - 28, inner.y, 28, 28);
+    try c.labelWeight(rect(inner.x, inner.y, @max(0, del_r.x - inner.x - 8), 28), tr(lang, "Card inspector", "卡片详情"), 13.5, .semibold, c.palette.text, false);
+    if (try g.iconButton(c, g.id("board.insp.close"), close_r, .x, tr(lang, "Close", "关闭"))) {
         b.selected_card = null;
         c.requestFrame();
         return false;
     }
-    try c.divider(rect(r.x, r.y + 41, r.w, 1));
-    if (try g.iconButton(c, g.w.childId(key, 0), rect(inner.right() - 55, inner.y, 24, 24), .trash, tr(lang, "Delete card", "删除卡片"))) {
+    try c.divider(rect(r.x, r.y + 45, r.w, 1));
+    if (try g.iconButton(c, g.w.childId(key, 0), del_r, .trash, tr(lang, "Delete card", "删除卡片"))) {
         return true;
     }
     const foot_h: f32 = 42;
-    const body_r = rect(inner.x, r.y + 46, inner.w, @max(0, inner.bottom() - foot_h - (r.y + 46)));
+    const body_r = rect(inner.x, r.y + 50, inner.w, @max(0, inner.bottom() - foot_h - (r.y + 50)));
     const insp_owner = g.id("board.insp.scroll");
     {
         const iclip = try g.Clip.begin(c, body_r, insp_owner);
@@ -709,17 +711,18 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
         try g.w.badge(c, rect(card.x + 12, card.y + 12, 58, 20), if (is_open) tr(lang, "Open", "开放") else tr(lang, "Closed", "关闭"), if (is_open) .success else .danger);
         const head = try std.fmt.allocPrint(c.temp(), "#{d}  {s}", .{ iss.number, iss.title });
         const has_url = iss.url.len > 0;
-        const ext_w: f32 = if (has_url) 32 else 0;
-        try c.labelWeight(rect(card.x + 78, card.y + 10, @max(0, card.w - 246 - ext_w), 24), head, 12.5, .semibold, c.palette.text, false);
+        const imp_btn = rect(card.right() - 156, card.y + 10, 144, 28);
+        const ext_r = rect(imp_btn.x - 8 - 28, card.y + 10, 28, 28);
+        const head_right = if (has_url) ext_r.x - 8 else imp_btn.x - 8;
+        try c.labelWeight(rect(card.x + 78, card.y + 10, @max(0, head_right - (card.x + 78)), 28), head, 12.5, .semibold, c.palette.text, false);
         const existing_card: ?u64 = for (b.cards.items) |existing| {
             if (existing.item.issue_number == iss.number and iss.number > 0) break cardId(existing.item.id);
         } else null;
         if (has_url) {
-            if (try g.iconButton(c, g.w.childId(g.id("board.issue.ext"), i), rect(card.right() - 156 - ext_w, card.y + 10, 28, 28), .external_link, tr(lang, "Open on GitHub", "在 GitHub 打开"))) {
+            if (try g.iconButton(c, g.w.childId(g.id("board.issue.ext"), i), ext_r, .external_link, tr(lang, "Open on GitHub", "在 GitHub 打开"))) {
                 @import("ui").platform.openUrl(s.allocator, iss.url) catch {};
             }
         }
-        const imp_btn = rect(card.right() - 156, card.y + 10, 144, 28);
         if (existing_card) |ec_id| {
             if ((try g.w.button(c, g.w.childId(g.id("board.issue.import"), i), imp_btn, .{ .variant = .secondary, .leading = .arrow_right, .label = tr(lang, "View on Board", "查看看板卡片") })).clicked) {
                 b.tab = .board;
@@ -857,7 +860,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
                 findings.len,
                 if (rev.Stale) tr(lang, " [Stale]", " [已过期]") else "",
             });
-            try c.labelWeight(rect(card.x + 12, fy, card.w - 24, 20), hdr, 12, .medium, p_pal.warning, false);
+            try c.labelStyled(rect(card.x + 12, fy, card.w - 24, 20), hdr, .{ .px = 12, .weight = .medium, .color = p_pal.warning, .tnum = true, .ellipsis = true });
             fy += 24;
             for (findings[0..shown_findings], 0..) |fnd, fi| {
                 const fr = rect(card.x + 12, fy, card.w - 24, 22);
@@ -865,7 +868,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
                 const loc_w = @min(190, g.num(loc.len) * 6.5 + 16);
                 const fid = g.w.childId(g.itemId(g.id("board.finding"), task.ID), fi);
                 const fhit = try c.control(fid, rect(fr.x, fr.y, loc_w, 21), fnd.file.len > 0);
-                try c.box(rect(fr.x, fr.y, loc_w, 21), 5, if (fhit.hovered) p_pal.accent_surface else p_pal.surface);
+                try c.box(rect(fr.x, fr.y, loc_w, 21), 6, if (fhit.hovered) p_pal.accent_surface else p_pal.surface);
                 try c.labelStyled(rect(fr.x + 6, fr.y, loc_w - 12, 21), loc, .{ .px = 11, .mono = true, .color = p_pal.accent });
                 if (fhit.clicked and fnd.file.len > 0) {
                     s.emit(.{ .handoff_open_finding = .{ .file = fnd.file, .line = fnd.line } });
@@ -877,22 +880,29 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
 
         // Action buttons row
         const act_y = card.bottom() - 36;
+        const can_cancel = !is_done and !is_cancelled;
+        const cancel_r = rect(card.right() - 88, act_y, 76, 28);
+        const strip_max = if (can_cancel) cancel_r.x - 8 else card.right() - 12;
         var ax = card.x + 12;
         if (std.ascii.eqlIgnoreCase(task.State, "ready") or std.ascii.eqlIgnoreCase(task.State, "reviewing")) {
-            if (try g.button(c, g.w.childId(g.id("board.ho.accept"), ti), rect(ax, act_y, 92, 27), tr(lang, "Accept", "接受移交"), .primary))
-                s.emit(.{ .handoff_accept = task.ID });
-            ax += 98;
-            if (try g.button(c, g.w.childId(g.id("board.ho.revise"), ti), rect(ax, act_y, 122, 27), tr(lang, "Request revision", "请求修改"), .secondary))
-                s.emit(.{ .handoff_request_revision = task.ID });
-            ax += 128;
+            if (ax + 92 <= strip_max) {
+                if (try g.button(c, g.w.childId(g.id("board.ho.accept"), ti), rect(ax, act_y, 92, 28), tr(lang, "Accept", "接受移交"), .primary))
+                    s.emit(.{ .handoff_accept = task.ID });
+                ax += 100;
+            }
+            if (ax + 122 <= strip_max) {
+                if (try g.button(c, g.w.childId(g.id("board.ho.revise"), ti), rect(ax, act_y, 122, 28), tr(lang, "Request revision", "请求修改"), .secondary))
+                    s.emit(.{ .handoff_request_revision = task.ID });
+                ax += 130;
+            }
         }
-        if (task.WorkerThreadID.len > 0) {
-            if (try g.button(c, g.w.childId(g.id("board.ho.worker"), ti), rect(ax, act_y, 100, 27), tr(lang, "Open worker", "查看执行者"), .subtle))
+        if (task.WorkerThreadID.len > 0 and ax + 100 <= strip_max) {
+            if (try g.button(c, g.w.childId(g.id("board.ho.worker"), ti), rect(ax, act_y, 100, 28), tr(lang, "Open worker", "查看执行者"), .subtle))
                 s.emit(.{ .handoff_open_worker = task.WorkerThreadID });
-            ax += 106;
+            ax += 108;
         }
-        if (!is_done and !is_cancelled) {
-            if (try g.button(c, g.w.childId(g.id("board.ho.cancel"), ti), rect(card.right() - 88, act_y, 76, 27), tr(lang, "Cancel", "取消"), .ghost))
+        if (can_cancel) {
+            if (try g.button(c, g.w.childId(g.id("board.ho.cancel"), ti), cancel_r, tr(lang, "Cancel", "取消"), .ghost))
                 s.emit(.{ .handoff_cancel = task.ID });
         }
     }
@@ -1063,7 +1073,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const tint = colInk(c, col);
         const highlight = if (b.drag) |drag| drag.moving and q.contains(c.pointer) else false;
         const col_bg = if (highlight) g.theme.withAlpha(c.palette.accent_surface, 0.55) else g.theme.surfaceFor(c.palette, .column);
-        try c.border(q, 13, col_bg, if (highlight) tint else c.palette.border_subtle, if (highlight) 2 else 1);
+        try c.border(q, 12, col_bg, if (highlight) tint else c.palette.border_subtle, if (highlight) 2 else 1);
         try c.box(rect(q.x + 12, q.y + 1, @max(0, q.w - 24), 2), 1, g.theme.withAlpha(tint, 0.65));
         try g.dot(c, .{ .x = q.x + 15, .y = q.y + 19 }, 4, tint);
         try c.labelWeight(rect(q.x + 26, q.y, q.w - 94, 38), colName(lang, col), 12.5, g.w.numericWeight(630), c.palette.text, false);
@@ -1081,9 +1091,9 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             b.focus_draft = true;
             c.requestFrame();
         }
-        const counter = rect(add_col_r.x - 4 - cw, q.y + 10, cw, 18);
+        const counter = rect(add_col_r.x - 6 - cw, q.y + 10, cw, 18);
         try c.border(counter, 9, g.theme.withAlpha(tint, 0.13), g.theme.withAlpha(tint, 0.28), 1);
-        try c.labelWeight(counter, caption, 10.5, .medium, tint, true);
+        try c.labelStyled(counter, caption, .{ .px = 10.5, .weight = .medium, .align_x = .center, .color = tint, .tnum = true });
         const list = rect(q.x + 2, q.y + 38, q.w - 4, @max(0, q.h - 42));
         const owner = g.w.childId(g.id("board.list"), ix);
         const clip = try g.Clip.begin(c, list, owner);

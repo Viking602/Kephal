@@ -7,6 +7,8 @@ const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 pub const WakeFn = *const fn (?*anyopaque) void;
 pub const EventBatch = std.json.Parsed(?[]const p.DaemonEvent);
+pub const DecodePages = shared.timeline_json.Pages;
+pub const enableJsonAcceleration = shared.timeline_json.enableAcceleration;
 
 /// Background-decoded 6-domain incremental snapshot (`Codec.raw_segments`).
 /// Only domains whose daemon revision differed from `KnownRevs` are populated;
@@ -48,41 +50,56 @@ pub fn decodeRawSegments(a: Allocator, bytes: []const u8) !SnapshotV2Delta {
     var it = view.iterator();
     while (try it.next()) |seg| {
         switch (seg.domain) {
-            .projects => {
-                if (out.projects) |old| old.deinit();
-                out.projects = try p.parse(?[]const p.Project, a, seg.bytes);
-                out.projects_rev = seg.rev;
-            },
-            .threads => {
-                if (out.threads) |old| old.deinit();
-                out.threads = try p.parse(?[]const p.Thread, a, seg.bytes);
-                out.threads_rev = seg.rev;
-            },
-            .runs => {
-                if (out.runs) |old| old.deinit();
-                out.runs = try p.parse(?[]const p.Run, a, seg.bytes);
-                out.runs_rev = seg.rev;
-            },
-            .approvals => {
-                if (out.approvals) |old| old.deinit();
-                out.approvals = try p.parse(?[]const p.Approval, a, seg.bytes);
-                out.approvals_rev = seg.rev;
-            },
-            .tasks => {
-                if (out.tasks) |old| old.deinit();
-                out.tasks = try p.parse(?[]const p.Task, a, seg.bytes);
-                out.tasks_rev = seg.rev;
-            },
-            .timeline => {
-                if (out.timeline) |old| old.deinit();
-                out.timeline = try shared.timeline_json.parse(?[]const p.Entry, a, seg.bytes, p.parse_options);
-                out.timeline_delta = seg.flags.delta;
-                out.has_older = seg.flags.has_older;
+            inline .projects, .threads, .runs, .approvals, .tasks, .timeline => |domain| {
+                const name = @tagName(domain);
+                const slot = &@field(out, name);
+                // The store can adopt this arena after the IPC reply is
+                // released. Never retain slices into the transport buffer.
+                const parsed = try shared.timeline_json.parse(@TypeOf(slot.*.?.value), a, seg.bytes, p.parse_options);
+                // If a repeated domain fails to decode, errdefer still owns
+                // the preceding result. Replace it only after a successful parse.
+                if (slot.*) |old| old.deinit();
+                slot.* = parsed;
+                if (domain == .timeline) {
+                    out.timeline_delta = seg.flags.delta;
+                    out.has_older = seg.flags.has_older;
+                } else {
+                    @field(out, name ++ "_rev") = seg.rev;
+                }
             },
             .browser, .extra_timelines => {},
         }
     }
     return out;
+}
+
+test "snapshot segments own strings after the transport is reused and replace duplicate domains safely" {
+    const t = std.testing;
+    const a = t.allocator;
+    var enc: shared.frame.RawSegmentsEncoder = .{};
+    defer enc.deinit(a);
+    try enc.begin(a, 7, 5);
+    try enc.addSegment(a, .{ .domain = .threads, .rev = 1, .bytes = "[{\"ID\":\"old\"}]" });
+    try enc.addSegment(a, .{ .domain = .threads, .rev = 2, .bytes = "[{\"ID\":\"new\"}]" });
+    try enc.addSegment(a, .{ .domain = .timeline, .rev = 7, .bytes =
+        \\[{"ID":"row","Seq":1,"Text":"ok\uD83D\uDE80","Attachments":[{"name":"owned"}]}]
+    });
+    const delta = try decodeRawSegments(a, enc.finish());
+    defer delta.deinit();
+    @memset(enc.buf.items, 0);
+    try t.expectEqual(2, delta.threads_rev.?);
+    try t.expectEqualStrings("new", delta.threads.?.value.?[0].ID);
+    const row = delta.timeline.?.value.?[0];
+    try t.expectEqualStrings("row", row.ID);
+    try t.expectEqualStrings("ok🚀", row.Text);
+    try t.expectEqualStrings("owned", row.Attachments.?[0].name);
+
+    inline for (.{ .projects, .threads, .runs, .approvals, .tasks, .timeline }) |domain| {
+        try enc.begin(a, 8, 5);
+        try enc.addSegment(a, .{ .domain = domain, .rev = 1, .bytes = "[{}]" });
+        try enc.addSegment(a, .{ .domain = domain, .rev = 2, .bytes = "[{" });
+        try t.expectError(error.UnexpectedEndOfInput, decodeRawSegments(a, enc.finish()));
+    }
 }
 
 pub const PreviewPage = struct {
@@ -695,6 +712,7 @@ test "switching local selection interrupts only its active reads and drops queue
     const t = std.testing;
     var w = AsyncWorker{
         .allocator = t.allocator,
+        .decode_allocator = t.allocator,
         .client = .{ .io = t.io, .data_dir = "" },
         .stopping = try rpc.Stop.init(),
         .rpc_thread = undefined,
@@ -728,6 +746,7 @@ test "switching local selection interrupts only its active reads and drops queue
 
 pub const AsyncWorker = struct {
     allocator: Allocator,
+    decode_allocator: Allocator,
     client: rpc.Client,
     mutex: std.Io.Mutex = .init,
     cv: std.Io.Condition = .init,
@@ -782,21 +801,31 @@ pub const AsyncWorker = struct {
     wake_fn: ?WakeFn,
     wake_context: ?*anyopaque,
 
-    /// Uses a thread-safe allocator. io and the callback context outlive destroy().
-    pub fn create(a: Allocator, client: rpc.Client, after: i64, wake_fn: ?WakeFn, wake_context: ?*anyopaque) !*AsyncWorker {
-        return createInternal(a, client, after, wake_fn, wake_context);
-    }
+    pub const Options = struct {
+        /// A null cursor starts only the foreground RPC lane.
+        after: ?i64 = 0,
+        /// Results adopted by AppStore can outlive this worker.
+        decode_allocator: ?Allocator = null,
+        wake_fn: ?WakeFn = null,
+        wake_context: ?*anyopaque = null,
+    };
+
     pub fn createRpcOnly(a: Allocator, client: rpc.Client, wake_fn: ?WakeFn, wake_context: ?*anyopaque) !*AsyncWorker {
-        return createInternal(a, client, null, wake_fn, wake_context);
+        return create(a, client, .{ .after = null, .wake_fn = wake_fn, .wake_context = wake_context });
     }
-    fn createInternal(a: Allocator, client: rpc.Client, after: ?i64, wake_fn: ?WakeFn, wake_context: ?*anyopaque) !*AsyncWorker {
-        if ((after orelse 0) < 0) return error.InvalidCursor;
+
+    const startup_lanes = [_]Lane{ .snapshot, .query, .bg, .input };
+
+    /// Both allocators must be thread-safe. io and the wake context outlive destroy().
+    pub fn create(a: Allocator, client: rpc.Client, options: Options) !*AsyncWorker {
+        if ((options.after orelse 0) < 0) return error.InvalidCursor;
         const self = try a.create(AsyncWorker);
         errdefer a.destroy(self);
         const dir = try a.dupe(u8, client.data_dir);
         errdefer a.free(dir);
         self.* = .{
             .allocator = a,
+            .decode_allocator = options.decode_allocator orelse a,
             .stopping = try rpc.Stop.init(),
             .client = .{ .io = client.io, .data_dir = dir, .stop = &self.stopping },
             .rpc_thread = undefined,
@@ -804,44 +833,23 @@ pub const AsyncWorker = struct {
             .bg_thread = null,
             .input_thread = null,
             .event_thread = null,
-            .wake_fn = wake_fn,
-            .wake_context = wake_context,
+            .wake_fn = options.wake_fn,
+            .wake_context = options.wake_context,
         };
         errdefer self.stopping.deinit();
         self.rpc_thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.fg });
         errdefer {
             self.stop();
-            self.rpc_thread.join();
+            self.joinStartupThreads();
         }
-        // Dedicated snapshot lane with its own persistent v2 connection so thread
-        // switches never head-of-line block behind slow git (`changes`, `git.log`,
-        // `git.branches`), browser, terminal attach, or mutation RPCs.
-        self.snapshot_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.snapshot }) else null;
-        errdefer if (self.snapshot_thread) |thread| {
-            self.stop();
-            thread.join();
-        };
-        // Separate fast interactive settings/studio queries from multi-second probes
-        // (`probe`, `computer.check_update`, `providers.quotas`) so tabs like Isolation
-        // never wait behind slow background scans or stall foreground chat snapshots.
-        self.query_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.query }) else null;
-        errdefer if (self.query_thread) |thread| {
-            self.stop();
-            thread.join();
-        };
-        // Enable dedicated background-probe and terminal-input lanes for full daemon
-        // workers so slow probes or heavy snapshots never head-of-line block keystrokes.
-        self.bg_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.bg }) else null;
-        errdefer if (self.bg_thread) |thread| {
-            self.stop();
-            thread.join();
-        };
-        self.input_thread = if (after != null) try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, Lane.input }) else null;
-        errdefer if (self.input_thread) |thread| {
-            self.stop();
-            thread.join();
-        };
-        self.event_thread = if (after) |cursor| try std.Thread.spawn(shared.worker_thread, pollLoop, .{ self, cursor }) else null;
+        if (options.after) |cursor| {
+            // Snapshots, interactive queries, probes and terminal input must
+            // make progress independently of the foreground request queue.
+            inline for (startup_lanes) |lane| {
+                @field(self, @tagName(lane) ++ "_thread") = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, lane });
+            }
+            self.event_thread = try std.Thread.spawn(shared.worker_thread, pollLoop, .{ self, cursor });
+        }
         return self;
     }
 
@@ -857,15 +865,20 @@ pub const AsyncWorker = struct {
         self.cv.broadcast(io);
     }
 
+    fn joinStartupThreads(self: *AsyncWorker) void {
+        self.rpc_thread.join();
+        inline for (startup_lanes) |lane| {
+            if (@field(self, @tagName(lane) ++ "_thread")) |thread| thread.join();
+        }
+        if (self.event_thread) |thread| thread.join();
+    }
+
     pub fn destroy(self: *AsyncWorker) void {
         self.stop();
-        self.rpc_thread.join();
-        if (self.snapshot_thread) |thread| thread.join();
+        self.joinStartupThreads();
         if (self.history_thread) |thread| thread.join();
         if (self.detail_thread) |thread| thread.join();
-        if (self.query_thread) |thread| thread.join();
         if (self.workspace_thread) |thread| thread.join();
-        if (self.bg_thread) |thread| thread.join();
         if (self.github_thread) |thread| thread.join();
         if (self.tailnet_thread) |thread| thread.join();
         self.tailnet_watch.join();
@@ -873,8 +886,6 @@ pub const AsyncWorker = struct {
         for (&self.tailnet_catalog.readers) |*r| r.join();
         while (self.tailnet_catalog.pending.pop()) |node| node.deinit();
         if (self.tailnet_local_thread) |thread| thread.join();
-        if (self.input_thread) |thread| thread.join();
-        if (self.event_thread) |thread| thread.join();
         const io = self.client.io;
         self.mutex.lockUncancelable(io);
         while (self.title_queues.count() != 0) self.cv.waitUncancelable(io, &self.mutex);
@@ -1250,7 +1261,9 @@ pub const AsyncWorker = struct {
         thread: []const u8,
         timeout_ms: u32,
 
-        pub fn read(self: HistorySource, before: i64) !std.json.Parsed(p.History) {
+        pool: *shared.timeline_json.Pool,
+
+        pub fn read(self: HistorySource, before: i64) !shared.timeline_json.Pool.Result(p.History) {
             const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
                 .ThreadID = self.thread,
                 .Before = before,
@@ -1262,7 +1275,7 @@ pub const AsyncWorker = struct {
             const reply = try self.conn.call(self.allocator, "history", "", params, self.timeout_ms);
             defer reply.deinit();
             if (reply.response.value.@"error" != null or reply.codec != .json) return error.HistoryUnavailable;
-            return shared.timeline_json.parse(p.History, self.allocator, reply.response.value.result.bytes, p.parse_options);
+            return self.pool.parseOwned(p.History, reply.response.value.result.bytes, p.parse_options);
         }
     };
 
@@ -1283,7 +1296,11 @@ pub const AsyncWorker = struct {
             // be read to completion here without involving the event loop.
             const scope = try p.parse(p.HistoryParams, self.allocator, job.params_json);
             defer scope.deinit();
-            const source = HistorySource{ .conn = conn, .allocator = self.allocator, .thread = scope.value.ThreadID, .timeout_ms = job.timeout_ms };
+            // Each page is released by collect after interning its fields.
+            // Only one bounded idle arena survives between backwards reads.
+            var pool = shared.timeline_json.Pool.init(self.allocator, shared.karc.max_history_frame);
+            defer pool.deinit();
+            const source = HistorySource{ .pool = &pool, .conn = conn, .allocator = self.allocator, .thread = scope.value.ThreadID, .timeout_ms = job.timeout_ms };
             return HistoryCache.collect(self.allocator, job.history_floor, source, selection);
         };
     }
@@ -1371,11 +1388,11 @@ pub const AsyncWorker = struct {
                 if (call_res) |res| {
                     if (job.preview) {
                         if (res.codec == .json and res.response.value.@"error" == null) {
-                            if (PreviewPage.decode(self.allocator, res.response.value.result.bytes)) |page|
+                            if (PreviewPage.decode(self.decode_allocator, res.response.value.result.bytes)) |page|
                                 job.decoded = .{ .preview = page }
                             else |_| {}
                         }
-                    } else job.decoded = preDecode(self.allocator, job.method, res);
+                    } else job.decoded = preDecode(self.decode_allocator, job.method, res);
                 } else |_| {}
             }
             job.outcome = .{ .rpc = call_res };

@@ -65,6 +65,7 @@ pub const DetectConfig = struct {
     extra_headers: []const HeaderPair = &.{},
     /// Kephal extension: use `Authorization: Bearer` instead of `x-api-key` on Anthropic non-official bases if needed.
     anthropic_bearer: bool = false,
+    codex_oauth: bool = false,
 };
 
 pub const AnalysisResult = struct {

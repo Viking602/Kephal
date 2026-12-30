@@ -55,7 +55,6 @@ const Slot = enum {
     auth_jobs,
     install_status,
     provider_oauth,
-    provider_fingerprint,
     pi_compat,
     skill_content,
     branches,
@@ -72,35 +71,73 @@ const Slot = enum {
     subagent_timeline,
     agentic_status,
 };
-/// The runtime.commands catalog of the GUI slash menu (Go
-/// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
+/// Keep paths as typed values throughout a scan. A ticket identifies one
+/// attempt, even when the user changes skill settings and rescans the same tree.
 pub const RuntimeCommands = struct {
-    arena: ?std.heap.ArenaAllocator = null,
-    commands: []const p.AgentCommand = &.{},
-    runtime: []const u8 = "",
-    loaded_key: []u8 = &.{},
-    pending_key: []u8 = &.{},
-    failed_key: []u8 = &.{},
-    failed_at: f64 = 0,
+    const Scope = p.RuntimeCommandsParams;
+    const Scan = struct {
+        scope: Scope,
+        arena: std.heap.ArenaAllocator,
+        ticket: u64,
+        commands: []const p.AgentCommand = &.{},
 
-    pub fn setPending(rc: *RuntimeCommands, a: std.mem.Allocator, key: []const u8) !void {
-        const owned = try a.dupe(u8, key);
-        a.free(rc.pending_key);
-        rc.pending_key = owned;
+        fn replace(slot: *?Scan, next: ?Scan) void {
+            if (slot.*) |*prev| prev.arena.deinit();
+            slot.* = next;
+        }
+
+        fn matches(slot: ?Scan, scope: Scope) bool {
+            const scan = slot orelse return false;
+            return same(scope.Runtime, scan.scope.Runtime) and sameLocation(scope, scan.scope);
+        }
+    };
+
+    loaded: ?Scan = null,
+    pending: ?Scan = null,
+    failed: ?Scan = null,
+    retry_at: f64 = 0,
+
+    fn sameLocation(a: Scope, b: Scope) bool {
+        return same(a.Worktree, b.Worktree) and same(a.ProjectPath, b.ProjectPath);
     }
 
-    fn setKey(a: std.mem.Allocator, slot: *[]u8, key: []const u8) void {
-        const owned = a.dupe(u8, key) catch return;
-        a.free(slot.*);
-        slot.* = owned;
+    fn request(rc: *RuntimeCommands, d: *D, scope: Scope) !void {
+        if (Scan.matches(rc.loaded, scope) or Scan.matches(rc.pending, scope)) return;
+        if (Scan.matches(rc.failed, scope) and d.c.now < rc.retry_at) return;
+        var arena = std.heap.ArenaAllocator.init(d.a);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const owned = Scope{
+            .Runtime = try a.dupe(u8, scope.Runtime),
+            .Worktree = try a.dupe(u8, scope.Worktree),
+            .ProjectPath = try a.dupe(u8, scope.ProjectPath),
+        };
+        const ticket = try d.submit("runtime.commands", owned);
+        Scan.replace(&rc.pending, .{ .scope = owned, .arena = arena, .ticket = ticket });
     }
 
-    pub fn deinit(rc: *RuntimeCommands, a: std.mem.Allocator) void {
-        if (rc.arena) |*ar| ar.deinit();
-        a.free(rc.loaded_key);
-        a.free(rc.pending_key);
-        a.free(rc.failed_key);
-        rc.* = .{};
+    fn finish(rc: *RuntimeCommands, node: *const Item, now: f64) bool {
+        var scan = rc.pending orelse return false;
+        if (node.ticket != scan.ticket) return false;
+        rc.pending = null;
+        scan.commands = blk: {
+            const res = node.outcome.rpc catch break :blk null;
+            if (res.response.value.@"error" != null) break :blk null;
+            break :blk (parse(?[]const p.AgentCommand, scan.arena.allocator(), res.response.value.result.bytes) catch break :blk null) orelse &.{};
+        } orelse {
+            Scan.replace(&rc.failed, scan);
+            rc.retry_at = now + 5;
+            return false;
+        };
+        Scan.replace(&rc.failed, null);
+        Scan.replace(&rc.loaded, scan);
+        return true;
+    }
+
+    pub fn deinit(rc: *RuntimeCommands) void {
+        Scan.replace(&rc.pending, null);
+        Scan.replace(&rc.failed, null);
+        Scan.replace(&rc.loaded, null);
     }
 };
 
@@ -122,6 +159,9 @@ pub const Models = struct {
     status_bytes: [@typeInfo(Slot).@"enum".field_names.len]?Str = @splat(null),
     runtimes: []const p.RuntimeInfo = &.{},
     extensions: p.ExtensionsState = .{},
+    extensions_ticket: u64 = 0,
+    extensions_save_ticket: ?u64 = null,
+    extensions_preview: ?p.ExtensionsState = null,
     market: []const root.settings.MarketItem = &.{},
     quotas: []const p.ProviderQuotaInfo = &.{},
     quota_requests: usize = 0,
@@ -184,7 +224,7 @@ pub const Models = struct {
     probe_ticket: u64 = 0,
     missing_models_probe: ?u64 = null,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
-    fingerprint: ?p.ProviderFingerprintStatus = null,
+    fingerprint_jobs: root.settings.FingerprintJob.Map = .empty,
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
     skill_editor_key: Str = "",
@@ -227,6 +267,7 @@ pub const Models = struct {
     subagent_ticket: ?u64 = null,
     subagent_native_run: []u8 = &.{},
     subagent_bytes: ?u64 = null,
+    subagent_gap: ?struct { before: i64, revision: u64 } = null,
     subagent_refresh_at: f64 = 0,
     pub fn deinit(m: *Models, a: std.mem.Allocator) void {
         m.tailnet.deinit(a);
@@ -236,13 +277,16 @@ pub const Models = struct {
         m.thread_runs.deinit(a);
         m.rules.deinit(a);
         if (m.favorites_arena) |*arena| arena.deinit();
-        m.runtime_commands.deinit(a);
+        m.runtime_commands.deinit();
         if (m.site_data_arena) |*ar| ar.deinit();
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
         if (m.fetch_id) |id| a.free(id);
         for (m.provider_syncs.keys()) |id| a.free(id);
         m.provider_syncs.deinit(a);
+        var jobs = m.fingerprint_jobs.valueIterator();
+        while (jobs.next()) |job| job.deinit();
+        m.fingerprint_jobs.deinit(a);
         if (m.commit_hash) |h| a.free(h);
         if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
         if (m.subagent_native_run.len > 0) a.free(m.subagent_native_run);
@@ -362,7 +406,7 @@ pub fn project(d: *D) void {
     var view = m.store_projection;
     m.projectSettings(d.a, &view);
     view.runtimes = m.runtimes;
-    view.extensions = m.extensions;
+    view.extensions = m.extensions_preview orelse m.extensions;
     view.market = m.market;
     view.quotas = m.quotas;
     view.sandbox_backends = m.backends;
@@ -385,7 +429,7 @@ pub fn project(d: *D) void {
     view.auth_jobs = m.auth_jobs;
     view.install_status = m.install_status;
     view.provider_oauth = m.provider_oauth;
-    view.fingerprint = m.fingerprint;
+    view.fingerprint_jobs = &m.fingerprint_jobs;
     view.magpie_status = m.magpie_status;
     view.magpie_base_url = m.magpie_base_url;
     view.fetched_models = m.fetched_models;
@@ -579,54 +623,60 @@ fn syncBrowserLanguage(d: *D) void {
     m.browser_language = lang;
 }
 
-/// Go commandsFor: loads the runtime.commands catalog of a runtime for the
-/// active session worktree and project. One request per key; a failed
-/// request waits 5 s before the next try.
 pub fn loadRuntimeCommands(d: *D, runtime: Str) !void {
-    const rc = &d.catalog.runtime_commands;
-    var scope_buf: [2048]u8 = undefined;
-    const scope = commandScope(d, &scope_buf);
-    var key_buf: [2200]u8 = undefined;
-    const key = std.fmt.bufPrint(&key_buf, "{s}|{s}", .{ runtime, scope }) catch return;
-    if (same(key, rc.pending_key) or same(key, rc.loaded_key)) return;
-    if (same(key, rc.failed_key) and d.c.now - rc.failed_at < 5000) return;
-    const sep = std.mem.indexOfScalar(u8, scope, '|') orelse return;
-    try rc.setPending(d.a, key);
-    errdefer rc.setPending(d.a, "") catch {};
-    try d.rpc("runtime.commands", .{ .Runtime = runtime, .Worktree = scope[0..sep], .ProjectPath = scope[sep + 1 ..] });
+    if (d.catalog.extensions_preview == null)
+        try d.catalog.runtime_commands.request(d, commandScope(d, runtime));
+}
+
+pub fn invalidateRuntimeCommands(d: *D) void {
+    d.work.runtime_commands = &.{};
+    d.work.runtime_commands_runtime = "";
+    d.catalog.runtime_commands.deinit();
+}
+
+/// Reflect a switch in the next frame. Consecutive edits use this copy while
+/// the daemon is still scanning the first save. Its storage lives exactly as
+/// long as the current extensions response, including the borrowed metadata.
+pub fn previewExtensionSave(d: *D, ticket: u64, settings: p.ExtensionSettings) !void {
+    const m = &d.catalog;
+    m.extensions_ticket = ticket;
+    m.extensions_save_ticket = ticket;
+    invalidateRuntimeCommands(d);
+    const arena = if (m.arenas[@backingInt(Slot.extensions)]) |*slot| slot else return;
+    const a = arena.allocator();
+    const raw = try std.json.Stringify.valueAlloc(a, settings, .{ .emit_null_optional_fields = false });
+    var next = m.extensions;
+    next.settings = try parse(p.ExtensionSettings, a, raw);
+    if (next.skills) |items| {
+        const copy = try a.dupe(p.SkillItem, items);
+        for (copy) |*sk| {
+            if (std.mem.startsWith(u8, sk.key, "managed:")) {
+                for (next.settings.managed_skills orelse &.{}) |managed| {
+                    if (!std.ascii.eqlIgnoreCase(managed.id, sk.key["managed:".len..])) continue;
+                    sk.enabled = managed.enabled;
+                    sk.runtimes = managed.runtimes;
+                    break;
+                }
+            } else if (std.mem.startsWith(u8, sk.key, "shared:") or std.mem.startsWith(u8, sk.key, "project:")) {
+                const overrides = next.settings.shared_skill_overrides orelse p.Map(p.ExtensionOverride){};
+                const ov = overrides.map.get(sk.key) orelse p.ExtensionOverride{};
+                sk.enabled = !ov.disabled;
+                sk.runtimes = ov.runtimes;
+            }
+        }
+        next.skills = copy;
+    }
+    m.extensions_preview = next;
+    d.c.requestFrame();
 }
 
 /// Stores the runtime.commands reply when it answers the pending key. A
 /// failed reply keeps the probed commands and allows a new try after 5 s.
 fn runtimeCommandsReply(d: *D, node: *const Item) void {
-    const rc = &d.catalog.runtime_commands;
-    const P = struct { Runtime: Str = "", Worktree: Str = "", ProjectPath: Str = "" };
-    var arena = std.heap.ArenaAllocator.init(d.a);
-    var keep = false;
-    defer if (!keep) arena.deinit();
-    const a = arena.allocator();
-    const params = std.json.parseFromSliceLeaky(P, a, node.params_json, .{ .ignore_unknown_fields = true }) catch return;
-    const key = std.fmt.allocPrint(a, "{s}|{s}|{s}", .{ params.Runtime, params.Worktree, params.ProjectPath }) catch return;
-    if (!same(key, rc.pending_key)) return;
-    rc.setPending(d.a, "") catch {};
-    const cmds: ?[]const p.AgentCommand = blk: {
-        const result = node.outcome.rpc catch break :blk null;
-        if (result.response.value.@"error" != null) break :blk null;
-        break :blk (parse(?[]const p.AgentCommand, a, result.response.value.result.bytes) catch break :blk null) orelse &.{};
-    };
-    const list = cmds orelse {
-        RuntimeCommands.setKey(d.a, &rc.failed_key, key);
-        rc.failed_at = d.c.now;
-        return;
-    };
-    const runtime = a.dupe(u8, params.Runtime) catch return;
-    if (rc.arena) |*old| old.deinit();
-    rc.arena = arena;
-    keep = true;
-    rc.commands = list;
-    rc.runtime = runtime;
-    RuntimeCommands.setKey(d.a, &rc.loaded_key, key);
-    d.c.requestFrame();
+    if (d.catalog.runtime_commands.finish(node, d.c.now)) {
+        projectRuntimeCommands(d);
+        d.c.requestFrame();
+    }
 }
 
 /// Stores the browser.site_data reply for the site popover. A failed reply
@@ -653,34 +703,31 @@ fn siteDataReply(d: *D, node: *const Item) void {
     b.site_data = data;
 }
 
-/// "worktree|project" of the active session: the part of a runtime.commands
-/// key that does not name the runtime.
-fn commandScope(d: *D, buf: []u8) []const u8 {
-    var worktree: Str = "";
-    var project_path: Str = "";
+fn commandScope(d: *const D, runtime: Str) RuntimeCommands.Scope {
+    var scope = RuntimeCommands.Scope{ .Runtime = runtime };
     if (d.store.snapshot) |snap| {
         for (snap.value.Threads orelse &.{}) |th| if (same(th.ID, d.store.active_thread)) {
-            worktree = th.Worktree;
+            scope.Worktree = th.Worktree;
             break;
         };
         for (snap.value.Projects orelse &.{}) |pr| if (same(pr.ID, d.store.active_project)) {
-            project_path = pr.Path;
+            scope.ProjectPath = pr.Path;
             break;
         };
     }
-    return std.fmt.bufPrint(buf, "{s}|{s}", .{ worktree, project_path }) catch "";
+    return scope;
 }
 
-/// Shows the loaded catalog only in the session it was loaded for. In
-/// another session the slash menu asks for a new catalog.
 fn projectRuntimeCommands(d: *D) void {
-    const rc = &d.catalog.runtime_commands;
-    var buf: [2048]u8 = undefined;
-    const scope = commandScope(d, &buf);
-    const loaded_scope = if (std.mem.indexOfScalar(u8, rc.loaded_key, '|')) |i| rc.loaded_key[i + 1 ..] else "";
-    const ok = rc.runtime.len > 0 and same(scope, loaded_scope);
-    d.work.runtime_commands = if (ok) rc.commands else &.{};
-    d.work.runtime_commands_runtime = if (ok) rc.runtime else "";
+    if (d.catalog.runtime_commands.loaded) |scan| {
+        if (RuntimeCommands.sameLocation(commandScope(d, ""), scan.scope)) {
+            d.work.runtime_commands = scan.commands;
+            d.work.runtime_commands_runtime = scan.scope.Runtime;
+            return;
+        }
+    }
+    d.work.runtime_commands = &.{};
+    d.work.runtime_commands_runtime = "";
 }
 
 /// Follow just the local conversation. No changes to panels in a different
@@ -694,7 +741,8 @@ fn browserWatch(d: *const D) Str {
 /// Report foreground changes even with the browser closed. Only the selected
 /// tab should stream frames while a reveal animation is in progress.
 pub fn syncBrowserVisibility(d: *D) void {
-    browser.sync(d);
+    const visible_workbench = d.c.scheduler.isVisible(.workbench);
+    if (visible_workbench) browser.sync(d);
     const m = &d.catalog;
     if (!d.store.connected) {
         m.browser_watch = 0;
@@ -704,7 +752,8 @@ pub fn syncBrowserVisibility(d: *D) void {
     }
     const b = &d.pane.browser;
     b.revealing_tab = if (m.browser_reveal) |reveal| reveal.tab_id else 0;
-    const shown = browser.paneShown(d) and b.drawer == null and !d.overlay();
+    // The library replaces the page. Translucent overlays still show its frames.
+    const shown = visible_workbench and browser.paneShown(d) and b.drawer == null;
     const visible: u64 = if (shown) b.active().snapshot.tab_id else 0;
     const thread = browserWatch(d);
     const watch = if (thread.len != 0) std.hash.Wyhash.hash(0, thread) else 0;
@@ -1001,8 +1050,7 @@ pub fn pollComputerInstall(d: *D) !void {
         m.computer_poll = try d.submit("computer.install.status", .{ .progress_only = true });
         m.computer_poll_at = d.c.now + 0.2;
     }
-    // This is a data deadline. Motion is paused behind the settings modal
-    // and under Reduce Motion, but a visible installer must still refresh.
+    // A visible installer needs data refreshes even under Reduce Motion.
     const due = if (m.computer_poll_at > d.c.now) m.computer_poll_at else d.c.now + 0.2;
     if (d.c.next_wake_at == 0 or due < d.c.next_wake_at) d.c.next_wake_at = due;
 }
@@ -1278,6 +1326,7 @@ fn clearSubagentTimeline(d: *D) void {
     m.subagent_timeline_dirty = false;
     m.subagent_ticket = null;
     m.subagent_bytes = null;
+    m.subagent_gap = null;
     m.subagent_refresh_at = 0;
     d.work.subagent_drawer.child_unavailable = false;
     d.work.subagent_drawer.child_thread_id = "";
@@ -1326,6 +1375,9 @@ pub fn syncSubagentTimeline(d: *D) !void {
     if (m.subagent_timeline_dirty and m.subagent_ticket == null) {
         m.subagent_ticket = try d.submit("history", p.HistoryParams{
             .ThreadID = m.subagent_timeline_thread,
+            .Before = if (m.subagent_gap) |gap| gap.before else 0,
+            .NativeParentRunID = if (native.len > 0) native else null,
+            .NativeKnownBytes = m.subagent_bytes,
             .CodexParentRunID = if (native.len > 0) native else null,
             .CodexKnownBytes = m.subagent_bytes,
             .Limit = 240,
@@ -1338,6 +1390,7 @@ fn childHistoryFailed(d: *D, ticket: u64) void {
     const m = &d.catalog;
     if (m.subagent_ticket != ticket) return;
     m.subagent_ticket = null;
+    m.subagent_gap = null;
     const drawer = &d.work.subagent_drawer;
     if (m.subagent_native_run.len == 0 or drawer.child_entries.len > 0) return;
     drawer.child_thread_id = m.subagent_timeline_thread;
@@ -2721,6 +2774,82 @@ fn fileSaved(d: *D, node: *const Item) !void {
     }
 }
 
+const FingerprintJob = root.settings.FingerprintJob;
+
+fn fingerprintById(d: *D, job_id: Str) ?*FingerprintJob {
+    // An empty ID asks the daemon for its latest job, possibly another client's.
+    if (job_id.len == 0) return null;
+    var it = d.catalog.fingerprint_jobs.valueIterator();
+    while (it.next()) |job| {
+        if (job.status.isRunning() and same(job.status.job_id, job_id)) return job;
+    }
+    return null;
+}
+
+fn requestFingerprint(d: *D, job: *FingerprintJob, cancel: bool) !void {
+    if (!job.status.isRunning() or job.status.job_id.len == 0) return;
+    // Coalesce progress events while a status call is in flight. A cancel
+    // supersedes that call, so its late reply can no longer restore progress.
+    if (!cancel and job.ticket != null) {
+        job.refresh = true;
+        return;
+    }
+    const method = if (cancel) "providers.fingerprint.cancel" else "providers.fingerprint.status";
+    job.ticket = try d.submit(method, p.ProviderFingerprintJobParams{ .job_id = job.status.job_id });
+    job.refresh = false;
+}
+
+pub fn fingerprintAction(d: *D, job_id: Str, cancel: bool) !void {
+    const job = fingerprintById(d, job_id) orelse return;
+    try requestFingerprint(d, job, cancel);
+}
+
+fn fingerprintReply(d: *D, node: *const Item) !void {
+    var it = d.catalog.fingerprint_jobs.valueIterator();
+    const job = while (it.next()) |entry| {
+        if (entry.ticket == node.ticket) break entry;
+    } else return;
+    job.ticket = null;
+    const starting = same(node.method, "providers.fingerprint.start");
+    defer if (d.modal.fingerprint_open) d.c.requestFrame();
+    const reply = node.outcome.rpc catch |err| {
+        if (!starting) return err;
+        job.status = .{ .phase = "failed", .@"error" = @errorName(err) };
+        return;
+    };
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const status: p.ProviderFingerprintStatus = if (reply.response.value.@"error") |err| blk: {
+        if (!starting) {
+            arena.deinit();
+            d.notice(err.message);
+            return;
+        }
+        break :blk .{ .phase = "failed", .@"error" = try a.dupe(u8, err.message) };
+    } else blk: {
+        const next = parse(p.ProviderFingerprintStatus, a, reply.response.value.result.bytes) catch |err| {
+            if (starting) job.status = .{ .phase = "failed", .@"error" = @errorName(err) };
+            return err;
+        };
+        // A restarted daemon may no longer own the requested job. Never
+        // convert a stale status lookup into an implicit new round.
+        if (next.job_id.len == 0 or same(next.phase, "idle"))
+            break :blk .{ .phase = "failed", .@"error" = "FingerprintJobExpired" };
+        if (!starting and !same(next.job_id, job.status.job_id)) {
+            arena.deinit();
+            return;
+        }
+        break :blk next;
+    };
+    job.deinit();
+    job.arena = arena;
+    arena = .init(d.a);
+    job.status = status;
+    // The first progress event can arrive before the start acknowledgement.
+    if (starting or job.refresh) try requestFingerprint(d, job, false);
+}
+
 fn consume(d: *D, node: *const Item) !void {
     switch (node.outcome) {
         .events => |batch| {
@@ -2737,7 +2866,7 @@ fn consume(d: *D, node: *const Item) !void {
             var auth_finished = false;
             var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
-            var fingerprint_job: Str = "";
+            var fingerprint_dirty = false;
             for (batch.value orelse &.{}) |ev| {
                 if (same(ev.kind, "BotChanged") or std.mem.startsWith(u8, ev.kind, "Project") or
                     (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
@@ -2787,11 +2916,17 @@ fn consume(d: *D, node: *const Item) !void {
                     try d.rpc("providers.oauth.status", null);
                 }
                 if (same(ev.kind, "ProviderFingerprintUpdated")) {
-                    if (ev.thread_id.len > 0) fingerprint_job = ev.thread_id;
+                    if (fingerprintById(d, ev.thread_id)) |job| {
+                        job.refresh = true;
+                        fingerprint_dirty = true;
+                    }
                 }
             }
-            if (fingerprint_job.len > 0 and (d.modal.fingerprint_open or (d.catalog.fingerprint != null and same(d.catalog.fingerprint.?.job_id, fingerprint_job)))) {
-                try d.rpc("providers.fingerprint.status", p.ProviderFingerprintJobParams{ .job_id = fingerprint_job });
+            if (fingerprint_dirty) {
+                var jobs = d.catalog.fingerprint_jobs.valueIterator();
+                while (jobs.next()) |job| {
+                    if (job.refresh) try requestFingerprint(d, job, false);
+                }
             }
             if (bot_dirty) try bots.refresh(d);
             if (auth_dirty) try requestAuthStatus(d);
@@ -2870,6 +3005,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     if (std.mem.startsWith(u8, method, "tailnet.")) return @import("tailnet.zig").complete(d, node);
     if (std.mem.startsWith(u8, method, "bot.")) return bots.complete(d, node);
+    if (std.mem.startsWith(u8, method, "providers.fingerprint.")) return fingerprintReply(d, node);
     const m = &d.catalog;
     // Always reload the authoritative global setting, including after a
     // stale-revision rejection or a lost reply. It has no project snapshot.
@@ -2953,6 +3089,26 @@ fn consume(d: *D, node: *const Item) !void {
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
     }
     if (same(method, "cli.status")) clearCliStatusPending(&m.cli_status_pending_ticket, node.ticket);
+    if (same(method, "extensions.get") or same(method, "extensions.save")) {
+        if (same(method, "extensions.save") and m.extensions_save_ticket == node.ticket) {
+            m.extensions_save_ticket = null;
+            if (node.ticket < m.extensions_ticket) {
+                // A reload for the current project overtook a pending write.
+                // Fetch that scope again without installing the old response.
+                d.rpc("extensions.get", extensionsQuery(d)) catch {};
+                return;
+            }
+        }
+        if (node.ticket < m.extensions_ticket) return;
+        if (same(method, "extensions.save")) {
+            // Roll back optimistic values on a failed save. Refresh in case
+            // an earlier edit succeeded while the latest one was pending.
+            m.extensions_preview = null;
+            d.c.requestFrame();
+            const failed = if (node.outcome.rpc) |res| res.response.value.@"error" != null else |_| true;
+            if (failed) d.rpc("extensions.get", extensionsQuery(d)) catch {};
+        }
+    }
     const result = node.outcome.rpc catch |err| {
         if (surface_ensure) return browser.failed(d, err);
         if (same(method, "updater.check")) {
@@ -2992,9 +3148,6 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
-        }
-        if (same(method, "providers.fingerprint.start")) {
-            m.fingerprint = .{ .phase = "failed", .@"error" = @errorName(err) };
         }
         if (is_manual_quota) {
             manual_quota_done = true;
@@ -3159,6 +3312,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (project_patch) {
+        invalidateRuntimeCommands(d);
         d.store.refresh_settings = true;
         try d.rpc("extensions.get", extensionsQuery(d));
         return;
@@ -3287,10 +3441,26 @@ fn consume(d: *D, node: *const Item) !void {
         m.subagent_ticket = null;
         const drawer = &d.work.subagent_drawer;
         if (m.subagent_native_run.len > 0) {
-            if (hist.Entries == null and hist.CodexBytes != null and hist.CodexBytes == m.subagent_bytes) return;
+            const bytes_rev = hist.NativeBytes orelse hist.CodexBytes;
+            const previous = m.subagent_gap;
+            m.subagent_gap = null;
+            // Never erase a visible child while walking an empty byte range.
+            // Accept only a strictly decreasing cursor from the current ticket.
+            if (hist.HasOlder and bytes_rev != null and hist.Entries != null and hist.Entries.?.len == 0) {
+                const next = hist.Before orelse return;
+                if (next <= 0 or (previous != null and next >= previous.?.before)) return;
+                m.subagent_gap = .{ .before = next, .revision = if (previous) |gap| gap.revision else bytes_rev.? };
+                m.subagent_timeline_dirty = true;
+                d.c.requestFrame();
+                return;
+            }
+            if (hist.Entries == null and bytes_rev != null and bytes_rev == m.subagent_bytes) return;
             if (hist.Entries == null and drawer.child_entries.len > 0) return;
-            m.subagent_bytes = hist.CodexBytes;
-            drawer.child_unavailable = hist.CodexBytes == null and !drawer.native_running;
+            // A child may have appended rows during the backward walk.
+            // Cache the tail revision we saw and request the newer tail.
+            m.subagent_bytes = if (previous != null and bytes_rev != null) previous.?.revision else bytes_rev;
+            if (m.subagent_bytes != bytes_rev) m.subagent_timeline_dirty = true;
+            drawer.child_unavailable = bytes_rev == null and !drawer.native_running;
         }
         drawer.child_thread_id = m.subagent_timeline_thread;
         drawer.child_entries = hist.Entries orelse &.{};
@@ -3426,11 +3596,6 @@ fn consume(d: *D, node: *const Item) !void {
             try d.rpc("providers.oauth.status", .{});
             return;
         }
-        if (same(method, "providers.fingerprint.start") or same(method, "providers.fingerprint.status") or same(method, "providers.fingerprint.cancel")) {
-            const v = try parse(p.ProviderFingerprintStatus, a, bytes);
-            m.fingerprint = v;
-            break :out .provider_fingerprint;
-        }
         if (same(method, "providers.detect_magpie")) {
             const v = try parse(struct { found: bool = false, base_url: Str = "", version: Str = "", @"error": Str = "" }, a, bytes);
             const magpie_status = if (v.found) try std.fmt.allocPrint(a, "Magpie {s} @ {s}", .{ fallback(v.version, "local"), v.base_url }) else fallback(v.@"error", "Magpie not detected locally");
@@ -3541,6 +3706,9 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "extensions.get") or same(method, "extensions.save")) {
             m.extensions = try parse(p.ExtensionsState, a, bytes);
+            m.extensions_preview = null;
+            m.extensions_ticket = node.ticket;
+            invalidateRuntimeCommands(d);
             break :out .extensions;
         }
         if (same(method, "extensions.probe_mcp")) {
@@ -4863,7 +5031,7 @@ test "native child history keeps unchanged rows and ignores obsolete replies" {
     try consume(&d, &job);
     try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
     const same_size = try root.app.ipc_client.framing.decodeResponse(t.allocator,
-        \\{"version":1,"request_id":"c","result":{"CodexBytes":460}}
+        \\{"version":1,"request_id":"c","result":{"NativeBytes":460}}
     , "c");
     defer same_size.deinit();
     d.catalog.subagent_ticket = 43;
@@ -4871,7 +5039,29 @@ test "native child history keeps unchanged rows and ignores obsolete replies" {
     job.outcome = .{ .rpc = same_size };
     try consume(&d, &job);
     try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    const gap = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"c","result":{"NativeBytes":9000000,"HasOlder":true,"Before":500000,"Entries":[]}}
+    , "c");
+    defer gap.deinit();
+    d.catalog.subagent_ticket = 44;
+    job.ticket = 44;
+    job.outcome = .{ .rpc = gap };
+    try consume(&d, &job);
+    try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    try t.expectEqual(500000, d.catalog.subagent_gap.?.before);
+    try t.expect(d.catalog.subagent_timeline_dirty);
+    try t.expectEqual(460, d.catalog.subagent_bytes.?);
+    d.catalog.subagent_timeline_dirty = false;
+    d.catalog.subagent_ticket = 45;
+    job.ticket = 45;
+    try consume(&d, &job);
+    try t.expect(!d.catalog.subagent_timeline_dirty and d.catalog.subagent_gap == null);
+    try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
+    d.catalog.subagent_ticket = 46;
+    job.ticket = 46;
+    try consume(&d, &job);
     clearSubagentTimeline(&d);
+    try t.expect(d.catalog.subagent_gap == null);
     job.outcome = .{ .rpc = reply };
     try consume(&d, &job);
     try t.expect(drawer.child_thread_id.len == 0 and drawer.child_entries.len == 0);
@@ -5083,6 +5273,218 @@ const ProviderTest = struct {
     }
 };
 
+test "skill switches reflect consecutive edits before save replies arrive" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const initial =
+        \\{"settings":{"managed_skills":[{"id":"managed","enabled":true}]},"skills":[{"key":"shared:one","enabled":true},{"key":"managed:managed","enabled":true}]}
+    ;
+    try ProviderTest.reply(&d, "extensions.get", 1, initial);
+    var settings = d.catalog.extensions.settings;
+    var overrides: p.Map(p.ExtensionOverride) = .{};
+    try overrides.map.put(d.c.temp(), "shared:one", .{ .disabled = true });
+    settings.shared_skill_overrides = overrides;
+    try previewExtensionSave(&d, 2, settings);
+    try t.expect(!d.catalog.extensions_preview.?.skills.?[0].enabled);
+    settings = d.catalog.extensions_preview.?.settings;
+    settings.managed_skills = &.{.{ .id = "managed", .enabled = false }};
+    try previewExtensionSave(&d, 3, settings);
+    try ProviderTest.reply(&d, "extensions.save", 2, initial);
+    const edited = d.catalog.extensions_preview.?.skills.?;
+    try t.expect(!edited[0].enabled and !edited[1].enabled);
+    try ProviderTest.reply(&d, "extensions.save", 3,
+        \\{"skills":[{"key":"shared:one","enabled":false},{"key":"managed:managed","enabled":false}]}
+    );
+    try t.expect(d.catalog.extensions_preview == null);
+    try t.expect(!d.catalog.extensions.skills.?[0].enabled and !d.catalog.extensions.skills.?[1].enabled);
+}
+
+test "a newer extensions query that overtakes a save is refreshed after the write" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    const initial =
+        \\{"settings":{},"skills":[{"key":"shared:one","enabled":true}]}
+    ;
+    try ProviderTest.reply(&d, "extensions.get", 1, initial);
+    try previewExtensionSave(&d, 2, d.catalog.extensions.settings);
+    try ProviderTest.reply(&d, "extensions.get", 3, initial);
+    try ProviderTest.reply(&d, "extensions.save", 2, "{}");
+    const reload = try ProviderTest.take(&d, "extensions.get");
+    defer reload.deinit();
+    try t.expect(d.catalog.extensions_save_ticket == null);
+    try t.expectEqual(3, d.catalog.extensions_ticket);
+    try t.expect(d.catalog.extensions.skills.?[0].enabled);
+    try ProviderTest.reply(&d, "extensions.get", 4,
+        \\{"skills":[{"key":"shared:one","enabled":false}]}
+    );
+    try t.expect(!d.catalog.extensions.skills.?[0].enabled);
+}
+
+test "runtime command scopes retain long opaque paths and failed scans retry after five seconds" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    try d.select("p", "t");
+    const long = try t.allocator.alloc(u8, 3100);
+    defer t.allocator.free(long);
+    @memset(long, 'z');
+    const snapshot = try std.json.Stringify.valueAlloc(t.allocator, .{
+        .Projects = &.{.{ .ID = "p", .Path = long }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = "/feature|one" }},
+    }, .{});
+    defer t.allocator.free(snapshot);
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a, snapshot), "t");
+    const rc = &d.catalog.runtime_commands;
+    d.c.now = 11;
+    try loadRuntimeCommands(&d, "codex");
+    const scan = rc.pending.?;
+    try t.expectEqualStrings("/feature|one", scan.scope.Worktree);
+    try t.expectEqualStrings(long, scan.scope.ProjectPath);
+    const failed = Item{ .allocator = d.a, .ticket = scan.ticket, .method = "runtime.commands", .outcome = .{ .rpc = error.DaemonOffline } };
+    runtimeCommandsReply(&d, &failed);
+    d.c.now = 15.99;
+    try loadRuntimeCommands(&d, "codex");
+    try t.expect(rc.pending == null);
+    d.c.now = 16;
+    try loadRuntimeCommands(&d, "codex");
+    try t.expect(rc.pending.?.ticket > scan.ticket);
+}
+
+test "saving extensions drops the loaded skill menu and ignores a late scan for the same scope" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    const rc = &d.catalog.runtime_commands;
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"r","result":[{"kind":"skill","name":"demo"}]}
+    , "r");
+    defer reply.deinit();
+
+    try loadRuntimeCommands(&d, "codex");
+    const item = Item{
+        .allocator = d.a,
+        .ticket = rc.pending.?.ticket,
+        .method = "runtime.commands",
+        .params_json =
+        \\{"Runtime":"codex"}
+        ,
+        .outcome = .{ .rpc = reply },
+    };
+    runtimeCommandsReply(&d, &item);
+    projectRuntimeCommands(&d);
+    try t.expectEqualStrings("demo", d.work.runtime_commands[0].name);
+    try ProviderTest.reply(&d, "extensions.save", 2, "{}");
+    try t.expectEqual(@as(usize, 0), d.work.runtime_commands.len);
+    try t.expectEqualStrings("", d.work.runtime_commands_runtime);
+    try loadRuntimeCommands(&d, "codex");
+    const ticket = rc.pending.?.ticket;
+    try t.expect(ticket > item.ticket);
+    runtimeCommandsReply(&d, &item);
+    try t.expectEqual(ticket, rc.pending.?.ticket);
+    try t.expect(rc.loaded == null);
+}
+
+test "fingerprint reopening reads the same job and never starts another paid round" {
+    const t = std.testing;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.modal.show(.model_providers);
+    project(&d);
+    const req = root.settings.ProviderFingerprintRequest{
+        .provider = .{ .id = "codex_oauth" },
+        .model = "gpt-6.3-astra",
+        .codex_oauth = true,
+        .effort = "medium",
+    };
+    const card = struct {
+        fn open(app: *D, request: root.settings.ProviderFingerprintRequest) !void {
+            var frame = root.settings.Frame{ .c = app.c, .s = &app.modal };
+            try root.settings.fingerprint_modal.open(&frame, request);
+            for (frame.actions.items) |act| try actions.settingsAction(app, act);
+        }
+    };
+    const start = "providers.fingerprint.start";
+    const status = "providers.fingerprint.status";
+    try card.open(&d, req);
+    const first = try ProviderTest.take(&d, start);
+    defer first.deinit();
+    d.modal.fingerprint_open = false;
+    try card.open(&d, req);
+    try actions.startProviderFingerprint(&d, req);
+    try t.expectEqual(first.ticket + 1, d.worker.?.next_ticket);
+    // Another provider with the same model starts independently. Its
+    // selection survives a late acknowledgement for the first provider.
+    const other = root.settings.ProviderFingerprintRequest{ .provider = .{ .id = "other" }, .model = req.model, .effort = req.effort };
+    try card.open(&d, other);
+    const second = try ProviderTest.take(&d, start);
+    defer second.deinit();
+    try ProviderTest.reply(&d, start, first.ticket,
+        \\{"job_id":"a","phase":"loading_data","provider_id":"codex_oauth","model":"gpt-6.3-astra"}
+    );
+    const initial = try ProviderTest.take(&d, status);
+    defer initial.deinit();
+    try t.expectEqualStrings("", d.modal.fingerprintStatus().?.job_id);
+    try ProviderTest.reply(&d, status, initial.ticket,
+        \\{"job_id":"a","phase":"sampling","samples":[{"index":0,"state":"streaming","count":101,"expected_count":331}]}
+    );
+    try ProviderTest.reply(&d, start, second.ticket,
+        \\{"job_id":"b","phase":"sampling"}
+    );
+    const b = try ProviderTest.take(&d, status);
+    defer b.deinit();
+    try card.open(&d, req);
+    const reopened = try ProviderTest.take(&d, status);
+    defer reopened.deinit();
+    try t.expectEqualStrings("{\"job_id\":\"a\"}", reopened.params_json);
+    try t.expectEqual(101, d.modal.fingerprintStatus().?.samples.?[0].count);
+    try ProviderTest.reply(&d, status, b.ticket,
+        \\{"job_id":"b","phase":"done","prediction":"other-result"}
+    );
+    try t.expectEqualStrings("a", d.modal.fingerprintStatus().?.job_id);
+    try ProviderTest.reply(&d, status, reopened.ticket,
+        \\{"job_id":"a","phase":"done","prediction":"first-result"}
+    );
+    try card.open(&d, req);
+    try t.expectEqualStrings("first-result", d.modal.fingerprintStatus().?.prediction);
+    try card.open(&d, other);
+    try t.expectEqualStrings("other-result", d.modal.fingerprintStatus().?.prediction);
+    try t.expectEqual(reopened.ticket + 1, d.worker.?.next_ticket);
+
+    // A stale card action cannot replace a completed result either.
+    try actions.startProviderFingerprint(&d, other);
+    try t.expectEqual(reopened.ticket + 1, d.worker.?.next_ticket);
+    var again = other;
+    again.rerun = true;
+    try actions.startProviderFingerprint(&d, again);
+    const rerun = try ProviderTest.take(&d, start);
+    defer rerun.deinit();
+    try ProviderTest.reply(&d, start, rerun.ticket,
+        \\{"job_id":"b2","phase":"sampling"}
+    );
+    const old = try ProviderTest.take(&d, status);
+    defer old.deinit();
+    try actions.settingsAction(&d, .{ .provider_fingerprint_cancel = "b2" });
+    const cancel = try ProviderTest.take(&d, "providers.fingerprint.cancel");
+    defer cancel.deinit();
+    try t.expectEqualStrings("{\"job_id\":\"b2\"}", cancel.params_json);
+    try ProviderTest.reply(&d, cancel.method, cancel.ticket,
+        \\{"job_id":"b2","phase":"cancelled"}
+    );
+    try ProviderTest.reply(&d, status, old.ticket,
+        \\{"job_id":"b2","phase":"sampling"}
+    );
+    try card.open(&d, other);
+    try t.expectEqualStrings("cancelled", d.modal.fingerprintStatus().?.phase);
+    try t.expectEqual(cancel.ticket + 1, d.worker.?.next_ticket);
+}
+
 test "first provider sync drops retired presets, keeps hand-added models, and preserves extensions" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -5230,6 +5632,37 @@ test "empty browser panes need no engine or frame connection and late failures s
     browser.failed(&d, error.BrowserDisconnected);
     try t.expect(d.catalog.browser_recovery.ticket == null and d.catalog.browser_recovery.retry_at == null);
     try t.expect(!d.toast_active and !b.surface_unavailable);
+}
+
+test "a browser behind a modal keeps streaming until its viewport is replaced or hidden" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.store.connected = true;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    const b = &d.pane.browser;
+    b.tabs = &.{.{ .snapshot = .{ .tab_id = 4 } }};
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, b.sent_visible_tab);
+    const before = d.worker.?.next_ticket;
+    d.modal.show(.agents);
+    syncBrowserVisibility(&d);
+    try t.expectEqual(before, d.worker.?.next_ticket);
+    try t.expectEqual(4, b.sent_visible_tab);
+    b.drawer = .bookmarks;
+    syncBrowserVisibility(&d);
+    try t.expectEqual(0, b.sent_visible_tab);
+    b.drawer = null;
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, b.sent_visible_tab);
+    d.c.scheduler.window_visible = false;
+    d.reclaimBackground();
+    try t.expectEqual(0, b.sent_visible_tab);
+    d.c.scheduler.window_visible = true;
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, b.sent_visible_tab);
 }
 
 test "surface EOF discards late input and schedules a fresh browser connection" {

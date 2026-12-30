@@ -91,15 +91,24 @@ pub fn prepare(
     defer if (routed_dir == null) a.free(dir);
     var profile = try Dir.cwd().openDir(io, dir, .{ .follow_symlinks = false });
     defer profile.close(io);
-    const config = try std.json.Stringify.valueAlloc(a, .{ .mcpServers = .{ .kephal_browser = .{
-        .command = self_exe,
-        .args = .{ "browser-mcp", "--data-dir", data_dir },
-        .exposure = "direct",
-        .env = .{
-            .KEPHAL_THREAD_ID = "${KEPHAL_THREAD_ID}",
-            .KEPHAL_WORKSPACE_TOKEN = "${KEPHAL_WORKSPACE_TOKEN}",
+    const mcp_env = .{
+        .KEPHAL_THREAD_ID = "${KEPHAL_THREAD_ID}",
+        .KEPHAL_WORKSPACE_TOKEN = "${KEPHAL_WORKSPACE_TOKEN}",
+    };
+    const config = try std.json.Stringify.valueAlloc(a, .{ .mcpServers = .{
+        .kephal = .{
+            .command = self_exe,
+            .args = .{ "mcp", "--data-dir", data_dir },
+            .exposure = "direct",
+            .env = mcp_env,
         },
-    } } }, .{});
+        .kephal_browser = .{
+            .command = self_exe,
+            .args = .{ "browser-mcp", "--data-dir", data_dir },
+            .exposure = "direct",
+            .env = mcp_env,
+        },
+    } }, .{});
     defer a.free(config);
     try replaceFile(io, profile, "mcp.json", config);
 
@@ -165,7 +174,17 @@ test "Issue #84: Pi exposes the browser through the current daemon with per-proc
         try t.expect(std.mem.indexOf(u8, raw, grant) == null and std.mem.indexOf(u8, raw, tid) == null);
         const json = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
         const servers = json.object.get("mcpServers").?.object;
-        try t.expectEqual(1, servers.count());
+        try t.expectEqual(2, servers.count());
+        const workspace = servers.get("kephal").?.object;
+        try t.expectEqualStrings(exe, workspace.get("command").?.string);
+        try t.expectEqualStrings("direct", workspace.get("exposure").?.string);
+        const w_args = workspace.get("args").?.array.items;
+        try t.expectEqualStrings("mcp", w_args[0].string);
+        try t.expectEqualStrings("--data-dir", w_args[1].string);
+        try t.expectEqualStrings(data, w_args[2].string);
+        const w_refs = workspace.get("env").?.object;
+        try t.expectEqualStrings("${KEPHAL_WORKSPACE_TOKEN}", w_refs.get("KEPHAL_WORKSPACE_TOKEN").?.string);
+        try t.expectEqualStrings("${KEPHAL_THREAD_ID}", w_refs.get("KEPHAL_THREAD_ID").?.string);
         const server = servers.get("kephal_browser").?.object;
         try t.expectEqualStrings(exe, server.get("command").?.string);
         try t.expectEqualStrings("direct", server.get("exposure").?.string);

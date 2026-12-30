@@ -14,6 +14,29 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // Portable packages keep the baseline ISA everywhere except these two
+    // objects. No specialized code is entered before the process CPU check.
+    const json_cpu = @import("src/timeline_json/cpu.zig");
+    if (json_cpu.generic(target.result, optimize)) {
+        inline for (.{ json_cpu.Level.avx2, json_cpu.Level.vbmi }) |level| {
+            var query = target.query;
+            query.cpu_model = .baseline;
+            query.cpu_features_add = json_cpu.features(level);
+            query.cpu_features_sub = .empty;
+            const obj = b.addObject(.{
+                .name = "kephal_json_" ++ @tagName(level),
+                .use_llvm = true,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/timeline_json/kernels.zig"),
+                    .target = b.resolveTargetQuery(query),
+                    .optimize = optimize,
+                    .link_libc = true,
+                }),
+            });
+            shared_mod.addObject(obj);
+        }
+    }
+
     const network = b.addModule("network", .{
         .root_source_file = b.path("src/network.zig"),
         .target = target,

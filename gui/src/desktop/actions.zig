@@ -1357,6 +1357,13 @@ fn submitPatch(d: *D, method: Str, params: anytype) !void {
     d.catalog.settings_ticket = try d.submit(method, params);
 }
 
+fn saveExtensions(d: *D, settings: p.ExtensionSettings) !void {
+    // The reply replaces the whole extensions view, including project skills.
+    const scope = data.extensionsQuery(d);
+    const ticket = try d.submit("extensions.save", .{ .settings = settings, .worktree = scope.worktree, .project_path = scope.project_path, .include_host = scope.include_host });
+    try data.previewExtensionSave(d, ticket, settings);
+}
+
 // Full snapshot fallback for a GUI still attached to a v1 daemon.
 fn saveSettings(d: *D, settings: std.json.Value) !void {
     // Keep consecutive edits together while earlier saves are still on the worker.
@@ -1621,8 +1628,14 @@ pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintReq
             }
         }
     }
-    d.catalog.fingerprint = .{ .phase = "loading_data" };
-    try d.rpc("providers.fingerprint.start", p.ProviderFingerprintStartParams{
+    const entry = try d.catalog.fingerprint_jobs.getOrPut(d.a, req.target());
+    const job = entry.value_ptr;
+    if (entry.found_existing) {
+        if (!req.rerun or job.status.isRunning()) return;
+        job.deinit();
+    }
+    job.* = .{};
+    job.ticket = d.submit("providers.fingerprint.start", p.ProviderFingerprintStartParams{
         .provider_id = if (req.codex_oauth) "codex_oauth" else cfg.id,
         .api = if (req.codex_oauth) "openai-responses" else cfg.api,
         .base_url = if (req.codex_oauth) "" else cfg.base_url,
@@ -1635,7 +1648,10 @@ pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintReq
         .effort = req.effort,
         .count = if (req.count == 0) 3 else req.count,
         .strict = req.strict,
-    });
+    }) catch |err| {
+        job.status = .{ .phase = "failed", .@"error" = @errorName(err) };
+        return err;
+    };
 }
 
 pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
@@ -1997,9 +2013,10 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .project_archive => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Archived = v.enabled }),
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
         .extension_reload => return d.rpc("extensions.get", data.extensionsQuery(d)),
-        .extensions_save_settings => |v| return d.rpc("extensions.save", .{ .settings = v }),
+        .extensions_save_settings => |v| return saveExtensions(d, v),
         .project_extensions_save => |v| {
-            if (!supportsPatches(d)) return d.rpc("extensions.save", .{ .settings = v.legacy });
+            if (!supportsPatches(d)) return saveExtensions(d, v.legacy);
+            data.invalidateRuntimeCommands(d);
             if (v.overrides) |overrides| return d.rpc("project.settings.save", .{ .project_id = v.project_id, .extensions = overrides });
             return d.rpc("project.settings.reset", .{ .project_id = v.project_id, .extensions = true });
         },
@@ -2008,7 +2025,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .extension_save_skill => |v| return d.rpc("extensions.skill.save_content", .{ .key = v.key, .content = v.content }),
         .extension_delete_skill => |key| return d.rpc("extensions.skill.delete", .{ .key = key }),
         .extension_save_mcp => |v| {
-            var ext = d.catalog.extensions.settings;
+            var ext = (d.catalog.extensions_preview orelse d.catalog.extensions).settings;
             var list: std.ArrayList(p.MCPServerConfig) = .empty;
             var replaced = false;
             for (ext.mcp_servers orelse &.{}) |item| {
@@ -2019,15 +2036,15 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             }
             if (!replaced) try list.append(d.c.temp(), v);
             ext.mcp_servers = list.items;
-            return d.rpc("extensions.save", .{ .settings = ext });
+            return saveExtensions(d, ext);
         },
         .extension_import_mcp_json => |raw| return d.rpc("extensions.mcp.import_json", .{ .json = raw }),
         .extension_delete_mcp => |key| {
-            var ext = d.catalog.extensions.settings;
+            var ext = (d.catalog.extensions_preview orelse d.catalog.extensions).settings;
             var list: std.ArrayList(p.MCPServerConfig) = .empty;
             for (ext.mcp_servers orelse &.{}) |item| if (!same(item.id, key) and !same(item.name, key)) try list.append(d.c.temp(), item);
             ext.mcp_servers = list.items;
-            return d.rpc("extensions.save", .{ .settings = ext });
+            return saveExtensions(d, ext);
         },
         .extension_import_local_plugin => {
             if (try platform.selectPath(d.a, d.window, .directory)) |dir| {
@@ -2043,7 +2060,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .extension_pi_install => |spec| return d.rpc("extensions.plugin.install_pi", .{ .spec = spec }),
         .extension_pi_update => |id| return d.rpc("extensions.plugin.update_pi", .{ .id = id }),
         .extension_save_hook => |v| {
-            var ext = d.catalog.extensions.settings;
+            var ext = (d.catalog.extensions_preview orelse d.catalog.extensions).settings;
             var list: std.ArrayList(p.HookConfig) = .empty;
             var replaced = false;
             for (ext.hooks orelse &.{}) |item| {
@@ -2054,14 +2071,14 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             }
             if (!replaced) try list.append(d.c.temp(), v);
             ext.hooks = list.items;
-            return d.rpc("extensions.save", .{ .settings = ext });
+            return saveExtensions(d, ext);
         },
         .extension_delete_hook => |key| {
-            var ext = d.catalog.extensions.settings;
+            var ext = (d.catalog.extensions_preview orelse d.catalog.extensions).settings;
             var list: std.ArrayList(p.HookConfig) = .empty;
             for (ext.hooks orelse &.{}) |item| if (!same(item.id, key)) try list.append(d.c.temp(), item);
             ext.hooks = list.items;
-            return d.rpc("extensions.save", .{ .settings = ext });
+            return saveExtensions(d, ext);
         },
         .extension_import_host => |v| switch (v.kind) {
             .skill => return d.rpc("extensions.skill.import", .{ .key = v.key }),
@@ -2122,7 +2139,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .provider_oauth_cancel => |id| return d.rpc("providers.oauth.cancel", .{ .provider_id = id }),
         .provider_oauth_logout => |id| return d.rpc("providers.oauth.logout", .{ .provider_id = id }),
         .provider_fingerprint_start => |req| return startProviderFingerprint(d, req),
-        .provider_fingerprint_cancel => |job_id| return d.rpc("providers.fingerprint.cancel", p.ProviderFingerprintJobParams{ .job_id = job_id }),
+        .provider_fingerprint_status => |job_id| return data.fingerprintAction(d, job_id, false),
+        .provider_fingerprint_cancel => |job_id| return data.fingerprintAction(d, job_id, true),
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);

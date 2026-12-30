@@ -31,6 +31,7 @@ const workspace_instructions =
     \\- Use ask_user whenever you need to ask the user clarifying questions, confirm design decisions, or present single-select / multi-select choices. Kephal renders ask_user as its native interactive question card and returns the user's structured answers. Prefer ask_user over printing plain-text numbered [1]/[2]/[3] or bulleted option lists whenever a runtime-native ask tool is unavailable or fails in headless mode.
     \\- Use list_agents, delegate_task, subagent_wait, subagent_status, subagent_followup, subagent_cancel, and subagent_close for cross-agent delegation. Proactively close finished subagents with subagent_close (or your runtime's native close_agent / manage_subagents kill tool) immediately after integrating their results so idle subagents never accumulate or trigger concurrent-agent limit errors.
     \\- Use thread_list, session_claim_files, session_release_files, message_send, and session_messages for sibling session coordination.
+    \\- Before using a shared, project or Kephal-managed skill, check skill_catalog for this session. Settings can change mid-turn. Use only entries returned now, even when a previous message or native list mentions other skills.
     \\- Use thread_history_search and thread_history_read only when a session handoff omitted an earlier detail you specifically need (never dump full history).
     \\- When desktop GUI inspection/control or embedded web browsing is needed, use the sibling `kephal_computer` or `kephal_browser` MCP servers proactively rather than asking the user to click manually or synthesizing desktop keystrokes from the shell.
 ;
@@ -100,6 +101,13 @@ const computer_tools = [_]ToolSpec{
 };
 
 const workspace_tools = [_]ToolSpec{
+    .{
+        .name = "skill_catalog",
+        .ipc_method = "tool.skill_catalog",
+        .description = "Get currently enabled shared, project and managed skills for this thread. Omit key to list them. Pass a returned key before loading a SKILL.md to recheck its current path. An empty list means the skill is unavailable. Never load it from an older path.",
+        .input_schema = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"additionalProperties\":false}",
+        .read_only = true,
+    },
     .{
         .name = "ask_user",
         .ipc_method = "tool.ask_user",

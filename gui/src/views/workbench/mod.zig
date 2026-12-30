@@ -513,7 +513,6 @@ pub const WorkbenchState = struct {
     cached_titlebar_y: f32 = 0,
     cached_sidebar_w: f32 = 0,
     last_error: ?anyerror = null,
-    scheduler: ?*core.motion.FrameScheduler = null,
     /// Initialize once and deinit before destroying the window's UiContext.
     pub fn init(a: std.mem.Allocator) !WorkbenchState {
         var side = try sidebar.State.init(a);
@@ -549,7 +548,6 @@ pub const WorkbenchState = struct {
         s.images = null;
     }
     pub fn deinit(s: *WorkbenchState) void {
-        s.detach();
         s.monitor.deinit(s.allocator);
         s.title_jobs.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
@@ -565,14 +563,6 @@ pub const WorkbenchState = struct {
         s.timeline.deinit(s.allocator);
         s.compose.deinit(s.allocator);
         s.* = undefined;
-    }
-    /// Call when removing the entire view from the window's paint tree.
-    pub fn detach(s: *WorkbenchState) void {
-        if (s.scheduler) |sched| sched.unregister(s.motionId());
-        s.scheduler = null;
-    }
-    pub fn motionId(s: *WorkbenchState) u64 {
-        return w.childId(id("orbit"), @intFromPtr(s));
     }
     pub fn tr(s: *const WorkbenchState, en: []const u8, zh: []const u8) []const u8 {
         return if (s.language == .en) en else zh;
@@ -815,7 +805,10 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
     // Align controls to the 42 DIP visible interior (below the 1px stage border and above the 1px divider).
     const bar = rect(r.x, r.y + 1, r.w, @max(@as(f32, 0), r.h - 2));
     if (s.mode != .chat) {
-        if ((try w.button(c, id("studio.back"), rect(bar.x + 6, bar.y + (bar.h - 30) / 2, 84, 30), .{ .label = s.tr("Chat", "对话"), .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
+        const back_lbl = s.tr("Chat", "对话");
+        const back_w = @ceil(42 + try textWidth(c, back_lbl, 12, weight(560)));
+        const back_r = rect(bar.x + 8, bar.y + (bar.h - w.ControlMetrics.compact) / 2, back_w, w.ControlMetrics.compact);
+        if ((try w.button(c, id("studio.back"), back_r, .{ .label = back_lbl, .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
         const label = switch (s.mode) {
             .board => s.tr("Task Board", "任务看板"),
             .dag => s.tr("DAG Studio", "DAG 编排"),
@@ -823,7 +816,7 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
             .models => s.tr("Models", "模型"),
             .chat => unreachable,
         };
-        try c.labelWeight(rect(bar.x + 98, bar.y, bar.w - 114, bar.h), label, 13, .medium, p_pal.text, false);
+        try c.labelWeight(rect(back_r.right() + 10, bar.y, @max(0, bar.right() - back_r.right() - 24), bar.h), label, 13, .medium, p_pal.text, false);
         return;
     }
     var needs_reconcile = s.machines.host == null and s.needs_reconcile;
@@ -1240,15 +1233,6 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     s.cli_terminal_rect = .{};
     s.last_error = null;
     c.is_zh = s.language != .en;
-    if (s.scheduler != &c.scheduler) s.detach();
-    s.scheduler = &c.scheduler;
-    // While a modal is mounted the scheduler parks this request. Dismissing
-    // the last modal releases one frame so visible indicators can resume,
-    // even when neither focus nor hover has changed.
-    if (c.scheduler.modal_occludes_workbench and !c.scheduler.reduce_motion)
-        try c.scheduler.register(s.motionId(), .workbench, true)
-    else
-        c.scheduler.setActive(s.motionId(), false);
     var f = Frame{ .c = c, .s = s, .store = store, .snap = if (store.snapshot) |snap| snap.value else .{} };
     const caller = c.user_data;
     c.user_data = &f;

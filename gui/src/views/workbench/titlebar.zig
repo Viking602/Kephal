@@ -192,7 +192,7 @@ fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !voi
             const elapsed = c.now - c.hover_since;
             if (elapsed >= 0.25) try w.tooltip(c, r, tip) else c.scheduleWake(0.25 - elapsed);
         }
-        edge.* = r.x - 6;
+        edge.* = r.x - w.ControlMetrics.glass_gap;
         return;
     }
 
@@ -226,7 +226,7 @@ fn paintBackendRestartIcon(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !voi
         if (elapsed >= 0.35) try w.tooltip(c, r, tip) else c.scheduleWake(0.35 - elapsed);
     }
     if (v.clicked and idle) try f.emit(.restart_daemon);
-    edge.* = r.x - 6;
+    edge.* = r.x - w.ControlMetrics.glass_gap;
 }
 
 fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
@@ -259,7 +259,7 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
     const pad_x: f32 = 10;
     const label_tw = try b.textWidth(c, label, 11.5, b.weight(600));
     const width = @min(180, @ceil(label_tw) + icon_side + gap + pad_x * 2);
-    if (edge.* - width - 6 < min_x) return;
+    if (edge.* - width - w.ControlMetrics.glass_gap < min_x) return;
     const r = s.chrome.hit(rect(edge.* - width, bar_y + 6, width, 28));
     const hit = try c.control(b.id("updater.pill"), r, true);
     const press = try w.ButtonPress.begin(c, b.id("updater.pill"), hit);
@@ -312,7 +312,7 @@ fn paintUpdaterPill(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
         if (elapsed >= 0.4) try w.tooltip(c, r, tip) else c.scheduleWake(0.4 - elapsed);
     }
     if (hit.clicked) try f.emit(.open_updater);
-    edge.* = r.x - 6;
+    edge.* = r.x - w.ControlMetrics.glass_gap;
 }
 
 fn branchPopoverContent(c: *b.C, r: b.R) !void {
@@ -634,14 +634,14 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             if (v.clicked) try f.emit(@unionInit(b.WorkbenchAction, spec[0], {}));
             edge -= 4;
         }
-        // Leading 1×14px vertical divider before Windows caption controls
+        // Leading 1×14px vertical divider before Windows caption controls (symmetric 8 DIP margins)
         edge -= 5;
-        try c.box(rect(edge, bar.y + (bar.h - 14) / 2, 1, 14), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.36));
-        edge -= 10;
+        try c.divider(rect(edge, bar.y + (bar.h - 14) / 2, 1, 14));
+        edge -= 8;
     }
 
     {
-        const slot = rect(edge - 60, bar.y + (bar.h - 28) / 2, 60, 28);
+        const slot = rect(edge - 64, bar.y + (bar.h - 28) / 2, 64, 28);
         const show_right = workspaceTarget(f) and s.surface.chrome().workspace_pane;
         if (!s.bot_active and f.thread.ID.len != 0 and s.mode == .chat and s.surface.chrome().drawer) {
             const drawer_r = s.chrome.hit(rect(if (show_right) slot.x else slot.right() - 28, slot.y, 28, 28));
@@ -651,14 +651,14 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             const ws_r = s.chrome.hit(rect(slot.right() - 28, slot.y, 28, 28));
             if ((try dockToggleButton(c, b.id("workspace.toggle"), ws_r, .panel_right, if (s.bot_active) s.bot_details_visible else s.workspace_open, if (s.bot_active) s.tr("Bot details", "Bot 详情") else s.tr("Toggle workspace panel (Ctrl+\\)", "切换工作区 (Ctrl+\\)"))).clicked) try f.emit(.toggle_workspace_pane);
         }
-        edge = slot.x - 8;
+        edge = slot.x - w.ControlMetrics.glass_gap;
     }
 
     if (view.w >= 960 and f.quota_providers.len > 0 and s.surface.chrome().quota_pill) {
         s.quota_rect = try b.quota_popover.headerPill(f, edge, bar.y + (bar.h - 28) / 2);
         if (!s.quota_rect.isEmpty()) {
             _ = s.chrome.hit(s.quota_rect);
-            edge = s.quota_rect.x - 8;
+            edge = s.quota_rect.x - w.ControlMetrics.glass_gap;
         }
     } else {
         s.quota_rect = .{};
@@ -671,7 +671,7 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
     if (b.sidebar.isHidden(s) and edge - x >= 28) {
         const toggle = s.chrome.hit(rect(x, bar.y + (bar.h - 28) / 2, 28, 28));
         if ((try w.iconButton(c, b.id("sidebar.toggle"), toggle, .panel_left, .{ .tooltip = s.tr("Show sidebar", "展开侧栏") })).clicked) b.sidebar.show(s);
-        x += 34;
+        x += 36;
     }
     if (edge - x >= 34) try c.kephalMark(rect(x, bar.y + (bar.h - 17) / 2, 34, 17));
     x += 34 + 8;
@@ -684,9 +684,9 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
             } else s.tr("All projects", "全部项目");
             if (edge - x > 80) {
                 const label = if (item.invalidated) s.tr("Project removed", "项目已移除") else scope;
-                const area = rect(x, bar.y + (bar.h - 26) / 2, @min(205, edge - x), 26);
-                try b.bot.avatar(f, rect(area.x + 5, area.y + 5, 16, 16), item);
-                try c.label(area.inset(.{ .left = 25 }), label, 12, c.palette.text_muted, false);
+                const area = rect(x, bar.y + (bar.h - 28) / 2, @min(205, edge - x), 28);
+                try b.bot.avatar(f, rect(area.x + 6, area.y + 6, 16, 16), item);
+                try c.label(area.inset(.{ .left = 26 }), label, 12, c.palette.text_muted, false);
             }
         }
     }
@@ -696,8 +696,8 @@ pub fn paint(f: *b.Frame, view: b.R) !f32 {
         (f.project.GitRoot.len > 0 or f.project.Branch.len > 0 or f.thread.Branch.len > 0);
     const has_section = s.surface.chrome().project_chip and (project_name.len != 0 or branch_name.len != 0 or s.mode != .chat);
     if (!s.bot_active and has_section and edge - x >= 62) {
-        try c.box(rect(x + 1, bar.y + (bar.h - 13) / 2, 1, 13), 0, b.ui.theme.withAlpha(c.palette.border_strong, 0.42));
-        x += 11;
+        try c.divider(rect(x, bar.y + (bar.h - 14) / 2, 1, 14));
+        x += 9;
         const named = project_name.len != 0;
         const name = if (named) project_name else s.tr("Open project", "打开项目");
         const label_cap: f32 = if (view.w < 920) 112 else 168;

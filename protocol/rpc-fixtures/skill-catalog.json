@@ -1,0 +1,24 @@
+{
+  "commands": {
+    "Runtime": "codex",
+    "Worktree": "/workspace/feature|one",
+    "ProjectPath": "/workspace"
+  },
+  "query": {
+    "ThreadID": "thread-1",
+    "key": "project:review"
+  },
+  "result": {
+    "skills": [
+      {
+        "key": "project:review",
+        "name": "review",
+        "description": "Review local changes",
+        "path": "/workspace/.agents/skills/review/SKILL.md"
+      }
+    ]
+  },
+  "disabled": {
+    "skills": []
+  }
+}

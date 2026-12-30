@@ -174,7 +174,7 @@ pub fn running(status: Str) bool {
     return eq(status, "running") or eq(status, "queued") or eq(status, "dispatching") or eq(status, "cancelling");
 }
 
-fn statusBadge(c: *C, s: *bot.State, r: Rect, state: Str) !void {
+fn statusBadgeInfo(s: *bot.State, state: Str) struct { label: Str, tone: w.Tone } {
     const badge = struct { key: Str, en: Str, zh: Str, tone: w.Tone };
     for ([_]badge{
         .{ .key = "idle", .en = "Idle", .zh = "空闲", .tone = .neutral },
@@ -190,9 +190,9 @@ fn statusBadge(c: *C, s: *bot.State, r: Rect, state: Str) !void {
         .{ .key = "archived", .en = "Archived", .zh = "已归档", .tone = .neutral },
         .{ .key = "managed", .en = "Workflow", .zh = "流程托管", .tone = .info },
     }) |item| {
-        if (eq(item.key, state)) return w.badge(c, r, s.tr(item.en, item.zh), item.tone);
+        if (eq(item.key, state)) return .{ .label = s.tr(item.en, item.zh), .tone = item.tone };
     }
-    return w.badge(c, r, if (state.len > 0) state else "—", .neutral);
+    return .{ .label = if (state.len > 0) state else "—", .tone = .neutral };
 }
 
 const Rows = struct {
@@ -216,16 +216,17 @@ const Rows = struct {
         const state = if (!ctx.threads) run.state else if (thread.managed) "managed" else if (thread.archived) "archived" else thread.state;
         const key = std.hash.Wyhash.hash(id(if (ctx.threads) "bot.thread" else "bot.run"), if (ctx.threads) tid else run.run_id);
         const r = bounds.inset(.{ .top = 2, .bottom = 4, .right = 8 });
-        try c.border(r, 10, w.glassCardFill(c.palette), w.glassCardBorder(c.palette), 1);
+        try c.border(r, 12, w.glassCardFill(c.palette), w.glassCardBorder(c.palette), 1);
         const cy = r.y + (if (ctx.threads) @as(f32, 28) else 27);
         const mark = rect(r.x + 11, cy - 10, 20, 20);
         if (agentIndex(agent) != null) try c.runtimeBrand(agent, mark, null) else try c.icon(.message_square, mark, c.palette.icon_muted);
-        const open = rect(r.right() - 34, cy - 14, 28, 28);
+        const gap: f32 = w.ControlMetrics.glass_gap;
+        const open = rect(r.right() - 36, cy - 14, 28, 28);
         const may_open = !thread.managed and thread.id.len > 0;
         if (may_open and (try w.iconButton(c, w.childId(key, 1), open, .external_link, .{ .tooltip = s.tr("Open thread", "打开线程") })).clicked) {
             s.emit(.{ .open_thread = .{ .project_id = pid, .thread_id = tid } });
         }
-        const secondary = rect(if (may_open) open.x - 30 else open.x, open.y, 28, 28);
+        const secondary = rect(if (may_open) open.x - gap - 28 else open.x, open.y, 28, 28);
         const may_cancel = !ctx.threads and running(state) and !eq(state, "cancelling") and run.run_id.len > 0;
         const may_continue = ctx.threads and canContinue(thread) and findProject(s.data.projects, pid) != null;
         if (may_cancel and (try w.iconButton(c, w.childId(key, 2), secondary, .circle_stop, .{
@@ -243,10 +244,12 @@ const Rows = struct {
             s.page = .dispatch;
             c.requestFrame();
         }
-        const end = if (may_cancel or may_continue) secondary.x else if (may_open) open.x else open.right();
-        const status = rect(end - 76, cy - 10, 72, 20);
-        try statusBadge(c, s, status, state);
-        const text = rect(mark.right() + 10, cy - 19, @max(0, status.x - mark.right() - 17), 19);
+        const end = if (may_cancel or may_continue) secondary.x - gap else if (may_open) open.x - gap else r.right() - 10;
+        const info = statusBadgeInfo(s, state);
+        const badge_w = @max(54, @ceil((try c.text.measure(info.label, .{ .px = 11 * c.scale, .weight = .medium }, 0)).width / c.scale) + 18);
+        const status = rect(end - badge_w, cy - 10, badge_w, 20);
+        try w.badge(c, status, info.label, info.tone);
+        const text = rect(mark.right() + 10, cy - 19, @max(0, status.x - mark.right() - 18), 19);
         try c.labelWeight(text, if (title.len > 0) title else tid, 13, .medium, c.palette.text, false);
         const name = if (agentIndex(agent)) |a| names[a] else agent;
         const sub = try std.fmt.allocPrint(c.temp(), "{s}  ·  {s}", .{ s.projectName(pid), name });
@@ -345,16 +348,18 @@ fn paintForm(c: *C, _: usize, bounds: Rect) !void {
     const existing = t.thread_id.len > 0;
     const title = if (existing) s.tr("Continue a thread", "继续已有线程") else s.tr("Start a new thread", "新建线程");
     const mode = if (existing) s.tr("New thread", "新建线程") else s.tr("Pick thread", "选择已有线程");
+    const ctrl_h: f32 = w.ControlMetrics.regular;
+    const ctrl_gap: f32 = w.ControlMetrics.glass_gap;
     const switch_width: f32 = if (s.language == .zh_CN) 112 else 122;
-    if ((try w.iconButton(c, id("bot.dispatch.back"), rect(r.x, r.y, 30, 30), .arrow_left, .{
+    if ((try w.iconButton(c, id("bot.dispatch.back"), rect(r.x, r.y, ctrl_h, ctrl_h), .arrow_left, .{
         .tooltip = s.tr("Back to tasks", "返回任务列表"),
     })).clicked) {
         s.page = .tasks;
         c.requestFrame();
         return;
     }
-    try c.labelWeight(rect(r.x + 36, r.y, @max(0, r.w - switch_width - 42), 30), title, 15, .semibold, c.palette.text, false);
-    if ((try w.button(c, id("bot.dispatch.mode"), rect(r.right() - switch_width, r.y, switch_width, 30), .{
+    try c.labelWeight(rect(r.x + ctrl_h + ctrl_gap, r.y, @max(0, r.w - switch_width - ctrl_h - ctrl_gap * 2), ctrl_h), title, 15, .semibold, c.palette.text, false);
+    if ((try w.button(c, id("bot.dispatch.mode"), rect(r.right() - switch_width, r.y, switch_width, ctrl_h), .{
         .label = mode,
         .leading = if (existing) .plus else .message_square,
         .variant = .ghost,
@@ -366,12 +371,12 @@ fn paintForm(c: *C, _: usize, bounds: Rect) !void {
     }
 
     const agent_w = @min(194, r.w * 0.44);
-    const project = rect(r.x, r.y + 42, r.w - agent_w - 10, 34);
-    const picker = rect(project.right() + 10, project.y, agent_w, project.h);
+    const project = rect(r.x, r.y + 42, r.w - agent_w - ctrl_gap, ctrl_h);
+    const picker = rect(project.right() + ctrl_gap, project.y, agent_w, project.h);
     if (current.project_id.len == 0 and !existing) {
         try chooseProject(c, s, project);
     } else {
-        try c.icon(.folder, rect(project.x + 3, project.y + 9, 16, 16), c.palette.icon_muted);
+        try c.icon(.folder, rect(project.x + 3, project.y + 8, 16, 16), c.palette.icon_muted);
         try c.labelWeight(project.inset(.{ .left = 27 }), s.projectName(t.project_id), 13, .medium, c.palette.text, false);
     }
     if (!existing) {
@@ -385,7 +390,7 @@ fn paintForm(c: *C, _: usize, bounds: Rect) !void {
             c.requestFrame();
         }
     } else {
-        try c.runtimeBrand(agents[t.agent], rect(picker.x + 4, picker.y + 9, 16, 16), null);
+        try c.runtimeBrand(agents[t.agent], rect(picker.x + 4, picker.y + 8, 16, 16), null);
         try c.labelWeight(picker.inset(.{ .left = 28 }), names[t.agent], 13, .medium, c.palette.text, false);
     }
     const th = if (existing) t.existing(s.data.state.threads) else null;
@@ -411,8 +416,8 @@ fn paintForm(c: *C, _: usize, bounds: Rect) !void {
         s.tr("Queues after the current run.", "将排在当前任务之后。")
     else
         s.tr("Sent directly to the agent.", "将直接交给 Agent 执行。");
-    const send = rect(r.right() - 108, r.bottom() - 34, 108, 34);
-    try c.label(rect(r.x, send.y, @max(0, r.w - send.w - 10), send.h), hint, 12, if (valid and available and !oversize) c.palette.text_muted else c.palette.warning, false);
+    const send = rect(r.right() - 108, r.bottom() - ctrl_h, 108, ctrl_h);
+    try c.label(rect(r.x, send.y, @max(0, r.w - send.w - ctrl_gap), send.h), hint, 12, if (valid and available and !oversize) c.palette.text_muted else c.palette.warning, false);
     if ((try w.button(c, submitKey(current.id, t), send, .{
         .variant = .primary,
         .label = s.tr("Dispatch", "派单"),

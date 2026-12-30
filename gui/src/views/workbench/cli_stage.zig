@@ -515,40 +515,44 @@ fn spawnMenu(c: *b.C, r: b.R) !void {
 fn terminal(f: *b.Frame, pane: b.R, tab: b.CliTab) !void {
     const c = f.c;
     const s = f.s;
-    const head = rect(pane.x, pane.y, pane.w, @min(38, pane.h));
+    const head = rect(pane.x, pane.y, pane.w, @min(40, pane.h));
     try c.box(head, 0, b.ui.theme.withAlpha(c.palette.toolbar, 0.5));
     try c.divider(rect(head.x, head.bottom() - 1, head.w, 1));
     var edge = head.right() - 8;
     const show_reopen = !tab.live or tab.exited;
-    const btn_y = head.y + (head.h - 26) / 2;
+    const btn_sz: f32 = w.ControlMetrics.compact;
+    const btn_y = head.y + (head.h - btn_sz) / 2;
     {
-        edge -= 26;
-        const close_r = rect(edge, btn_y, 26, 26);
+        edge -= btn_sz;
+        const close_r = rect(edge, btn_y, btn_sz, btn_sz);
         const ch = try c.control(b.id("cli.close"), close_r, true);
-        if (ch.hovered) try c.border(close_r, 7, c.palette.danger_surface, b.ui.theme.withAlpha(c.palette.danger, 0.36), 1);
-        try c.icon(.x, close_r.inset(.all(6)), if (ch.hovered) c.palette.danger else c.palette.icon_muted);
+        const press = try w.ButtonPress.begin(c, b.id("cli.close"), ch);
+        defer press.apply(c, close_r);
+        press.trackPointer(c, close_r);
+        try b.ui.glass.paintHoverLiquidButton(c, close_r, w.ControlMetrics.radius(close_r.h), .danger, ch.hovered, ch.pressed, ch.focused, false, false, press.hover, press.lean(c, close_r), std.math.clamp(press.amount, 0, 1), press.light);
+        try c.icon(.x, rect(close_r.x + (close_r.w - 13.5) / 2, close_r.y + (close_r.h - 13.5) / 2, 13.5, 13.5), if (ch.hovered or ch.pressed) c.palette.danger else c.palette.icon_muted);
         if (ch.clicked) try f.emit(.{ .cli_close_tab = tab.block_id });
-        edge -= 4;
+        edge -= w.ControlMetrics.glass_gap;
     }
     {
-        edge -= 26;
-        const set_r = rect(edge, btn_y, 26, 26);
-        if ((try w.iconButton(c, b.id("cli.settings"), set_r, .sliders_horizontal, .{ .tooltip = s.tr("Terminal settings", "终端设置"), .icon_size = 13.5 })).clicked) {
+        edge -= btn_sz;
+        const set_r = rect(edge, btn_y, btn_sz, btn_sz);
+        if ((try w.iconButton(c, b.id("cli.settings"), set_r, .sliders_horizontal, .{ .tooltip = s.tr("Terminal settings", "终端设置"), .icon_size = 14 })).clicked) {
             try f.emit(.open_terminal_settings);
         }
-        edge -= 4;
+        edge -= w.ControlMetrics.glass_gap;
     }
     if (show_reopen) {
-        edge -= 26;
-        const re_r = rect(edge, btn_y, 26, 26);
-        if ((try w.iconButton(c, b.id("cli.reopen"), re_r, .refresh, .{ .tooltip = s.tr("Reopen", "重新打开"), .icon_size = 13.5 })).clicked) {
+        edge -= btn_sz;
+        const re_r = rect(edge, btn_y, btn_sz, btn_sz);
+        if ((try w.iconButton(c, b.id("cli.reopen"), re_r, .refresh, .{ .tooltip = s.tr("Reopen", "重新打开"), .icon_size = 14 })).clicked) {
             try f.emit(.{ .cli_reopen_tab = tab.block_id });
         }
-        edge -= 4;
+        edge -= w.ControlMetrics.glass_gap;
     }
     {
-        edge -= 26;
-        const new_r = rect(edge, btn_y, 26, 26);
+        edge -= btn_sz;
+        const new_r = rect(edge, btn_y, btn_sz, btn_sz);
         if (s.surface.chrome().launchpad) {
             if ((try w.iconButton(c, b.id("cli.new"), new_r, .plus, .{ .tooltip = s.tr("New terminal", "新建终端"), .icon_size = 14 })).clicked) {
                 try newSession(f);

@@ -131,9 +131,6 @@ fn toneColor(c: *UiContext, tone: Tone) Color {
 fn surface(c: *UiContext, v: Interaction, base: Color) Color {
     return if (v.pressed) theme.mixSurface(base, c.palette.surface_pressed, 0.6) else if (v.hovered) theme.mixSurface(base, c.palette.surface_hover, 0.45) else base;
 }
-fn ring(c: *UiContext, v: Interaction, r: Rect, radius: f32) !void {
-    if (v.focused and c.focus_visible) try c.border(r, radius, clear, c.palette.focus, if (theme.system_high_contrast) 2 else 1.5);
-}
 fn square(r: Rect, size: f32) Rect {
     return rect(r.x + (r.w - size) / 2, r.y + (r.h - size) / 2, size, size);
 }
@@ -476,7 +473,7 @@ pub fn searchClearAt(c: *UiContext, id: u64, pill_end_x: f32, area: Rect, has_te
             const icon_scale = 0.4 + 0.6 * vis;
             const ink = if (hit.hovered or hit.focused) pal.text else pal.icon_muted;
             try c.icon(.x, square(face, d * 0.54 * icon_scale), theme.withAlpha(ink, vis * ink[3]));
-            try ring(c, hit, area, area.h / 2);
+            try c.focusRing(hit.focused, area, area.h / 2);
         }
     } else if (!has_text) {
         if (shortcut) |label| try keycap(c, rect(area.right() - 50, area.y + (area.h - 20) * 0.5, 47, 20), label);
@@ -777,7 +774,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
     } else if (!opts.external_hover_bg and result.hovered) {
         try glass.paintGlassRowHighlight(c, r, row_rad, 0, 1);
     }
-    if (c.focus_visible) try ring(c, row, r, row_rad);
+    try c.focusRing(row.focused, r, row_rad);
     if (content.w > 0) {
         const side = @min(18, @min(content.h, content.w));
         const icon_rect = rect(content.x, content.y + (content.h - side) / 2, side, side);
@@ -808,7 +805,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
         const star_rad = star_rect.h * 0.5;
         if (star.hovered or star.pressed) try c.border(star_rect, star_rad, if (star.pressed) p.surface_pressed else glass.glassHoverBg(p.*), glass.glassHoverBorder(p.*), 1 / c.scale);
         try c.icon(if (opts.favorited) .star_filled else .star, square(star_rect, @min(11.5, star_rect.h)), if (opts.favorited) p.warning else p.icon_muted);
-        if (c.focus_visible) try ring(c, star, star_rect, star_rad);
+        try c.focusRing(star.focused, star_rect, star_rad);
     }
     if (!pill.isEmpty()) {
         // Resting rows keep effort label clean & borderless; selected/hovered/config-open
@@ -851,7 +848,7 @@ pub fn modelRow(c: *UiContext, id: u64, r: Rect, opts: ModelRowOptions) !ModelRo
             const effort_ink = if (opts.config_open or effort.hovered or opts.selected or result.hovered) p.text else p.text_subtle;
             try c.labelWeight(label, opts.effort, 11.5, .medium, opts.effort_color orelse effort_ink, false);
         }
-        if (effort_interactive and !show_glass and c.focus_visible) try ring(c, effort, pill, pill_rad);
+        if (effort_interactive and !show_glass) try c.focusRing(effort.focused, pill, pill_rad);
     }
     return result;
 }
@@ -966,7 +963,7 @@ pub fn switchToggleEnabled(c: *UiContext, id: u64, r: Rect, checked: bool, enabl
         try c.border(knob, knob.h * 0.5, @splat(0), theme.mix(off_edge, on_edge, pos), 1 / c.scale);
     }
     if (sw_light.active() and pc <= 0.028) try glass.paintPressLight(c, knob, knob.h * 0.5, sw_light);
-    try ring(c, hit, track, track.h / 2);
+    try c.focusRing(hit.focused, track, track.h / 2);
     return .{ .changed = next != checked, .checked = next };
 }
 /// Checkbox matching `controls/Checkbox.tsx`: recessed well, animated accent fill (`ω=18, ζ=1`),
@@ -1031,7 +1028,7 @@ pub fn checkbox(c: *UiContext, id: u64, r: Rect, checked: bool, label: []const u
         }
     }
 
-    try ring(c, v, slot, 4);
+    try c.focusRing(v.focused, slot, 4);
     try c.label(rect(slot.right() + 8, r.y, @max(0, r.w - d - 8), r.h), label, 12, pal.text, false);
     return .{ .changed = v.clicked, .checked = next };
 }
@@ -1188,7 +1185,7 @@ pub fn paintRange(c: *UiContext, id: u64, hit: Interaction, area: Rect, next: f3
         });
         if (light_sample.active() and pc <= 0.028) try glass.paintPressLight(c, thumb, h * 0.5, light_sample);
     }
-    try ring(c, hit, thumb, h / 2);
+    try c.focusRing(hit.focused, thumb, h / 2);
 }
 fn segment(r: Rect, i: f32, count: usize, vertical: bool) Rect {
     if (vertical) {
@@ -1278,7 +1275,7 @@ pub fn segmentedControlOpts(c: *UiContext, id: u64, r: Rect, labels: []const []c
         if (!selected and hover_t > 0.005) {
             try c.box(tile, tile.h / 2, theme.withAlpha(hover_wash, hover_wash[3] * hover_t));
         }
-        try ring(c, .{ .focused = c.layout.focused == key }, tile, tile.h / 2);
+        try c.focusRing(c.layout.focused == key, tile, tile.h / 2);
         const ink = theme.mix(c.palette.text_muted, c.palette.text, @max(hover_t, coveredByPill(tile, pill, false)));
         const weight = if (selected) numericWeight(600) else numericWeight(540);
         const first = c.scene.items.items.len;
@@ -1423,7 +1420,7 @@ pub fn buttonGroup(c: *UiContext, id: u64, r: Rect, items: []const ButtonGroupIt
             const bg = glass.glassHoverBg(pal);
             try c.box(tile.inset(.all(2)), @max(@as(f32, 4), radius - 2), theme.withAlpha(bg, bg[3] * hover_t));
         }
-        if (h.focused and c.focus_visible) try c.border(tile, radius, clear, glass.buttonInk(pal, .glass, false), if (theme.system_high_contrast) 2 else 1.5);
+        if (h.focused and c.focus_visible) try c.border(tile, radius, clear, glass.buttonInk(pal, .glass, false), theme.focusRingWidth());
         const base = glass.buttonInk(pal, .glass, it.disabled);
         const ink = if (it.disabled or it.active or h.hovered or h.pressed) base else theme.fade(base, 0.74);
         if (it.icon) |ic| {

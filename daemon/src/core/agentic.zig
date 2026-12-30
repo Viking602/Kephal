@@ -233,8 +233,11 @@ pub fn setControl(d: *Daemon, a: A, enabled: bool, expected: ?u64, request_id: S
     };
     d.actor_mu.lockUncancelable(io());
     defer d.actor_mu.unlock(io());
-    if (state.revision > d.agenticfs.revision) {
+    // The fail-closed startup value is not a durable revision. A successful
+    // no-op enable may recover it without advancing the default revision.
+    if (state.revision > d.agenticfs.revision or d.agenticfs_control_unavailable) {
         d.agenticfs = state;
+        d.agenticfs_control_unavailable = false;
         _ = try d.store.emitEvent("SettingsUpdated", "agenticfs", "", "", 0, null);
         d.event_cv.broadcast(io());
     }
@@ -259,9 +262,11 @@ pub fn reconcile(d: *Daemon) !void {
     const managed = try std.json.parseFromSliceLeaky([]const struct { id: Str }, a, guarded, .{});
     for (managed) |thread| try d.pty.bindings.fence(d.allocator, thread.id, "");
     // A damaged switch must not prevent recovery of existing workspaces.
+    d.agenticfs_control_unavailable = false;
     d.agenticfs = afs.feature.read(a, d.data_dir) catch |err| blk: {
         std.log.warn("agenticFS control unavailable ({s}), disabling new allocations", .{@errorName(err)});
-        break :blk .{};
+        d.agenticfs_control_unavailable = true;
+        break :blk .{ .enabled = false };
     };
     if (!try fs.exists(try fs.join(a, d.data_dir, "agenticfs/projects"))) return;
     const raw = try d.store.queryRawJsonArray("SELECT json_object('id',id,'path',path) FROM projects", &.{});
@@ -391,24 +396,58 @@ pub const Allocation = struct {
     }
 };
 
-pub fn prepareLocked(d: *Daemon, a: A, arena: A, project: Object, thread: Str, parent_thread: Str, mode: Str, head: Str, expected_parent: ?Str) !Allocation {
-    const workspace = @import("../workspace/workspace.zig");
+pub const Selection = struct {
+    mode: Str,
+    head: Str = "",
+    expected_parent: ?Str = null,
+    inherited: bool = false,
+
+    fn ordinary(self: Selection, d: *Daemon, a: A, project: Object, thread: Str) !Allocation {
+        const mode = if (eq(self.mode, "isolated")) "worktree" else self.mode;
+        return .{ .ws = try @import("../workspace/workspace.zig").prepareThreadWorkspaceAlloc(a, d.data_dir, string(project, "Path"), string(project, "GitRoot"), string(project, "Branch"), self.head, mode, thread) };
+    }
+
+    // Never interpret InvalidProjectRoot as permission to fall back. Check
+    // that Git still reports precisely the recorded enclosing checkout.
+    fn needsOrdinary(self: Selection, a: A, project: Object) !bool {
+        const src = string(project, "Path");
+        if (self.head.len == 0) {
+            if (!self.inherited) return false;
+            // An inaccessible or moved directory is not a plain folder.
+            _ = try fs.canonical(a, src);
+            return true;
+        }
+        const git = string(project, "GitRoot");
+        if (git.len == 0 or eq(git, src)) return false;
+        const root = try fs.canonical(a, git);
+        const dir = try fs.canonical(a, src);
+        if (eq(root, dir)) return false;
+        if (!fs.within(root, dir) or !eq(root, try fs.canonical(a, try @import("../workspace/workspace.zig").gitRoot(a, dir))))
+            return error.TargetCheckoutChanged;
+        return true;
+    }
+};
+
+pub fn prepareLocked(d: *Daemon, a: A, arena: A, project: Object, thread: Str, parent_thread: Str, selection: Selection) !Allocation {
     const src = string(project, "Path");
+    const mode = selection.mode;
+    const expected_parent = selection.expected_parent;
     const gate = d.agenticfs;
     if (!gate.enabled and eq(mode, "agenticfs")) return error.AgenticDisabled;
     const isolated = eq(mode, "isolated") or eq(mode, "agenticfs");
     const in_transaction = @import("../c_libs.zig").sqlite.sqlite3_get_autocommit(d.store.db) == 0;
     if (expected_parent != null and (!gate.enabled or !isolated)) return error.AgenticDisabled;
     if (gate.enabled and isolated and in_transaction) return error.WorkspaceBusy;
-    if (!gate.enabled or !isolated) {
-        return .{ .ws = try workspace.prepareThreadWorkspaceAlloc(a, d.data_dir, src, string(project, "GitRoot"), string(project, "Branch"), head, if (isolated) "worktree" else mode, thread) };
-    }
+    if (!gate.enabled or !isolated) return selection.ordinary(d, a, project, thread);
     const project_id = string(project, "ID");
     // All input slices are parsed copies owned by the caller. No Store
     // statements are alive here, and the worker has not been published.
-    const info = blk: {
+    const managed: ?Projection = blk: {
         d.actor_mu.unlock(io());
         defer d.actor_mu.lockUncancelable(io());
+        const automatic = eq(mode, "isolated") and expected_parent == null;
+        const ordinary = automatic and try selection.needsOrdinary(arena, project);
+        if (ordinary and !try Project.configured(arena, d.data_dir, project_id)) break :blk null;
         const p = try Project.open(arena, d.data_dir, project_id, src);
         defer p.close();
         const config = try p.policy();
@@ -418,6 +457,11 @@ pub fn prepareLocked(d: *Daemon, a: A, arena: A, project: Object, thread: Str, p
                 return error.StaleWorkspaceBinding;
         }
         const source = if (parent_binding) |b| b.workspace_id else "";
+        // An existing database can contain a folder allowlist or a policy
+        // even when no workspace is active. Never expand either implicitly.
+        const can_fallback = automatic and source.len == 0 and config.revision == 0 and
+            !try p.db.has("meta", "folder_scope");
+        if (ordinary and can_fallback) break :blk null;
         if (source.len > 0) {
             const parent = try p.get(source);
             if (parent.onDisk()) {
@@ -425,14 +469,20 @@ pub fn prepareLocked(d: *Daemon, a: A, arena: A, project: Object, thread: Str, p
                 _ = try afs.checkout.checkpoint(p, try p.binding(parent_thread), &.{});
             }
         }
-        const created = try p.create(.{
+        const created = p.create(.{
             .thread_id = thread,
             .request_id = try std.fmt.allocPrint(arena, "thread/{s}", .{thread}),
             .source_id = source,
             .saved = true,
             .expected_policy = config.revision,
             .expected_control = gate.revision,
-        });
+        }) catch |err| switch (err) {
+            error.AgenticSubmoduleUnsupported, error.AgenticBaseBudgetExceeded => {
+                if (can_fallback and selection.head.len > 0) break :blk null;
+                return err;
+            },
+            else => return err,
+        };
         break :blk try projection(p, created.binding);
     };
     const raw = try d.store.getProjectJsonAlloc(project_id) orelse return error.ProjectMismatch;
@@ -444,6 +494,12 @@ pub fn prepareLocked(d: *Daemon, a: A, arena: A, project: Object, thread: Str, p
     if (expected_parent) |token| {
         if (!d.pty.bindings.current(parent_thread, token)) return error.StaleWorkspaceBinding;
     }
+    const info = managed orelse {
+        if (d.agenticfs.revision != gate.revision or !d.agenticfs.enabled or
+            !eq(string(latest, "GitRoot"), string(project, "GitRoot")) or
+            !eq(string(latest, "BaseCommit"), string(project, "BaseCommit"))) return error.AgenticPolicyChanged;
+        return selection.ordinary(d, a, latest, thread);
+    };
     const branch = try a.dupe(u8, info.Branch);
     errdefer a.free(branch);
     const commit = try a.dupe(u8, info.BaseCommit);

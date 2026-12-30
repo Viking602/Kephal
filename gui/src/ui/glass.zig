@@ -352,7 +352,8 @@ fn darkGlassBody(p: Palette, lift: f32) Color {
 fn pointerAim(c: *const C, r: Rect, active_mix: f32, fallback_lean: f32) struct { dir: [2]f32, mix: f32 } {
     // Selected buttons stay lit behind a modal. Only the interactive layer
     // should track its pointer, or every move changes the modal's backdrop.
-    if (c.scheduler.isPaused(c.layer.motion_layer)) return .{ .dir = .{ 0.7071, -0.7071 }, .mix = 0 };
+    if (c.scheduler.isPaused(c.layer.motion_layer) or (c.layer.motion_layer == .workbench and c.hasModal()))
+        return .{ .dir = .{ 0.7071, -0.7071 }, .mix = 0 };
     const mix_val = std.math.clamp(active_mix, 0, 1);
     if (mix_val <= 0.005) return .{ .dir = .{ 0.7071, -0.7071 }, .mix = 0 };
     if (c.pointer.x >= 0 and c.pointer.y >= 0) {
@@ -498,7 +499,7 @@ pub fn buttonInk(p: Palette, tone: ButtonTone, disabled: bool) Color {
 
 /// Leave a gap so the ring is visible even when it matches the primary fill.
 pub fn buttonFocus(c: *C, r: Rect, radius: f32) !void {
-    const width: f32 = if (theme.system_high_contrast) 2 else 1.5;
+    const width: f32 = theme.focusRingWidth();
     const outset = 2 + width;
     try c.border(r.outset(.all(outset)), radius + outset, clear, buttonInk(c.palette, .glass, false), width);
 }

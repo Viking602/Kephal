@@ -65,6 +65,10 @@ each runtime and omit raw terminal output. One-time links and device codes are o
 available while authentication is in progress. The fixture is
 `rpc-fixtures/runtime_operations.json`.
 
+## Skill catalog
+
+The workspace bridge binds `ThreadID` for [tool.skill_catalog](rpc-fixtures/skill-catalog.json). The caller may supply a `key` to recheck one skill. The daemon resolves the runtime and workspace from the bound thread and applies current project and runtime settings. A disabled or missing key returns an empty `skills` list. Each result contains the key, name, description and path. Reading the file still requires the runtime’s file tool.
+
 ## Selected conversation history
 
 See the [performance results and benchmark instructions](../docs/history-performance.md) for the desktop and streaming read paths.
@@ -79,7 +83,11 @@ The optional `Summaries` flag on snapshots, compact ranges and whole transfers p
 
 Other range clients can still supply `MinSeq` to center a backward range on a target. A smaller [exclusive end](rpc-fixtures/history_compact.json) may be returned to include the target. An absent `Before` means the requested end was used. A [forward request](rpc-fixtures/history_forward.json) reads the open interval between `AfterSeq` and `Before`. `HasNewer` indicates whether more entries exist in the interval.
 
-The side panel can issue a read-only [native Codex child request](rpc-fixtures/history_codex_child.json) with the child provider ID in `ThreadID` and the parent Kephal run in `CodexParentRunID`. The daemon reads up to 8 MiB for the session header, verifies the parent binding in the isolated Codex profile and skips inherited history. It returns up to 240 recent messages and tool calls from the final 8 MiB of child records. While the selected child is active, the desktop echoes `CodexBytes` as `CodexKnownBytes`. An unchanged file returns the same byte count without `Entries`. When no matching local record is available, the panel can still display inline information from the parent.
+The side panel requests [native child history](rpc-fixtures/native-history.json) with the child provider ID in `ThreadID` and the parent Kephal run in `NativeParentRunID`. The daemon resolves the runtime and session for that run, then verifies the relationship before returning any rows or revision. Codex skips inherited records. AGY and Claude read their own transcript formats. OpenCode reads its session database in a single read transaction. Missing or unrelated records return no revision, so the panel can fall back to details from the parent.
+
+Each page contains at most 240 rows. File readers examine at most 8 MiB of child records per page and one preceding delimiter byte. Native JSONL cursors support files smaller than 1 TiB. A single record can span several pages of visible rows. Treat `Seq` as an opaque, increasing 64-bit integer and pass the first visible sequence unchanged as the exclusive `Before` for older rows. When a range contains no visible records, an empty `Entries` array and `HasOlder=true` carry a smaller positive `Before`. Pass this value to the next request and retain any rows already displayed.
+
+A refresh echoes `NativeBytes` as `NativeKnownBytes`. This value is a file length or an opaque database revision. An unchanged latest page returns the revision without `Entries`. Older pages ignore the refresh token. The [legacy Codex fields](rpc-fixtures/history_codex_child.json) remain supported. Native fields take precedence when both are present.
 
 ## agenticFS
 
@@ -99,8 +107,9 @@ omits some daemon-only details. Readers check `protocol == 1`.
 | `cache`, `suspend`, `maintain` | The host partitions private tool profiles. A normal suspension checkpoints and retains the directory. Only the host may assert `exclusive`, name private files, keep sources on suspension, collect grants, manage the global budget or release storage. |
 | `preview`, `verify`, `apply`, `recover` | Native main-directory previews can be provisional (`partial=true`). Verification captures the complete source, target and merged roots. Check both validations and conflict status. The daemon rechecks the inputs before writing. Application and conditional recovery require explicit confirmation. |
 
-The switch defaults to off for each Kephal data directory. It applies to all
-existing and future projects. `settings.get` projects the same `agenticfs`
+Each Kephal data directory starts with the switch enabled at revision 0.
+A saved choice, including an explicit disable, survives upgrades and restarts.
+The switch applies to all existing and future projects. `settings.get` projects the same `agenticfs`
 object as `agenticfs.status.control` with `enabled` and `revision`. Standard
 settings saves preserve this read-only projection. A global configure reply
 includes `scope="global"`, `control` and `preserved=true`. A replay returns the
