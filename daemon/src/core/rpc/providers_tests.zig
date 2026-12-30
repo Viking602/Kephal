@@ -565,3 +565,49 @@ test "providers.fetch_models and test_connection support Jev cloud /v1/models, l
     try std.testing.expect(pr.value.ok);
     try std.testing.expectEqualStrings("jev-1.16.0", pr.value.sample_model);
 }
+
+test "providers.fingerprint.start, status, and cancel manage job lifecycle and saved provider resolution" {
+    const a = std.testing.allocator;
+    var e = try Env.create(a);
+    defer e.deinit(a);
+
+    // Status with empty/unknown job returns idle snapshot.
+    const idle_raw = try e.call(a, "providers.fingerprint.status", "{{\"job_id\":\"missing\"}}", .{});
+    defer a.free(idle_raw);
+    try std.testing.expect(std.mem.indexOf(u8, idle_raw, "\"phase\":\"idle\"") != null);
+
+    // Save a provider into daemon settings and start a job referencing only provider_id + model
+    // with a non-existent data_dir_override so no network call is attempted in unit tests.
+    const save_params = try std.fmt.allocPrint(a, "{{\"model_providers\":[{{\"id\":\"demo-fp\",\"api\":\"openai-completions\",\"base_url\":\"http://127.0.0.1:{d}/openai/v1\",\"api_key\":\"sk-test\",\"enabled\":true,\"models\":[{{\"id\":\"gpt-5.4\",\"enabled\":true}}]}}]}}", .{e.srv.port});
+    defer a.free(save_params);
+    const saved = try e.d.dispatchRpc("settings.save", "", save_params, false);
+    saved.deinit(a);
+
+    const start_raw = try e.call(a, "providers.fingerprint.start", "{{\"provider_id\":\"demo-fp\",\"model\":\"gpt-5.4\",\"count\":1,\"data_dir_override\":\"/nonexistent/kephal-fp-test\"}}", .{});
+    defer a.free(start_raw);
+    const StartSnap = struct { job_id: []const u8 = "", phase: []const u8 = "", api: []const u8 = "", provider_id: []const u8 = "", model: []const u8 = "" };
+    const snap = try std.json.parseFromSlice(StartSnap, a, start_raw, .{ .ignore_unknown_fields = true });
+    defer snap.deinit();
+    try std.testing.expect(std.mem.startsWith(u8, snap.value.job_id, "fp_"));
+    try std.testing.expectEqualStrings("chat_completions", snap.value.api);
+    try std.testing.expectEqualStrings("demo-fp", snap.value.provider_id);
+    try std.testing.expectEqualStrings("gpt-5.4", snap.value.model);
+
+    // Poll until background worker settles (fast fail on missing local data dir).
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var settled = false;
+    for (0..40) |_| {
+        const st_raw = try e.call(a, "providers.fingerprint.status", "{{\"job_id\":\"{s}\"}}", .{snap.value.job_id});
+        defer a.free(st_raw);
+        if (std.mem.indexOf(u8, st_raw, "\"phase\":\"failed\"") != null) {
+            settled = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(settled);
+
+    const cancel_raw = try e.call(a, "providers.fingerprint.cancel", "{{\"job_id\":\"{s}\"}}", .{snap.value.job_id});
+    defer a.free(cancel_raw);
+    try std.testing.expect(std.mem.indexOf(u8, cancel_raw, snap.value.job_id) != null);
+}

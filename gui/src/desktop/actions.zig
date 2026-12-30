@@ -1589,6 +1589,34 @@ pub fn testProviderConnection(d: *D, cfg: p.ProviderConfig, test_model: Str) !vo
     });
 }
 
+pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintRequest) !void {
+    const cfg = req.provider;
+    var native_endpoints: ?[]const Str = null;
+    if (cfg.models) |models| {
+        for (models) |m_entry| {
+            if (same(m_entry.id, req.model)) {
+                native_endpoints = m_entry.native_endpoints;
+                break;
+            }
+        }
+    }
+    d.catalog.fingerprint = .{ .phase = "loading_data" };
+    try d.rpc("providers.fingerprint.start", p.ProviderFingerprintStartParams{
+        .provider_id = if (req.codex_oauth) "codex_oauth" else cfg.id,
+        .api = if (req.codex_oauth) "openai-responses" else cfg.api,
+        .base_url = if (req.codex_oauth) "" else cfg.base_url,
+        .protocol_urls = if (req.codex_oauth) null else cfg.protocol_urls,
+        .auth_mode = if (req.codex_oauth) "" else effectiveProviderAuthMode(d, cfg),
+        .api_key = if (req.codex_oauth) "" else cfg.api_key,
+        .headers = if (req.codex_oauth) null else cfg.headers,
+        .model = req.model,
+        .native_endpoints = native_endpoints,
+        .effort = req.effort,
+        .count = if (req.count == 0) 3 else req.count,
+        .strict = req.strict,
+    });
+}
+
 pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
     try fetchProviderModelsEx(d, cfg, false);
 }
@@ -2071,6 +2099,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .provider_oauth_start => |v| return d.rpc("providers.oauth.start", .{ .provider_id = v.provider_id, .base_url = v.base_url }),
         .provider_oauth_cancel => |id| return d.rpc("providers.oauth.cancel", .{ .provider_id = id }),
         .provider_oauth_logout => |id| return d.rpc("providers.oauth.logout", .{ .provider_id = id }),
+        .provider_fingerprint_start => |req| return startProviderFingerprint(d, req),
+        .provider_fingerprint_cancel => |job_id| return d.rpc("providers.fingerprint.cancel", p.ProviderFingerprintJobParams{ .job_id = job_id }),
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);

@@ -119,6 +119,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         s.confirm_delete = null;
         s.project_confirm_delete = null;
         s.clearProviderConfirmDelete();
+        s.fingerprint_open = false;
         try frame.emit(.close_settings);
     }
     const shutdown_r = layout.centered(viewport, @min(420, viewport.w - 24), 162);
@@ -158,6 +159,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         .content = providerDeleteDialog,
     });
     if (provider_res.dismissed or !provider_delete_open) s.clearProviderConfirmDelete();
+    try m.fingerprint_modal.paintModal(c, viewport, s);
     return frame.actions.items;
 }
 fn paintConfirmHeader(c: *w.UiContext, inner: w.Rect, icon: w.IconId, badge_col: w.Color, title: m.Str) !void {

@@ -54,6 +54,7 @@ const Slot = enum {
     auth_jobs,
     install_status,
     provider_oauth,
+    provider_fingerprint,
     pi_compat,
     skill_content,
     branches,
@@ -181,6 +182,7 @@ pub const Models = struct {
     probe_ticket: u64 = 0,
     missing_models_probe: ?u64 = null,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
+    fingerprint: ?p.ProviderFingerprintStatus = null,
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
     skill_editor_key: Str = "",
@@ -381,6 +383,7 @@ pub fn project(d: *D) void {
     view.auth_jobs = m.auth_jobs;
     view.install_status = m.install_status;
     view.provider_oauth = m.provider_oauth;
+    view.fingerprint = m.fingerprint;
     view.magpie_status = m.magpie_status;
     view.magpie_base_url = m.magpie_base_url;
     view.fetched_models = m.fetched_models;
@@ -2706,6 +2709,7 @@ fn consume(d: *D, node: *const Item) !void {
             var auth_finished = false;
             var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
+            var fingerprint_job: Str = "";
             for (batch.value orelse &.{}) |ev| {
                 if (same(ev.kind, "BotChanged") or std.mem.startsWith(u8, ev.kind, "Project") or
                     (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
@@ -2754,6 +2758,12 @@ fn consume(d: *D, node: *const Item) !void {
                     if (ev.thread_id.len > 0) auth_finished_rt = ev.thread_id;
                     try d.rpc("providers.oauth.status", null);
                 }
+                if (same(ev.kind, "ProviderFingerprintUpdated")) {
+                    if (ev.thread_id.len > 0) fingerprint_job = ev.thread_id;
+                }
+            }
+            if (fingerprint_job.len > 0 and (d.modal.fingerprint_open or (d.catalog.fingerprint != null and same(d.catalog.fingerprint.?.job_id, fingerprint_job)))) {
+                try d.rpc("providers.fingerprint.status", p.ProviderFingerprintJobParams{ .job_id = fingerprint_job });
             }
             if (bot_dirty) try bots.refresh(d);
             if (auth_dirty) try requestAuthStatus(d);
@@ -2931,6 +2941,9 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
+        }
+        if (same(method, "providers.fingerprint.start")) {
+            m.fingerprint = .{ .phase = "failed", .@"error" = @errorName(err) };
         }
         if (is_manual_quota) {
             manual_quota_done = true;
@@ -3324,6 +3337,11 @@ fn consume(d: *D, node: *const Item) !void {
             }
             try d.rpc("providers.oauth.status", .{});
             return;
+        }
+        if (same(method, "providers.fingerprint.start") or same(method, "providers.fingerprint.status") or same(method, "providers.fingerprint.cancel")) {
+            const v = try parse(p.ProviderFingerprintStatus, a, bytes);
+            m.fingerprint = v;
+            break :out .provider_fingerprint;
         }
         if (same(method, "providers.detect_magpie")) {
             const v = try parse(struct { found: bool = false, base_url: Str = "", version: Str = "", @"error": Str = "" }, a, bytes);

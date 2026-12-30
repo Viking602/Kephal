@@ -1137,6 +1137,76 @@ pub const TestProviderConnectionResult = struct {
     @"error": String = "",
 };
 
+pub const ProviderFingerprintStartParams = struct {
+    provider_id: String = "",
+    api: String = "",
+    base_url: String = "",
+    protocol_urls: ?Map(String) = null,
+    auth_mode: String = "",
+    api_key: String = "",
+    headers: ?Map(String) = null,
+    model: String = "",
+    native_endpoints: ?[]const String = null,
+    effort: String = "",
+    service_tier: String = "",
+    count: usize = 3,
+    strict: bool = false,
+    no_stream: bool = false,
+};
+
+pub const ProviderFingerprintJobParams = struct {
+    job_id: String = "",
+};
+
+pub const ProviderFingerprintSample = struct {
+    index: usize = 0,
+    state: String = "queued",
+    count: usize = 0,
+    expected_count: usize = 0,
+    first_byte_ms: ?i64 = null,
+    response_model: String = "",
+    @"error": String = "",
+};
+
+pub const ProviderFingerprintCandidate = struct {
+    model: String = "",
+    display_name: String = "",
+    family: String = "",
+    family_name: String = "",
+    score: f64 = 0,
+    probability: ?f64 = null,
+};
+
+pub const ProviderFingerprintStatus = struct {
+    job_id: String = "",
+    phase: String = "idle",
+    provider_id: String = "",
+    model: String = "",
+    api: String = "",
+    built_at: String = "",
+    reference_models: usize = 0,
+    downloaded_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+    samples: ?[]const ProviderFingerprintSample = null,
+    decision: String = "",
+    prediction: String = "",
+    prediction_name: String = "",
+    family_prediction: String = "",
+    family_prediction_name: String = "",
+    ranking_score: ?f64 = null,
+    probability: ?f64 = null,
+    probability_status: String = "",
+    used_outputs: usize = 0,
+    evidence_label: String = "",
+    evidence_reason: String = "",
+    candidates: ?[]const ProviderFingerprintCandidate = null,
+    @"error": String = "",
+
+    pub fn isRunning(self: ProviderFingerprintStatus) bool {
+        return std.mem.eql(u8, self.phase, "loading_data") or std.mem.eql(u8, self.phase, "sampling");
+    }
+};
+
 pub const AuthStatusResponse = struct {
     jobs: ?Map(AuthJob) = null,
 };
@@ -2193,3 +2263,29 @@ pub const DAGRunSnapshot = struct {
 pub const DAGRunListResult = struct {
     runs: ?[]const DAGRunRecord = null,
 };
+
+test "provider fingerprint protocol structs decode canonical RPC shapes" {
+    const t = std.testing;
+    const raw =
+        \\{"start":{"provider_id":"custom-openai","api":"openai-responses","base_url":"https://api.example.com/v1","model":"gpt-5.4","count":3},
+        \\ "job":{"job_id":"fp_0123456789abcdef"},
+        \\ "status":{"job_id":"fp_0123456789abcdef","phase":"done","provider_id":"custom-openai","model":"gpt-5.4","api":"responses","reference_models":90,
+        \\  "samples":[{"index":0,"state":"complete","count":304,"expected_count":304,"first_byte_ms":412,"response_model":"gpt-5.4"}],
+        \\  "decision":"scored","prediction":"gpt-5.4","prediction_name":"gpt-5.4","family_prediction":"gpt","family_prediction_name":"GPT",
+        \\  "ranking_score":3.412,"probability":0.942,"probability_status":"reference_calibrated","used_outputs":3,
+        \\  "candidates":[{"model":"gpt-5.4","display_name":"gpt-5.4","family":"gpt","family_name":"GPT","score":3.412,"probability":0.942}]}}
+    ;
+    const Fixture = struct {
+        start: ProviderFingerprintStartParams,
+        job: ProviderFingerprintJobParams,
+        status: ProviderFingerprintStatus,
+    };
+    const parsed = try parse(Fixture, t.allocator, raw);
+    defer parsed.deinit();
+    try t.expectEqualStrings("gpt-5.4", parsed.value.start.model);
+    try t.expectEqualStrings("fp_0123456789abcdef", parsed.value.job.job_id);
+    try t.expect(!parsed.value.status.isRunning());
+    try t.expectEqual(@as(usize, 90), parsed.value.status.reference_models);
+    try t.expectEqual(@as(usize, 1), parsed.value.status.samples.?.len);
+    try t.expectEqual(@as(usize, 1), parsed.value.status.candidates.?.len);
+}

@@ -37,6 +37,7 @@ const files = .{
     @import("flow.zig"),
     @import("dag.zig"),
     @import("node.zig"),
+    @import("fingerprint.zig"),
 };
 
 pub const commands: []const Command = &collect();
