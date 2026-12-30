@@ -975,9 +975,27 @@ pub const PtySession = struct {
 
     /// Minimal ECMA-48 / VT500 stream scanner that answers stateless terminal
     /// capability queries (DA1, DA2, DSR-5, XTVERSION) directly on the PTY.
-    /// Answering in `PtySession.readLoop` guarantees sub-millisecond, strictly
-    /// in-order responses even before a GUI attaches (e.g. `fish` startup DA1 probe).
+    /// Read queries in stream order even before a GUI attaches (e.g. the
+    /// fish startup DA1 probe). Sending replies must not stall the reader.
     pub const VtQueryResponder = struct {
+        // Queue a whole answer in a single byte, with no references into
+        // the reader's reusable output buffer.
+        pub const Reply = enum(u8) {
+            da1,
+            da2,
+            status,
+            xtversion,
+
+            pub fn bytes(self: Reply) []const u8 {
+                return switch (self) {
+                    .da1 => "\x1b[?62;22c",
+                    .da2 => "\x1b[>1;0;0c",
+                    .status => "\x1b[0n",
+                    .xtversion => "\x1bP>|Kephal\x1b\\",
+                };
+            }
+        };
+
         state: State = .ground,
         prefix: u8 = 0,
         params: [24]u8 = undefined,
@@ -994,7 +1012,7 @@ pub const PtySession = struct {
             self.overflow = false;
         }
 
-        pub fn feed(self: *VtQueryResponder, bytes: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), []const u8) void) void {
+        pub fn feed(self: *VtQueryResponder, bytes: []const u8, ctx: anytype, comptime emit: fn (@TypeOf(ctx), Reply) void) void {
             for (bytes) |b| {
                 if (b == 0x18 or b == 0x1a) {
                     self.state = .ground;
@@ -1036,15 +1054,15 @@ pub const PtySession = struct {
                         if (b < 0x20) continue; // C0 controls execute within CSI without aborting it.
                         if (b >= 0x40 and b <= 0x7e) {
                             const params = self.params[0..self.param_len];
-                            const reply: ?[]const u8 = if (!self.overflow and !self.has_inter) blk: {
+                            const reply: ?Reply = if (!self.overflow and !self.has_inter) blk: {
                                 if (b == 'c' and self.prefix == 0 and (params.len == 0 or std.mem.eql(u8, params, "0")))
-                                    break :blk "\x1b[?62;22c";
+                                    break :blk .da1;
                                 if (b == 'c' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
-                                    break :blk "\x1b[>1;0;0c";
+                                    break :blk .da2;
                                 if (b == 'n' and self.prefix == 0 and std.mem.eql(u8, params, "5"))
-                                    break :blk "\x1b[0n";
+                                    break :blk .status;
                                 if (b == 'q' and self.prefix == '>' and (params.len == 0 or std.mem.eql(u8, params, "0")))
-                                    break :blk "\x1bP>|Kephal\x1b\\";
+                                    break :blk .xtversion;
                                 break :blk null;
                             } else null;
                             self.state = .ground;
@@ -1339,7 +1357,7 @@ pub const PtySession = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
         var win_filtered: [8192 + 16]u8 = undefined;
-        var vt_responder: VtQueryResponder = .{};
+        var replies: ReplyWriter = .{ .session = self };
         var conpty_osc_filter: ConPtyOsc133AFilter = .{};
         if (is_windows) self.win_started.waitUncancelable(io);
         while (if (is_windows) true else !self.closed.load(.acquire)) {
@@ -1364,7 +1382,7 @@ pub const PtySession = struct {
             self.seq += 1;
             self.cv.broadcast(io);
             self.mu.unlock(io);
-            vt_responder.feed(chunk, self, PtySession.writeRawReply);
+            replies.feed(chunk);
             if (self.on_output) |cb| {
                 self.callback_mu.lockUncancelable(io);
                 defer self.callback_mu.unlock(io);
@@ -1378,6 +1396,9 @@ pub const PtySession = struct {
             // success code before the process watcher publishes its result.
             self.win_status_ready.waitUncancelable(io);
         }
+        // The master has been retired or the ConPTY output pipe reached
+        // EOF. Join the writer before notifying anyone that the reader exited.
+        replies.deinit();
         self.mu.lockUncancelable(io);
         self.exited.store(true, .release);
         self.seq += 1;
@@ -1400,9 +1421,48 @@ pub const PtySession = struct {
         return self.paste_mode.on;
     }
 
-    fn writeRawReply(self: *PtySession, data: []const u8) void {
-        self.writeBytes(data, .reply) catch {};
-    }
+    // The child can be busy writing output while a paste fills its input.
+    // Always drain output, even when a query arrives behind that paste.
+    // Only sessions that ask for a response need a writer. The reader owns
+    // and joins it, so it cannot outlive the reader's session reference.
+    const ReplyWriter = struct {
+        const Reply = VtQueryResponder.Reply;
+
+        session: *PtySession,
+        scanner: VtQueryResponder = .{},
+        thread: ?std.Thread = null,
+        slots: [16 * 1024]Reply = undefined,
+        queue: std.Io.Queue(Reply) = undefined,
+
+        fn feed(self: *ReplyWriter, chunk: []const u8) void {
+            self.scanner.feed(chunk, self, enqueue);
+        }
+
+        fn enqueue(self: *ReplyWriter, reply: Reply) void {
+            if (self.thread == null) {
+                self.queue = .init(&self.slots);
+                self.thread = std.Thread.spawn(shared.worker_thread, run, .{self}) catch return;
+            }
+            // A child may issue queries forever without consuming replies.
+            // With min=0 a full queue drops a whole answer without waiting.
+            const io = std.Io.Threaded.global_single_threaded.io();
+            _ = self.queue.putUncancelable(io, &.{reply}, 0) catch return;
+        }
+
+        fn run(self: *ReplyWriter) void {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            while (true) {
+                const reply = self.queue.getOneUncancelable(io) catch return;
+                self.session.writeBytes(reply.bytes(), .reply) catch return;
+            }
+        }
+
+        fn deinit(self: *ReplyWriter) void {
+            const thread = self.thread orelse return;
+            self.queue.close(std.Io.Threaded.global_single_threaded.io());
+            thread.join();
+        }
+    };
 
     pub fn write(self: *PtySession, data: []const u8) !void {
         return self.writeBytes(data, .input);
@@ -3860,8 +3920,8 @@ test "Issue #25: VtQueryResponder answers DA1/DA2/DSR/XTVERSION across split chu
     const Sink = struct {
         a: Allocator,
         buf: std.ArrayList(u8) = .empty,
-        fn emit(self: *@This(), data: []const u8) void {
-            self.buf.appendSlice(self.a, data) catch {};
+        fn emit(self: *@This(), reply: PtySession.VtQueryResponder.Reply) void {
+            self.buf.appendSlice(self.a, reply.bytes()) catch {};
         }
     };
     var sink: Sink = .{ .a = a };
@@ -3892,6 +3952,21 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
         fn paste(sess: *PtySession, data: []const u8) void {
             // The peer below checks the exact bytes and detects short writes.
             sess.write(data) catch {};
+        }
+
+        fn send(fd: c_int, data: []const u8) !void {
+            var writable = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            var pos: usize = 0;
+            while (pos < data.len) {
+                const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
+                if (n > 0) {
+                    pos += @intCast(n);
+                } else switch (std.c.errno(n)) {
+                    .INTR => continue,
+                    .AGAIN => if (try std.posix.poll(&writable, 2000) == 0) return error.StalledPtyReader,
+                    else => return error.IoWriteFailed,
+                }
+            }
         }
 
         fn fill(fd: c_int) !usize {
@@ -3925,6 +4000,7 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
     const flags = std.c.fcntl(fds[0], std.c.F.GETFL, @as(c_int, 0));
     const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
     try t.expect(flags >= 0 and flags & nonblock != 0);
+    try unix_pty.makeNonBlocking(fds[1]);
 
     // A paste longer than the socket buffer must not be split by a DA1 reply.
     const text = try t.allocator.alloc(u8, 512 << 10);
@@ -3937,10 +4013,16 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
     errdefer sess.stop(true);
     var peer = [_]std.posix.pollfd{.{ .fd = fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
     if (try std.posix.poll(&peer, 2000) == 0) return error.MissingPtyInput;
-    const reply = "\x1b[?62;22c";
-    try t.expectEqual(3, std.c.write(fds[1], "\x1b[c", 3));
+    const replies = "\x1b[?62;22c\x1b[0n\x1bP>|Kephal\x1b\\";
+    try Pair.send(fds[1], "\x1b[c");
     try expectPtyOutput(sess, "\x1b[c");
-    const bytes = try t.allocator.alloc(u8, paste.len + reply.len);
+    // The child has more output than fits in the socket before it can read
+    // the paste. Wait for the first query to require another reader pass.
+    try Pair.send(fds[1], text);
+    const more = "OUTPUT DURING PASTE\x1b[5n\x1b[>q";
+    try Pair.send(fds[1], more);
+    try expectPtyOutput(sess, more);
+    const bytes = try t.allocator.alloc(u8, paste.len + replies.len);
     defer t.allocator.free(bytes);
     var pos: usize = 0;
     while (pos < bytes.len) {
@@ -3950,11 +4032,17 @@ test "PTY replies survive a full input queue and a second blocked reply cannot p
         pos += @intCast(n);
     }
     try t.expect(std.mem.eql(u8, paste, bytes[0..paste.len]));
-    try t.expectEqualStrings(reply, bytes[paste.len..]);
+    try t.expectEqualStrings(replies, bytes[paste.len..]);
 
     _ = try Pair.fill(fds[0]);
-    try t.expectEqual(4, std.c.write(fds[1], "\x1b[>c", 4));
+    try Pair.send(fds[1], "\x1b[>c");
     try expectPtyOutput(sess, "\x1b[>c");
+    // A non-reading child can also exhaust the reply queue. Keep draining.
+    const flood: [32 * 1024][3]u8 = @splat("\x1b[c".*);
+    try Pair.send(fds[1], std.mem.asBytes(&flood));
+    const last = "OUTPUT WITH FULL INPUT";
+    try Pair.send(fds[1], last);
+    try expectPtyOutput(sess, last);
     // Leave the queue full. Manager teardown must wake the reply writer.
 }
 
