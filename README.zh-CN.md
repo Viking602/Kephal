@@ -69,9 +69,11 @@ Kephal 启动的 Codex 将会话和 SQLite 状态保存在 `<dataDir>/runtime-pr
 
 合入 `main` 的每个 PR 都必须通过 **Release packages** 检查。它对预合并结果构建并验证同样的 8 个安装包。一台 ARM64 macOS 虚拟机完成测试，并依次构建 Apple Silicon 和 Intel 两个 DMG。PR 中的 macOS 包使用临时签名，发布时使用 Apple Developer ID 签名并公证。Linux 运行器用 Zig 交叉编译 Windows x64 程序和测试，在 Wine 下运行兼容的测试，并验证安装包解压和 DLL 加载。依赖 Windows 原生网络、系统服务或安装界面的测试需要在 Windows 上运行。
 
-仓库所有者在本仓库提交并触发的 PR，以及本人触发的 `main` 常规 CI，首次运行优先使用 ARM64 虚拟机 `virtual-1`。若监测 60 秒后任务仍未被领取，等本轮其他任务结束，重试工作流会改用 GitHub 托管的 `macos-15`。编译或测试失败会保留错误。其他贡献者、签名发布（含夜间版）、合并队列和内存基准测试直接使用托管机器。
+仓库所有者的 `main` 夜间构建、版本标签推送和在 `main` 上手动触发的 Release 都使用 ARM64 虚拟机 `virtual-1` 构建两个 macOS DMG。签名任务在虚拟机忙碌或离线时排队等待，所有者重跑时仍使用同一台虚拟机。每个任务使用临时钥匙串签名，结束时清理钥匙串和公证密钥。
 
-虚拟机在任务步骤执行前还会[校验触发人身份](.github/scripts/runner-owner-only.sh)。将可信脚本安装到工作目录外，在 runner 的 `.env` 中将 `ACTIONS_RUNNER_HOOK_JOB_STARTED` 设为其绝对路径，再重启 runner。该检查在任务分配后拒绝未授权的执行。虚拟机应与凭据和其他机器隔离。
+仓库所有者在本仓库提交并触发的 PR，以及本人触发的 `main` 常规 CI，首次运行优先使用虚拟机。若监测 60 秒后任务仍未被领取，等本轮其他任务结束，重试工作流会改用 GitHub 托管的 `macos-15`。编译或测试失败会保留错误。其他贡献者、合并队列和内存基准测试直接使用托管机器。
+
+虚拟机在任务步骤执行前会[校验触发人身份](.github/scripts/runner-owner-only.sh)。将可信脚本安装到工作目录外，在 runner 的 `.env` 中将 `ACTIONS_RUNNER_HOOK_JOB_STARTED` 设为其绝对路径，再重启 runner。策略变更时需要同步更新已安装的脚本。定时任务仅允许 `main` 上的 Release 工作流。虚拟机应与个人凭据和其他机器隔离。
 
 ### 环境要求
 
