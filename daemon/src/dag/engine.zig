@@ -794,7 +794,12 @@ pub const Engine = struct {
             const ra = r.arena.allocator();
             for (idx) |i| {
                 const attempt = r.nodes[i].attempts;
-                r.extra[i].output_rel = std.fmt.allocPrint(ra, "{s}/{d}.log", .{ safeName(ra, r.g.ids[i]), attempt }) catch "";
+                // The graph order is fixed by the run snapshot. A distinct
+                // filename avoids collisions with normalized shell node IDs.
+                r.extra[i].output_rel = switch (r.g.exec[i]) {
+                    .agent, .judge => std.fmt.allocPrint(ra, ".agent-{d}-{d}.log", .{ i, attempt }) catch "",
+                    .shell, .human => std.fmt.allocPrint(ra, "{s}/{d}.log", .{ safeName(ra, r.g.ids[i]), attempt }) catch "",
+                };
                 r.extra[i].run_ref = "";
                 dagstore.insertAttempt(st, r.id, r.g.ids[i], attempt, r.nodes[i].iterations, r.extra[i].output_rel, now) catch {};
                 if (r.g.exec[i] == .human) {
@@ -1478,9 +1483,10 @@ test "single-output Jev judge requires affirmative probability and configured co
 /// this file.
 fn writeAgentLog(j: *Job, msg: []const u8) void {
     const io = gio();
-    if (std.fs.path.dirname(j.log_path)) |dir| std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+    // start() owns the run directory. A worker finishing after run.delete
+    // must never recreate it or replace a file that is already there.
     const line = std.fmt.allocPrint(j.arena.allocator(), "{s}\n", .{msg}) catch return;
-    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.log_path, .data = line }) catch {};
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = j.log_path, .data = line, .flags = .{ .exclusive = true } }) catch {};
 }
 
 fn watchdog(j: *Job, deadline_ms: i64) void {

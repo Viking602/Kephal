@@ -1327,6 +1327,26 @@ test "dag: a claude agent node runs in the run cwd, and a failed start names the
         try std.testing.expect(std.mem.indexOf(u8, log, broken) != null);
     }
 
+    // These two IDs normalize to the same shell directory. A failed agent
+    // must not replace the previous shell output.
+    try e.saveWorkflow(
+        \\{"id":"logs","nodes":[{"id":"a_b","kind":"shell","prompt":"echo shell-output","outputs":["next"]},
+        \\ {"id":"a/b","kind":"agent","runner":"claude","sandbox":"host","prompt":"say OK","outputs":["done"]}],
+        \\ "edges":[{"from":"a_b","fromPort":"next","to":"a/b"}]}
+    );
+    {
+        const s0 = try e.start("logs");
+        defer s0.deinit();
+        const s1 = try e.wait(s0.run().id, 30);
+        defer s1.deinit();
+        const shell = try nodeLog(e, s0.run().id, "a_b");
+        defer a.free(shell);
+        const agent = try nodeLog(e, s0.run().id, "a/b");
+        defer a.free(agent);
+        try std.testing.expectEqualStrings("shell-output", std.mem.trim(u8, shell, " \r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, agent, "interpreter") != null);
+    }
+
     // 3. The run cwd does not exist. The error names the directory.
     const gone = try std.fs.path.join(a, &.{ root, "gone" });
     defer a.free(gone);
