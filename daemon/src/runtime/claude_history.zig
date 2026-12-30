@@ -389,6 +389,96 @@ test "Claude child pagination crosses empty projected windows and terminates" {
     }
 }
 
+test "Claude child pagination keeps every block of a record larger than half a window" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(cfg);
+    const sub = "projects/demo/parent/subagents";
+    try tmp.dir.createDirPath(t.io, sub);
+    const file = try tmp.dir.createFile(t.io, sub ++ "/agent-child.jsonl", .{});
+    defer file.close(t.io);
+    const pad = try t.allocator.alloc(u8, native.max_bytes / 4);
+    defer t.allocator.free(pad);
+    @memset(pad, ' ');
+    try file.writeStreamingAll(t.io, "{\"type\":\"user\",\"message\":{\"content\":\"early\"}}");
+    for (0..2) |_| try file.writeStreamingAll(t.io, pad);
+    try file.writeStreamingAll(t.io, "\n" ++
+        \\{"type":"assistant","message":{"content":[{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"text","text":"three"}]}}
+    );
+    for (0..3) |_| try file.writeStreamingAll(t.io, pad);
+    try file.writeStreamingAll(t.io, "\n");
+
+    var params = wire.HistoryParams{ .ThreadID = "child", .Limit = 1 };
+    for ([_]Str{ "three", "two", "one", "early" }, 0..) |expected, i| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const page = try historyInConfigDir(arena.allocator(), t.io, cfg, "parent", "", params);
+        try t.expectEqual(1, page.Entries.?.len);
+        const row = page.Entries.?[0];
+        try t.expectEqualStrings(expected, row.Text);
+        try t.expectEqual(i < 3, page.HasOlder);
+        if (i != 0) try t.expect(row.Seq < params.Before);
+        params.Before = row.Seq;
+        params.NativeKnownBytes = page.NativeBytes;
+    }
+}
+
+test "Claude child pagination skips an oversized line and keeps later tool results" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(cfg);
+    const sub = "projects/demo/parent/subagents";
+    try tmp.dir.createDirPath(t.io, sub);
+    const file = try tmp.dir.createFile(t.io, sub ++ "/agent-child.jsonl", .{});
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "{\"type\":\"user\",\"message\":{\"content\":\"first\"}}\n");
+    const block: [65536]u8 = @splat(' ');
+    for (0..(2 * native.max_bytes / block.len + 1)) |_| try file.writeStreamingAll(t.io, &block);
+    try file.writeStreamingAll(t.io, "\n" ++
+        \\{"type":"assistant","message":{"content":[{"type":"tool_use","id":"id1","name":"Read"}]}}
+        \\{"type":"assistant","message":{"content":[{"type":"text","text":"last"}]}}
+        \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"id1","content":"done"}]}}
+    );
+
+    var params = wire.HistoryParams{ .ThreadID = "child", .Limit = 1 };
+    var visible: usize = 0;
+    for (0..7) |_| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const page = try historyInConfigDir(arena.allocator(), t.io, cfg, "parent", "", params);
+        const entries = page.Entries orelse return error.MissingClaudeHistory;
+        const before = if (entries.len > 0) entries[0].Seq else page.Before orelse return error.MissingCursor;
+        if (params.Before != 0) try t.expect(before > 0 and before < params.Before);
+        params.Before = before;
+        params.NativeKnownBytes = page.NativeBytes;
+        if (entries.len == 0) {
+            try t.expect(page.HasOlder);
+            continue;
+        }
+        switch (visible) {
+            0 => try t.expectEqualStrings("last", entries[0].Text),
+            1 => {
+                try t.expectEqualStrings("Read", entries[0].Title);
+                try t.expectEqualStrings("done", entries[0].OutputHead);
+                try t.expectEqualStrings("completed", entries[0].Status);
+            },
+            2 => {
+                try t.expectEqualStrings("first", entries[0].Text);
+                try t.expect(!page.HasOlder);
+                return;
+            },
+            else => unreachable,
+        }
+        visible += 1;
+        try t.expect(page.HasOlder);
+    }
+    return error.PaginationDidNotFinish;
+}
+
 test "Claude child pagination preserves IDs across a moving eight MiB window" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

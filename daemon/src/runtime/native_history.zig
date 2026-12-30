@@ -76,36 +76,46 @@ pub const Verified = struct {
         };
     }
 
-    /// Include the byte preceding the window to distinguish a partial
-    /// first record from a complete one starting exactly at the cutoff.
     pub fn jsonl(self: Verified, a: A, io: std.Io, file: std.Io.File, from: u64, agent_path: Str, comptime project: anytype) !wire.History {
-        if (self.cached()) |hit| return hit;
         const size = self.revision;
-        if (from >= size or size > std.math.maxInt(i64)) return .{};
-        var start = @max(from, size -| max_bytes);
-        if (self.params.Before > 0) {
-            // Keep room for earlier records and later tool results around the cursor.
-            const cursor: u64 = @intCast(self.params.Before - 1);
-            start = @max(from, @min(start, cursor -| (max_bytes / 2)));
-        }
-        const begin = if (start > from) start - 1 else start;
-        const end = @min(size, start + max_bytes);
-        const bytes = try a.alloc(u8, @intCast(end - begin));
-        if (try file.readPositionalAll(io, bytes, begin) != bytes.len) return .{};
-        const skip = if (begin == start) 0 else if (std.mem.indexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else bytes.len;
-        const stop = if (end == size) bytes.len else if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else 0;
-        const window = Window{ .body = bytes[@min(skip, stop)..stop], .offset = begin + skip, .agent_path = agent_path };
+        if (from >= size or size > Cursor.max_offset) return .{};
+        if (self.cached()) |hit| return hit;
+        const end = Cursor.end(self.params.Before, from, size);
+        const window = try Window.load(a, io, file, from, size, end, agent_path) orelse return .{};
         const rows = try project(a, window, self.params.ThreadID);
-        var result = try self.page(a, rows, start > from);
-        if (result.Entries.?.len == 0 and start > from) {
-            // A window of checkpoints, ignored events or a very long record
-            // has no row cursor. Continue from the first complete line when
-            // possible, always advancing by at least a quarter window.
-            const next = if (skip <= max_bytes / 4) window.offset else start;
-            result.Before = @intCast(next + 1);
+        var result = try self.page(a, rows, window.offset > from);
+        if (result.Entries.?.len == 0 and window.offset > from) {
+            // A range of ignored or oversized records has no visible cursor.
+            // Keep the partial first line for the next read when possible.
+            const next = if (window.offset < end) window.offset else @max(from, end -| max_bytes);
+            result.Before = Cursor.row(next, 0, 1);
             result.HasOlder = true;
         }
         return result;
+    }
+};
+
+/// A record may emit several rows. Before its first row we can stop reading
+/// at the start of the record. Before any other row we need its entire tail.
+/// Pack the byte boundary and the row ordinal so neither lookup needs a scan.
+const Cursor = struct {
+    // Each projected row takes more than one byte of JSON. Reserve 23 bits
+    // for its position inside the record and 40 for the file offset.
+    const stride = 1 << 23;
+    const max_offset = std.math.maxInt(i64) / stride;
+
+    fn row(start: u64, len: usize, index: usize) i64 {
+        const boundary = if (index == 1) start else start + len;
+        return @intCast(boundary * stride + index);
+    }
+
+    fn end(before: i64, from: u64, size: u64) u64 {
+        if (before <= 0) return size;
+        const value: u64 = @intCast(before);
+        const boundary = value / stride;
+        // Include the terminating newline for an intra-record cursor.
+        const stop = if (value % stride > 1) boundary + 1 else boundary;
+        return std.math.clamp(stop, from, size);
     }
 };
 
@@ -114,10 +124,38 @@ pub const Window = struct {
     offset: u64,
     agent_path: Str,
 
+    /// Read one page plus a delimiter byte. On older pages, use spare space
+    /// after the cursor for later tool results. Give a long cursor record the
+    /// whole budget if it would be split by the usual half-window.
+    fn load(a: A, io: std.Io, file: std.Io.File, from: u64, size: u64, end: u64, agent_path: Str) !?Window {
+        var start = @max(from, @min(size -| max_bytes, end -| (max_bytes / 2)));
+        var begin = if (start > from) start - 1 else start;
+        var bytes = try a.alloc(u8, @intCast(@min(size, start + max_bytes) - begin));
+        if (start == from or end == size) {
+            if (try file.readPositionalAll(io, bytes, begin) != bytes.len) return null;
+        } else {
+            const prefix: usize = @intCast(end - begin);
+            if (try file.readPositionalAll(io, bytes[0..prefix], begin) != prefix) return null;
+            if (std.mem.indexOfScalar(u8, bytes[0 .. prefix - 1], '\n') != null) {
+                if (try file.readPositionalAll(io, bytes[prefix..], end) != bytes.len - prefix) return null;
+            } else {
+                start = @max(from, end -| max_bytes);
+                const prev = if (start > from) start - 1 else start;
+                const shift: usize = @intCast(begin - prev);
+                bytes = bytes[0 .. shift + prefix];
+                std.mem.copyBackwards(u8, bytes[shift..], bytes[0..prefix]);
+                if (try file.readPositionalAll(io, bytes[0..shift], prev) != shift) return null;
+                begin = prev;
+            }
+        }
+        const skip = if (begin == start) 0 else if (std.mem.indexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else bytes.len;
+        const stop = if (begin + bytes.len == size) bytes.len else if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else 0;
+        return .{ .body = bytes[@min(skip, stop)..stop], .offset = begin + skip, .agent_path = agent_path };
+    }
+
     /// A record's byte position stays fixed when the tail window moves.
-    /// A JSONL record always occupies more bytes than the rows it produces.
     pub fn number(self: Window, line: Str, entries: []wire.Entry) void {
         const start = self.offset + (@intFromPtr(line.ptr) - @intFromPtr(self.body.ptr));
-        for (entries, 1..) |*e, index| e.Seq = @intCast(start + index);
+        for (entries, 1..) |*e, index| e.Seq = Cursor.row(start, line.len, index);
     }
 };
