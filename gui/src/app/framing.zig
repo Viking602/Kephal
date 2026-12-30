@@ -3,47 +3,15 @@ const shared = @import("shared");
 const p = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
 
-pub const max_frame = 256 << 20;
-
-pub fn payloadSize(header: *const [4]u8) !usize {
-    const size = std.mem.readInt(u32, header, .big);
-    if (size == 0 or size > max_frame) return error.InvalidFrameSize;
-    return size;
-}
+pub const max_frame = shared.frame.max_frame;
+pub const payloadSize = shared.frame.decodeV1Length;
+pub const Raw = shared.protocol.V1Raw;
+pub const Request = shared.protocol.V1Request;
 
 pub fn frame(a: Allocator, payload: []const u8) ![]u8 {
-    if (payload.len == 0 or payload.len > max_frame) return error.InvalidFrameSize;
-    const bytes = try a.alloc(u8, payload.len + 4);
-    std.mem.writeInt(u32, bytes[0..4], @intCast(payload.len), .big);
-    @memcpy(bytes[4..], payload);
-    return bytes;
+    const header = try shared.frame.encodeV1Length(payload.len);
+    return std.mem.concat(a, u8, &.{ &header, payload });
 }
-
-pub const Raw = struct {
-    bytes: []const u8,
-
-    pub fn jsonParse(a: Allocator, scanner: *std.json.Scanner, _: std.json.ParseOptions) !Raw {
-        _ = try scanner.peekNextTokenType();
-        const start = scanner.cursor;
-        try scanner.skipValue();
-        return .{ .bytes = try a.dupe(u8, scanner.input[start..scanner.cursor]) };
-    }
-
-    pub fn jsonStringify(raw: Raw, output: *std.json.Stringify) !void {
-        try output.beginWriteRaw();
-        try output.writer.writeAll(raw.bytes);
-        output.endWriteRaw();
-    }
-};
-
-pub const Request = struct {
-    version: u8 = 1,
-    request_id: []const u8,
-    command_id: []const u8,
-    method: []const u8,
-    params: Raw,
-    timeout_ms: u32,
-};
 
 pub const RpcError = struct {
     code: []const u8,
@@ -92,11 +60,30 @@ pub const CallResult = struct {
 };
 
 pub fn decodeResponse(a: Allocator, json: []const u8, id: []const u8) !CallResult {
-    const parsed = try p.parse(Response, a, json);
+    const parsed = try shared.timeline_json.parse(Response, a, json, p.parse_options);
     errdefer parsed.deinit();
     if (parsed.value.version != 1) return error.ProtocolVersion;
     if (!std.mem.eql(u8, parsed.value.request_id, id)) return error.RequestIdMismatch;
     return .{ .response = parsed };
+}
+
+test "v1 responses preserve raw JSON and own the last valid result" {
+    const t = std.testing;
+    const payload =
+        \\[ { "s" : "\uD83D\uDE80", "nested" : [true, 1.020e+3, "a\"b"] } ]
+    ;
+    var bytes = ("{\"result\":false,\"version\":1,\"request_id\":\"r\",\"result\": \n" ++ payload ++ "\t}").*;
+    var pages = shared.timeline_json.Pages.init(t.allocator);
+    defer pages.deinit();
+    const result = try decodeResponse(pages.allocator(), &bytes, "r");
+    defer result.deinit();
+    @memset(&bytes, 0);
+    try t.expectEqualStrings("r", result.response.value.request_id);
+    try t.expectEqualStrings(payload, result.response.value.result.bytes);
+    try t.expectError(error.SyntaxError, decodeResponse(pages.allocator(),
+        \\{"request_id":"r","version":1,"result":null,"result":[{"bad":"\q"}]}
+    , "r"));
+    try t.expectEqualStrings(payload, result.response.value.result.bytes);
 }
 
 /// Construct a CallResult directly from an IPC v2 response frame (`res_ok` or `res_err`)

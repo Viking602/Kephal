@@ -141,8 +141,7 @@ pub fn sniffProtocol(first4: *const [4]u8) !ProtocolVersion {
     if (first4[0] == v2_magic[0] and first4[1] == v2_magic[1] and first4[2] == v2_version) {
         return .v2;
     }
-    const v1_len = std.mem.readInt(u32, first4, .big);
-    if (v1_len == 0 or v1_len > max_frame) return error.InvalidFrameSize;
+    _ = try decodeV1Length(first4);
     return .v1;
 }
 
@@ -336,6 +335,8 @@ pub const RawSegmentsEncoder = struct {
     mask: DomainMask = .{},
     count: u16 = 0,
 
+    const segment_header = 16;
+
     pub fn deinit(self: *RawSegmentsEncoder, a: Allocator) void {
         self.buf.deinit(a);
     }
@@ -352,17 +353,43 @@ pub const RawSegmentsEncoder = struct {
     }
 
     pub fn addSegment(self: *RawSegmentsEncoder, a: Allocator, seg: Segment) !void {
+        return self.appendSegment(a, seg, false);
+    }
+
+    fn appendSegment(self: *RawSegmentsEncoder, a: Allocator, seg: Segment, comptime last: bool) !void {
         if (self.count == std.math.maxInt(u16) or seg.bytes.len > std.math.maxInt(u32)) return error.InvalidFrameSize;
-        var hdr: [16]u8 = undefined;
-        hdr[0] = @backingInt(seg.domain);
-        hdr[1] = @bitCast(seg.flags);
-        std.mem.writeInt(u16, hdr[2..4], 0, .little);
-        std.mem.writeInt(u64, hdr[4..12], seg.rev, .little);
-        std.mem.writeInt(u32, hdr[12..16], @intCast(seg.bytes.len), .little);
-        try self.buf.ensureUnusedCapacity(a, 16 + seg.bytes.len);
-        self.buf.appendSliceAssumeCapacity(&hdr);
+        const mark = self.buf.items.len;
+        const n = std.math.add(usize, segment_header, seg.bytes.len) catch return error.InvalidFrameSize;
+        const total = std.math.add(usize, mark, n) catch return error.InvalidFrameSize;
+        if (last) {
+            try self.buf.ensureTotalCapacityPrecise(a, total);
+        } else try self.buf.ensureTotalCapacity(a, total);
+        self.buf.items.len += segment_header;
         self.buf.appendSliceAssumeCapacity(seg.bytes);
-        const bit: u16 = @as(u16, 1) << @intCast(@backingInt(seg.domain));
+        self.commit(mark, seg.domain, seg.rev, seg.flags);
+    }
+
+    /// Write a variable-length payload straight into the final frame. The
+    /// writer may only append and must return the flags for the finished
+    /// segment. A failed write leaves the preceding segments intact.
+    pub fn addGenerated(self: *RawSegmentsEncoder, a: Allocator, domain: DomainId, rev: u64, writer: anytype) !void {
+        if (self.count == std.math.maxInt(u16)) return error.InvalidFrameSize;
+        const mark = self.buf.items.len;
+        try self.buf.appendNTimes(a, 0, segment_header);
+        errdefer self.buf.items.len = mark;
+        const flags = try writer.appendTo(a, &self.buf);
+        if (self.buf.items.len - mark - segment_header > std.math.maxInt(u32)) return error.InvalidFrameSize;
+        self.commit(mark, domain, rev, flags);
+    }
+
+    fn commit(self: *RawSegmentsEncoder, mark: usize, domain: DomainId, rev: u64, flags: SegmentFlags) void {
+        const hdr = self.buf.items[mark..][0..segment_header];
+        hdr[0] = @backingInt(domain);
+        hdr[1] = @bitCast(flags);
+        std.mem.writeInt(u16, hdr[2..4], 0, .little);
+        std.mem.writeInt(u64, hdr[4..12], rev, .little);
+        std.mem.writeInt(u32, hdr[12..16], @intCast(self.buf.items.len - mark - segment_header), .little);
+        const bit: u16 = @as(u16, 1) << @intCast(@backingInt(domain));
         self.mask = DomainMask.fromInt(self.mask.toInt() | bit);
         self.count += 1;
     }
@@ -372,7 +399,54 @@ pub const RawSegmentsEncoder = struct {
         std.mem.writeInt(u16, self.buf.items[18..20], self.count, .little);
         return self.buf.items;
     }
+
+    /// A large last segment can go directly into the caller's final frame.
+    /// Like finish(), this requires begin() before the next frame.
+    pub fn finishOwned(self: *RawSegmentsEncoder, a: Allocator, last: ?Segment) ![]u8 {
+        if (last) |seg| try self.appendSegment(a, seg, true);
+        _ = self.finish();
+        return self.buf.toOwnedSlice(a);
+    }
 };
+
+test "owned raw segments match the borrowed wire image and survive encoder reuse" {
+    const t = std.testing;
+    const a = t.allocator;
+    var enc: RawSegmentsEncoder = .{};
+    defer enc.deinit(a);
+    const first = Segment{ .domain = .projects, .rev = 8, .bytes = "[]" };
+    const body: [16384]u8 = @splat('x');
+    const last = Segment{ .domain = .timeline, .rev = 42, .flags = .{ .delta = true }, .bytes = &body };
+    try enc.begin(a, 42, 9);
+    try enc.addSegment(a, first);
+    const result = try enc.finishOwned(a, last);
+    defer a.free(result);
+    try enc.begin(a, 42, 9);
+    try enc.addSegment(a, first);
+    try enc.addSegment(a, last);
+    try t.expectEqualSlices(u8, enc.finish(), result);
+    const Writer = struct {
+        segment: Segment,
+        fail: bool,
+        pub fn appendTo(self: @This(), alloc: Allocator, buffer: *std.ArrayList(u8)) !SegmentFlags {
+            try buffer.appendSlice(alloc, self.segment.bytes[0..5000]);
+            if (self.fail) return error.Aborted;
+            try buffer.appendSlice(alloc, self.segment.bytes[5000..]);
+            return self.segment.flags;
+        }
+    };
+    try enc.begin(a, 42, 9);
+    try enc.addSegment(a, first);
+    try t.expectError(error.Aborted, enc.addGenerated(a, .threads, 2, Writer{ .segment = last, .fail = true }));
+    try t.expectEqual(1, (try RawSegmentsView.parse(enc.finish())).count);
+    try enc.addGenerated(a, last.domain, last.rev, Writer{ .segment = last, .fail = false });
+    try t.expectEqualSlices(u8, result, enc.finish());
+    try enc.begin(a, 43, 10);
+    const empty = try enc.finishOwned(a, null);
+    defer a.free(empty);
+    try t.expectEqual(0, (try RawSegmentsView.parse(empty)).count);
+    try t.expectEqual(2, (try RawSegmentsView.parse(result)).count);
+}
 
 pub const RawSegmentsView = struct {
     cutoff_seq: i64,

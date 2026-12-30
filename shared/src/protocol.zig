@@ -406,6 +406,8 @@ pub const parse_options: std.json.ParseOptions = .{
 };
 
 pub fn parse(comptime T: type, allocator: Allocator, json_bytes: String) !std.json.Parsed(T) {
+    if (T == V1Request or T == V1Response)
+        return @import("timeline_json.zig").parse(T, allocator, json_bytes, parse_options);
     return std.json.parseFromSlice(T, allocator, json_bytes, parse_options);
 }
 
@@ -414,10 +416,12 @@ pub fn parse(comptime T: type, allocator: Allocator, json_bytes: String) !std.js
 pub const V1Raw = struct {
     bytes: String,
 
-    pub fn jsonParse(a: Allocator, scanner: *std.json.Scanner, _: std.json.ParseOptions) !V1Raw {
-        _ = try scanner.peekNextTokenType();
+    pub const json_raw: std.json.Scanner.AllocWhen = .alloc_always;
+    pub fn jsonParse(a: Allocator, source: anytype, _: std.json.ParseOptions) !V1Raw {
+        const scanner = if (@TypeOf(source.*) == std.json.Scanner) source else &source.scanner;
+        _ = try source.peekNextTokenType();
         const start = scanner.cursor;
-        try scanner.skipValue();
+        try source.skipValue();
         return .{ .bytes = try a.dupe(u8, scanner.input[start..scanner.cursor]) };
     }
 
@@ -452,6 +456,22 @@ pub const V1Response = struct {
     result: V1Raw = .{ .bytes = "null" },
     @"error": ?RpcError = null,
 };
+
+test "v1 preserves exact validated raw payloads after releasing the transport frame" {
+    const t = std.testing;
+    const raw =
+        \\[ { "nested": ["\uD83D\uDE80", "a\"b", 1.234e+25] }, true, null ]
+    ;
+    var input = ("{\"result\":  " ++ raw ++ " \n , \"request_id\":\"ok\"}").*;
+    const parsed = try parse(V1Response, t.allocator, &input);
+    defer parsed.deinit();
+    const reference = try std.json.parseFromSlice(V1Response, t.allocator, &input, parse_options);
+    defer reference.deinit();
+    @memset(&input, '!');
+    try t.expectEqualStrings(raw, parsed.value.result.bytes);
+    try t.expectEqualDeep(reference.value, parsed.value);
+    try t.expectError(error.SyntaxError, parse(V1Request, t.allocator, "{\"params\":[{\"bad\":\"\\q\"}]}"));
+}
 
 // ── Daemon / Connect / Events ────────────────────────────────────────────────
 

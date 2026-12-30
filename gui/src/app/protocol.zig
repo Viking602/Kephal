@@ -27,6 +27,8 @@ pub const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = tru
 
 /// The returned arena owns every string, including unescaped input strings.
 pub fn parse(comptime T: type, allocator: std.mem.Allocator, json: String) !std.json.Parsed(T) {
+    if (T == ?[]const DaemonEvent or T == ?[]const Entry or T == ThreadMarkers or T == History or T == Snapshot)
+        return @import("shared").timeline_json.parse(T, allocator, json, parse_options);
     return std.json.parseFromSlice(T, allocator, json, parse_options);
 }
 
