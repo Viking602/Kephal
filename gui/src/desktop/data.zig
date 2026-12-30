@@ -55,7 +55,6 @@ const Slot = enum {
     auth_jobs,
     install_status,
     provider_oauth,
-    provider_fingerprint,
     pi_compat,
     skill_content,
     branches,
@@ -224,7 +223,7 @@ pub const Models = struct {
     probe_ticket: u64 = 0,
     missing_models_probe: ?u64 = null,
     provider_oauth: []const p.ProviderOAuthStatus = &.{},
-    fingerprint: ?p.ProviderFingerprintStatus = null,
+    fingerprint_jobs: root.settings.FingerprintJob.Map = .empty,
     pi_compat_target: Str = "",
     pi_compat: ?p.PiCompatReport = null,
     skill_editor_key: Str = "",
@@ -283,6 +282,9 @@ pub const Models = struct {
         if (m.fetch_id) |id| a.free(id);
         for (m.provider_syncs.keys()) |id| a.free(id);
         m.provider_syncs.deinit(a);
+        var jobs = m.fingerprint_jobs.valueIterator();
+        while (jobs.next()) |job| job.deinit();
+        m.fingerprint_jobs.deinit(a);
         if (m.commit_hash) |h| a.free(h);
         if (m.subagent_timeline_thread.len > 0) a.free(m.subagent_timeline_thread);
         if (m.subagent_native_run.len > 0) a.free(m.subagent_native_run);
@@ -425,7 +427,7 @@ pub fn project(d: *D) void {
     view.auth_jobs = m.auth_jobs;
     view.install_status = m.install_status;
     view.provider_oauth = m.provider_oauth;
-    view.fingerprint = m.fingerprint;
+    view.fingerprint_jobs = &m.fingerprint_jobs;
     view.magpie_status = m.magpie_status;
     view.magpie_base_url = m.magpie_base_url;
     view.fetched_models = m.fetched_models;
@@ -2765,6 +2767,82 @@ fn fileSaved(d: *D, node: *const Item) !void {
     }
 }
 
+const FingerprintJob = root.settings.FingerprintJob;
+
+fn fingerprintById(d: *D, job_id: Str) ?*FingerprintJob {
+    // An empty ID asks the daemon for its latest job, possibly another client's.
+    if (job_id.len == 0) return null;
+    var it = d.catalog.fingerprint_jobs.valueIterator();
+    while (it.next()) |job| {
+        if (job.status.isRunning() and same(job.status.job_id, job_id)) return job;
+    }
+    return null;
+}
+
+fn requestFingerprint(d: *D, job: *FingerprintJob, cancel: bool) !void {
+    if (!job.status.isRunning() or job.status.job_id.len == 0) return;
+    // Coalesce progress events while a status call is in flight. A cancel
+    // supersedes that call, so its late reply can no longer restore progress.
+    if (!cancel and job.ticket != null) {
+        job.refresh = true;
+        return;
+    }
+    const method = if (cancel) "providers.fingerprint.cancel" else "providers.fingerprint.status";
+    job.ticket = try d.submit(method, p.ProviderFingerprintJobParams{ .job_id = job.status.job_id });
+    job.refresh = false;
+}
+
+pub fn fingerprintAction(d: *D, job_id: Str, cancel: bool) !void {
+    const job = fingerprintById(d, job_id) orelse return;
+    try requestFingerprint(d, job, cancel);
+}
+
+fn fingerprintReply(d: *D, node: *const Item) !void {
+    var it = d.catalog.fingerprint_jobs.valueIterator();
+    const job = while (it.next()) |entry| {
+        if (entry.ticket == node.ticket) break entry;
+    } else return;
+    job.ticket = null;
+    const starting = same(node.method, "providers.fingerprint.start");
+    defer if (d.modal.fingerprint_open) d.c.requestFrame();
+    const reply = node.outcome.rpc catch |err| {
+        if (!starting) return err;
+        job.status = .{ .phase = "failed", .@"error" = @errorName(err) };
+        return;
+    };
+    var arena = std.heap.ArenaAllocator.init(d.a);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    const status: p.ProviderFingerprintStatus = if (reply.response.value.@"error") |err| blk: {
+        if (!starting) {
+            arena.deinit();
+            d.notice(err.message);
+            return;
+        }
+        break :blk .{ .phase = "failed", .@"error" = try a.dupe(u8, err.message) };
+    } else blk: {
+        const next = parse(p.ProviderFingerprintStatus, a, reply.response.value.result.bytes) catch |err| {
+            if (starting) job.status = .{ .phase = "failed", .@"error" = @errorName(err) };
+            return err;
+        };
+        // A restarted daemon may no longer own the requested job. Never
+        // convert a stale status lookup into an implicit new round.
+        if (next.job_id.len == 0 or same(next.phase, "idle"))
+            break :blk .{ .phase = "failed", .@"error" = "FingerprintJobExpired" };
+        if (!starting and !same(next.job_id, job.status.job_id)) {
+            arena.deinit();
+            return;
+        }
+        break :blk next;
+    };
+    job.deinit();
+    job.arena = arena;
+    arena = .init(d.a);
+    job.status = status;
+    // The first progress event can arrive before the start acknowledgement.
+    if (starting or job.refresh) try requestFingerprint(d, job, false);
+}
+
 fn consume(d: *D, node: *const Item) !void {
     switch (node.outcome) {
         .events => |batch| {
@@ -2781,7 +2859,7 @@ fn consume(d: *D, node: *const Item) !void {
             var auth_finished = false;
             var pi_auth_finished = false;
             var auth_finished_rt: Str = "";
-            var fingerprint_job: Str = "";
+            var fingerprint_dirty = false;
             for (batch.value orelse &.{}) |ev| {
                 if (same(ev.kind, "BotChanged") or std.mem.startsWith(u8, ev.kind, "Project") or
                     (same(ev.kind, "RunFinished") and d.bots.chatView().state.bots.len > 0) or
@@ -2831,11 +2909,17 @@ fn consume(d: *D, node: *const Item) !void {
                     try d.rpc("providers.oauth.status", null);
                 }
                 if (same(ev.kind, "ProviderFingerprintUpdated")) {
-                    if (ev.thread_id.len > 0) fingerprint_job = ev.thread_id;
+                    if (fingerprintById(d, ev.thread_id)) |job| {
+                        job.refresh = true;
+                        fingerprint_dirty = true;
+                    }
                 }
             }
-            if (fingerprint_job.len > 0 and (d.modal.fingerprint_open or (d.catalog.fingerprint != null and same(d.catalog.fingerprint.?.job_id, fingerprint_job)))) {
-                try d.rpc("providers.fingerprint.status", p.ProviderFingerprintJobParams{ .job_id = fingerprint_job });
+            if (fingerprint_dirty) {
+                var jobs = d.catalog.fingerprint_jobs.valueIterator();
+                while (jobs.next()) |job| {
+                    if (job.refresh) try requestFingerprint(d, job, false);
+                }
             }
             if (bot_dirty) try bots.refresh(d);
             if (auth_dirty) try requestAuthStatus(d);
@@ -2914,6 +2998,7 @@ fn consume(d: *D, node: *const Item) !void {
     }
     if (std.mem.startsWith(u8, method, "tailnet.")) return @import("tailnet.zig").complete(d, node);
     if (std.mem.startsWith(u8, method, "bot.")) return bots.complete(d, node);
+    if (std.mem.startsWith(u8, method, "providers.fingerprint.")) return fingerprintReply(d, node);
     const m = &d.catalog;
     // Always reload the authoritative global setting, including after a
     // stale-revision rejection or a lost reply. It has no project snapshot.
@@ -3047,9 +3132,6 @@ fn consume(d: *D, node: *const Item) !void {
         if (same(method, "codex.quota.reset")) {
             m.codex_reset_busy = false;
             m.codex_reset_error = @errorName(err);
-        }
-        if (same(method, "providers.fingerprint.start")) {
-            m.fingerprint = .{ .phase = "failed", .@"error" = @errorName(err) };
         }
         if (is_manual_quota) {
             manual_quota_done = true;
@@ -3482,11 +3564,6 @@ fn consume(d: *D, node: *const Item) !void {
             }
             try d.rpc("providers.oauth.status", .{});
             return;
-        }
-        if (same(method, "providers.fingerprint.start") or same(method, "providers.fingerprint.status") or same(method, "providers.fingerprint.cancel")) {
-            const v = try parse(p.ProviderFingerprintStatus, a, bytes);
-            m.fingerprint = v;
-            break :out .provider_fingerprint;
         }
         if (same(method, "providers.detect_magpie")) {
             const v = try parse(struct { found: bool = false, base_url: Str = "", version: Str = "", @"error": Str = "" }, a, bytes);
@@ -5234,6 +5311,102 @@ test "saving extensions drops the loaded skill menu and ignores a late scan for 
     runtimeCommandsReply(&d, &item);
     try t.expectEqual(ticket, rc.pending.?.ticket);
     try t.expect(rc.loaded == null);
+}
+
+test "fingerprint reopening reads the same job and never starts another paid round" {
+    const t = std.testing;
+    const actions = @import("actions.zig");
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.modal.show(.model_providers);
+    project(&d);
+    const req = root.settings.ProviderFingerprintRequest{
+        .provider = .{ .id = "codex_oauth" },
+        .model = "gpt-6.3-astra",
+        .codex_oauth = true,
+        .effort = "medium",
+    };
+    const card = struct {
+        fn open(app: *D, request: root.settings.ProviderFingerprintRequest) !void {
+            var frame = root.settings.Frame{ .c = app.c, .s = &app.modal };
+            try root.settings.fingerprint_modal.open(&frame, request);
+            for (frame.actions.items) |act| try actions.settingsAction(app, act);
+        }
+    };
+    const start = "providers.fingerprint.start";
+    const status = "providers.fingerprint.status";
+    try card.open(&d, req);
+    const first = try ProviderTest.take(&d, start);
+    defer first.deinit();
+    d.modal.fingerprint_open = false;
+    try card.open(&d, req);
+    try actions.startProviderFingerprint(&d, req);
+    try t.expectEqual(first.ticket + 1, d.worker.?.next_ticket);
+    // Another provider with the same model starts independently. Its
+    // selection survives a late acknowledgement for the first provider.
+    const other = root.settings.ProviderFingerprintRequest{ .provider = .{ .id = "other" }, .model = req.model, .effort = req.effort };
+    try card.open(&d, other);
+    const second = try ProviderTest.take(&d, start);
+    defer second.deinit();
+    try ProviderTest.reply(&d, start, first.ticket,
+        \\{"job_id":"a","phase":"loading_data","provider_id":"codex_oauth","model":"gpt-6.3-astra"}
+    );
+    const initial = try ProviderTest.take(&d, status);
+    defer initial.deinit();
+    try t.expectEqualStrings("", d.modal.fingerprintStatus().?.job_id);
+    try ProviderTest.reply(&d, status, initial.ticket,
+        \\{"job_id":"a","phase":"sampling","samples":[{"index":0,"state":"streaming","count":101,"expected_count":331}]}
+    );
+    try ProviderTest.reply(&d, start, second.ticket,
+        \\{"job_id":"b","phase":"sampling"}
+    );
+    const b = try ProviderTest.take(&d, status);
+    defer b.deinit();
+    try card.open(&d, req);
+    const reopened = try ProviderTest.take(&d, status);
+    defer reopened.deinit();
+    try t.expectEqualStrings("{\"job_id\":\"a\"}", reopened.params_json);
+    try t.expectEqual(101, d.modal.fingerprintStatus().?.samples.?[0].count);
+    try ProviderTest.reply(&d, status, b.ticket,
+        \\{"job_id":"b","phase":"done","prediction":"other-result"}
+    );
+    try t.expectEqualStrings("a", d.modal.fingerprintStatus().?.job_id);
+    try ProviderTest.reply(&d, status, reopened.ticket,
+        \\{"job_id":"a","phase":"done","prediction":"first-result"}
+    );
+    try card.open(&d, req);
+    try t.expectEqualStrings("first-result", d.modal.fingerprintStatus().?.prediction);
+    try card.open(&d, other);
+    try t.expectEqualStrings("other-result", d.modal.fingerprintStatus().?.prediction);
+    try t.expectEqual(reopened.ticket + 1, d.worker.?.next_ticket);
+
+    // A stale card action cannot replace a completed result either.
+    try actions.startProviderFingerprint(&d, other);
+    try t.expectEqual(reopened.ticket + 1, d.worker.?.next_ticket);
+    var again = other;
+    again.rerun = true;
+    try actions.startProviderFingerprint(&d, again);
+    const rerun = try ProviderTest.take(&d, start);
+    defer rerun.deinit();
+    try ProviderTest.reply(&d, start, rerun.ticket,
+        \\{"job_id":"b2","phase":"sampling"}
+    );
+    const old = try ProviderTest.take(&d, status);
+    defer old.deinit();
+    try actions.settingsAction(&d, .{ .provider_fingerprint_cancel = "b2" });
+    const cancel = try ProviderTest.take(&d, "providers.fingerprint.cancel");
+    defer cancel.deinit();
+    try t.expectEqualStrings("{\"job_id\":\"b2\"}", cancel.params_json);
+    try ProviderTest.reply(&d, cancel.method, cancel.ticket,
+        \\{"job_id":"b2","phase":"cancelled"}
+    );
+    try ProviderTest.reply(&d, status, old.ticket,
+        \\{"job_id":"b2","phase":"sampling"}
+    );
+    try card.open(&d, other);
+    try t.expectEqualStrings("cancelled", d.modal.fingerprintStatus().?.phase);
+    try t.expectEqual(cancel.ticket + 1, d.worker.?.next_ticket);
 }
 
 test "first provider sync drops retired presets, keeps hand-added models, and preserves extensions" {

@@ -1628,8 +1628,14 @@ pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintReq
             }
         }
     }
-    d.catalog.fingerprint = .{ .phase = "loading_data" };
-    try d.rpc("providers.fingerprint.start", p.ProviderFingerprintStartParams{
+    const entry = try d.catalog.fingerprint_jobs.getOrPut(d.a, req.target());
+    const job = entry.value_ptr;
+    if (entry.found_existing) {
+        if (!req.rerun or job.status.isRunning()) return;
+        job.deinit();
+    }
+    job.* = .{};
+    job.ticket = d.submit("providers.fingerprint.start", p.ProviderFingerprintStartParams{
         .provider_id = if (req.codex_oauth) "codex_oauth" else cfg.id,
         .api = if (req.codex_oauth) "openai-responses" else cfg.api,
         .base_url = if (req.codex_oauth) "" else cfg.base_url,
@@ -1642,7 +1648,10 @@ pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintReq
         .effort = req.effort,
         .count = if (req.count == 0) 3 else req.count,
         .strict = req.strict,
-    });
+    }) catch |err| {
+        job.status = .{ .phase = "failed", .@"error" = @errorName(err) };
+        return err;
+    };
 }
 
 pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
@@ -2130,7 +2139,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .provider_oauth_cancel => |id| return d.rpc("providers.oauth.cancel", .{ .provider_id = id }),
         .provider_oauth_logout => |id| return d.rpc("providers.oauth.logout", .{ .provider_id = id }),
         .provider_fingerprint_start => |req| return startProviderFingerprint(d, req),
-        .provider_fingerprint_cancel => |job_id| return d.rpc("providers.fingerprint.cancel", p.ProviderFingerprintJobParams{ .job_id = job_id }),
+        .provider_fingerprint_status => |job_id| return data.fingerprintAction(d, job_id, false),
+        .provider_fingerprint_cancel => |job_id| return data.fingerprintAction(d, job_id, true),
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);

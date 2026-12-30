@@ -2578,15 +2578,12 @@ fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: 
         }
         if (slot.fp_in.clicked) {
             const is_codex = !item.from_custom and prov.builtin and m.equal(prov.config.id, "codex");
-            const pid = if (is_codex) "codex_oauth" else card_prov.config.id;
-            s.setFingerprintTarget(pid, model.key, item.effort, is_codex);
-            s.fingerprint_open = true;
-            try f.emit(.{ .provider_fingerprint_start = .{
+            try m.fingerprint_modal.open(f, .{
                 .provider = if (is_codex) .{ .id = "codex_oauth" } else card_prov.config,
                 .model = model.key,
                 .effort = item.effort,
                 .codex_oauth = is_codex,
-            } });
+            });
         }
     }
 
@@ -4783,6 +4780,84 @@ test "provider sidebar and details commit rapid switches in the same frame" {
         try t.expect(!ui.liquid.inFlight(tester.ctx, id("provider.rail.pill")));
         try t.expectEqual(0, tester.ctx.animationRate());
     }
+}
+
+test "the fingerprint button restores a hidden Codex round, including a result that arrived while hidden" {
+    const t = std.testing;
+    const Host = struct {
+        s: *m.SettingsState,
+        jobs: m.FingerprintJob.Map = .empty,
+        starts: usize = 0,
+        reads: usize = 0,
+        fn paint(c: *w.UiContext, view: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            for (try m.paintSettingsModal(c, view, h.s)) |act| switch (act) {
+                .provider_fingerprint_start => |req| {
+                    try t.expectEqual(h.starts != 0, req.rerun);
+                    h.starts += 1;
+                    try t.expect(req.codex_oauth);
+                    try h.jobs.put(t.allocator, req.target(), .{ .status = .{
+                        .job_id = "fp_1",
+                        .phase = "sampling",
+                        .samples = &.{.{ .index = 0, .count = 72, .expected_count = 331, .state = "streaming" }},
+                    } });
+                },
+                .provider_fingerprint_status => |job| {
+                    try t.expectEqualStrings("fp_1", job);
+                    h.reads += 1;
+                },
+                .provider_fingerprint_cancel => return error.UnexpectedCancel,
+                else => {},
+            };
+        }
+        fn click(tester: *ui.tester.Tester, key: u64) !void {
+            const r = for (tester.ctx.layout.regions.items) |item| {
+                if (item.id == key) break item.rect.intersect(item.clip);
+            } else return error.MissingButton;
+            try tester.click(r.x + r.w / 2, r.y + r.h / 2);
+            try tester.advance(16);
+            try tester.advance(250);
+        }
+    };
+    const tester = try ui.tester.Tester.init(t.allocator, 1180, 820, false);
+    defer tester.deinit();
+    tester.ctx.scheduler.reduce_motion = true;
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.show(.model_providers);
+    state.provider = providerId("codex", true);
+    state.data.runtimes = &.{.{
+        .ID = "codex",
+        .Name = "Codex",
+        .Available = true,
+        .Account = .{ .logged_in = true, .auth_method = "chatgpt" },
+        .Models = &.{.{ .id = "gpt-6.3-astra", .name = "GPT-6.3-Astra", .is_default = true }},
+    }};
+    var host = Host{ .s = &state };
+    defer host.jobs.deinit(t.allocator);
+    state.data.fingerprint_jobs = &host.jobs;
+    tester.setView(Host.paint, &host);
+    try tester.frame();
+    const button = w.childId(modelId(providerId("codex", true), "gpt-6.3-astra"), 6);
+    try Host.click(tester, button);
+    try t.expect(state.fingerprint_open);
+    for (0..3) |_| {
+        try Host.click(tester, m.id("fingerprint.close"));
+        try t.expect(!state.fingerprint_open);
+        try Host.click(tester, button);
+        try t.expect(state.fingerprint_open);
+        try t.expectEqual(72, state.fingerprintStatus().?.samples.?[0].count);
+    }
+    try t.expectEqual(1, host.starts);
+    try t.expectEqual(3, host.reads);
+    try Host.click(tester, m.id("fingerprint.close"));
+    host.jobs.getPtr(state.fingerprint_target).?.status.phase = "done";
+    try Host.click(tester, button);
+    try t.expectEqualStrings("done", state.fingerprintStatus().?.phase);
+    try t.expectEqual(1, host.starts);
+    try t.expectEqual(3, host.reads);
+    try Host.click(tester, m.id("fingerprint.rerun"));
+    try t.expectEqual(2, host.starts);
 }
 
 test "model studio grid selection glides with 2D Liquid Glass lens, supports drag-to-select, isolates child controls, and settles to 0 FPS" {

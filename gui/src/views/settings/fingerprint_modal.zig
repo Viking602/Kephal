@@ -17,32 +17,54 @@ fn textWidth(c: *w.UiContext, label: m.Str, px: f32, weight: w.FontWeight) !f32 
     return @ceil(sz.width / c.scale);
 }
 
-fn phaseLabel(s: *const m.SettingsState, phase: m.Str) m.Str {
-    if (m.equal(phase, "loading_data")) return s.local("Loading reference bank", "正在加载参考库");
-    if (m.equal(phase, "sampling")) return s.local("Sampling model", "正在采样检测");
-    if (m.equal(phase, "done")) return s.local("Completed", "检测完成");
-    if (m.equal(phase, "cancelled")) return s.local("Cancelled", "已取消");
-    if (m.equal(phase, "failed")) return s.local("Failed", "检测失败");
+const Status = pcol.ProviderFingerprintStatus;
+const Sample = pcol.ProviderFingerprintSample;
+const Candidate = pcol.ProviderFingerprintCandidate;
+
+fn phaseLabel(s: *const m.SettingsState, st: Status) m.Str {
+    if (m.equal(st.phase, "loading_data")) return s.local("Loading", "加载中");
+    if (m.equal(st.phase, "sampling")) return s.local("Sampling", "采样中");
+    if (m.equal(st.phase, "cancelled")) return s.local("Cancelled", "已取消");
+    if (m.equal(st.decision, "partial")) return s.local("Partial result", "部分结果");
+    if (m.equal(st.decision, "not_model") or m.equal(st.decision, "unscorable")) return s.local("No match", "无法评分");
+    if (m.equal(st.phase, "failed")) return s.local("Failed", "检测失败");
+    if (m.equal(st.phase, "done")) return s.local("Complete", "检测完成");
     return s.local("Ready", "就绪");
 }
 
 fn sampleStateLabel(s: *const m.SettingsState, state: m.Str) m.Str {
     if (m.equal(state, "queued")) return s.local("Queued", "排队中");
-    if (m.equal(state, "waiting")) return s.local("Waiting", "等待首字节");
-    if (m.equal(state, "streaming")) return s.local("Streaming", "接收中");
+    if (m.equal(state, "waiting")) return s.local("Waiting", "等待响应");
+    if (m.equal(state, "streaming")) return s.local("Receiving", "接收中");
     if (m.equal(state, "complete")) return s.local("Complete", "已完成");
-    if (m.equal(state, "truncated")) return s.local("Complete", "已截断完成");
+    if (m.equal(state, "truncated")) return s.local("Limit reached", "已达目标");
     if (m.equal(state, "cancelled")) return s.local("Cancelled", "已取消");
     if (m.equal(state, "failed")) return s.local("Failed", "失败");
     return state;
 }
 
-fn stateColor(pal: ui.theme.Palette, state: m.Str) w.Color {
-    if (m.equal(state, "complete") or m.equal(state, "truncated") or m.equal(state, "done")) return pal.success;
-    if (m.equal(state, "failed")) return pal.danger;
-    if (m.equal(state, "cancelled")) return pal.warning;
-    if (m.equal(state, "streaming") or m.equal(state, "waiting") or m.equal(state, "sampling") or m.equal(state, "loading_data")) return pal.accent;
-    return pal.text_subtle;
+fn issueText(s: *const m.SettingsState, err: m.Str) m.Str {
+    if (m.equal(err, "The server did not return valid JSON or SSE.") or m.equal(err, "The SSE response contains invalid JSON."))
+        return s.local("The response format is invalid. Check the provider URL and protocol.", "响应格式异常，请检查供应商地址和接口协议。");
+    if (m.equal(err, "The server returned HTML instead of a model response."))
+        return s.local("The server returned a web page. Check sign-in and proxy settings.", "服务返回了网页，请检查登录状态和代理设置。");
+    if (m.equal(err, "The server returned an empty response."))
+        return s.local("The server returned no data. Try again later.", "服务未返回数据，请稍后重试。");
+    if (m.equal(err, "The model response exceeded the size limit."))
+        return s.local("The model response was too large.", "模型返回的内容超出了大小限制。");
+    if (m.equal(err, "The model refused the request.")) return s.local("The model declined the request.", "模型拒绝了本次请求。");
+    if (m.equal(err, "FingerprintJobExpired")) return s.local("This round is no longer available. Run again to start a new one.", "本轮检测已失效，可点“重新检测”开始新一轮。");
+    if (m.equal(err, "CodexOAuthNotSignedIn")) return s.local("Sign in to Codex and try again.", "请先登录 Codex，再重新检测。");
+    if (std.mem.startsWith(u8, err, "HTTP 401:")) return s.local("HTTP 401 · Check your sign-in or API key.", "HTTP 401 · 请检查登录状态或 API 密钥。");
+    if (std.mem.startsWith(u8, err, "HTTP 403:")) return s.local("HTTP 403 · Check model access and proxy settings.", "HTTP 403 · 请检查模型权限和代理设置。");
+    if (std.mem.startsWith(u8, err, "HTTP 429:")) return s.local("HTTP 429 · Rate limited. Check your quota or try later.", "HTTP 429 · 请求受限，请检查额度或稍后重试。");
+    if (std.mem.startsWith(u8, err, "Timed out after ") or m.equal(err, "Timeout"))
+        return s.local("The model did not respond in time. Try again later.", "等待模型响应超时，请稍后重试。");
+    if (std.mem.startsWith(u8, err, "Too few valid numbers:") or std.mem.startsWith(u8, err, "No valid samples."))
+        return s.local("Not enough valid data to rank the model. Run another round.", "有效数据不足，无法评分，请重新检测。");
+    if (std.mem.startsWith(u8, err, "The response did not complete"))
+        return s.local("The response ended early. Run another round.", "响应提前结束，请重新检测。");
+    return err;
 }
 
 fn findProviderConfig(s: *const m.SettingsState, provider_id: m.Str) pcol.ProviderConfig {
@@ -54,25 +76,109 @@ fn findProviderConfig(s: *const m.SettingsState, provider_id: m.Str) pcol.Provid
     return .{ .id = provider_id };
 }
 
-fn paintProgressBar(c: *w.UiContext, r: w.Rect, frac: f32, col: w.Color) !void {
-    const pal = c.palette;
-    const clamped = std.math.clamp(frac, 0.0, 1.0);
-    const rad = r.h * 0.5;
-    try c.border(r, rad, ui.theme.surfaceFor(pal, .inset), pal.border_subtle, 1 / c.scale);
-    if (clamped > 0.005) {
-        const fw = @max(r.h, r.w * clamped);
-        try c.box(rect(r.x, r.y, @min(r.w, fw), r.h), rad, col);
+const row_h = 38;
+const header_h = 54;
+const footer_h = 64;
+const gap = 10;
+
+fn notice(a: std.mem.Allocator, s: *const m.SettingsState, st: Status) !m.Str {
+    if (m.equal(st.phase, "cancelled")) return s.local("Detection stopped. No score was calculated.", "本轮检测已取消，未进行评分。");
+    if (m.equal(st.decision, "not_model")) return s.local("The returned numbers differ from the reference patterns. No ranking is available.", "返回的数字与参考模型的规律不符，本轮未生成排名。");
+    // The service sends one error per sample. Explain a shared failure once.
+    var messages: [3]m.Str = undefined;
+    var n: usize = 0;
+    for (st.samples orelse &.{}) |sample| {
+        if (!m.equal(sample.state, "failed") or sample.@"error".len == 0) continue;
+        const msg = issueText(s, sample.@"error");
+        for (messages[0..n]) |prev| {
+            if (m.equal(prev, msg)) break;
+        } else {
+            messages[n] = msg;
+            n += 1;
+            if (n == messages.len) break;
+        }
     }
+    if (n == 1) return messages[0];
+    if (n > 1) return std.mem.join(a, "\n", messages[0..n]);
+    if (st.@"error".len != 0) return issueText(s, st.@"error");
+    if (m.equal(st.decision, "unscorable")) return s.local("Three valid samples are needed. Run another round.", "需要三份有效样本，请重新检测。");
+    return "";
+}
+
+const Dialog = struct {
+    f: *m.Frame,
+    st: Status,
+    samples: []const Sample,
+    candidates: []const Candidate,
+    ranked: bool,
+    loading: bool,
+    message: m.Str,
+    message_h: f32,
+    height: f32,
+
+    fn init(f: *m.Frame, width: f32) !Dialog {
+        const st = f.s.fingerprintStatus() orelse Status{ .phase = "loading_data" };
+        const samples = st.samples orelse &.{};
+        const ranked = !st.isRunning() and st.prediction.len != 0 and (m.equal(st.decision, "scored") or m.equal(st.decision, "partial"));
+        const candidates = st.candidates orelse &.{};
+        const shown = candidates[0..if (ranked) @min(5, candidates.len) else 0];
+        const msg = try notice(f.c.temp(), f.s, st);
+        const msg_h = try messageHeight(f.c, msg, width);
+        const loading = m.equal(st.phase, "loading_data") or (samples.len == 0 and !ranked and msg_h == 0);
+        var h: f32 = 0;
+        if (loading) h += 52 + gap;
+        if (ranked) h += 62 + gap;
+        if (samples.len > 0) h += 8 + l.num(samples.len) * row_h + gap;
+        if (msg_h > 0) h += msg_h + gap;
+        if (shown.len > 0) h += 20 + l.num(shown.len) * 26 + gap;
+        return .{
+            .f = f,
+            .st = st,
+            .samples = samples,
+            .candidates = shown,
+            .ranked = ranked,
+            .loading = loading,
+            .message = msg,
+            .message_h = msg_h,
+            .height = h - gap,
+        };
+    }
+
+    fn messageHeight(c: *w.UiContext, msg: m.Str, width: f32) !f32 {
+        if (msg.len == 0) return 0;
+        var lines = try c.text.layoutLinesReadOnly(c.temp(), msg, .{ .px = 12 * c.scale }, @max(1, (width - 26) * c.scale), .word, false);
+        defer lines.deinit();
+        return l.num(lines.get().metrics.line_count) * 18 + 4;
+    }
+};
+
+/// Showing a hidden round must never submit another set of samples.
+/// The start acknowledgement may still be in flight, with no job ID yet.
+pub fn open(f: *m.Frame, req: m.ProviderFingerprintRequest) !void {
+    const s = f.s;
+    s.setFingerprintTarget(if (req.codex_oauth) "codex_oauth" else req.provider.id, req.model, req.effort, req.codex_oauth);
+    s.fingerprint_open = true;
+    f.c.requestFrame();
+    if (s.fingerprintStatus()) |st| {
+        if (st.isRunning() and st.job_id.len != 0) try f.emit(.{ .provider_fingerprint_status = st.job_id });
+        return;
+    }
+    try f.emit(.{ .provider_fingerprint_start = req });
 }
 
 pub fn paintModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState) !void {
-    const mw = @min(@as(f32, 548), viewport.w - 24);
-    const mh = @min(@as(f32, 536), viewport.h - 24);
-    const modal_r = l.centered(viewport, mw, mh);
-    const res = try w.glassModal(c, viewport, modal_r, .{
+    const mw = @min(@as(f32, 480), viewport.w - 24);
+    if (mw <= 40 or viewport.h <= 64) return;
+    var dialog = try Dialog.init(m.Frame.get(c), mw - 40);
+    const mh = @min(40 + header_h + dialog.height + footer_h, viewport.h - 24);
+    const old = c.user_data;
+    c.user_data = &dialog;
+    defer c.user_data = old;
+    const res = try w.glassModal(c, viewport, l.centered(viewport, mw, mh), .{
         .id = m.id("provider.fingerprint.modal"),
         .open = &s.fingerprint_open,
         .radius = 14,
+        .motion = .dialog,
         .dialog_material = true,
         .content = modalContent,
     });
@@ -80,274 +186,201 @@ pub fn paintModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState) !void 
 }
 
 fn modalContent(c: *w.UiContext, r: w.Rect) !void {
-    const f = m.Frame.get(c);
+    const d: *const Dialog = @ptrCast(@alignCast(c.user_data.?));
+    const f = d.f;
     const s = f.s;
-    const pal = c.palette;
+    const st = d.st;
     const inner = r.inset(.all(20));
-
-    const st = s.data.fingerprint orelse pcol.ProviderFingerprintStatus{};
     const target_provider = m.fallback(s.fingerprintProviderId(), st.provider_id);
     const target_model = m.fallback(s.fingerprintModel(), st.model);
-    const running = st.isRunning();
-
-    // 1. Header: icon tile + title + phase pill + model/protocol subtitle
-    const badge = rect(inner.x, inner.y, 30, 30);
-    const head_col = if (m.equal(st.phase, "failed")) pal.danger else if (m.equal(st.phase, "done") and st.prediction.len > 0) pal.success else pal.accent;
-    try c.border(badge, 8, alpha(head_col, if (pal.dark) 0.18 else 0.12), alpha(head_col, 0.32), 1 / c.scale);
-    if (running) {
-        try l.loadingIcon(c, .loader_circle, l.centered(badge, 15, 15), head_col);
-    } else {
-        try c.icon(.radar, l.centered(badge, 15, 15), head_col);
-    }
-
-    const phase_txt = phaseLabel(s, st.phase);
-    const phase_w = (try textWidth(c, phase_txt, 11, .medium)) + 16;
-    const phase_r = rect(inner.right() - phase_w, inner.y + 4, phase_w, 22);
-    const phase_col = stateColor(pal, st.phase);
-    try c.border(phase_r, 11, alpha(phase_col, if (pal.dark) 0.16 else 0.11), alpha(phase_col, 0.32), 1 / c.scale);
-    try c.labelWeight(phase_r, phase_txt, 11, .medium, phase_col, true);
-
+    const codex = s.fingerprint_codex_oauth or m.equal(target_provider, "codex_oauth");
+    const provider = if (codex) "Codex OAuth" else m.fallback(target_provider, s.local("Custom provider", "自定义供应商"));
+    const api = if (m.equal(st.api, "responses")) "Responses" else st.api;
+    const line = if (api.len > 0) try f.fmt("{s}  ·  {s}  ·  {s}", .{ target_model, provider, api }) else try f.fmt("{s}  ·  {s}", .{ target_model, provider });
+    const pal = c.palette;
+    const badge = rect(inner.x, inner.y + 4, 28, 28);
+    try c.border(badge, 8, alpha(pal.accent, if (pal.dark) 0.18 else 0.10), alpha(pal.accent, 0.22), 1 / c.scale);
+    try c.icon(.radar, l.centered(badge, 16, 16), pal.accent);
+    const phase = phaseLabel(s, st);
+    const state_w = (try textWidth(c, phase, 12, .medium)) + 2;
+    const sx = inner.right() - state_w;
+    const state_color = if (m.equal(st.phase, "failed")) pal.danger else if (st.isRunning()) pal.accent else if (m.equal(st.decision, "partial")) pal.warning else if (d.ranked) pal.success else pal.text_muted;
+    if (st.isRunning()) try l.loadingIcon(c, .loader_circle, rect(sx - 19, inner.y + 3, 13, 13), state_color);
+    try c.labelStyled(rect(sx, inner.y, state_w, 19), phase, .{ .px = 12, .weight = .medium, .color = state_color, .align_x = .right });
     const tx = badge.right() + 10;
-    const tw = @max(@as(f32, 40), phase_r.x - tx - 8);
-    try c.labelWeight(rect(tx, inner.y, tw, 18), s.local("Model Fingerprint Detection", "模型指纹检测"), 15, w.numericWeight(640), pal.text, false);
+    try c.labelWeight(rect(tx, inner.y, @max(0, sx - tx - 26), 19), s.local("Model fingerprint", "模型指纹检测"), 15, w.numericWeight(640), pal.text, false);
+    try c.label(rect(tx, inner.y + 21, inner.right() - tx, 17), line, 12, pal.text_muted, false);
 
-    const prov_label = if (s.fingerprint_codex_oauth or m.equal(target_provider, "codex_oauth"))
-        s.local("Codex OAuth", "Codex OAuth")
-    else
-        m.fallback(target_provider, "Custom");
-    const sub_txt = if (st.api.len > 0 and st.reference_models > 0)
-        try f.fmt("{s} · {s} · {s} · {d} {s}", .{ prov_label, target_model, st.api, st.reference_models, s.local("refs", "参考模型") })
-    else if (st.api.len > 0)
-        try f.fmt("{s} · {s} · {s}", .{ prov_label, target_model, st.api })
-    else
-        try f.fmt("{s} · {s}", .{ prov_label, target_model });
-    try c.labelStyled(rect(tx, inner.y + 18, tw, 15), sub_txt, .{ .px = 11, .mono = true, .color = pal.text_subtle });
+    const body = rect(inner.x - 8, inner.y + header_h, inner.w + 16, @max(0, inner.h - header_h - footer_h));
+    if (!body.isEmpty()) try paintBody(d, body, target_model);
+    try paintFooter(f, inner, st, target_provider, target_model, codex);
+}
 
-    var y = inner.y + 42;
-    try c.divider(rect(inner.x, y, inner.w, 1 / c.scale));
-    y += 10;
-
-    // Reserve footer space (actions + disclaimer)
-    const footer_h: f32 = 54;
-    const body_bottom = inner.bottom() - footer_h;
-
-    // 2. Reference bank download progress (when loading_data)
-    if (m.equal(st.phase, "loading_data")) {
-        const dl_card = rect(inner.x, y, inner.w, 54);
-        try c.border(dl_card, 10, ui.theme.surfaceFor(pal, .inset), pal.border_subtle, 1 / c.scale);
-        const dl_in = dl_card.inset(.{ .left = 12, .right = 12, .top = 10, .bottom = 10 });
-        const dl_msg = if (st.total_bytes > 0) blk: {
-            const done_mb = @as(f64, @floatFromInt(st.downloaded_bytes)) / (1024.0 * 1024.0);
-            const tot_mb = @as(f64, @floatFromInt(st.total_bytes)) / (1024.0 * 1024.0);
-            break :blk try f.fmt("{s}  {d:.1} / {d:.1} MB", .{ s.local("Downloading Dubias reference bank…", "正在下载 Dubias 参考库…"), done_mb, tot_mb });
-        } else s.local("Loading Dubias reference bank…", "正在加载 Dubias 参考库…");
-        try c.labelStyled(rect(dl_in.x, dl_in.y, dl_in.w, 16), dl_msg, .{ .px = 11.5, .mono = true, .color = pal.text_muted });
-        const frac: f32 = if (st.total_bytes > 0)
-            @floatCast(@as(f64, @floatFromInt(st.downloaded_bytes)) / @as(f64, @floatFromInt(st.total_bytes)))
-        else
-            0.15;
-        try paintProgressBar(c, rect(dl_in.x, dl_in.y + 22, dl_in.w, 6), frac, pal.accent);
-        y = dl_card.bottom() + 10;
+fn paintBody(d: *const Dialog, view: w.Rect, target_model: m.Str) !void {
+    const f = d.f;
+    const s = f.s;
+    const c = f.c;
+    const pal = c.palette;
+    const st = d.st;
+    const scroll = &s.fingerprint_scroll;
+    scroll.height = d.height;
+    scroll.offset = std.math.clamp(scroll.offset, 0, @max(0, d.height - view.h));
+    var pane = try l.Pane.begin(f, view, view.w - 16, m.id("fingerprint.body"), scroll);
+    defer pane.restore();
+    if (d.loading) {
+        const r = pane.spacedRow(52, gap);
+        try l.glassCard(c, r);
+        const box = r.inset(.symmetric(12, 0));
+        const known = st.total_bytes > 0;
+        const label = if (m.equal(st.phase, "loading_data")) s.local("Loading the reference bank…", "正在加载参考库…") else s.local("Preparing samples…", "正在准备样本…");
+        if (known) {
+            const mb = try f.fmt("{d:.1} / {d:.1} MB", .{ l.num(st.downloaded_bytes) / 1048576, l.num(st.total_bytes) / 1048576 });
+            const mw = try textWidth(c, mb, 12, .medium) + 8;
+            try c.label(rect(box.x, box.y + 6, @max(0, box.w - mw - 6), 22), label, 12.5, pal.text, false);
+            try c.labelStyled(rect(box.right() - mw, box.y + 6, mw, 22), mb, .{ .px = 12, .tnum = true, .align_x = .right, .color = pal.text_muted });
+            try w.progressBar(c, rect(box.x, box.y + 34, box.w, 4), l.num(st.downloaded_bytes) / l.num(st.total_bytes), .accent);
+        } else try c.label(box, label, 12.5, pal.text_muted, false);
     }
-
-    // 3. Samples progress strip (up to 3 rows)
-    const samples = st.samples orelse &.{};
-    if (samples.len > 0 and y + 22 < body_bottom) {
-        const row_h: f32 = 28;
-        const block_h = @as(f32, @floatFromInt(samples.len)) * row_h + 12;
-        const scard = rect(inner.x, y, inner.w, block_h);
-        try c.border(scard, 10, ui.theme.surfaceFor(pal, .inset), pal.border_subtle, 1 / c.scale);
-        var sy = scard.y + 6;
-        for (samples) |smp| {
-            const sr = rect(scard.x + 10, sy, scard.w - 20, row_h);
-            const idx_lbl = try f.fmt("#{d}", .{smp.index + 1});
-            try c.labelStyled(rect(sr.x, sr.y, 24, sr.h), idx_lbl, .{ .px = 11, .mono = true, .weight = .semibold, .color = pal.text_subtle });
-
-            const s_txt = sampleStateLabel(s, smp.state);
-            const s_col = stateColor(pal, smp.state);
-            const s_w = @max(@as(f32, 62), (try textWidth(c, s_txt, 10.5, .medium)) + 12);
-            const s_pill = rect(sr.x + 26, sr.y + 4, s_w, 20);
-            try c.border(s_pill, 6, alpha(s_col, if (pal.dark) 0.14 else 0.10), alpha(s_col, 0.28), 1 / c.scale);
-            try c.labelWeight(s_pill, s_txt, 10.5, .medium, s_col, true);
-
-            // Right side: TTFT + count/expected
-            const count_txt = if (smp.expected_count > 0)
-                try f.fmt("{d}/{d}", .{ smp.count, smp.expected_count })
-            else
-                try f.fmt("{d}", .{smp.count});
-            const meta_txt = if (smp.first_byte_ms) |ttft|
-                try f.fmt("{s} · {d}ms", .{ count_txt, ttft })
-            else
-                count_txt;
-            const meta_w = @max(@as(f32, 76), (try textWidth(c, meta_txt, 10.5, .medium)) + 8);
-            try c.labelStyled(rect(sr.right() - meta_w, sr.y, meta_w, sr.h), meta_txt, .{
-                .px = 10.5,
-                .mono = true,
-                .color = pal.text_muted,
-                .align_x = .right,
-            });
-
-            // Center: progress bar or error / response_model
-            const mid_x = s_pill.right() + 10;
-            const mid_w = @max(@as(f32, 40), sr.right() - meta_w - 8 - mid_x);
-            if (smp.@"error".len > 0) {
-                try c.label(rect(mid_x, sr.y, mid_w, sr.h), smp.@"error", 11, pal.danger, false);
-            } else {
-                const frac: f32 = if (smp.expected_count > 0)
-                    @floatCast(@as(f64, @floatFromInt(smp.count)) / @as(f64, @floatFromInt(smp.expected_count)))
-                else if (m.equal(smp.state, "complete") or m.equal(smp.state, "truncated"))
-                    1.0
-                else
-                    0.0;
-                if (smp.response_model.len > 0) {
-                    const rm_y = sr.y + 2;
-                    const mismatch = target_model.len > 0 and !std.ascii.eqlIgnoreCase(smp.response_model, target_model) and std.ascii.findIgnoreCase(smp.response_model, target_model) == null;
-                    try c.labelStyled(rect(mid_x, rm_y, mid_w, 13), smp.response_model, .{
-                        .px = 10,
-                        .mono = true,
-                        .color = if (mismatch) pal.warning else pal.text_subtle,
-                    });
-                    try paintProgressBar(c, rect(mid_x, sr.y + 18, mid_w, 5), frac, s_col);
-                } else {
-                    try paintProgressBar(c, rect(mid_x, sr.y + 11, mid_w, 6), frac, s_col);
-                }
-            }
-            sy += row_h;
+    if (d.ranked) try paintVerdict(d, pane.spacedRow(62, gap));
+    if (d.samples.len > 0) {
+        const card = pane.spacedRow(8 + l.num(d.samples.len) * row_h, gap);
+        try l.glassCard(c, card);
+        for (d.samples, 0..) |sample, i| {
+            const row = rect(card.x + 13, card.y + 4 + l.num(i) * row_h, card.w - 26, row_h);
+            if (i != 0) try c.divider(rect(row.x, row.y, row.w, 1 / c.scale));
+            try paintSample(f, row, sample, target_model);
         }
-        y = scard.bottom() + 10;
     }
-
-    // 4. Verdict & Top Candidates
-    const has_ranking = st.prediction.len > 0 and (m.equal(st.decision, "scored") or m.equal(st.decision, "partial"));
-    if (has_ranking and y + 60 < body_bottom) {
-        const vcard = rect(inner.x, y, inner.w, 66);
-        const v_col = if (m.equal(st.decision, "scored")) pal.success else pal.warning;
-        try c.border(vcard, 11, alpha(v_col, if (pal.dark) 0.12 else 0.08), alpha(v_col, 0.34), 1 / c.scale);
-
-        const icon_tile = rect(vcard.x + 12, vcard.y + 12, 34, 34);
-        try c.border(icon_tile, 9, if (pal.dark) alpha(ui.theme.hex(0xffffff), 0.08) else alpha(ui.theme.hex(0xffffff), 0.85), pal.border_subtle, 1 / c.scale);
-        const slug = rich.ai_logo.catalogModelBrandSlug(st.family_prediction, st.prediction, st.prediction_name);
-        try c.brandSlug(slug, l.centered(icon_tile, 18, 18), null);
-
-        const metric_txt = if (st.probability) |prob|
-            try f.fmt("{d:.1}%", .{prob * 100.0})
-        else if (st.ranking_score) |sc|
-            try f.fmt("{d:.2}", .{sc})
-        else
-            "";
-        const mw_val = if (metric_txt.len > 0) (try textWidth(c, metric_txt, 17, .semibold)) + 12 else 0;
-        if (metric_txt.len > 0) {
-            try c.labelStyled(rect(vcard.right() - mw_val - 12, vcard.y + 10, mw_val, 22), metric_txt, .{
-                .px = 17,
-                .mono = true,
-                .weight = .semibold,
-                .color = v_col,
-                .align_x = .right,
-            });
-            const sub_metric = if (st.probability != null) s.local("Confidence", "置信度") else s.local("Partial", "部分样本");
-            try c.labelStyled(rect(vcard.right() - mw_val - 12, vcard.y + 32, mw_val, 14), sub_metric, .{
-                .px = 10,
-                .color = pal.text_subtle,
-                .align_x = .right,
-            });
-        }
-
-        const vx = icon_tile.right() + 10;
-        const vw = @max(@as(f32, 40), vcard.right() - mw_val - 20 - vx);
-        const pred_title = try f.fmt("{s}  ({s})", .{ m.fallback(st.prediction_name, st.prediction), m.fallback(st.family_prediction_name, st.family_prediction) });
-        try c.labelWeight(rect(vx, vcard.y + 10, vw, 19), pred_title, 14, .semibold, pal.text, false);
-        const ev_line = if (st.evidence_reason.len > 0) st.evidence_reason else s.local("Closest match in reference bank.", "参考库中最接近的候选模型。");
-        try c.label(rect(vx, vcard.y + 31, vw, 26), ev_line, 11, pal.text_muted, false);
-        y = vcard.bottom() + 10;
-
-        // Top 5 candidates list
-        const cands = st.candidates orelse &.{};
-        if (cands.len > 0 and y + 26 < body_bottom) {
-            try c.labelWeight(rect(inner.x, y, inner.w, 16), s.local("Top Reference Matches", "候选模型排名"), 11.5, .semibold, pal.text_muted, false);
-            y += 20;
-            const max_rows = @min(@as(usize, 5), cands.len);
-            const top_score = @max(@as(f64, 0.001), cands[0].score);
-            for (cands[0..max_rows], 0..) |cand, ci| {
-                if (y + 24 > body_bottom) break;
-                const cr = rect(inner.x, y, inner.w, 24);
-                const rank_txt = try f.fmt("{d}.", .{ci + 1});
-                try c.labelStyled(rect(cr.x, cr.y, 18, cr.h), rank_txt, .{ .px = 11, .mono = true, .color = pal.text_subtle });
-
-                const cslug = rich.ai_logo.catalogModelBrandSlug(cand.family, cand.model, cand.display_name);
-                try c.brandSlug(cslug, rect(cr.x + 20, cr.y + 5, 14, 14), null);
-
-                const score_txt = if (cand.probability) |prob|
-                    try f.fmt("{d:.2} · {d:.1}%", .{ cand.score, prob * 100.0 })
-                else
-                    try f.fmt("{d:.2}", .{cand.score});
-                const sw = @max(@as(f32, 86), (try textWidth(c, score_txt, 11, .medium)) + 6);
-                try c.labelStyled(rect(cr.right() - sw, cr.y, sw, cr.h), score_txt, .{
-                    .px = 11,
-                    .mono = true,
-                    .color = if (ci == 0) pal.text else pal.text_muted,
-                    .align_x = .right,
-                });
-
-                const bar_w: f32 = 74;
-                const bar_x = cr.right() - sw - bar_w - 10;
-                const bar_frac: f32 = if (cand.probability) |prob|
-                    @floatCast(prob)
-                else
-                    @floatCast(std.math.clamp(cand.score / top_score, 0.05, 1.0));
-                try paintProgressBar(c, rect(bar_x, cr.y + 9, bar_w, 6), bar_frac, if (ci == 0) v_col else pal.accent);
-
-                const name_x = cr.x + 40;
-                const name_w = @max(@as(f32, 40), bar_x - name_x - 8);
-                try c.labelWeight(rect(name_x, cr.y, name_w, cr.h), m.fallback(cand.display_name, cand.model), 12, if (ci == 0) .semibold else .regular, if (ci == 0) pal.text else pal.text_muted, false);
-                y += 26;
-            }
-        }
-    } else if (st.@"error".len > 0 or m.equal(st.decision, "not_model") or m.equal(st.decision, "unscorable")) {
-        const msg = m.fallback(st.@"error", m.fallback(st.evidence_reason, s.local("Could not score model replies.", "未能完成指纹评分。")));
-        const tone = if (m.equal(st.phase, "cancelled") or m.equal(st.decision, "not_model") or m.equal(st.decision, "unscorable")) pal.warning else pal.danger;
-        const box_r = rect(inner.x, y, inner.w, @min(@as(f32, 76), @max(@as(f32, 44), body_bottom - y - 4)));
-        try c.border(box_r, 10, alpha(tone, if (pal.dark) 0.14 else 0.09), alpha(tone, 0.34), 1 / c.scale);
-        try c.label(box_r.inset(.{ .left = 12, .right = 12, .top = 10, .bottom = 10 }), msg, 11.5, tone, false);
+    if (d.message_h > 0) {
+        const r = pane.spacedRow(d.message_h, gap);
+        const quiet = m.equal(st.phase, "cancelled");
+        try c.icon(if (quiet) .info else .alert_triangle, rect(r.x + 2, r.y + 4, 14, 14), if (quiet) pal.text_muted else pal.warning);
+        var line_ref = try c.text.layoutLinesReadOnly(c.temp(), d.message, .{ .px = 12 * c.scale }, @max(1, (r.w - 26) * c.scale), .word, false);
+        defer line_ref.deinit();
+        var lines = line_ref.get().*;
+        lines.line_height = 18 * c.scale;
+        try lines.emitGlyphs(c.scene, (r.x + 23) * c.scale, (r.y + 2) * c.scale, pal.text_muted);
     }
+    if (d.candidates.len > 0) try paintCandidates(d, &pane);
+    // Pane.finish includes an eight-point trailing inset.
+    pane.y = pane.start + d.height - 8;
+    try pane.finish();
+}
 
-    // 5. Footer disclaimer + action buttons
-    const disc_y = inner.bottom() - footer_h + 2;
-    try c.label(
-        rect(inner.x, disc_y, inner.w, 16),
-        s.local("Dubias ranks only known reference models; verify across multiple rounds.", "Dubias 仅在参考库已收录模型内排名，仅供参考，建议多轮复测。"),
-        10.5,
-        pal.text_subtle,
-        false,
-    );
+fn paintSample(f: *m.Frame, row: w.Rect, sample: Sample, model: m.Str) !void {
+    const c = f.c;
+    const pal = c.palette;
+    const s = f.s;
+    const failed = m.equal(sample.state, "failed");
+    const finished = m.equal(sample.state, "complete") or m.equal(sample.state, "truncated");
+    const active = m.equal(sample.state, "streaming") or m.equal(sample.state, "waiting");
+    const tone = if (failed) pal.danger else if (finished) pal.success else if (active) pal.accent else pal.text_subtle;
+    const index = try f.fmt("{s} {d}", .{ s.local("Sample", "样本"), sample.index + 1 });
+    const ix: f32 = if (s.language() == .en) 70 else 54;
+    try c.labelStyled(rect(row.x, row.y, ix - 4, row.h), index, .{ .px = 12.5, .weight = .medium, .tnum = true, .color = pal.text });
+    const status_x = row.x + ix;
+    try c.box(rect(status_x, row.y + 16, 6, 6), 3, tone);
+    const state_w: f32 = if (s.language() == .en) 88 else 62;
+    try c.label(rect(status_x + 12, row.y, state_w, row.h), sampleStateLabel(s, sample.state), 12, if (failed) pal.danger else pal.text_muted, false);
 
-    const btn_h = w.ControlMetrics.regular;
-    const actions_r = rect(inner.x, inner.bottom() - btn_h, inner.w, btn_h);
-    if (running) {
-        if (try l.dangerGlassButton(c, m.id("fingerprint.cancel"), l.column(actions_r, 0, 2, 8), s.local("Cancel detection", "取消检测"), .x, true)) {
-            try f.emit(.{ .provider_fingerprint_cancel = st.job_id });
+    const count = if (sample.expected_count > 0) try f.fmt("{d} / {d}", .{ sample.count, sample.expected_count }) else "—";
+    const meta = if (sample.first_byte_ms) |ms| try f.fmt("{s}  ·  {d} ms", .{ count, ms }) else count;
+    const wide = row.w >= 350;
+    const meta_w: f32 = if (wide and sample.first_byte_ms != null) 146 else 80;
+    try c.labelStyled(rect(row.right() - meta_w, row.y, meta_w, row.h), if (wide) meta else count, .{
+        .px = 12,
+        .tnum = true,
+        .color = pal.text_muted,
+        .align_x = .right,
+    });
+    const x = status_x + 14 + state_w;
+    const width = row.right() - meta_w - 8 - x;
+    if (width < 24) return;
+    const mismatch = sample.response_model.len > 0 and model.len > 0 and std.ascii.findIgnoreCase(sample.response_model, model) == null;
+    if (mismatch) try c.label(rect(x, row.y + 3, width, 16), sample.response_model, 11, pal.warning, false);
+    const fraction = if (sample.expected_count > 0) l.num(sample.count) / l.num(sample.expected_count) else if (finished) @as(f32, 1) else 0;
+    try w.progressBar(c, rect(x, row.y + (if (mismatch) @as(f32, 24) else 17), width, 4), fraction, if (failed) .danger else if (finished) .success else .accent);
+}
+
+fn paintVerdict(d: *const Dialog, card: w.Rect) !void {
+    const f = d.f;
+    const s = f.s;
+    const c = f.c;
+    const pal = c.palette;
+    const st = d.st;
+    try l.glassCard(c, card);
+    const slug = rich.ai_logo.catalogModelBrandSlug(st.family_prediction, st.prediction, st.prediction_name);
+    try c.brandSlug(slug, rect(card.x + 14, card.y + 21, 20, 20), null);
+    const value = if (st.probability) |prob| try f.fmt("{d:.1}%", .{prob * 100.0}) else if (st.ranking_score) |score| try f.fmt("{d:.2}", .{score}) else "";
+    const x = card.x + 45;
+    const width = @max(0, card.right() - x - 96);
+    const family = m.fallback(st.family_prediction_name, st.family_prediction);
+    const title = if (family.len == 0) s.local("Closest match", "最接近的模型") else try f.fmt("{s}  ·  {s}", .{ s.local("Closest match", "最接近的模型"), family });
+    try c.label(rect(x, card.y + 9, width, 17), title, 12, pal.text_muted, false);
+    try c.labelWeight(rect(x, card.y + 28, width, 22), m.fallback(st.prediction_name, st.prediction), 14, .semibold, pal.text, false);
+    if (value.len != 0) {
+        const caption = if (st.probability != null) s.local("Confidence", "置信度") else s.local("Score", "匹配分");
+        try c.labelStyled(rect(card.right() - 94, card.y + 9, 80, 17), caption, .{ .px = 12, .color = pal.text_muted, .align_x = .right });
+        try c.labelStyled(rect(card.right() - 94, card.y + 28, 80, 22), value, .{ .px = 16, .weight = .semibold, .tnum = true, .color = pal.text, .align_x = .right });
+    }
+}
+
+fn paintCandidates(d: *const Dialog, pane: *l.Pane) !void {
+    const f = d.f;
+    const c = f.c;
+    const pal = c.palette;
+    try c.labelWeight(pane.spacedRow(20, 0), f.s.local("Reference matches", "候选模型排名"), 12, .semibold, pal.text_muted, false);
+    for (d.candidates, 0..) |item, i| {
+        const row = pane.spacedRow(26, 0);
+        try c.labelStyled(rect(row.x + 1, row.y, 15, row.h), try f.fmt("{d}", .{i + 1}), .{ .px = 12, .tnum = true, .color = pal.text_subtle });
+        const slug = rich.ai_logo.catalogModelBrandSlug(item.family, item.model, item.display_name);
+        try c.brandSlug(slug, rect(row.x + 20, row.y + 6, 14, 14), null);
+        const score = if (item.probability) |prob| try f.fmt("{d:.2}  ·  {d:.1}%", .{ item.score, prob * 100.0 }) else try f.fmt("{d:.2}", .{item.score});
+        const ink = if (i == 0) pal.text else pal.text_muted;
+        try c.labelStyled(rect(row.right() - 110, row.y, 110, row.h), score, .{ .px = 12, .tnum = true, .color = ink, .align_x = .right });
+        const bar_w: f32 = if (row.w > 340) 80 else 0;
+        const bar_x = row.right() - 116 - bar_w;
+        if (bar_w > 0) {
+            const frac = item.probability orelse item.score / @max(0.001, d.candidates[0].score);
+            try w.progressBar(c, rect(bar_x, row.y + 11, bar_w, 4), @floatCast(frac), if (i == 0) .accent else .neutral);
         }
-        if (try l.glassButton(c, m.id("fingerprint.close"), l.column(actions_r, 1, 2, 8), s.local("Hide", "隐藏"), null, true)) {
-            s.fingerprint_open = false;
-            c.requestFrame();
-        }
-    } else {
-        const can_rerun = target_model.len > 0;
-        if (try l.accentButton(c, m.id("fingerprint.rerun"), l.column(actions_r, 0, 2, 8), s.local("Run again", "再测一轮"), .radar, can_rerun)) {
-            const cfg: pcol.ProviderConfig = if (s.fingerprint_codex_oauth)
-                .{ .id = "codex_oauth" }
-            else
-                findProviderConfig(s, target_provider);
-            try f.emit(.{ .provider_fingerprint_start = .{
-                .provider = cfg,
-                .model = target_model,
-                .effort = s.fingerprintEffort(),
-                .codex_oauth = s.fingerprint_codex_oauth,
-            } });
-        }
-        if (try l.glassButton(c, m.id("fingerprint.close"), l.column(actions_r, 1, 2, 8), s.local("Close", "关闭"), null, true)) {
-            s.fingerprint_open = false;
-            c.requestFrame();
-        }
+        try c.labelWeight(rect(row.x + 42, row.y, @max(0, bar_x - row.x - 52), row.h), m.fallback(item.display_name, item.model), 12.5, if (i == 0) .semibold else .regular, ink, false);
+    }
+}
+
+fn paintFooter(f: *m.Frame, inner: w.Rect, st: Status, provider: m.Str, model: m.Str, codex: bool) !void {
+    const c = f.c;
+    const s = f.s;
+    const hint = if (m.equal(st.decision, "partial"))
+        s.local("Confidence requires three valid samples. Only the ranking is shown.", "有效样本不足三份，仅显示排名，无法计算置信度。")
+    else if (m.equal(st.decision, "scored") and st.probability == null)
+        s.local("Calibration unavailable. Only the ranking is shown.", "缺少匹配的校准数据，仅显示排名，无法计算置信度。")
+    else if (st.reference_models > 0) blk: {
+        if (s.language() == .en) break :blk try f.fmt("Dubias compares {d} reference models. Results are estimates.", .{st.reference_models});
+        break :blk try f.fmt("Dubias 比对 {d} 个参考模型，结果仅供参考。", .{st.reference_models});
+    } else s.local("Dubias ranks models in its reference bank only.", "Dubias 仅比对参考库中已收录的模型。");
+    try c.labelStyled(rect(inner.x, inner.bottom() - footer_h, inner.w, 20), hint, .{ .px = 11.5, .tnum = true, .color = c.palette.text_subtle });
+    const height = w.ControlMetrics.regular;
+    const area = rect(inner.x, inner.bottom() - height, inner.w, height);
+    const left = l.column(area, 0, 2, 8);
+    const right = l.column(area, 1, 2, 8);
+    const running = st.isRunning();
+    if (running and try l.glassButton(c, m.id("fingerprint.cancel"), left, s.local("Cancel detection", "取消检测"), null, st.job_id.len > 0))
+        try f.emit(.{ .provider_fingerprint_cancel = st.job_id });
+    const close = if (running) s.local("Hide", "隐藏") else s.local("Close", "关闭");
+    if (if (running) try l.accentButton(c, m.id("fingerprint.close"), right, close, null, true) else try l.glassButton(c, m.id("fingerprint.close"), left, close, null, true)) {
+        s.fingerprint_open = false;
+        c.requestFrame();
+    }
+    if (!running and try l.accentButton(c, m.id("fingerprint.rerun"), right, s.local("Run again", "重新检测"), .radar, model.len > 0)) {
+        s.fingerprint_scroll = .{};
+        try f.emit(.{ .provider_fingerprint_start = .{
+            .provider = if (codex) .{ .id = "codex_oauth" } else findProviderConfig(s, provider),
+            .model = model,
+            .effort = s.fingerprintEffort(),
+            .codex_oauth = codex,
+            .rerun = true,
+        } });
     }
 }
 
@@ -366,7 +399,10 @@ test "fingerprint modal renders scored results at 0 FPS rest and handles cancel/
             defer c.user_data = old_ud;
             try paintModal(c, view, &self.state);
             for (frame.actions.items) |act| switch (act) {
-                .provider_fingerprint_start => self.started += 1,
+                .provider_fingerprint_start => |req| {
+                    try t.expect(req.rerun);
+                    self.started += 1;
+                },
                 .provider_fingerprint_cancel => self.cancelled += 1,
                 else => {},
             };
@@ -395,9 +431,14 @@ test "fingerprint modal renders scored results at 0 FPS rest and handles cancel/
 
         var host = Host{ .state = m.SettingsState.init(t.allocator) };
         defer host.state.deinit();
+        var jobs: m.FingerprintJob.Map = .empty;
+        defer jobs.deinit(t.allocator);
+        host.state.data.fingerprint_jobs = &jobs;
         host.state.setFingerprintTarget("custom-openai", "gpt-5.4", "low", false);
         host.state.fingerprint_open = true;
-        host.state.data.fingerprint = .{
+        const scored = (try jobs.getOrPut(t.allocator, host.state.fingerprint_target)).value_ptr;
+        scored.* = .{};
+        scored.status = .{
             .job_id = "fp_test",
             .phase = "done",
             .provider_id = "custom-openai",
@@ -427,11 +468,103 @@ test "fingerprint modal renders scored results at 0 FPS rest and handles cancel/
         try t.expectEqual(@as(usize, 1), host.started);
 
         // Running state exposes cancel button.
-        host.state.data.fingerprint.?.phase = "sampling";
+        scored.status.phase = "sampling";
         try tester.frame();
         const cancel = Host.region(tester.ctx, m.id("fingerprint.cancel")) orelse return error.MissingCancelButton;
         try tester.click(cancel.x + cancel.w * 0.5, cancel.y + cancel.h * 0.5);
         try tester.frame();
         try t.expectEqual(@as(usize, 1), host.cancelled);
+
+        // A mixed preview must not reserve five empty result rows. A
+        // repeated failure is explained once, in the selected language.
+        const problem = "The server did not return valid JSON or SSE.";
+        const mixed = [_]Sample{
+            .{ .index = 0, .state = "waiting", .expected_count = 314 },
+            .{ .index = 1, .state = "failed", .expected_count = 321, .@"error" = problem },
+            .{ .index = 2, .state = "failed", .expected_count = 317, .@"error" = problem },
+        };
+        host.state.setFingerprintTarget("codex_oauth", "gpt-6.3-astra", "", true);
+        const current = (try jobs.getOrPut(t.allocator, host.state.fingerprint_target)).value_ptr;
+        current.* = .{};
+        current.status = .{
+            .job_id = "fp_mixed",
+            .phase = "sampling",
+            .provider_id = "codex_oauth",
+            .model = "gpt-6.3-astra",
+            .api = "responses",
+            .reference_models = 90,
+            .samples = &mixed,
+        };
+        host.state.prefs.Language = if (sz[0] == 740) "zh-Hans" else "en";
+        try tester.moveMouse(5, 5);
+        for (std.enums.values(ui.theme.Preset)) |preset| {
+            for ([_]bool{ false, true }) |dark| {
+                tester.ctx.palette = ui.theme.palette(preset, dark);
+                try tester.advance(300);
+                const msg = try notice(t.allocator, &host.state, current.status);
+                try t.expectEqualStrings(issueText(&host.state, problem), msg);
+                if (sz[0] == 740) try t.expect(std.mem.indexOf(u8, msg, "响应") != null);
+                const body = Host.region(tester.ctx, m.id("fingerprint.body")) orelse return error.MissingBody;
+                const hide = Host.region(tester.ctx, m.id("fingerprint.close")) orelse return error.MissingHide;
+                const stop = Host.region(tester.ctx, m.id("fingerprint.cancel")) orelse return error.MissingCancel;
+                try t.expect(body.h < 180 and body.bottom() <= hide.y);
+                try t.expect(hide.h == 32 and stop.h == 32 and hide.x - stop.right() == 8);
+                try t.expect(host.state.fingerprint_scroll.offset == 0);
+            }
+        }
+        // Long upstream diagnostics scroll independently of the actions.
+        var errors = mixed;
+        errors[0].state = "failed";
+        errors[0].@"error" = comptime blk: {
+            var lines: m.Str = "";
+            for (0..36) |_| lines = lines ++ "Check the selected provider.\n";
+            break :blk lines;
+        };
+        current.status.phase = "failed";
+        current.status.samples = &errors;
+        try tester.advance(300);
+        const view = Host.region(tester.ctx, m.id("fingerprint.body")).?;
+        const close = Host.region(tester.ctx, m.id("fingerprint.close")).?;
+        try t.expect(host.state.fingerprint_scroll.height > view.h);
+        try tester.trackpad(view.x + 30, view.y + 30, 90);
+        try tester.advance(16);
+        try t.expect(host.state.fingerprint_scroll.offset > 0);
+        try t.expectEqual(close, Host.region(tester.ctx, m.id("fingerprint.close")).?);
+        current.status.phase = "sampling";
+        current.status.samples = &mixed;
+        try tester.advance(16);
+        try t.expectEqual(0, host.state.fingerprint_scroll.offset);
+        const hide = Host.region(tester.ctx, m.id("fingerprint.close")).?;
+        try tester.click(hide.x + 12, hide.y + 16);
+        try tester.frame();
+        try t.expect(!host.state.fingerprint_open);
+        try t.expectEqual(@as(usize, 1), host.cancelled);
+        // Reopen through the very same action as the model card.
+        var frame = m.Frame{ .c = tester.ctx, .s = &host.state };
+        const req = m.ProviderFingerprintRequest{ .provider = .{ .id = "codex_oauth" }, .model = "gpt-6.3-astra", .codex_oauth = true };
+        try open(&frame, req);
+        try t.expect(host.state.fingerprint_open);
+        try t.expectEqual(1, frame.actions.items.len);
+        try t.expectEqualStrings("fp_mixed", frame.actions.items[0].provider_fingerprint_status);
+        try t.expectEqual(314, host.state.fingerprintStatus().?.samples.?[0].expected_count);
+        frame.actions.clearRetainingCapacity();
+        for ([_]m.Str{ "done", "failed", "cancelled" }) |phase| {
+            current.status.phase = phase;
+            try open(&frame, req);
+            try t.expectEqual(0, frame.actions.items.len);
+            try t.expectEqualStrings(phase, host.state.fingerprintStatus().?.phase);
+        }
+        current.status = .{ .phase = "loading_data" };
+        try open(&frame, req);
+        try t.expectEqual(0, frame.actions.items.len);
+        var other = req;
+        other.effort = "high";
+        try open(&frame, other);
+        try t.expectEqual(1, frame.actions.items.len);
+        try t.expectEqualStrings("high", frame.actions.items[0].provider_fingerprint_start.effort);
+        try t.expect(host.state.fingerprintStatus() == null);
+        try open(&frame, req);
+        try t.expectEqual(1, frame.actions.items.len);
+        try t.expectEqualStrings("loading_data", host.state.fingerprintStatus().?.phase);
     }
 }

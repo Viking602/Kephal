@@ -320,6 +320,26 @@ pub const TailnetView = struct {
     }
 };
 
+/// A model card opens its latest round. Keep only the public status and
+/// routing information, never the provider's credentials or sampled text.
+pub const FingerprintJob = struct {
+    pub const Map = std.AutoHashMapUnmanaged(u64, FingerprintJob);
+
+    status: protocol.ProviderFingerprintStatus = .{ .phase = "loading_data" },
+    arena: ?std.heap.ArenaAllocator = null,
+    ticket: ?u64 = null,
+    refresh: bool = false,
+
+    pub fn key(provider: Str, model: Str, effort: Str, codex: bool) u64 {
+        const source = id(if (codex) "fingerprint.codex" else "fingerprint.provider");
+        return keyed(keyed(keyed(source, provider), model), effort);
+    }
+
+    pub fn deinit(job: *FingerprintJob) void {
+        if (job.arena) |*ar| ar.deinit();
+    }
+};
+
 pub const ProviderFingerprintRequest = struct {
     provider: protocol.ProviderConfig,
     model: Str,
@@ -327,6 +347,12 @@ pub const ProviderFingerprintRequest = struct {
     count: usize = 3,
     strict: bool = false,
     codex_oauth: bool = false,
+    /// Only the explicit rerun button may replace a finished round.
+    rerun: bool = false,
+
+    pub fn target(req: ProviderFingerprintRequest) u64 {
+        return FingerprintJob.key(if (req.codex_oauth) "codex_oauth" else req.provider.id, req.model, req.effort, req.codex_oauth);
+    }
 };
 pub const SettingsAction = union(enum) {
     close_settings,
@@ -458,6 +484,7 @@ pub const SettingsAction = union(enum) {
     provider_test_connection: protocol.ProviderConfig,
     provider_fetch_models: protocol.ProviderConfig,
     provider_fingerprint_start: ProviderFingerprintRequest,
+    provider_fingerprint_status: Str,
     provider_fingerprint_cancel: Str,
     provider_save: protocol.ProviderConfig,
     provider_delete: Str,
@@ -565,7 +592,7 @@ pub const SettingsData = struct {
     auth_jobs: []const protocol.AuthJob = &.{},
     install_status: ?protocol.InstallStatusResponse = null,
     provider_oauth: []const protocol.ProviderOAuthStatus = &.{},
-    fingerprint: ?protocol.ProviderFingerprintStatus = null,
+    fingerprint_jobs: ?*const FingerprintJob.Map = null,
     magpie_status: Str = "",
     magpie_base_url: Str = "",
     fetched_models: []const protocol.CustomModelEntry = &.{},
@@ -821,6 +848,8 @@ pub const SettingsState = struct {
     provider_confirm_delete_name: [128]u8 = @splat(0),
     provider_confirm_delete_name_len: usize = 0,
     fingerprint_open: bool = false,
+    fingerprint_target: u64 = 0,
+    fingerprint_scroll: Scroll = .{},
     fingerprint_provider_id: [128]u8 = @splat(0),
     fingerprint_provider_id_len: usize = 0,
     fingerprint_model: [256]u8 = @splat(0),
@@ -897,6 +926,9 @@ pub const SettingsState = struct {
         return s.provider_confirm_delete_name[0..s.provider_confirm_delete_name_len];
     }
     pub fn setFingerprintTarget(s: *SettingsState, provider_id: Str, model: Str, effort: Str, codex_oauth: bool) void {
+        const target = FingerprintJob.key(provider_id, model, effort, codex_oauth);
+        if (s.fingerprint_target != target) s.fingerprint_scroll = .{};
+        s.fingerprint_target = target;
         const plen = @min(provider_id.len, s.fingerprint_provider_id.len);
         @memcpy(s.fingerprint_provider_id[0..plen], provider_id[0..plen]);
         s.fingerprint_provider_id_len = plen;
@@ -907,6 +939,11 @@ pub const SettingsState = struct {
         @memcpy(s.fingerprint_effort[0..elen], effort[0..elen]);
         s.fingerprint_effort_len = elen;
         s.fingerprint_codex_oauth = codex_oauth;
+    }
+    pub fn fingerprintStatus(s: *const SettingsState) ?protocol.ProviderFingerprintStatus {
+        const jobs = s.data.fingerprint_jobs orelse return null;
+        const job = jobs.getPtr(s.fingerprint_target) orelse return null;
+        return job.status;
     }
     pub fn fingerprintProviderId(s: *const SettingsState) Str {
         return s.fingerprint_provider_id[0..s.fingerprint_provider_id_len];
