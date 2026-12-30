@@ -95,7 +95,7 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     const c = f.c;
     const s = &f.s.compose;
     // Subtle left rail tint + crisp hairline divider matching the Go/MyGo popover chrome.
-    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 12, b.ui.theme.surfaceFor(c.palette, .inset));
+    try c.box(rect(r.x + 1, r.y + 1, @max(0, r.w - 2), @max(0, r.h - 2)), 13, b.ui.theme.surfaceFor(c.palette, .inset));
     try c.divider(rect(r.right() - 1, r.y + 1, 1, @max(0, r.h - 2)));
     const labels = [_][]const u8{ f.s.tr("All models", "全部模型"), f.s.tr("Recent", "最近使用"), f.s.tr("Favorites", "收藏") };
     const keys = [_]u64{ b.id("rail.all"), b.id("rail.recent"), b.id("rail.favorites") };
@@ -630,14 +630,15 @@ const ConfigCard = struct {
         }
         try c.divider(rect(inner.x, line_y, inner.w, 1));
         const name = if (active) f.s.tr("Done", "完成") else f.s.tr("Use this config", "使用此配置");
-        const width = @min(inner.w, try b.textWidth(c, name, 11, .medium) + @as(f32, if (active) 24 else 40));
-        const btn = rect(inner.right() - width, line_y + 7, width, 25);
+        const name_w = try b.textWidth(c, name, 11.5, .medium);
+        const width = @min(inner.w, name_w + @as(f32, if (active) 24 else 40));
+        const btn = rect(inner.right() - width, line_y + 7, width, 28);
         const btn_id = b.keyId(card.key, if (active) "done" else "apply");
         const hit = try c.control(btn_id, btn, true);
         if (active) {
             const dot = b.ui.theme.hex(b.rich.ai_logo.agentSpec(rt, p.dark).accent);
-            try c.box(rect(inner.x, btn.y + 9.5, 6, 6), 3, dot);
-            try c.labelWeight(rect(inner.x + 12, btn.y, btn.x - inner.x - 18, 25), f.s.tr("Active now", "当前生效"), 10.5, .medium, p.text_subtle, false);
+            try c.box(rect(inner.x, btn.y + (btn.h - 6) * 0.5, 6, 6), 3, dot);
+            try c.labelWeight(rect(inner.x + 12, btn.y, btn.x - inner.x - 18, btn.h), f.s.tr("Active now", "当前生效"), 10.5, .medium, p.text_subtle, false);
         }
         {
             const press = try w.ButtonPress.begin(c, btn_id, hit);
@@ -658,8 +659,18 @@ const ConfigCard = struct {
                 press.light,
             );
             const ink = b.ui.glass.buttonInk(p, if (active) .glass else .accent, false);
-            if (!active) try c.icon(.check, rect(btn.x + 11, btn.y + 7, 11, 11), ink);
-            try c.labelWeight(btn.inset(.{ .left = if (active) 0 else 15 }), name, 11, .medium, ink, true);
+            if (active) {
+                try c.labelWeight(btn.inset(.symmetric(10, 0)), name, 11.5, .medium, ink, true);
+            } else {
+                const icon_s: f32 = 12;
+                const gap: f32 = 5;
+                const avail = @max(0, btn.w - 20 - icon_s - gap);
+                const tw = @min(avail, name_w);
+                const content_w = icon_s + gap + tw;
+                const start_x = btn.x + (btn.w - content_w) * 0.5;
+                try c.icon(.check, rect(start_x, btn.y + (btn.h - icon_s) * 0.5, icon_s, icon_s), ink);
+                try c.labelWeight(rect(start_x + icon_s + gap, btn.y, @min(avail + 1, tw + 1), btn.h), name, 11.5, .medium, ink, false);
+            }
         }
         if (hit.clicked) {
             if (!active) {
@@ -775,7 +786,7 @@ fn renderQuickConfig(
     const agents_bottom = agent_tray_top + tray_h;
     var desc_h = try descriptionHeight(c, models.effortDescription(f.s, ""), inner_w);
     for (row.levels) |level| desc_h = @max(desc_h, try descriptionHeight(c, models.effortDescription(f.s, level), inner_w));
-    const height = 20 + agents_bottom + 8 + 19 + effort.flowCapsuleHeight(false) + effort.modeHeight(row.levels) + 8 + desc_h + 32;
+    const height = 20 + agents_bottom + 8 + 19 + effort.flowCapsuleHeight(false) + effort.modeHeight(row.levels) + 8 + desc_h + 35;
     const popup = popupBounds(c.viewport, anchor, width, height, side);
     if (!try beginPopup(c, b.keyId(key, "popover"), popup, anchor, if (row.levels.len > 1) key else b.keyId(key, "close"), anchors)) {
         return false;
@@ -1094,9 +1105,19 @@ fn emptyProviderAction(f: *b.Frame, key: u64, r: b.R, text: []const u8, open: bo
         std.math.clamp(press.amount, 0, 1),
         press.light,
     );
-    const text_x = if (open) r.x + 12 else r.x + 27;
-    if (!open) try c.icon(.refresh_cw, rect(r.x + 11, r.y + 8.5, 11, 11), p.text_muted);
-    try c.labelWeight(rect(text_x, r.y, @max(0, r.right() - text_x - 12), r.h), text, 11.5, if (open) .medium else .regular, b.ui.glass.buttonInk(p, .glass, false), true);
+    const ink = b.ui.glass.buttonInk(p, .glass, false);
+    const weight: w.FontWeight = if (open) .medium else .regular;
+    if (open) {
+        try c.labelWeight(r.inset(.symmetric(10, 0)), text, 11.5, weight, ink, true);
+    } else {
+        const icon_s: f32 = 12;
+        const gap: f32 = 5;
+        const avail = @max(0, r.w - 20 - icon_s - gap);
+        const tw = @min(avail, try b.textWidth(c, text, 11.5, weight));
+        const start_x = r.x + (r.w - (icon_s + gap + tw)) * 0.5;
+        try c.icon(.refresh_cw, rect(start_x, r.y + (r.h - icon_s) * 0.5, icon_s, icon_s), p.text_muted);
+        try c.labelWeight(rect(start_x + icon_s + gap, r.y, @min(avail + 1, tw + 1), r.h), text, 11.5, weight, ink, false);
+    }
     return hit.clicked;
 }
 
@@ -1118,15 +1139,16 @@ fn disconnected(f: *b.Frame, area: b.R) !void {
     if (f.thread.TaskID.len != 0) return;
     const providers = f.s.tr("Model Providers", "模型与供应商");
     const detect = f.s.tr("Re-detect", "重新检测");
-    const providers_w = 22 + try b.textWidth(c, providers, 11.5, .medium);
-    const detect_w = 37 + try b.textWidth(c, detect, 11.5, .regular);
-    const left = center - (providers_w + detect_w + 6) / 2;
+    const providers_w = 24 + try b.textWidth(c, providers, 11.5, .medium);
+    const detect_w = 38 + try b.textWidth(c, detect, 11.5, .regular);
+    const gap = w.ControlMetrics.glass_gap;
+    const left = center - (providers_w + detect_w + gap) / 2;
     y += 10;
     if (try emptyProviderAction(f, b.id("model.providers"), rect(left, y, providers_w, 28), providers, true)) {
         f.s.compose.picker_open = false;
         try f.emit(.{ .switch_studio_mode = .models });
     }
-    if (try emptyProviderAction(f, b.id("model.detect"), rect(left + providers_w + 6, y, detect_w, 28), detect, false)) {
+    if (try emptyProviderAction(f, b.id("model.detect"), rect(left + providers_w + gap, y, detect_w, 28), detect, false)) {
         try f.emit(.{ .invoke_host_command = .{ .action = "refresh_runtimes" } });
     }
 }

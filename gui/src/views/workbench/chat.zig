@@ -8637,7 +8637,14 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
     defer lines.deinit();
     const line_h: f32 = 13.5 * 1.55;
     const body_h = b.num(lines.lines.items.len) * line_h;
-    var y = pane.y + (pane.h - (44 + 14 + 28 + 14 + body_h + 22 + 34)) / 2;
+    const label = f.s.tr("Open project", "打开项目");
+    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, .medium));
+    const term_label = f.s.tr("Open terminal", "打开终端");
+    const term_w = @min(width, 48.5 + try b.textWidth(c, term_label, 13, .medium));
+    const gap: f32 = w.ControlMetrics.glass_gap;
+    const side_by_side = button_w + gap + term_w <= width;
+    const btn_block_h: f32 = if (side_by_side) 36 else 36 + gap + 36;
+    var y = pane.y + (pane.h - (44 + 14 + 28 + 14 + body_h + 22 + btn_block_h)) / 2;
     try c.kephalMark(rect(cx - 44, y, 88, 44));
     y += 58;
     try c.labelWeight(rect(cx - width / 2, y, width, 28), f.s.tr("Open a local project", "打开本地项目"), 22, b.weight(650), p.text, true);
@@ -8646,12 +8653,6 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
         try c.label(rect(cx - width / 2, y, width, line_h), body[ln.from..ln.to], 13.5, p.text_muted, true);
         y += line_h;
     }
-    const label = f.s.tr("Open project", "打开项目");
-    const button_w = @min(width, 48.5 + try b.textWidth(c, label, 13, .medium));
-    const term_label = f.s.tr("Open terminal", "打开终端");
-    const term_w = @min(width, 46 + try b.textWidth(c, term_label, 13, .medium));
-    const gap: f32 = 10;
-    const side_by_side = button_w + gap + term_w <= width;
     const total_w = button_w + gap + term_w;
     const button = if (side_by_side)
         rect(cx - total_w / 2, y + 22, button_w, 36)
@@ -8706,8 +8707,8 @@ pub fn paintOpenProject(f: *b.Frame, pane: b.R) !void {
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        try c.icon(.terminal, rect(term_btn.x + 13, term_btn.y + (term_btn.h - 14.5) * 0.5, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
-        try c.labelWeight(rect(term_btn.x + 33, term_btn.y, @max(0, term_btn.w - 46), term_btn.h), term_label, 13, .medium, p.text, false);
+        try c.icon(.terminal, rect(term_btn.x + 14, term_btn.y + (term_btn.h - 14.5) * 0.5, 14.5, 14.5), if (thit.hovered) p.text else p.icon_muted);
+        try c.labelWeight(rect(term_btn.x + 34.5, term_btn.y, @max(0, term_btn.w - 48.5), term_btn.h), term_label, 13, .medium, p.text, false);
     }
     if (thit.clicked) try f.emit(.{ .set_surface = .cli });
 }
@@ -8729,7 +8730,13 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
 
     // "Switch project ⌄" sculpted Liquid Glass pill
     const sw_lbl = f.s.tr("Switch project", "切换项目");
-    const sw_w = @min(col_w * 0.65, 56 + try b.textWidth(c, sw_lbl, 12.5, .medium));
+    const sw_tw = try b.textWidth(c, sw_lbl, 12.5, .medium);
+    const sw_pad: f32 = 11;
+    const sw_icon: f32 = 13.5;
+    const sw_gap_l: f32 = 5.5;
+    const sw_gap_r: f32 = 4.5;
+    const sw_chev: f32 = 11.5;
+    const sw_w = @min(col_w * 0.65, sw_pad * 2 + sw_icon + sw_gap_l + sw_tw + sw_gap_r + sw_chev);
     const proj_r = rect(cx - sw_w / 2, y, sw_w, 30);
     const p_hit = try c.control(b.id("welcome.project"), proj_r, true);
     {
@@ -8737,9 +8744,13 @@ fn paintHeroHeader(f: *b.Frame, pane: b.R, cx: f32, col_w: f32, start_y: f32) !f
         defer press.apply(c, proj_r);
         press.trackPointer(c, proj_r);
         try b.ui.glass.paintSelectPill(c, proj_r, p_hit.hovered, false, p_hit.focused, false, press.lean(c, proj_r), std.math.clamp(press.amount, 0, 1), press.light);
-        try c.icon(.folder_git, rect(proj_r.x + 11, proj_r.y + 8.25, 13.5, 13.5), b.ui.glass.buttonInk(p, .subtle, false));
-        try c.labelWeight(rect(proj_r.x + 29, proj_r.y, @max(0, proj_r.w - 49), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
-        try c.icon(.chevron_down, rect(proj_r.right() - 19, proj_r.y + 9.25, 11.5, 11.5), b.ui.theme.withAlpha(p.text, 0.56));
+        const avail_tw = @max(0, proj_r.w - (sw_pad * 2 + sw_icon + sw_gap_l + sw_gap_r + sw_chev));
+        const shown_tw = @min(avail_tw, sw_tw);
+        const content_w = sw_icon + sw_gap_l + shown_tw + sw_gap_r + sw_chev;
+        const start_x = proj_r.x + (proj_r.w - content_w) * 0.5;
+        try c.icon(.folder_git, rect(start_x, proj_r.y + (proj_r.h - sw_icon) * 0.5, sw_icon, sw_icon), b.ui.glass.buttonInk(p, .subtle, false));
+        try c.labelWeight(rect(start_x + sw_icon + sw_gap_l, proj_r.y, @min(avail_tw + 1, shown_tw + 1), proj_r.h), sw_lbl, 12.5, .medium, p.text, false);
+        try c.icon(.chevron_down, rect(start_x + sw_icon + sw_gap_l + shown_tw + sw_gap_r, proj_r.y + (proj_r.h - sw_chev) * 0.5, sw_chev, sw_chev), b.ui.theme.withAlpha(p.text, 0.56));
     }
     if (f.s.machines.host != null) {
         try b.remote.projectMenu(f, proj_r, p_hit.clicked);
@@ -8911,10 +8922,10 @@ const WelcomeTag = struct {
     px: f32 = 11.5,
     weight: w.FontWeight,
     height: f32 = 24,
-    radius: f32 = 7,
-    padding: f32 = 8,
-    gap: f32 = 6,
-    glyph: f32 = 13,
+    radius: f32 = 12,
+    padding: f32 = 9,
+    gap: f32 = 5,
+    glyph: f32 = 12.5,
 };
 fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
     const c = f.c;
@@ -8923,7 +8934,7 @@ fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
     const model = b.composer.selection(f);
     var tags: std.ArrayList(WelcomeTag) = .empty;
     const branch = f.branchHead().name;
-    try tags.append(c.temp(), .{ .label = b.fallback(branch, f.s.tr("Local folder", "本地文件夹")), .icon = if (branch.len > 0) .git_branch else .folder, .kind = .branch, .ink = p.text_muted, .fill = p.surface, .border = p.border_subtle, .weight = .regular, .px = 12, .height = 22, .radius = 3, .gap = 5, .glyph = 12 });
+    try tags.append(c.temp(), .{ .label = b.fallback(branch, f.s.tr("Local folder", "本地文件夹")), .icon = if (branch.len > 0) .git_branch else .folder, .kind = .branch, .ink = p.text_muted, .fill = p.surface, .border = p.border_subtle, .weight = .regular, .px = 11.5, .glyph = 12 });
     const catalog = try @import("model_catalog.zig").Catalog.init(f, model, false);
     const catalog_row = catalog.find(model);
     const model_label = if (catalog_row) |m| b.fallback(m.label, m.choice.model) else model.model;
@@ -8934,11 +8945,11 @@ fn welcomeTags(f: *b.Frame, area: b.R, draw: bool) !f32 {
             const persistent = b.same(effort, "persistent");
             const highlighted = persistent or b.same(effort, "ultra");
             const accent = if (persistent) b.ui.effort_slider.persistentInk(p) else b.ui.theme.hex(if (p.dark) 0xF472B6 else 0xBE185D);
-            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = .brain, .ink = if (highlighted) accent else p.text, .border = if (highlighted) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (highlighted) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .gap = 5, .glyph = 12.5 });
+            try tags.append(c.temp(), .{ .kind = .effort, .label = @import("model_catalog.zig").effortLabel(f.s, effort), .icon = if (persistent) .infinity else .brain, .ink = if (highlighted) accent else p.text, .border = if (highlighted) b.ui.theme.withAlpha(accent, 0.4) else p.border, .fill = if (highlighted) b.ui.theme.withAlpha(accent, 0.14) else p.surface, .px = 11, .weight = b.weight(580), .glyph = 12.5 });
         }
         const perm = b.composer.findPermissionMode(b.composer.activePermissionMode(f));
         const auto = b.same(perm.id, "auto") or b.same(perm.id, "auto-accept-edits");
-        try tags.append(c.temp(), .{ .kind = .permission, .label = f.s.tr(perm.en, perm.zh), .icon = if (b.same(perm.id, "full-access")) .shield_off else perm.icon, .ink = if (auto) p.accent else p.text_muted, .border = if (auto) b.ui.theme.withAlpha(p.accent, 0.32) else p.border_subtle, .fill = if (auto) p.accent_surface else p.surface, .px = 10.5, .weight = b.weight(550), .height = 20, .radius = 10, .padding = 7, .gap = 4, .glyph = 11 });
+        try tags.append(c.temp(), .{ .kind = .permission, .label = f.s.tr(perm.en, perm.zh), .icon = if (b.same(perm.id, "full-access")) .shield_off else perm.icon, .ink = if (auto) p.accent else p.text_muted, .border = if (auto) b.ui.theme.withAlpha(p.accent, 0.32) else p.border_subtle, .fill = if (auto) p.accent_surface else p.surface, .px = 11, .weight = b.weight(550), .glyph = 12 });
     }
     if (t.Worktree.len > 0) try tags.append(c.temp(), .{ .label = t.Worktree, .kind = .worktree, .ink = p.text_subtle, .border = p.border_subtle, .fill = p.surface, .weight = .regular, .px = 11, .gap = 4, .glyph = 22 });
     var widths: [5]f32 = undefined;
@@ -10783,17 +10794,17 @@ fn measureLiveTail(f: *b.Frame, width: f32, failed_run: ?b.p.Run, has_recovery: 
 fn paintArchivedBanner(f: *b.Frame, r: b.R) !void {
     const c = f.c;
     const p = c.palette;
-    const bar = rect(r.x + 12, r.y + 6, @max(0, r.w - 24), 34);
-    try c.border(bar, 10, b.ui.theme.withAlpha(p.warning, 0.10), b.ui.theme.withAlpha(p.warning, 0.28), 1);
-    try c.icon(.archive, rect(bar.x + 11, bar.y + 10, 14, 14), p.warning);
-    if (f.s.machines.host != null) return c.labelWeight(bar.inset(.{ .left = 31 }), f.s.tr("Archived session", "已归档会话"), 12.5, .medium, p.text, false);
+    const bar = rect(r.x + 12, r.y + 4, @max(0, r.w - 24), 36);
+    try c.border(bar, 12, b.ui.theme.withAlpha(p.warning, 0.10), b.ui.theme.withAlpha(p.warning, 0.28), 1);
+    try c.icon(.archive, rect(bar.x + 12, bar.y + (bar.h - 14) / 2, 14, 14), p.warning);
+    if (f.s.machines.host != null) return c.labelWeight(bar.inset(.{ .left = 34 }), f.s.tr("Archived session", "已归档会话"), 12.5, .medium, p.text, false);
     const btn_lbl = f.s.tr("Unarchive", "取消归档");
-    const btn_w = 24 + try b.textWidth(c, btn_lbl, 12, .medium);
-    const btn_r = rect(bar.right() - btn_w - 6, bar.y + 4, btn_w, 26);
+    const btn_w = @ceil(44 + try b.textWidth(c, btn_lbl, 12, b.weight(560)));
+    const btn_r = rect(bar.right() - btn_w - 6, bar.y + (bar.h - 28) / 2, btn_w, 28);
     if ((try w.button(c, b.id("chat.unarchive"), btn_r, .{ .label = btn_lbl, .leading = .rotate_ccw, .variant = .secondary })).clicked) {
         try f.emit(.{ .unarchive_thread = .{ .ThreadID = f.thread.ID } });
     }
-    try c.labelWeight(rect(bar.x + 31, bar.y, @max(0, btn_r.x - bar.x - 38), bar.h), f.s.tr("This session is archived.", "此会话已归档，可随时恢复。"), 12.5, .medium, p.text, false);
+    try c.labelWeight(rect(bar.x + 34, bar.y, @max(0, btn_r.x - bar.x - 42), bar.h), f.s.tr("This session is archived.", "此会话已归档，可随时恢复。"), 12.5, .medium, p.text, false);
 }
 
 // The list accepts wheel events across the pane, but the messages occupy a

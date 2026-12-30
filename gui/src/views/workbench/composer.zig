@@ -870,9 +870,6 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     return restBounds(f, pane);
 }
 
-// The workspace row occupies the former 8 DIP gap and 24 DIP strip inside
-// the same lens. Keep the writing area and the top of the dock stationary.
-const workspace_footer_h: f32 = 32;
 const dock_margin: f32 = 10;
 
 pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
@@ -890,7 +887,7 @@ pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     // Cover the message column with 6 DIPs to spare per side at the rounded edges.
     const max_w: f32 = if (new_session) 660 else b.max_column_width + 12;
     const width = @min(max_w, @max(1, pane.w - 44));
-    const side_pad: f32 = if (width < 680) 11 else 15;
+    const side_pad: f32 = if (width < 660) 12 else 15;
     const target_file_h = attachmentTargetHeight(f, d.files.items, width);
     const file_h: f32 = if (s.att_visual_h > 0.5)
         s.att_visual_h
@@ -901,17 +898,15 @@ pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     const ann_h = b.chat_annotations.stripHeight(&f.s.timeline.annotations);
     const structured_h: f32 = if (d.delegations.items.len > 0 or d.skills.items.len > 0) 28 else 0;
     const handoff_h: f32 = if (crossAgentNotice(f) != null) 28 else 0;
-    const footer_h = workspaceFooterHeight(f);
-    const reserve = std.math.clamp(pane.h * 0.14, 28, workspace_footer_h + dock_margin);
-    const margin = @max(0, reserve - footer_h);
+    const margin = std.math.clamp(pane.h * 0.05, 14, 22);
     const extra_h = file_h + ann_h + structured_h + handoff_h;
-    const max_h = @max(1, pane.h - margin - footer_h);
+    const max_h = @max(1, pane.h - margin);
     // Use the same limit for the measured height and the editor's internal
     // scroll. A large font may fill the dock with fewer than eight lines.
     const metrics = w.measureEditor(f.c, &d.editor, .{ .font = .{ .px = f.s.chat_font_size }, .inline_tokens = sessionRefTokens }, @max(1, width - side_pad * 2 - 16));
     const limit = @min(max_h, if (new_session) pane.h * 0.42 else pane.h * 0.55);
     s.editor_max_lines = @intFromFloat(std.math.clamp(@floor((limit - extra_h - 80) / metrics.line_height), 1, 8));
-    const height = @min(max_h, @max(118, @ceil(metrics.height(1, s.editor_max_lines)) + 80) + extra_h) + footer_h;
+    const height = @min(max_h, @max(118, @ceil(metrics.height(1, s.editor_max_lines)) + 80) + extra_h);
 
     if (new_session) {
         const hero_top = newSessionHeroTopHeight(f);
@@ -1144,12 +1139,14 @@ test "agenticFS existing conversations retain the selector at minimum size and w
     try paint(&f, r);
     const selector = state.compose.worktree_rect;
     try t.expect(selector.w > 40 and selector.y > state.compose.editor_rect.bottom());
-    try t.expect(selector.bottom() < r.bottom());
-    try t.expectEqual(@as(f32, 470), r.bottom());
+    try t.expectEqual(state.compose.perm_rect.y, selector.y);
+    try t.expectEqual(Toolbar.height, selector.h);
+    try t.expect(selector.bottom() <= r.bottom() - 12);
+    try t.expectEqual(@as(f32, 458), r.bottom());
     _ = try c.finishFrame(false);
 }
 
-test "workspace controls share the composer lens without shifting the editor or toolbar" {
+test "workspace controls share the single-row composer lens without shifting the dock, editor or toolbar" {
     const t = std.testing;
     const c = try b.C.init(t.allocator, null);
     defer c.deinit();
@@ -1160,7 +1157,7 @@ test "workspace controls share the composer lens without shifting the editor or 
     );
     var state = try b.WorkbenchState.init(t.allocator);
     defer state.deinit();
-    var f = b.Frame{ .c = c, .s = &state, .store = &local, .snap = .{}, .project = .{ .ID = "p", .Branch = "main" }, .thread = .{ .ID = "view" } };
+    var f = b.Frame{ .c = c, .s = &state, .store = &local, .snap = .{}, .project = .{ .ID = "p", .Branch = "main" }, .thread = .{ .ID = "view", .Runtime = "codex" } };
     const pane = rect(0, 0, 652, 480);
     state.content_rect = pane;
     c.scheduler.reduce_motion = true;
@@ -1180,14 +1177,14 @@ test "workspace controls share the composer lens without shifting the editor or 
             editor = state.compose.editor_rect;
             toolbar = state.compose.perm_rect;
         }
-        try t.expectEqual(body.y, dock.y);
+        try t.expectEqual(body, dock);
         try t.expectEqual(editor, state.compose.editor_rect);
         try t.expectEqual(toolbar, state.compose.perm_rect);
         if (enabled) {
-            try t.expectEqual(body.bottom() + 32, dock.bottom());
             const selector = state.compose.worktree_rect;
-            try t.expect(selector.y > toolbar.bottom() and selector.bottom() < dock.bottom());
-            try t.expectEqual(@as(f32, 28), selector.h);
+            try t.expectEqual(toolbar.y, selector.y);
+            try t.expect(selector.x > toolbar.right() + 10);
+            try t.expectEqual(Toolbar.height, selector.h);
             var lenses: usize = 0;
             for (c.scene.items.items) |item| {
                 if (item.effect != 1 or item.blur <= 0 or item.i.rect[1] + item.i.rect[3] <= selector.y) continue;
@@ -1201,6 +1198,24 @@ test "workspace controls share the composer lens without shifting the editor or 
         }
         _ = try c.finishFrame(false);
     }
+
+    // Running with draft text must not render a steer toolbar button while keyboard Alt+Enter steer stays active.
+    try c.beginFrame(740, 560, 1, 5);
+    local.connected = true;
+    local.settings.?.value.agenticfs.?.enabled = true;
+    f.run = .{ .ID = "r1", .ThreadID = "view", .Runtime = "codex", .Kind = "agent", .State = "running" };
+    try state.compose.bind(&f);
+    try state.compose.draft().editor.setText("check changes");
+    const dock = restBounds(&f, pane);
+    state.compose.dock_rect = dock;
+    try paint(&f, dock);
+    for (c.layout.hitRegions()) |hit| {
+        try t.expect(hit.id != b.id("composer.steer"));
+    }
+    try t.expect(try intercept(&f, .enter, .{ .alt = true }));
+    try t.expectEqual(@as(usize, 1), f.actions.items.len);
+    try t.expect(f.actions.items[0] == .steer_run);
+    _ = try c.finishFrame(false);
 }
 
 test "remote session uses ordinary composer Enter, steer, stop and permission actions with scoped drafts" {
@@ -2017,12 +2032,14 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
         if (steps.levels.len == 0) {
             try c.label(rect(selector.x, y, selector.w, 20), models.effortLabel(f.s, ""), 10.5, p.text_muted, true);
         } else {
-            const ew = selector.w / b.num(steps.levels.len);
+            const gap: f32 = 4;
+            const n = b.num(steps.levels.len);
+            const ew = @max(0, (selector.w - gap * @max(@as(f32, 0), n - 1)) / n);
             for (steps.levels, steps.labels, 0..) |ef, label, i| {
-                const er = rect(selector.x + b.num(i) * ew, y, ew - 2, 20);
+                const er = rect(selector.x + b.num(i) * (ew + gap), y, ew, 22);
                 const active = b.same(level.*, ef);
                 const hit = try c.control(w.childId(w.childId(b.id("orch.effort"), ri), i), er, true);
-                try b.ui.glass.paintLiquidButton(c, er, 10, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+                try b.ui.glass.paintLiquidButton(c, er, er.h * 0.5, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
                 try c.labelWeight(er, label, 10.5, if (active) .semibold else .medium, b.ui.glass.buttonInk(p, .subtle, false), true);
                 if (hit.clicked) {
                     level.* = ef;
@@ -2364,6 +2381,8 @@ const Toolbar = struct {
         );
     }
 
+    const tool_gap: f32 = 2;
+    const workspace_div_space: f32 = 14; // 5 gap + 1 hairline + 8 gap
     const menu_pad: f32 = 54; // symmetric pad_x 10 + icon 15 + gap 5 + gap 4 + chevron 10 + pad_x 10
     fn menu(c: *b.C, r: b.R, icon: w.IconId, label: []const u8, ink: w.Color, key: u64, open: bool) !void {
         if (r.w <= height + 0.5) return c.icon(icon, centered(r, icon_size), ink);
@@ -2382,17 +2401,32 @@ const Toolbar = struct {
         try b.live_shimmer.paintDownChevron(c, glyph(r, start_x + icon_size + gap_l + tw + gap_r, chev_w), turn, ink);
     }
 
-    // Reserve each menu's hit target before fitting long model names. A compact
-    // menu keeps its icon, tooltip and popup anchor on narrow panes.
-    const Layout = struct { tier: f32, perm: f32, model: f32, option: f32 };
+    // Reserve each control's hit target before fitting long model or workspace names.
+    // Compact menus keep their icon, tooltip and popup anchor on narrow panes.
+    const Layout = struct { tier: f32, perm: f32, workspace: f32, model: f32, option: f32 };
 
-    fn fit(available: f32, tier: f32, perm: f32, model: f32, option: f32) Layout {
-        var sizes = Layout{ .tier = tier, .perm = perm, .model = @min(model, 200), .option = option };
-        const fixed = height + gap * @as(f32, if (tier > 0) 3 else 2) + @as(f32, if (option > 0) 1 else 0);
+    fn fit(available: f32, tier: f32, perm: f32, workspace: f32, model: f32, option: f32) Layout {
+        var sizes = Layout{
+            .tier = tier,
+            .perm = perm,
+            .workspace = workspace,
+            .model = @min(model, 200),
+            .option = option,
+        };
+        const left_gaps: f32 = tool_gap * @as(f32, if (tier > 0) 2 else 1);
+        const ws_fixed: f32 = if (workspace > 0) workspace_div_space else 0;
+        const opt_sep: f32 = if (option > 0) 1 else 0;
+        const fixed = height + left_gaps + ws_fixed + gap + opt_sep;
         const room = available - fixed;
-        if (tier > 0 and tier + perm + sizes.model + option > room) sizes.tier = height;
-        if (sizes.tier + perm + sizes.model + option > room) sizes.perm = height;
-        const capsule_space = room - sizes.tier - sizes.perm;
+        if (tier > 0 and tier + perm + workspace + sizes.model + option > room) sizes.tier = height;
+        if (sizes.tier + perm + workspace + sizes.model + option > room) sizes.perm = height;
+        if (workspace > 0) {
+            const ws_room = room - sizes.tier - sizes.perm - sizes.model - sizes.option;
+            if (workspace > ws_room) {
+                sizes.workspace = if (ws_room >= 64) ws_room else height;
+            }
+        }
+        const capsule_space = room - sizes.tier - sizes.perm - sizes.workspace;
         if (option > 0 and option + height > capsule_space) sizes.option = height;
         sizes.model = @max(height, @min(sizes.model, capsule_space - sizes.option));
         return sizes;
@@ -2511,30 +2545,35 @@ test "composer effort gauge and quick config use identical gradients across them
 
 test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
     const t = std.testing;
-    for ([_]f32{ 0, 71, 104 }) |tier| {
-        for ([_]f32{ 0, 72, 116 }) |option| {
-            // Width left after padding, context, steer, stop and send.
-            for ([_]f32{ 310, 350, 420, 590, 850 }) |available| {
-                const sizes = Toolbar.fit(available, tier, 120, 236, option);
-                var total = Toolbar.height + Toolbar.gap + sizes.perm + Toolbar.gap + sizes.model;
-                if (tier != 0) total += sizes.tier + Toolbar.gap;
-                if (option != 0) total += sizes.option + 1;
-                try t.expect(total <= available);
-                for ([_]f32{ sizes.tier, sizes.perm, sizes.model, sizes.option }) |width| {
-                    if (width == 0) continue;
-                    try t.expect(width >= Toolbar.height);
-                    const area = Toolbar.button(12, 24, width);
-                    const icon = Toolbar.centered(area, Toolbar.icon_size);
-                    try t.expectEqual(30, area.h);
-                    try t.expectEqual(area.h / 2, Toolbar.radius);
-                    try t.expectEqual(icon.y - area.y, area.bottom() - icon.bottom());
-                }
-                try t.expectEqual(tier > 0, sizes.tier > 0);
-                try t.expectEqual(option > 0, sizes.option > 0);
-                if (available == 850) {
-                    try t.expectEqual(tier, sizes.tier);
-                    try t.expectEqual(120, sizes.perm);
-                    try t.expectEqual(option, sizes.option);
+    for ([_]f32{ 0, Toolbar.height }) |tier| {
+        for ([_]f32{ 0, 124 }) |workspace| {
+            for ([_]f32{ 0, 72, 116 }) |option| {
+                // Width left after padding, context, stop and send.
+                for ([_]f32{ 310, 350, 420, 590, 850 }) |available| {
+                    const sizes = Toolbar.fit(available, tier, Toolbar.height, workspace, 236, option);
+                    var total = Toolbar.height + Toolbar.tool_gap + sizes.perm + Toolbar.gap + sizes.model;
+                    if (tier != 0) total += sizes.tier + Toolbar.tool_gap;
+                    if (workspace != 0) total += Toolbar.workspace_div_space + sizes.workspace;
+                    if (option != 0) total += sizes.option + 1;
+                    try t.expect(total <= available + 0.001);
+                    for ([_]f32{ sizes.tier, sizes.perm, sizes.workspace, sizes.model, sizes.option }) |width| {
+                        if (width == 0) continue;
+                        try t.expect(width >= Toolbar.height);
+                        const area = Toolbar.button(12, 24, width);
+                        const icon = Toolbar.centered(area, Toolbar.icon_size);
+                        try t.expectEqual(30, area.h);
+                        try t.expectEqual(area.h / 2, Toolbar.radius);
+                        try t.expectEqual(icon.y - area.y, area.bottom() - icon.bottom());
+                    }
+                    try t.expectEqual(tier > 0, sizes.tier > 0);
+                    try t.expectEqual(workspace > 0, sizes.workspace > 0);
+                    try t.expectEqual(option > 0, sizes.option > 0);
+                    if (available == 850) {
+                        try t.expectEqual(tier, sizes.tier);
+                        try t.expectEqual(Toolbar.height, sizes.perm);
+                        try t.expectEqual(workspace, sizes.workspace);
+                        try t.expectEqual(option, sizes.option);
+                    }
                 }
             }
         }
@@ -2621,13 +2660,22 @@ fn paintUnifiedCapsule(
         try c.border(capsule, Toolbar.radius, b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06), rim, 1);
     }
     if ((left_hit.focused or right_hit.focused) and c.focus_visible) {
-        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), capsule_ink, if (b.ui.theme.system_high_contrast) 2 else 1.5);
+        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), capsule_ink, b.ui.theme.focusRingWidth());
     }
 
-    // 2. Left zone: 18x18 circular icon badge + 13.5px brand logo + 11.5px semibold model name + rotating 10px chevron.
+    // 2. Left zone: 18x18 circular icon badge + 13.5px brand logo + 11.5px medium model name + rotating 10px chevron.
     const compact_left = r_left.w < 54;
+    const left_pad_l: f32 = 6;
+    const left_badge_s: f32 = 18;
+    const left_gap_l: f32 = 5;
+    const left_gap_r: f32 = 4;
+    const left_chev_s: f32 = 10;
+    const left_pad_r: f32 = 7;
+    const left_avail_tw = @max(0, r_left.w - (left_pad_l + left_badge_s + left_gap_l + left_gap_r + left_chev_s + left_pad_r));
+    const left_tw = if (compact_left) 0 else @min(left_avail_tw, try b.textWidth(c, model_label, 11.5, .medium));
+    const left_start_x = if (compact_left) r_left.x else r_left.x + left_pad_l + @max(0, (left_avail_tw - left_tw) * 0.5);
     {
-        const badge = if (compact_left) Toolbar.centered(r_left, 18) else Toolbar.glyph(r_left, r_left.x + 6, 18);
+        const badge = if (compact_left) Toolbar.centered(r_left, left_badge_s) else Toolbar.glyph(r_left, left_start_x, left_badge_s);
         const badge_bg = if (expired)
             p.danger_surface
         else if (p.dark)
@@ -2658,44 +2706,69 @@ fn paintUnifiedCapsule(
         }
     }
     if (!compact_left) {
-        const text_x = r_left.x + 29;
-        const chev_x = r_left.right() - 16;
-        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else capsule_ink, false);
+        const text_x = left_start_x + left_badge_s + left_gap_l;
+        const chev_x = text_x + left_tw + left_gap_r;
+        try c.labelWeight(rect(text_x, r_left.y, @min(left_avail_tw + 1, left_tw + 1), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else capsule_ink, false);
         const model_chev = try c.tweenInteractive(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else toolbarInk(p));
+        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, left_chev_s), model_chev, if (expired) p.danger else toolbarInk(p));
     }
 
-    // 3. Center 1x14 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
+    // 3. Center 1x14 vertical hairline + Right zone (Effort gauge / ∞ icon + label, or AGY Orchestrator).
     if (has_right) {
         try c.divider(rect(r_left.right(), capsule.y + (capsule.h - 14) / 2, 1, 14));
 
         if (right_w == Toolbar.height) {
             if (persistent) {
-                try c.labelWeight(r_right, "∞", 18, .medium, b.ui.effort_slider.persistentInk(p), true);
+                try c.icon(.infinity, Toolbar.centered(r_right, 16), b.ui.effort_slider.persistentInk(p));
             } else {
                 try c.runtimeBrand(selected.runtime, Toolbar.centered(r_right, Toolbar.icon_size), null);
             }
             if (right_hit.hovered) try tooltipDelayed(c, r_right, if (has_effort) effort_label else orch_label, 0.35);
             return .{ .model_clicked = left_hit.clicked, .effort_clicked = has_effort and right_hit.clicked, .orch_clicked = has_orch and right_hit.clicked };
         }
-        var zx = r_right.x + 7;
-        try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, 12), null);
-        zx += 16;
+        const right_pad_l: f32 = 8;
+        const right_pad_r: f32 = 10;
+        const brand_s: f32 = 12;
+        const right_text = if (has_effort) effort_label else orch_label;
+        const inner_w = @max(0, r_right.w - right_pad_l - right_pad_r);
 
         if (persistent) {
+            const inf_s: f32 = 16;
+            const gap: f32 = 4;
+            const fixed_w = brand_s + gap + inf_s + gap;
+            const avail_tw = @max(0, inner_w - fixed_w);
+            const tw = @min(avail_tw, try b.textWidth(c, effort_label, 11, .medium));
+            var zx = r_right.x + right_pad_l + @max(0, (avail_tw - tw) * 0.5);
             const ink = b.ui.effort_slider.persistentInk(p);
-            try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, ink, true);
-            zx += 19;
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, ink, false);
+            try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, brand_s), null);
+            zx += brand_s + gap;
+            try c.icon(.infinity, Toolbar.glyph(r_right, zx, inf_s), ink);
+            zx += inf_s + gap;
+            try c.labelWeight(rect(zx, r_right.y, @min(avail_tw + 1, tw + 1), r_right.h), effort_label, 11, .medium, ink, false);
         } else if (has_effort and current != null) {
+            const gauge_w: f32 = 14;
+            const gap: f32 = 5;
+            const fixed_w = brand_s + gap + gauge_w + gap;
+            const avail_tw = @max(0, inner_w - fixed_w);
+            const tw = @min(avail_tw, try b.textWidth(c, effort_label, 11, .medium));
+            var zx = r_right.x + right_pad_l + @max(0, (avail_tw - tw) * 0.5);
+            try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, brand_s), null);
+            zx += brand_s + gap;
             const gauge = try effortGaugeRatio(f, current.?, effort_level);
-            const track = rect(zx, r_right.y + (r_right.h - 4.5) * 0.5, 14, 4.5);
+            const track = rect(zx, r_right.y + (r_right.h - 4.5) * 0.5, gauge_w, 4.5);
             try b.ui.effort_slider.paintFlowGauge(c, b.id("composer.effort.gauge"), track, gauge.ratio, gauge.ultra);
-            zx += 19;
+            zx += gauge_w + gap;
             const eff_ink = b.ui.effort_slider.flowLevelInk(p, gauge.ultra);
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, eff_ink, false);
+            try c.labelWeight(rect(zx, r_right.y, @min(avail_tw + 1, tw + 1), r_right.h), effort_label, 11, .medium, eff_ink, false);
         } else {
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), if (has_effort) effort_label else orch_label, 11, .medium, capsule_ink, false);
+            const gap: f32 = 5;
+            const fixed_w = brand_s + gap;
+            const avail_tw = @max(0, inner_w - fixed_w);
+            const tw = @min(avail_tw, try b.textWidth(c, right_text, 11, .medium));
+            var zx = r_right.x + right_pad_l + @max(0, (avail_tw - tw) * 0.5);
+            try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, brand_s), null);
+            zx += brand_s + gap;
+            try c.labelWeight(rect(zx, r_right.y, @min(avail_tw + 1, tw + 1), r_right.h), right_text, 11, .medium, capsule_ink, false);
         }
     }
 
@@ -2756,8 +2829,43 @@ fn showWorkspaceStrip(f: *const b.Frame) bool {
     return isNewSessionCanvas(f) or workspaceSession(f);
 }
 
-fn workspaceFooterHeight(f: *const b.Frame) f32 {
-    return if (showWorkspaceStrip(f)) workspace_footer_h else 0;
+fn workspaceButtonInfo(f: *b.Frame) struct {
+    icon: w.IconId,
+    label: []const u8,
+    remote: bool,
+    is_afs: bool,
+} {
+    const active_mode = activeWorkspaceMode(f);
+    const remote = f.s.machines.host != null;
+    const is_afs = !remote and (b.same(active_mode, "agenticfs") or (b.same(active_mode, "isolated") and agenticEnabled(f)));
+    const is_wt = !remote and (b.same(active_mode, "worktree") or b.same(active_mode, "isolated") or is_afs);
+    const label = if (f.s.machines.host) |host|
+        b.fallback(host.name, host.device_id)
+    else if (is_afs)
+        b.fallback(f.thread.WorkspaceName, "AgenticFS")
+    else if (is_wt)
+        f.s.tr("Isolated worktree", "独立工作树")
+    else
+        f.s.tr("Current checkout", "当前工作副本");
+    const icon: w.IconId = if (remote) .monitor else if (is_afs) .layers else if (is_wt) .git_fork else .folder;
+    return .{ .icon = icon, .label = label, .remote = remote, .is_afs = is_afs };
+}
+
+fn workspaceTooltip(f: *b.Frame, label: []const u8, is_afs: bool, compact: bool) !?[]const u8 {
+    if (is_afs and f.thread.WorkspaceState.len > 0) {
+        const state = workspaceState(f, f.thread.WorkspaceState);
+        const status = f.s.workspace_status;
+        if (status.workspace_token.len > 0 and b.same(status.workspace_token, f.thread.WorkspaceToken)) {
+            return try std.fmt.allocPrint(f.c.temp(), "{s} · {s} · {s} {d} MiB", .{
+                label,
+                state,
+                f.s.tr("idle cache", "可回收缓存"),
+                status.cache.idle_bytes >> 20,
+            });
+        }
+        return try std.fmt.allocPrint(f.c.temp(), "{s} · {s}", .{ label, state });
+    }
+    return if (compact) label else null;
 }
 
 fn activeWorkspaceMode(f: *const b.Frame) []const u8 {
@@ -2870,30 +2978,57 @@ fn workspaceMenu(f: *b.Frame) !void {
     }
 }
 
-fn paintWorkspaceBranchStrip(f: *b.Frame, footer: b.R) !void {
+fn paintInlineWorkspaceControl(f: *b.Frame, x: f32, toolbar_y: f32, width: f32, ink: w.Color) !void {
     const c = f.c;
     const s = &f.s.compose;
     const p = c.palette;
-    try c.divider(rect(footer.x + 15, footer.y, @max(0, footer.w - 30), 1 / c.scale));
-    const strip = footer.inset(.{ .left = 11, .right = 17, .top = 2, .bottom = 2 });
-    const cy = strip.y + strip.h * 0.5;
-    const ink = b.ui.glass.buttonInk(p, .subtle, false);
-    const active_mode = activeWorkspaceMode(f);
-    const remote = f.s.machines.host != null;
-    const is_afs = !remote and (b.same(active_mode, "agenticfs") or (b.same(active_mode, "isolated") and agenticEnabled(f)));
-    const is_wt = !remote and (b.same(active_mode, "worktree") or b.same(active_mode, "isolated") or is_afs);
-    const mode_lbl = if (f.s.machines.host) |host| b.fallback(host.name, host.device_id) else if (is_afs) b.fallback(f.thread.WorkspaceName, "AgenticFS") else if (is_wt) f.s.tr("Isolated worktree", "独立工作树") else f.s.tr("Current checkout", "当前工作副本");
-    const wt_w = @min(strip.w * 0.64, 42 + try b.textWidth(c, mode_lbl, 12, b.weight(550)));
-    const wt_r = rect(strip.x, strip.y, wt_w, strip.h);
-    s.worktree_rect = wt_r;
+    const info = workspaceButtonInfo(f);
+    const ws_r = Toolbar.button(x, toolbar_y, width);
+    s.worktree_rect = ws_r;
 
-    const wt_hit = try c.control(b.id("composer.worktree"), wt_r, !remote);
-    if (wt_hit.hovered or s.worktree_open) try c.box(wt_r, 7, b.ui.glass.glassHoverBg(p));
-    if (wt_hit.focused and c.focus_visible) try c.border(wt_r, 7, @splat(0), p.focus, 1);
-    try c.icon(if (remote) .monitor else if (is_afs) .layers else if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, cy - 6.5, 13, 13), ink);
-    try c.labelWeight(rect(wt_r.x + 23, wt_r.y, @max(0, wt_r.w - 40), wt_r.h), mode_lbl, 12, b.weight(550), ink, false);
-    const wt_chev = try c.tween(b.id("composer.worktree.chev"), if (s.worktree_open) 1 else 0, 0.16, .easeOut);
-    if (!remote) try b.live_shimmer.paintDownChevron(c, rect(wt_r.right() - 16, cy - 5.75, 11.5, 11.5), wt_chev, ink);
+    const wt_hit = try c.control(b.id("composer.worktree"), ws_r, !info.remote);
+    const wt_press = try w.ButtonPress.begin(c, b.id("composer.worktree"), .{
+        .hovered = wt_hit.hovered or s.worktree_open,
+        .pressed = wt_hit.pressed,
+        .clicked = wt_hit.clicked,
+    });
+    if (!info.remote) try Toolbar.surface(c, ws_r, wt_hit, wt_press);
+    const wt_ink = if (wt_hit.hovered or s.worktree_open) b.ui.glass.buttonInk(p, .subtle, false) else ink;
+    const compact = ws_r.w <= Toolbar.height + 0.5;
+    if (compact) {
+        try c.icon(info.icon, Toolbar.centered(ws_r, Toolbar.icon_size), wt_ink);
+    } else if (info.remote) {
+        const pad_x: f32 = 10;
+        const inner = ws_r.inset(.symmetric(@min(pad_x, ws_r.w * 0.25), 0));
+        const icon_s: f32 = 14;
+        const gap_l: f32 = 5;
+        const avail_tw = @max(0, inner.w - icon_s - gap_l);
+        const tw = @min(avail_tw, try b.textWidth(c, info.label, 12, .medium));
+        const start_x = inner.x + @max(0, (inner.w - (icon_s + gap_l + tw)) * 0.5);
+        try c.icon(info.icon, Toolbar.glyph(ws_r, start_x, icon_s), wt_ink);
+        try c.labelWeight(rect(start_x + icon_s + gap_l, ws_r.y, @min(avail_tw, tw + 1), ws_r.h), info.label, 12, .medium, wt_ink, false);
+    } else {
+        const pad_x: f32 = 10;
+        const inner = ws_r.inset(.symmetric(@min(pad_x, ws_r.w * 0.25), 0));
+        const icon_s: f32 = 14;
+        const gap_l: f32 = 5;
+        const gap_r: f32 = 4;
+        const chev_w: f32 = 10;
+        const avail_tw = @max(0, inner.w - icon_s - gap_l - gap_r - chev_w);
+        const tw = @min(avail_tw, try b.textWidth(c, info.label, 12, .medium));
+        const content_w = icon_s + gap_l + tw + gap_r + chev_w;
+        const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
+        try c.icon(info.icon, Toolbar.glyph(ws_r, start_x, icon_s), wt_ink);
+        try c.labelWeight(rect(start_x + icon_s + gap_l, ws_r.y, @min(avail_tw, tw + 1), ws_r.h), info.label, 12, .medium, wt_ink, false);
+        const wt_chev = try c.tweenInteractive(b.id("composer.worktree.chev"), if (s.worktree_open) 1 else 0, 0.16, .easeOut);
+        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(ws_r, start_x + icon_s + gap_l + tw + gap_r, chev_w), wt_chev, wt_ink);
+    }
+    wt_press.apply(c, ws_r);
+    if (wt_hit.hovered and !s.worktree_open) {
+        if (try workspaceTooltip(f, info.label, info.is_afs, compact)) |tip| {
+            try tooltipDelayed(c, ws_r, tip, 0.45);
+        }
+    }
     if (wt_hit.clicked) {
         const next_open = !s.worktree_open;
         closeAllMenus(s);
@@ -2901,23 +3036,6 @@ fn paintWorkspaceBranchStrip(f: *b.Frame, footer: b.R) !void {
         if (next_open and workspaceSession(f)) {
             s.worktree_page = 0;
             try f.emit(.{ .workspace_action = .{ .kind = .status } });
-        }
-    }
-
-    const has_state = is_afs and f.thread.WorkspaceState.len > 0;
-    const branch = if (has_state) blk: {
-        const status = f.s.workspace_status;
-        const state = workspaceState(f, f.thread.WorkspaceState);
-        if (status.workspace_token.len == 0 or !b.same(status.workspace_token, f.thread.WorkspaceToken)) break :blk state;
-        break :blk try std.fmt.allocPrint(c.temp(), "{s} · {s} {d} MiB", .{ state, f.s.tr("idle cache", "可回收缓存"), status.cache.idle_bytes >> 20 });
-    } else f.branchHead().name;
-    if (branch.len > 0) {
-        const met = try c.text.measure(branch, .{ .px = 12 * c.scale, .mono = !has_state, .weight = .medium }, 0);
-        const bw = @min(strip.w * 0.36, @max(0, strip.right() - wt_r.right() - 12), 20 + @ceil(met.width / c.scale));
-        if (bw >= 30) {
-            const bx = strip.right() - bw;
-            try c.icon(if (has_state) .layers else .git_branch, rect(bx, cy - 6.5, 13, 13), ink);
-            try c.labelStyled(rect(bx + 17, strip.y, bw - 17, strip.h), branch, .{ .px = 12, .mono = !has_state, .weight = .medium, .color = ink });
         }
     }
 }
@@ -2974,10 +3092,10 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const s = &f.s.compose;
     const d = s.draft();
     const p = c.palette;
-    const footer_h = workspaceFooterHeight(f);
-    const r = dock.inset(.{ .bottom = footer_h });
+    const show_workspace = showWorkspaceStrip(f);
+    const r = dock;
 
-    const side_pad: f32 = if (r.w < 680) 11 else 15;
+    const side_pad: f32 = if (r.w < 660) 12 else 15;
     const focused = c.layout.focused == b.id("composer.editor");
     const marquee_active = focused and !f.s.dragging_files;
 
@@ -3036,7 +3154,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     d.att_had_items = has_files;
 
     const att_top = top;
-    const toolbar_y = r.bottom() - 11 - Toolbar.height;
+    const toolbar_y = r.bottom() - 12 - Toolbar.height;
     const editor_top = att_top + att_h;
     s.editor_rect = rect(r.x + side_pad, editor_top, r.w - side_pad * 2, @max(22, toolbar_y - 8 - editor_top));
     // Render editor before live attachments so newly-added attachment hit targets remain clickable on frame 0
@@ -3104,9 +3222,9 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
 
     if (c.events.items.len != 0 and bounds(f, f.s.content_rect).h != dock.h) c.requestFrame();
 
-    // 4. Bottom toolbar
-    //    LEFT:  [Attach paperclip] [Speed tier pill] [Permission mode pill]
-    //    RIGHT: [Context window pill] [Unified Model | Effort capsule] [Steer?] [Stop?] [Send circle]
+    // 4. Single-row bottom toolbar
+    //    LEFT:  [Attach] [Speed] [Perm]  (| [Workspace selector])
+    //    RIGHT: [Context pill] [Unified Model | Effort capsule] [Stop?] [Send circle]
     const selected = selection(f);
     const picker_id = b.id("model.pop");
     const full_catalog = s.picker_open or w.popoverMounted(c, picker_id) or s.effort_open;
@@ -3120,10 +3238,8 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const on_host = remote_view.host != null;
     const ready = if (on_host) remote_view.can_send and std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 else std.mem.trim(u8, d.editor.text(), " \t\r\n").len > 0 or hasStructuredDraft(d) or f.s.timeline.annotations.items.items.len > 0;
 
-    // 4a. Bottom-RIGHT actions: Send circle (30x30 r=15), Stop circle (30x30 r=15) left of Send, optional Steer.
-    const run_rt = activeRunRuntime(f);
-    const steer = (!on_host or remote_view.ready) and canSteer(f.run, run_rt) and ready and draftSteerBlock(d, run_rt) == null;
-    const pose = s.actions.sample(c, f.run != null and (!on_host or (remote_view.host.?.control and remote_view.ready)), ready, steer);
+    // 4a. Bottom-RIGHT actions: Send circle (30x30 r=15), Stop circle (30x30 r=15) left of Send.
+    const pose = s.actions.sample(c, f.run != null and (!on_host or (remote_view.host.?.control and remote_view.ready)), ready, false);
     const slot = Toolbar.height + Toolbar.gap;
     const end = r.right() - side_pad;
     const circles = pose.circles(end, toolbar_y);
@@ -3151,7 +3267,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
         if (send_hit.clicked) try submitMode(f, false);
     }
 
-    var right_x = end - slot * (1 + pose.pair);
+    const right_x = end - slot * (1 + pose.pair);
     if (circles.stop.w >= 1) {
         const cancelling = if (f.run) |run| b.same(run.State, "cancelling") else false;
         const stop_r = circles.stop;
@@ -3183,61 +3299,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
         if (stop_hit.clicked) if (f.run) |run| try f.emit(.{ .cancel_run = .{ .RunID = run.ID } });
     }
 
-    if (pose.steer > 0.001) {
-        const steer_lbl = f.s.tr("Steer", "引导");
-        const steer_tw = try b.textWidth(c, steer_lbl, 12, b.weight(540));
-        const steer_pad_x: f32 = 11;
-        const steer_gap: f32 = 5.5;
-        const steer_w = @ceil(steer_tw) + Toolbar.icon_size + steer_gap + steer_pad_x * 2;
-        const visible_w = steer_w * pose.steer;
-        const h = @min(Toolbar.height, visible_w);
-        const steer_r = rect(right_x - visible_w, toolbar_y + (Toolbar.height - h) / 2, visible_w, h);
-        const disabled = !f.store.connected or d.editor.text().len > 32 * 1024;
-        const sh = if (steer and visible_w >= Toolbar.height) try c.control(b.id("composer.steer"), steer_r, !disabled) else w.Interaction{};
-        const press = try w.ButtonPress.begin(c, b.id("composer.steer"), sh);
-        if (!disabled) press.trackPointer(c, steer_r);
-        const theme = b.ui.theme;
-        const first = c.scene.items.items.len;
-        const first_clip = c.scene.clips.items.len;
-        const radius = @min(visible_w / 2, Toolbar.radius);
-        try b.ui.glass.paintLiquidButtonEx(
-            c,
-            steer_r,
-            radius,
-            .glass,
-            sh.hovered,
-            sh.pressed,
-            sh.focused,
-            disabled,
-            press.hover,
-            press.lean(c, steer_r),
-            std.math.clamp(press.amount, 0, 1),
-            press.light,
-        );
-        // Do not draw a clipped label into a partly opened pill.
-        const label_alpha = std.math.clamp(1 - (steer_w - visible_w) / 9, 0, 1);
-        if (visible_w > 8) {
-            const size = Toolbar.icon_size * h / Toolbar.height;
-            const inner = steer_r.inset(.symmetric(@min(steer_pad_x, visible_w * 0.25), 0));
-            const avail_tw = @max(0, inner.w - size - steer_gap);
-            const tw = @min(avail_tw, steer_tw);
-            const content_w = if (label_alpha > 0) size + steer_gap + tw else size;
-            const start_x = if (label_alpha > 0) inner.x + @max(0, (inner.w - content_w) * 0.5) else steer_r.x + (visible_w - size) * 0.5;
-            const steer_ink = b.ui.glass.buttonInk(p, .glass, disabled);
-            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, start_x, size), steer_ink);
-            if (label_alpha > 0) {
-                try c.labelWeight(rect(start_x + size + steer_gap, steer_r.y, @min(avail_tw, tw + 1), steer_r.h), steer_lbl, 12, b.weight(540), theme.fade(steer_ink, label_alpha), false);
-            }
-        }
-        const opacity = @min(1, pose.steer * 2);
-        if (opacity < 1) c.scene.applyPoseAndOpacity(first, first_clip, 0, 0, 1, 1, 0, 0, opacity);
-        press.apply(c, steer_r);
-        if (sh.hovered) try tooltipDelayed(c, steer_r, steerHint(f, true), 0.35);
-        if (sh.clicked) try submitMode(f, true);
-        right_x = steer_r.x - Toolbar.gap * pose.steer;
-    }
-
-    // 4b. Measure both groups before allocating the remaining model width.
+    // 4b. Measure both groups before allocating the remaining model and workspace widths.
     const has_tiers = !on_host and current != null and current.?.service_tiers.len > 0;
     const show_speed = has_tiers or supportsSpeedRuntime(selected.runtime);
     const cur_tier = activeServiceTier(f, current);
@@ -3253,16 +3315,22 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
         const cfg = activeOrchestrator(f, try orchestratorRoles(f, current));
         break :blk try std.fmt.allocPrint(c.temp(), "{s}/{s}", .{ shortOrchToken(cfg.planner_model), shortOrchToken(cfg.executor_model) });
     } else "";
+    const ws_want: f32 = if (show_workspace) blk: {
+        const info = workspaceButtonInfo(f);
+        const pad: f32 = if (info.remote) 39 else 53; // pad_x 10*2 + icon 14 + gap 5 + (gap 4 + chev 10)
+        break :blk pad + try b.textWidth(c, info.label, 12, .medium);
+    } else 0;
 
     const tel = try b.computeSessionTelemetry(f);
     const ctx_width = try b.telemetry.contextPillWidth(f, tel);
     const ctx_space = if (ctx_width > 0) ctx_width + Toolbar.gap else 0;
     const sizes = Toolbar.fit(
         right_x - r.x - side_pad - ctx_space,
-        if (show_speed) Toolbar.menu_pad + try b.textWidth(c, tier_lbl, 12, .medium) else 0,
-        Toolbar.menu_pad + try b.textWidth(c, perm_lbl, 12, .medium),
-        48 + try b.textWidth(c, model_label, 11.5, .medium),
-        if (has_effort) 50 + try b.textWidth(c, effort_label, 11, .medium) else if (has_orch) 32 + try b.textWidth(c, orch_label, 11, .medium) else 0,
+        if (show_speed) Toolbar.height else 0,
+        Toolbar.height,
+        ws_want,
+        50 + try b.textWidth(c, model_label, 11.5, .medium),
+        if (has_effort) 54 + try b.textWidth(c, effort_label, 11, .medium) else if (has_orch) 35 + try b.textWidth(c, orch_label, 11, .medium) else 0,
     );
     const capsule_w = sizes.model + (if (has_effort or has_orch) sizes.option + 1 else 0);
     const capsule_r = Toolbar.button(right_x - capsule_w, toolbar_y, capsule_w);
@@ -3325,7 +3393,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     }
     if (!has_orch) s.orch_open = false;
 
-    // 4c. The leading controls use the same geometry in every interaction state.
+    // 4c. Compact leading icon controls + inline workspace selector.
     const attach_r = Toolbar.button(r.x + side_pad, toolbar_y, Toolbar.height);
     const att_hit = try c.control(b.id("composer.attach"), attach_r, !on_host);
     const attach_press = try w.ButtonPress.begin(c, b.id("composer.attach"), att_hit);
@@ -3335,7 +3403,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     attach_press.apply(c, attach_r);
     if (att_hit.hovered) try tooltipDelayed(c, attach_r, f.s.tr("Attach files", "添加附件（支持多选）"), 0.5);
     if (att_hit.clicked) try f.emit(.pick_attachments);
-    var left_x = attach_r.right() + Toolbar.gap;
+    var left_x = attach_r.right() + Toolbar.tool_gap;
 
     if (show_speed) {
         const kind = classifySpeedTier(tier_opt.tier, tier_opt.name);
@@ -3352,13 +3420,20 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
         };
         try Toolbar.menu(c, tr_r, t_icon, tier_lbl, t_ink, b.id("composer.tier.chev"), s.tier_open);
         tier_press.apply(c, tr_r);
-        if (t_hit.hovered and !s.tier_open) try tooltipDelayed(c, tr_r, if (sizes.tier == Toolbar.height) tier_lbl else localizedSpeedSubtitle(f.s, kind, tier_opt.description), 0.5);
+        if (t_hit.hovered and !s.tier_open) {
+            const tip = try std.fmt.allocPrint(c.temp(), "{s}: {s} · {s}", .{
+                f.s.tr("Speed", "速度"),
+                tier_lbl,
+                localizedSpeedSubtitle(f.s, kind, tier_opt.description),
+            });
+            try tooltipDelayed(c, tr_r, tip, 0.35);
+        }
         if (t_hit.clicked and has_tiers) {
             const next_open = !s.tier_open;
             closeAllMenus(s);
             s.tier_open = next_open;
         }
-        left_x = tr_r.right() + Toolbar.gap;
+        left_x = tr_r.right() + Toolbar.tool_gap;
     } else {
         s.tier_open = false;
         s.tier_rect = .{};
@@ -3372,16 +3447,21 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     const p_ink = if (p_hit.hovered or s.perm_open) b.ui.glass.buttonInk(p, .subtle, false) else ink;
     try Toolbar.menu(c, pr, pm.icon, perm_lbl, p_ink, b.id("composer.perm.chev"), s.perm_open);
     perm_press.apply(c, pr);
-    if (p_hit.hovered and !s.perm_open and sizes.perm == Toolbar.height) try tooltipDelayed(c, pr, perm_lbl, 0.35);
+    if (p_hit.hovered and !s.perm_open) {
+        const tip = try std.fmt.allocPrint(c.temp(), "{s}: {s}", .{ f.s.tr("Permissions", "权限"), perm_lbl });
+        try tooltipDelayed(c, pr, tip, 0.35);
+    }
     if (p_hit.clicked) {
         const next_open = !s.perm_open;
         closeAllMenus(s);
         s.perm_open = next_open;
     }
+    left_x = pr.right();
 
-    // The footer follows the dock's pose, including its hit targets.
-    if (footer_h > 0) {
-        try paintWorkspaceBranchStrip(f, rect(dock.x, r.bottom(), dock.w, footer_h));
+    if (show_workspace and sizes.workspace > 0) {
+        const div_x = left_x + 5;
+        try c.divider(rect(div_x, toolbar_y + (Toolbar.height - 14) * 0.5, 1 / c.scale, 14));
+        try paintInlineWorkspaceControl(f, div_x + 9, toolbar_y, sizes.workspace, ink);
     } else {
         s.worktree_rect = .{};
         s.worktree_open = false;
@@ -3444,7 +3524,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
             c.requestFrame();
         }
     }
-    if (footer_h > 0 and (s.worktree_open or w.popoverMounted(c, b.id("composer.worktree.menu")))) try workspaceMenu(f);
+    if (show_workspace and (s.worktree_open or w.popoverMounted(c, b.id("composer.worktree.menu")))) try workspaceMenu(f);
     if (s.effort_open and has_effort) {
         const eff_catalog = if (full_catalog) catalog else try models.Catalog.init(f, selected, true);
         try picker.quickConfigPopover(f, eff_catalog, current.?, s.effort_rect);
@@ -3629,4 +3709,116 @@ test "composer circles share space without overlapping on rapid draft and run ch
     try t.expect(full.steer == 1 and full.stop == 1 and full.pair == 1);
     try t.expectEqual(0, c.animationRate());
     _ = try c.finishFrame(false);
+}
+
+test "composer persistent infinity icon stays vertically centered on the capsule and brand axis" {
+    const t = std.testing;
+    const theme = b.ui.theme;
+    const View = struct {
+        f: *b.Frame,
+        row: models.Row,
+        compact_right: bool = false,
+        fn draw(c: *b.C, area: b.R) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            self.f.c = c;
+            try c.box(area, 0, c.palette.canvas);
+            const left_w: f32 = 148;
+            const right_w: f32 = if (self.compact_right) Toolbar.height else 84;
+            _ = try paintUnifiedCapsule(
+                self.f,
+                Toolbar.button(16, 20, left_w + 1 + right_w),
+                left_w,
+                right_w,
+                self.row.choice,
+                self.row,
+                self.row.label,
+                true,
+                false,
+                "persistent",
+                "持续",
+                "",
+            );
+        }
+    };
+    const tester = try b.ui.tester.Tester.init(t.allocator, 320, 72, true);
+    defer tester.deinit();
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    var f = b.Frame{ .c = tester.ctx, .s = &work, .store = &store, .snap = .{} };
+    const row = models.Row{
+        .choice = .{ .runtime = "codex", .model = "gpt-6.3-astra" },
+        .label = "GPT-6.3-Astra",
+        .levels = &.{ "low", "medium", "high", "persistent" },
+    };
+    var view = View{ .f = &f, .row = row };
+    tester.setView(View.draw, &view);
+    tester.ctx.scheduler.reduce_motion = true;
+    const cap_mid_y: f32 = 20 + Toolbar.height * 0.5;
+    for ([_]bool{ false, true }) |compact| {
+        view.compact_right = compact;
+        for (std.enums.values(theme.Preset)) |preset| {
+            for ([_]bool{ false, true }) |dark| {
+                tester.ctx.palette = theme.palette(preset, dark);
+                try tester.advance(16);
+                // Verify the emitted vector icon quads inside the right segment are centered on cap_mid_y.
+                const r_right = work.compose.effort_rect;
+                var inf_rect: ?b.R = null;
+                var brand_rect: ?b.R = null;
+                for (tester.ctx.scene.items.items) |item| {
+                    const q = item.i.rect;
+                    const ix = q[0];
+                    const iy = q[1];
+                    const iw = q[2];
+                    const ih = q[3];
+                    if (ix < r_right.x - 0.5 or ix + iw > r_right.right() + 0.5) continue;
+                    if (@abs(iw - 12) < 0.2 and @abs(ih - 12) < 0.2) brand_rect = rect(ix, iy, iw, ih);
+                    if (@abs(iw - 16) < 0.2 and @abs(ih - 16) < 0.2) inf_rect = rect(ix, iy, iw, ih);
+                }
+                const inf = inf_rect orelse return error.MissingInfinityIcon;
+                try t.expectApproxEqAbs(cap_mid_y, inf.y + inf.h * 0.5, 0.01);
+                if (!compact) {
+                    const br = brand_rect orelse return error.MissingBrandIcon;
+                    try t.expectApproxEqAbs(cap_mid_y, br.y + br.h * 0.5, 0.01);
+                    try t.expectApproxEqAbs(br.y + br.h * 0.5, inf.y + inf.h * 0.5, 0.01);
+                    try t.expect(inf.x >= br.right() + 3.9);
+                }
+                // Verify GPU-rendered ink vertical centroid of the infinity icon matches cap_mid_y within 0.5px.
+                const pixels = try tester.readbackBGRA(t.allocator);
+                defer t.allocator.free(pixels);
+                const ink = b.ui.effort_slider.persistentInk(tester.ctx.palette);
+                const tr = ink[0] * 255.0;
+                const tg = ink[1] * 255.0;
+                const tb = ink[2] * 255.0;
+                const x0: usize = @intFromFloat(@floor(inf.x));
+                const x1: usize = @intFromFloat(@ceil(inf.right()));
+                const y0: usize = @intFromFloat(@floor(inf.y));
+                const y1: usize = @intFromFloat(@ceil(inf.bottom()));
+                // Sample local background right above the icon inside the capsule.
+                const bg_idx = ((y0 * 320) + (x0 + x1) / 2) * 4;
+                const bg_b: f32 = @floatFromInt(pixels[bg_idx]);
+                const bg_g: f32 = @floatFromInt(pixels[bg_idx + 1]);
+                const bg_r: f32 = @floatFromInt(pixels[bg_idx + 2]);
+                var w_sum: f32 = 0;
+                var y_sum: f32 = 0;
+                for (y0..y1) |py| {
+                    for (x0..x1) |px| {
+                        const idx = (py * 320 + px) * 4;
+                        const pb: f32 = @floatFromInt(pixels[idx]);
+                        const pg: f32 = @floatFromInt(pixels[idx + 1]);
+                        const pr: f32 = @floatFromInt(pixels[idx + 2]);
+                        const dist_bg = @abs(pr - bg_r) + @abs(pg - bg_g) + @abs(pb - bg_b);
+                        const dist_ink = @abs(pr - tr) + @abs(pg - tg) + @abs(pb - tb);
+                        if (dist_bg > 18 and dist_ink < dist_bg * 3.5) {
+                            w_sum += dist_bg;
+                            y_sum += (@as(f32, @floatFromInt(py)) + 0.5) * dist_bg;
+                        }
+                    }
+                }
+                try t.expect(w_sum > 200);
+                try t.expectApproxEqAbs(cap_mid_y, y_sum / w_sum, 0.5);
+            }
+        }
+    }
 }

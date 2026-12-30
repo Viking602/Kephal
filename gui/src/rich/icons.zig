@@ -257,6 +257,7 @@ pub const IconId = enum {
     sheet,
     scissors,
     clipboard,
+    infinity,
 };
 
 /// Coordinates, dimensions, radii and stroke widths are unsigned quarter units.
@@ -546,6 +547,16 @@ const shapes = struct {
     const opencode = [_]Command{ rect(4, 3, 16, 18), rect(8, 7, 8, 10) };
     const scissors = [_]Command{ circle(6, 6, 3), circle(6, 18, 3), move(20, 4), line(8, 16), move(14, 14), line(20, 20), move(8, 8), line(12, 12) };
     const clipboard = [_]Command{ rect(8, 2, 8, 4), move(16, 4), line(18, 4), quad(20, 4, 20, 6), line(20, 20), quad(20, 22, 18, 22), line(6, 22), quad(4, 22, 4, 20), line(4, 6), quad(4, 4, 6, 4), line(8, 4) };
+    const infinity = [_]Command{
+        width(2),
+        move(6.75, 15.75),
+        cubic(11, 15.75, 13, 8.25, 17.25, 8.25),
+        cubic(19.25, 8.25, 21, 10, 21, 12),
+        cubic(21, 14, 19.25, 15.75, 17.25, 15.75),
+        cubic(13, 15.75, 11, 8.25, 6.75, 8.25),
+        cubic(4.75, 8.25, 3, 10, 3, 12),
+        cubic(3, 14, 4.75, 15.75, 6.75, 15.75),
+    };
 };
 
 pub fn geometry(id: IconId) []const Command {
@@ -724,6 +735,7 @@ fn iconSvg(comptime id: IconId) []const u8 {
         .message_circle => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M7.9 20A9 9 0 1 0 4 16.1L2 22Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
         .scissors => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><circle cx=\"6\" cy=\"6\" r=\"3\" stroke=\"currentColor\" stroke-width=\"2\"/><circle cx=\"6\" cy=\"18\" r=\"3\" stroke=\"currentColor\" stroke-width=\"2\"/><path d=\"M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
         .clipboard => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><rect width=\"8\" height=\"4\" x=\"8\" y=\"2\" rx=\"1\" ry=\"1\" stroke=\"currentColor\" stroke-width=\"2\"/><path d=\"M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
+        .infinity => "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\"><path d=\"M6.75 15.75C11.1 15.75 12.9 8.25 17.25 8.25A3.75 3.75 0 0 1 17.25 15.75C12.9 15.75 11.1 8.25 6.75 8.25A3.75 3.75 0 0 0 6.75 15.75Z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
         .star_filled => filled(.star),
         .sparkles_filled => filled(.sparkles),
         .menu => kubai.svgData(.align_left),
