@@ -5769,10 +5769,9 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
-            if (has_workspace_mcp and std.mem.eql(u8, rt, "agy") and
-                !session_handoff.isPureControlSlashCommand(original))
-            {
-                const informed = std.mem.concat(a, u8, &.{ skills.live_notice, spec.prompt }) catch null;
+            const skill_notice = spec.skill_plan.promptNotice(rt);
+            if (has_workspace_mcp and skill_notice.len > 0 and !session_handoff.isPureControlSlashCommand(original)) {
+                const informed = std.mem.concat(a, u8, &.{ skill_notice, spec.prompt }) catch null;
                 if (informed) |prompt| {
                     if (expanded) |prev| a.free(prev);
                     expanded = prompt;

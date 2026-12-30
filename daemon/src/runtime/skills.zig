@@ -14,10 +14,18 @@ pub const Plan = struct {
     allowed_files: []const Str = &.{},
     restricted: bool = false,
     isolate_agy: bool = false,
+    name_conflict: bool = false,
 
     pub fn denies(self: Plan, name: Str) bool {
         for (self.denied_names) |blocked| if (std.ascii.eqlIgnoreCase(blocked, name)) return true;
         return false;
+    }
+
+    pub fn promptNotice(self: Plan, runtime: Str) Str {
+        if (std.mem.eql(u8, runtime, "agy")) return live_notice;
+        if (self.name_conflict and !std.mem.eql(u8, runtime, "dim"))
+            return "<kephal_skills>\n" ++ conflict_notice ++ "\n</kephal_skills>\n\n";
+        return "";
     }
 
     pub fn appendPiArgs(self: Plan, a: Allocator, argv: *std.ArrayList(Str)) !void {
@@ -78,10 +86,10 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
     var names: std.StringArrayHashMapUnmanaged(void) = .empty;
     var allowed: std.ArrayList(Str) = .empty;
     var enabled_names: std.StringArrayHashMapUnmanaged(void) = .empty;
-    for (try ext.discoverSkillItems(a, &settings, home, root, .paths)) |sk| {
+    const items = try ext.discoverSkillItems(a, &settings, home, root, .paths);
+    for (items) |sk| {
         if (ext.skillEnabled(sk, project, rt)) {
             if (pi) try allowed.append(a, sk.skill_file);
-            if (dim) try addName(a, &enabled_names, try manifestName(a, sk));
             continue;
         }
         try denied.add(a, sk.skill_file);
@@ -92,6 +100,21 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
         }
     }
     if (denied.files.count() == 0) return .{};
+    // A name-only loader cannot select one copy without also authorizing
+    // a disabled namesake. The path-scoped catalog remains authoritative.
+    var name_conflict = false;
+    if (by_name) {
+        for (names.keys()) |name| try denied.names.put(a, try std.ascii.allocLowerString(a, name), {});
+        for (items) |sk| {
+            if (!ext.skillEnabled(sk, project, rt)) continue;
+            const name = try manifestName(a, sk);
+            if (denied.names.contains(try std.ascii.allocLowerString(a, name))) {
+                name_conflict = true;
+            } else if (dim and !std.mem.startsWith(u8, name, "__")) {
+                try addName(a, &enabled_names, name);
+            }
+        }
+    }
     if (pi and !settings.clean_startup) {
         // Pi disables all discovery in --no-skills mode. Restore its own
         // project and user roots when the user has opted into host skills.
@@ -106,6 +129,7 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
     var fp = std.hash.Wyhash.init(0);
     const isolate_agy = agy and settings.clean_startup;
     if (isolate_agy) fp.update("isolated");
+    if (name_conflict) fp.update("name-conflict");
     fp.update(config);
     for ([_][]const Str{ denied.files.keys(), names.keys(), allowed.items, enabled_names.keys() }) |list| {
         for (list) |item| {
@@ -121,6 +145,7 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
         .allowed_files = allowed.items,
         .allowed_names = enabled_names.keys(),
         .isolate_agy = isolate_agy,
+        .name_conflict = name_conflict,
     };
 }
 
@@ -136,10 +161,11 @@ pub const live_notice =
 /// Dim stores the native skill list at session creation. Tag only filtered
 /// sessions, so removing the last restriction also restores native discovery.
 pub const dim_prefix = "<kephal_skills revision=\"";
+const conflict_notice = "An enabled skill shares a name with a disabled copy. Native selection by that name is unavailable. Recheck skill_catalog and use only the exact enabled path it returns.";
 
 pub fn dimNotice(a: Allocator, plan: Plan) !?Str {
     if (!plan.restricted) return null;
-    return try std.fmt.allocPrint(a, dim_prefix ++ "{x}\">\nCheck Kephal's skill_catalog immediately before using shared, project or managed skills. Ignore unavailable skills even when present in history.\n</kephal_skills>", .{plan.fingerprint});
+    return try std.fmt.allocPrint(a, dim_prefix ++ "{x}\">\nCheck Kephal's skill_catalog immediately before using shared, project or managed skills. Ignore unavailable skills even when present in history.\n{s}</kephal_skills>", .{ plan.fingerprint, if (plan.name_conflict) conflict_notice ++ "\n" else "" });
 }
 
 const Rule = struct {
@@ -221,6 +247,37 @@ test "Codex skill exclusions follow the saved switch, project and runtime withou
     const other = (try resolve(a, dir, override, home, wt, wt, "codex")).codex_config;
     const global = try std.json.parseFromSliceLeaky(@TypeOf(parsed), a, other, .{});
     try t.expectEqual(@as(usize, 3), global.skills.config.len);
+}
+
+test "skill switches preserve path identity and flag ambiguous native names" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Str{ "home/.agents/skills/shared-copy", "project/.agents/skills/project-copy" }) |dir| {
+        try tmp.dir.createDirPath(t.io, dir);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fs.path.join(a, &.{ dir, "SKILL.md" }), .data = "---\nname: review\n---\n" });
+    }
+    const home = try tmp.dir.realPathFileAlloc(t.io, "home", a);
+    const project = try tmp.dir.realPathFileAlloc(t.io, "project", a);
+    const saved =
+        \\{"shared_skill_overrides":{"shared:shared-copy":{"disabled":true}}}
+    ;
+    const pi = try resolve(a, ":memory:", saved, home, project, project, "pi");
+    try t.expectEqual(1, pi.allowed_files.len);
+    try t.expect(std.mem.indexOf(u8, pi.allowed_files[0], "project-copy") != null);
+    const codex = try resolve(a, ":memory:", saved, home, project, project, "codex");
+    try t.expect(std.mem.indexOf(u8, codex.codex_config, "shared-copy") != null);
+    try t.expect(std.mem.indexOf(u8, codex.codex_config, "project-copy") == null);
+    for ([_]Str{ "dim", "claude", "opencode" }) |rt| {
+        const plan = try resolve(a, ":memory:", saved, home, project, project, rt);
+        try t.expect(plan.name_conflict and plan.denies("review"));
+        try t.expectEqual(0, plan.allowed_names.len);
+        const notice = if (std.mem.eql(u8, rt, "dim")) (try dimNotice(a, plan)).? else plan.promptNotice(rt);
+        try t.expect(std.mem.indexOf(u8, notice, "exact enabled path") != null);
+    }
 }
 
 test "skill switches apply to all agents and preserve the native OpenCode route" {
