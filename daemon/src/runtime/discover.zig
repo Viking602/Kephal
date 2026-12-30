@@ -3080,27 +3080,37 @@ pub fn probeAllWithEnvJsonAlloc(a: Allocator, env: *const Env, data_dir: []const
                 continue;
             }
         }
-        // If a previously verified executable at the exact same path suffered only a
-        // transient `--version` timeout, keep the cached entry rather than falsely marking
-        // an installed CLI as "not installed" and purging it from probe_cache.json.
-        if (jobs[i].result.timed_out and jobs[i].result.path.len > 0) {
-            if (prev_entry) |entry| if (entry == .object) {
-                const prev_avail = if (entry.object.get("Available")) |v| (v == .bool and v.bool) else false;
-                const prev_path = jsonStrField(entry.object, "Path");
-                if (prev_avail and prev_path.len > 0 and eqlPath(prev_path, jobs[i].result.path)) {
-                    const raw = try std.json.Stringify.valueAlloc(a, entry, .{});
-                    defer a.free(raw);
-                    try rb.fieldRaw(a, &f, spec.id, raw);
-                    continue;
-                }
-            };
+        const result = &jobs[i].result;
+        if (try reuseTimedOutVersion(a, result, prev_entry)) |cached_entry| {
+            const raw = try std.json.Stringify.valueAlloc(a, cached_entry, .{});
+            defer a.free(raw);
+            try rb.fieldRaw(a, &f, spec.id, raw);
+            continue;
         }
-        const info = try infoJsonAlloc(a, spec, &jobs[i].result, prev_entry);
+        const info = try infoJsonAlloc(a, spec, result, prev_entry);
         defer a.free(info);
         try rb.fieldRaw(a, &f, spec.id, info);
     }
     try rb.endObject(a);
     return rb.buf.toOwnedSlice(a);
+}
+
+/// OpenCode requires a verified version before running any other probes.
+/// Other runtimes can have fresh account, quota and model data even when
+/// the version check timed out. Only reuse the version in that case.
+fn reuseTimedOutVersion(a: Allocator, result: *ProbeResult, previous: ?std.json.Value) !?std.json.Value {
+    if (!result.timed_out or result.path.len == 0) return null;
+    const entry = previous orelse return null;
+    if (entry != .object) return null;
+    const available = entry.object.get("Available") orelse return null;
+    if (available != .bool or !available.bool or !eqlPath(jsonStrField(entry.object, "Path"), result.path)) return null;
+    if (!result.available) return entry;
+    const version = jsonStrField(entry.object, "Version");
+    if (version.len > 0 and result.version.len == 0) {
+        result.version = try a.dupe(u8, version);
+        result.update_available = version_check.isNewerVersion(version, result.latest_version);
+    }
+    return null;
 }
 
 /// Fast in-memory catalog update once an install or upgrade has already
@@ -3424,6 +3434,22 @@ test "probe keeps a runtime available when --version is slower than the timeout"
     try testing.expectEqualStrings(path, r.path);
     try testing.expectEqualStrings("", r.version);
     try testing.expect(r.timed_out);
+
+    // A slow version command must not restore the previous account's models.
+    r.account_changed = true;
+    r.latest_version = try a.dupe(u8, "2.2.0");
+    const cached_json = try std.json.Stringify.valueAlloc(a, .{ .Path = path, .Available = true, .Version = "2.1.337", .Models = .{"old"} }, .{});
+    defer a.free(cached_json);
+    var cached = try std.json.parseFromSlice(std.json.Value, a, cached_json, .{});
+    defer cached.deinit();
+    try testing.expect(try reuseTimedOutVersion(a, &r, cached.value) == null);
+    const info = try infoJsonAlloc(a, findSpec("claude").?, &r, cached.value);
+    defer a.free(info);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, info, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("2.1.337", jsonStrField(parsed.value.object, "Version"));
+    try testing.expect(parsed.value.object.get("UpdateAvailable").?.bool);
+    try testing.expect(!parsed.value.object.contains("Models"));
 }
 
 test "infoJson recomputes UpdateAvailable against cached LatestVersion when version changes" {
