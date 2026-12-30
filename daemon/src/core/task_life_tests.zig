@@ -123,7 +123,7 @@ const Runner = struct {
 
 const Env = struct {
     a: Allocator,
-    root: []u8,
+    root: [:0]u8,
     front: []u8,
     back: []u8,
     d: *Daemon,
@@ -133,15 +133,14 @@ const Env = struct {
     target: []u8 = &.{},
 
     fn create(a: Allocator) !*Env {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        const base = try tmp.dir.realPathFileAlloc(io(), ".", a);
-        defer a.free(base);
-        // tmp.cleanup removes the random dir; the env owns a sibling dir.
-        const root = try std.fmt.allocPrint(a, "{s}-life", .{base});
-        errdefer a.free(root);
+        // Native workspaces reject Git ancestors. The build cache lives in
+        // the source checkout on CI, so keep the daemon data outside it.
         const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io(), root);
+        const scratch = @import("../test_tmp.zig").path("task-life");
+        try cwd.createDir(io(), scratch, @import("../agenticfs/path.zig").private_dir);
+        errdefer cwd.deleteTree(io(), scratch) catch {};
+        const root = try cwd.realPathFileAlloc(io(), scratch, a);
+        errdefer a.free(root);
         const data = try std.fs.path.join(a, &.{ root, "data" });
         defer a.free(data);
         try cwd.createDirPath(io(), data);
