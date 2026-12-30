@@ -1,0 +1,64 @@
+//! AGY writes structured notifications inside transcript JSON strings.
+//! Interpret their headers the same way for live tracking and stored history.
+const std = @import("std");
+const Str = []const u8;
+const trim = std.mem.trim;
+const space = " \t\r\n";
+
+pub const Message = struct { sender: Str, content: Str };
+
+pub fn message(raw: Str) ?Message {
+    var lines = std.mem.tokenizeAny(u8, raw, "\r\n");
+    while (lines.next()) |line| {
+        const header = trim(u8, line, " \t");
+        if (!std.mem.startsWith(u8, header, "[Message] ")) continue;
+        var tokens = std.mem.tokenizeAny(u8, header, " \t");
+        var sender: ?Str = null;
+        while (tokens.next()) |token| {
+            if (std.mem.startsWith(u8, token, "content=")) {
+                const start = @intFromPtr(token.ptr) - @intFromPtr(raw.ptr) + "content=".len;
+                const end = std.mem.lastIndexOf(u8, raw, "</SYSTEM_MESSAGE>") orelse raw.len;
+                if (end < start) return null;
+                return .{ .sender = sender orelse return null, .content = trim(u8, raw[start..end], space) };
+            }
+            if (std.mem.startsWith(u8, token, "sender=")) {
+                if (sender != null or token.len == "sender=".len) return null;
+                sender = token["sender=".len..];
+            }
+        }
+        return null;
+    }
+    return null;
+}
+
+pub fn stripTimestampHeader(raw: Str) Str {
+    var s = raw;
+    for ([_]Str{ "Created At: ", "Completed At: " }) |prefix| {
+        if (std.mem.startsWith(u8, s, prefix)) {
+            const nl = std.mem.indexOfScalar(u8, s, '\n') orelse return "";
+            s = s[nl + 1 ..];
+        }
+    }
+    return trim(u8, s, space);
+}
+
+pub const Spawn = struct { conversationId: Str, logAbsoluteUri: Str = "" };
+
+/// The caller pairs this result with an invoke_subagent call. Ordinary
+/// command output or quoted conversation IDs do not establish ownership.
+pub fn spawn(a: std.mem.Allocator, raw: Str) !?std.json.Parsed(Spawn) {
+    const marker = "Created the following subagent:";
+    const output = stripTimestampHeader(raw);
+    const body = if (std.mem.startsWith(u8, output, marker)) trim(u8, output[marker.len..], space) else output;
+    if (body.len == 0 or body[0] != '{') return null;
+    var scanner = std.json.Scanner.initCompleteInput(a, body);
+    defer scanner.deinit();
+    scanner.skipValue() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    return std.json.parseFromSlice(Spawn, a, body[0..scanner.cursor], .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+}

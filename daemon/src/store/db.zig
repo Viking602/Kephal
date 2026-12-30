@@ -779,6 +779,47 @@ pub const Store = struct {
         return self.querySingleBlobAlloc("SELECT data FROM runs WHERE id=? LIMIT 1", id);
     }
 
+    pub const NativeParent = struct {
+        runtime: []const u8 = "",
+        provider_id: []const u8 = "",
+        cwd: []const u8 = "",
+    };
+
+    /// Resolve the run and its thread in one snapshot. An inactive runtime
+    /// may only reuse its own session after the thread switches providers.
+    /// The returned strings belong to the request arena.
+    pub fn nativeParent(self: *Store, arena: Allocator, run_id: []const u8, live: NativeParent) !NativeParent {
+        const sql =
+            \\WITH parent AS (
+            \\ SELECT coalesce(nullif(?2,''),json_extract(CAST(r.data AS TEXT),'$.Runtime')) AS rt,
+            \\        coalesce(nullif(?3,''),nullif(json_extract(CAST(r.data AS TEXT),'$.ProviderID'),'')) AS provider,
+            \\        CAST(t.data AS TEXT) AS thread, coalesce(nullif(t.worktree,''),p.path) AS cwd
+            \\ FROM runs r JOIN threads t ON t.id=r.thread_id
+            \\ LEFT JOIN projects p ON p.id=t.project_id WHERE r.id=?1
+            \\)
+            \\SELECT rt, coalesce(provider, nullif(json_extract(thread,'$.RuntimeSessions.'||rt),''),
+            \\    CASE WHEN json_extract(thread,'$.Runtime')=rt THEN json_extract(thread,'$.ProviderID') END),
+            \\    CASE WHEN rt='claude' THEN cwd END
+            \\FROM parent WHERE rt IN ('codex','claude','agy','opencode')
+        ;
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        const s = stmt.?;
+        defer _ = sqlite.sqlite3_finalize(s);
+        try sqlite.bindText(s, 1, run_id);
+        try sqlite.bindText(s, 2, live.runtime);
+        try sqlite.bindText(s, 3, live.provider_id);
+        return switch (sqlite.sqlite3_step(s)) {
+            sqlite.ROW => .{
+                .runtime = try arena.dupe(u8, sqlite.columnSlice(s, 0)),
+                .provider_id = try arena.dupe(u8, sqlite.columnSlice(s, 1)),
+                .cwd = try arena.dupe(u8, sqlite.columnSlice(s, 2)),
+            },
+            sqlite.DONE => live,
+            else => error.SqliteStepFailed,
+        };
+    }
+
     pub fn getActiveRunJsonForThreadAlloc(self: *Store, thread_id: []const u8) !?[]u8 {
         return self.querySingleBlobAlloc(
             "SELECT data FROM runs WHERE thread_id=? AND state IN ('dispatching','running','cancelling','needs_reconcile') ORDER BY ordinal ASC, rowid ASC LIMIT 1",

@@ -1,0 +1,13 @@
+{
+  "query": {
+    "ThreadID": "ses_child",
+    "NativeParentRunID": "parent-run",
+    "NativeKnownBytes": 8912734,
+    "Limit": 240
+  },
+  "unchanged": {
+    "NativeBytes": 8912734,
+    "CodexBytes": 8912734,
+    "HasOlder": false
+  }
+}

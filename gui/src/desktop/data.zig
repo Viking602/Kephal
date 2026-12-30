@@ -1326,6 +1326,8 @@ pub fn syncSubagentTimeline(d: *D) !void {
     if (m.subagent_timeline_dirty and m.subagent_ticket == null) {
         m.subagent_ticket = try d.submit("history", p.HistoryParams{
             .ThreadID = m.subagent_timeline_thread,
+            .NativeParentRunID = if (native.len > 0) native else null,
+            .NativeKnownBytes = m.subagent_bytes,
             .CodexParentRunID = if (native.len > 0) native else null,
             .CodexKnownBytes = m.subagent_bytes,
             .Limit = 240,
@@ -3287,10 +3289,11 @@ fn consume(d: *D, node: *const Item) !void {
         m.subagent_ticket = null;
         const drawer = &d.work.subagent_drawer;
         if (m.subagent_native_run.len > 0) {
-            if (hist.Entries == null and hist.CodexBytes != null and hist.CodexBytes == m.subagent_bytes) return;
+            const bytes_rev = hist.NativeBytes orelse hist.CodexBytes;
+            if (hist.Entries == null and bytes_rev != null and bytes_rev == m.subagent_bytes) return;
             if (hist.Entries == null and drawer.child_entries.len > 0) return;
-            m.subagent_bytes = hist.CodexBytes;
-            drawer.child_unavailable = hist.CodexBytes == null and !drawer.native_running;
+            m.subagent_bytes = bytes_rev;
+            drawer.child_unavailable = bytes_rev == null and !drawer.native_running;
         }
         drawer.child_thread_id = m.subagent_timeline_thread;
         drawer.child_entries = hist.Entries orelse &.{};
@@ -4863,7 +4866,7 @@ test "native child history keeps unchanged rows and ignores obsolete replies" {
     try consume(&d, &job);
     try t.expectEqualStrings("hello", drawer.child_entries[0].Text);
     const same_size = try root.app.ipc_client.framing.decodeResponse(t.allocator,
-        \\{"version":1,"request_id":"c","result":{"CodexBytes":460}}
+        \\{"version":1,"request_id":"c","result":{"NativeBytes":460}}
     , "c");
     defer same_size.deinit();
     d.catalog.subagent_ticket = 43;

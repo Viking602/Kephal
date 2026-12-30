@@ -2446,26 +2446,24 @@ pub const Daemon = struct {
         return .{ .codec = .json, .body = try rb.buf.toOwnedSlice(a) };
     }
 
-    fn codexParent(self: *Daemon, a: Allocator, io: std.Io, run_id: []const u8) ![]const u8 {
-        // First turns may not have persisted a ProviderID yet. Copy the live
-        // binding while protected, and release both locks before any file I/O.
+    fn nativeParent(self: *Daemon, a: Allocator, io: std.Io, run_id: []const u8) !Store.NativeParent {
+        // First turns may not have persisted a ProviderID yet. Never hold
+        // the control lock across a SQLite query or any transcript I/O.
+        var live: Store.NativeParent = .{};
         {
             self.pid_mu.lockUncancelable(io);
             defer self.pid_mu.unlock(io);
             if (self.active_controls.getPtr(run_id)) |ctrl| {
-                if (ctrl.target != .codex) return "";
-                return a.dupe(u8, ctrl.codex_thread_id);
+                live.runtime = @tagName(ctrl.target);
+                if (ctrl.codex_thread_id.len > 0) {
+                    live.provider_id = try a.dupe(u8, ctrl.codex_thread_id);
+                    if (ctrl.target != .claude) return live;
+                }
             }
         }
-        const raw = blk: {
-            self.actor_mu.lockUncancelable(io);
-            defer self.actor_mu.unlock(io);
-            break :blk (try self.store.getRunJsonAlloc(run_id)) orelse return "";
-        };
-        defer self.allocator.free(raw);
-        const Binding = struct { Runtime: []const u8 = "", ProviderID: []const u8 = "" };
-        const run = try std.json.parseFromSliceLeaky(Binding, a, raw, shared.protocol.parse_options);
-        return if (std.mem.eql(u8, run.Runtime, "codex")) run.ProviderID else "";
+        self.actor_mu.lockUncancelable(io);
+        defer self.actor_mu.unlock(io);
+        return self.store.nativeParent(a, run_id, live);
     }
 
     fn historyPage(store: *Store, h: shared.protocol.HistoryParams) !RpcResult {
@@ -2525,13 +2523,19 @@ pub const Daemon = struct {
             const params = try shared.protocol.parse(shared.protocol.HistoryParams, a, params_json);
             defer params.deinit();
             const h = params.value;
-            if (h.CodexParentRunID) |run_id| {
+            if (h.NativeParentRunID orelse h.CodexParentRunID) |run_id| {
                 if (run_id.len == 0 or h.ThreadID.len == 0 or h.Compact or (h.Whole orelse false)) return error.InvalidParams;
                 var scratch = std.heap.ArenaAllocator.init(a);
                 defer scratch.deinit();
                 const temp = scratch.allocator();
-                const parent = try self.codexParent(temp, io, run_id);
-                const page = try @import("../runtime/codex_history.zig").history(temp, io, self.data_dir, parent, h);
+                const parent = try self.nativeParent(temp, io, run_id);
+                const settings = if (std.mem.eql(u8, parent.runtime, "claude")) try self.snapshotSettingsJsonAlloc() else null;
+                defer if (settings) |snap| self.allocator.free(snap);
+                const page = try @import("../runtime/native_history.zig").read(temp, .{
+                    .io = io,
+                    .data_dir = self.data_dir,
+                    .settings_json = settings orelse "",
+                }, parent, h);
                 return .{ .codec = .json, .body = try std.json.Stringify.valueAlloc(a, page, .{ .emit_null_optional_fields = false }) };
             }
             if (is_v2 and (h.Whole orelse false)) {
@@ -7295,6 +7299,19 @@ test "native Codex child history verifies the run, skips inherited context and r
     const unchanged = try Check.page(d, query);
     defer unchanged.deinit();
     try t.expect(unchanged.value.Entries == null and unchanged.value.CodexBytes == data.len);
+    // A previous refresh token must not mask a request for an older range.
+    query.Before = rows[3].Seq;
+    query.Limit = 2;
+    const older = try Check.page(d, query);
+    defer older.deinit();
+    try t.expect(older.value.HasOlder);
+    try t.expectEqualDeep(rows[1..3], older.value.Entries.?);
+    query.Before = older.value.Entries.?[0].Seq;
+    const first = try Check.page(d, query);
+    defer first.deinit();
+    try t.expect(!first.value.HasOlder);
+    try t.expectEqualDeep(rows[0..1], first.value.Entries.?);
+    query.Before = 0;
     try d.store.upsertRun("other", "t", "completed", 2,
         \\{"ID":"other","Runtime":"codex","ProviderID":"not-parent"}
     , "{}");
@@ -7302,6 +7319,52 @@ test "native Codex child history verifies the run, skips inherited context and r
     const other = try Check.page(d, query);
     defer other.deinit();
     try t.expect(other.value.Entries == null and other.value.CodexBytes == null);
+
+    // Runs without their own session must not borrow the current provider
+    // after switching runtimes, even if its ID happens to match the file.
+    try d.store.upsertRun("old", "t", "completed", 4,
+        \\{"ID":"old","ThreadID":"t","Runtime":"codex"}
+    , "{}");
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "",
+        \\{"ID":"t","Runtime":"claude","ProviderID":"parent"}
+    , "{}");
+    query.NativeParentRunID = "old";
+    const switched = try Check.page(d, query);
+    defer switched.deinit();
+    try t.expect(switched.value.Entries == null and switched.value.NativeBytes == null);
+    try d.store.upsertThread("t", "p", "/repo", 1, "hot", "",
+        \\{"ID":"t","Runtime":"claude","ProviderID":"different","RuntimeSessions":{"codex":"parent"}}
+    , "{}");
+    query.NativeKnownBytes = 0;
+    const resumed = try Check.page(d, query);
+    defer resumed.deinit();
+    try t.expectEqualDeep(rows[2..4], resumed.value.Entries.?);
+    try t.expectEqual(data.len, resumed.value.NativeBytes.?);
+
+    // NativeParentRunID also routes AGY subagent transcripts by parent session ownership.
+    const agy_child = "155f0218-9066-4eda-93b6-2f79d5518ee6";
+    try d.store.upsertRun("agy-run", "t", "completed", 3,
+        \\{"ID":"agy-run","Runtime":"agy","ProviderID":"3f3095ca-54e1-4064-af15-ac39a0d57597"}
+    , "{}");
+    const agy_logs = "runtime-profiles/agy/state/brain/" ++ agy_child ++ "/.system_generated/logs";
+    try tmp.dir.createDirPath(t.io, agy_logs);
+    const agy_data =
+        \\{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-29T14:37:23Z","content":"<SYSTEM_MESSAGE>\n[Message] sender=3f3095ca-54e1-4064-af15-ac39a0d57597 content=Inspect UI\n</SYSTEM_MESSAGE>"}
+        \\{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T14:37:25Z","content":"UI looks clean."}
+    ;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = agy_logs ++ "/transcript.jsonl", .data = agy_data });
+    var agy_q = shared.protocol.HistoryParams{ .ThreadID = agy_child, .NativeParentRunID = "agy-run" };
+    const agy_page = try Check.page(d, agy_q);
+    defer agy_page.deinit();
+    const agy_rows = agy_page.value.Entries orelse return error.MissingAgyDispatchHistory;
+    try t.expectEqual(@as(usize, 2), agy_rows.len);
+    try t.expectEqualStrings("Inspect UI", agy_rows[0].Text);
+    try t.expectEqualStrings("UI looks clean.", agy_rows[1].Text);
+    try t.expectEqual(@as(u64, agy_data.len), agy_page.value.NativeBytes.?);
+    agy_q.NativeKnownBytes = agy_data.len;
+    const agy_same = try Check.page(d, agy_q);
+    defer agy_same.deinit();
+    try t.expect(agy_same.value.Entries == null and agy_same.value.NativeBytes == agy_data.len);
 }
 
 test "interactive auth uses the selected Claude and DimAgent profiles" {

@@ -486,6 +486,17 @@ jobs:
               defer child.deinit();
               try std.testing.expectEqualStrings("parent-run", child.value.CodexParentRunID.?);
               try std.testing.expectEqual(4096, child.value.CodexKnownBytes.?);
+              try std.testing.expect(child.value.NativeParentRunID == null);
+              const native = try protocol.parse(struct {
+                  query: protocol.HistoryParams,
+                  unchanged: protocol.History,
+              }, a, @embedFile("native_history"));
+              defer native.deinit();
+              try std.testing.expectEqualStrings("parent-run", native.value.query.NativeParentRunID.?);
+              try std.testing.expectEqual(8912734, native.value.query.NativeKnownBytes.?);
+              try std.testing.expectEqual(native.value.query.NativeKnownBytes, native.value.unchanged.NativeBytes);
+              try std.testing.expectEqual(native.value.unchanged.NativeBytes, native.value.unchanged.CodexBytes);
+              try std.testing.expect(native.value.unchanged.Entries == null);
               const compact = try protocol.parse(protocol.History, a, @embedFile("history_compact"));
               defer compact.deinit();
               try std.testing.expect(compact.value.HasOlder and compact.value.Before == 502);
@@ -574,7 +585,7 @@ jobs:
             --dep protocol --dep connect_info --dep updater_status --dep computer_status --dep settings_v2 --dep subagent_closed \
             --dep bot_state --dep bot_requests --dep ask_reply --dep assistant_phases --dep run_retry --dep history --dep history_compact \
             --dep tailnet --dep history_forward --dep history_summary --dep history_codex_child --dep browser_handoff --dep runtime_operations \
-            -Mroot="$TMP_TEST" \
+            --dep native_history -Mroot="$TMP_TEST" \
             --dep shared -Mprotocol=gui/src/app/protocol.zig \
             --dep network -Mshared=shared/src/mod.zig -Mnetwork=shared/src/network.zig \
             -Mtailnet=protocol/rpc-fixtures/tailnet.json \
@@ -589,6 +600,7 @@ jobs:
             -Massistant_phases=protocol/rpc-fixtures/assistant_phases.json \
             -Mhistory=protocol/rpc-fixtures/history.json \
             -Mhistory_codex_child=protocol/rpc-fixtures/history_codex_child.json \
+            -Mnative_history=protocol/rpc-fixtures/native-history.json \
             -Mhistory_compact=protocol/rpc-fixtures/history_compact.json \
             -Mhistory_forward=protocol/rpc-fixtures/history_forward.json \
             -Mhistory_summary=protocol/rpc-fixtures/history_summary.json \
