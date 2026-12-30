@@ -191,6 +191,36 @@ pub const OutputCallback = *const fn (ctx: *anyopaque, session_id: []const u8, c
 pub const ExitCallback = *const fn (ctx: *anyopaque, session_id: []const u8, exit_code: i32) void;
 pub const SessionExitCallback = *const fn (ctx: *anyopaque, sess: *PtySession, exit_code: i32) void;
 
+/// Detached workers can still be in callbacks or releasing the last reference
+/// after a tab disappears. Their lifetime is independent of the session maps.
+const PtyWorkers = struct {
+    mu: std.Io.Mutex = .init,
+    drained: std.Io.Condition = .init,
+    active: usize = 0,
+
+    fn start(self: *PtyWorkers) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active += 1;
+    }
+
+    fn finish(self: *PtyWorkers) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.active -= 1;
+        if (self.active == 0) self.drained.signal(io);
+    }
+
+    fn wait(self: *PtyWorkers) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.active != 0) self.drained.waitUncancelable(io, &self.mu);
+    }
+};
+
 pub const SpawnOptions = struct {
     pub const EnvOverride = struct { key: [:0]const u8, value: [:0]const u8 };
 
@@ -217,10 +247,7 @@ pub const SpawnOptions = struct {
     pane_key: []const u8 = "",
     /// "thread" for session terminals, "cli" for CLI tabs (Go prefix, contract amendment 1).
     pane_scope: []const u8 = "thread",
-    /// Optional counter incremented for each background PTY thread and decremented after
-    /// `release()` returns, so `PtyManager.deinit()` waits for previously closed sessions
-    /// without retaining an extra reference on `PtySession`.
-    owner_live_threads: ?*std.atomic.Value(usize) = null,
+    workers: ?*PtyWorkers = null,
     /// Unix: run the program under a keeper process (`kephal pty-keeper`) so it
     /// survives a daemon restart. Both must be set: the Kephal executable and the
     /// socket path of the keeper.
@@ -415,7 +442,6 @@ pub const PtySession = struct {
     pane_removed: std.atomic.Value(bool) = .init(false),
     /// Bracketed paste mode of the program (DECSET 2004). Guarded by mu.
     paste_mode: PasteMode = .{},
-    owner_live_threads: ?*std.atomic.Value(usize) = null,
     /// The keeper process when this daemon forked it. It is the parent of the
     /// program and exits with the exit code of the program.
     keeper_pid: if (is_windows) u32 else std.c.pid_t = 0,
@@ -464,12 +490,30 @@ pub const PtySession = struct {
         if (hpc) |h| win_pty.ClosePseudoConsole(h);
     }
 
-    fn winWaitLoop(self: *PtySession) void {
-        const live_threads = self.owner_live_threads;
-        defer if (live_threads) |c| {
-            _ = c.fetchSub(1, .acq_rel);
+    fn spawnWorker(self: *PtySession, workers: ?*PtyWorkers, comptime run: fn (*PtySession) void) !std.Thread {
+        const Worker = struct {
+            session: *PtySession,
+            group: ?*PtyWorkers,
+
+            fn main(worker: @This()) void {
+                defer worker.finish();
+                run(worker.session);
+            }
+
+            fn finish(worker: @This()) void {
+                // The final release can destroy the session using the manager's allocator.
+                worker.session.release();
+                if (worker.group) |group| group.finish();
+            }
         };
-        defer self.release();
+        const worker: Worker = .{ .session = self, .group = workers };
+        self.retain();
+        if (workers) |group| group.start();
+        errdefer worker.finish();
+        return std.Thread.spawn(shared.worker_thread, Worker.main, .{worker});
+    }
+
+    fn winWaitLoop(self: *PtySession) void {
         if (!is_windows) return;
         if (self.win_proc) |proc| {
             _ = win_pty.WaitForSingleObject(proc, win_pty.INFINITE);
@@ -709,16 +753,10 @@ pub const PtySession = struct {
             .on_exit = opts.on_exit,
             .on_exit_ctx = opts.on_exit_ctx,
             .pane_id = opts.pane_id,
-            .owner_live_threads = opts.owner_live_threads,
         };
         self.recordResizeMarkLocked(0, ws.ws_col, ws.ws_row);
 
-        // Reader thread holds its own reference so closing while streaming never UAFs.
-        self.retain();
-        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
-            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
-            self.release();
+        const t = self.spawnWorker(opts.workers, readLoop) catch |err| {
             _ = unix_pty.kill(-pid, 9);
             return err;
         };
@@ -767,16 +805,9 @@ pub const PtySession = struct {
             .on_exit = opts.on_exit,
             .on_exit_ctx = opts.on_exit_ctx,
             .pane_id = opts.pane_id,
-            .owner_live_threads = opts.owner_live_threads,
         };
         self.recordResizeMarkLocked(0, opts.cols, opts.rows);
-        self.retain();
-        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const t = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
-            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
-            self.release();
-            return err;
-        };
+        const t = try self.spawnWorker(opts.workers, readLoop);
         t.detach();
         return self;
     }
@@ -949,7 +980,6 @@ pub const PtySession = struct {
                 .on_exit = opts.on_exit,
                 .on_exit_ctx = opts.on_exit_ctx,
                 .pane_id = opts.pane_id,
-                .owner_live_threads = opts.owner_live_threads,
             };
             session.recordResizeMarkLocked(0, cols, rows);
             break :owned session;
@@ -960,22 +990,14 @@ pub const PtySession = struct {
         // watcher startup fails, release the reader only to drain and join it
         // before returning the callback context to the caller.
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.retain();
-        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const reader = std.Thread.spawn(shared.worker_thread, readLoop, .{self}) catch |err| {
-            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
-            self.release();
+        const reader = self.spawnWorker(opts.workers, readLoop) catch |err| {
             if (self.win_out_read) |handle| _ = win_pty.CloseHandle(handle);
             self.win_out_read = null;
             self.stop(true);
             return err;
         };
 
-        self.retain();
-        if (self.owner_live_threads) |c| _ = c.fetchAdd(1, .acq_rel);
-        const watcher = std.Thread.spawn(shared.worker_thread, winWaitLoop, .{self}) catch |err| {
-            if (self.owner_live_threads) |c| _ = c.fetchSub(1, .acq_rel);
-            self.release();
+        const watcher = self.spawnWorker(opts.workers, winWaitLoop) catch |err| {
             self.closed.store(true, .release);
             self.win_started.set(io);
             self.stop(true);
@@ -1312,11 +1334,6 @@ pub const PtySession = struct {
     }
 
     fn readLoop(self: *PtySession) void {
-        const live_threads = self.owner_live_threads;
-        defer if (live_threads) |c| {
-            _ = c.fetchSub(1, .acq_rel);
-        };
-        defer self.release();
         const io = std.Io.Threaded.global_single_threaded.io();
         var buf: [8192]u8 = undefined;
         var win_filtered: [8192 + 16]u8 = undefined;
@@ -2274,10 +2291,8 @@ pub const PtyManager = struct {
     last_spawned_block_id: []u8 = &.{},
     next_block_seq: u64 = 1,
     config: ?CliConfig = null,
-    shutting_down: std.atomic.Value(bool) = .init(false),
-    /// Number of detached `readLoop`/`winWaitLoop` threads still active across all
-    /// sessions created by this manager (including recently closed tabs/panes).
-    live_threads: std.atomic.Value(usize) = .init(0),
+    shutting_down: std.Io.Event = .unset,
+    workers: PtyWorkers = .{},
     on_cli_exit: ?ExitCallback = null,
     on_cli_exit_ctx: ?*anyopaque = null,
     /// <data_dir>/pty-keepers when keepers are on (the Unix daemon), else empty.
@@ -2435,7 +2450,7 @@ pub const PtyManager = struct {
 
     fn adoptCliTab(self: *PtyManager, rec: KeeperRecord, claimed: keeper.Claimed) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
         const a = self.allocator;
         const cols: u16 = if (rec.cols > 0) rec.cols else 80;
@@ -2452,7 +2467,7 @@ pub const PtyManager = struct {
             .on_exit_ctx = self,
             .pane_key = block_id,
             .pane_scope = "cli",
-            .owner_live_threads = &self.live_threads,
+            .workers = &self.workers,
         });
         const tab = try a.create(CliTab);
         tab.* = .{
@@ -2490,7 +2505,7 @@ pub const PtyManager = struct {
 
     fn onCliSessionExit(ctx: *anyopaque, sess: *PtySession, exit_code: i32) void {
         const self: *PtyManager = @ptrCast(@alignCast(ctx));
-        if (self.shutting_down.load(.acquire)) return;
+        if (self.shutting_down.isSet()) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         var removed_tab: ?*CliTab = null;
         var cb: ?ExitCallback = null;
@@ -2498,7 +2513,7 @@ pub const PtyManager = struct {
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            if (self.shutting_down.load(.acquire)) return;
+            if (self.shutting_down.isSet()) return;
             for (self.cli_tabs.items, 0..) |tab, i| {
                 // An exited pane stays in the layout with ended=true. The tab
                 // ends only when every pane has ended (contract amendment 1).
@@ -2532,14 +2547,14 @@ pub const PtyManager = struct {
 
     fn onThreadSessionExit(ctx: *anyopaque, sess: *PtySession, _: i32) void {
         const self: *PtyManager = @ptrCast(@alignCast(ctx));
-        if (self.shutting_down.load(.acquire)) return;
+        if (self.shutting_down.isSet()) return;
         const io = std.Io.Threaded.global_single_threaded.io();
         var removed: ?*PtySession = null;
         var group: ?*PaneGroup = null;
         {
             self.mu.lockUncancelable(io);
             defer self.mu.unlock(io);
-            if (self.shutting_down.load(.acquire)) return;
+            if (self.shutting_down.isSet()) return;
             // An exited pane stays in the layout with ended=true. The terminal
             // ends only when every pane has ended (contract amendment 1).
             const g_opt = self.thread_groups.get(sess.id);
@@ -2561,11 +2576,11 @@ pub const PtyManager = struct {
     }
 
     pub fn deinit(self: *PtyManager) void {
-        self.shutting_down.store(true, .release);
         const io = std.Io.Threaded.global_single_threaded.io();
+        self.shutting_down.set(io);
         self.mu.lockUncancelable(io);
 
-        // Force-stop every live child and wait briefly for reader threads to finish & release cleanly.
+        // Signal every child before waiting for readers and process watchers.
         var it = self.sessions.valueIterator();
         while (it.next()) |s| s.*.stop(true);
         // Release our reader and master, leaving the keeper's copy and the
@@ -2583,42 +2598,19 @@ pub const PtyManager = struct {
         var git = self.thread_groups.valueIterator();
         while (git.next()) |g| stopGroupPanes(g.*);
 
-        // Wait up to 1s for all reader/watcher threads to observe exit & drop their refs.
-        // A primary pane has one more reference while its terminal has a PaneGroup.
-        var wait_iters: usize = 0;
-        while (wait_iters < 100) : (wait_iters += 1) {
-            var any_alive = false;
-            var it2 = self.sessions.iterator();
-            while (it2.next()) |kv| {
-                const s = kv.value_ptr.*;
-                const owners: usize = if (self.thread_groups.contains(kv.key_ptr.*)) 2 else 1;
-                if (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners) any_alive = true;
-            }
-            for (self.cli_tabs.items) |tab| {
-                const owners: usize = if (tab.panes != null) 2 else 1;
-                if (tab.session) |s| if (!s.detached.load(.acquire) and (!s.exited.load(.acquire) or s.ref_count.load(.acquire) > owners)) {
-                    any_alive = true;
-                };
-                if (tab.panes) |g| if (groupBusy(g)) {
-                    any_alive = true;
-                };
-            }
-            var git2 = self.thread_groups.valueIterator();
-            while (git2.next()) |g| if (groupBusy(g.*)) {
-                any_alive = true;
-            };
-            if (!any_alive) break;
-            self.mu.unlock(io);
-            io.sleep(.fromMilliseconds(10), .awake) catch {};
-            self.mu.lockUncancelable(io);
-        }
+        // Exit callbacks can need mu. Keep their context, keeper paths and
+        // allocator alive until even workers from already removed tabs finish.
+        self.mu.unlock(io);
+        self.workers.wait();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
 
-        var git3 = self.thread_groups.valueIterator();
-        while (git3.next()) |g| g.*.destroy(self.allocator, true);
+        git = self.thread_groups.valueIterator();
+        while (git.next()) |g| g.*.destroy(self.allocator, true);
         self.thread_groups.deinit(self.allocator);
 
-        var it3 = self.sessions.valueIterator();
-        while (it3.next()) |s| s.*.release();
+        it = self.sessions.valueIterator();
+        while (it.next()) |s| s.*.release();
         self.sessions.deinit(self.allocator);
         self.bindings.deinit(self.allocator);
         for (self.reserved_dirs.items) |dir| self.allocator.free(dir);
@@ -2631,30 +2623,17 @@ pub const PtyManager = struct {
         if (self.config) |*cfg| cfg.deinit(self.allocator);
         if (self.keeper_dir.len > 0) self.allocator.free(self.keeper_dir);
         if (self.keeper_exe.len > 0) self.allocator.free(self.keeper_exe);
-        self.mu.unlock(io);
-
-        // Wait for any detached reader/watcher threads from recently closed sessions
-        // (e.g. `cli.close` right before shutdown) to finish `release()` before returning
-        // so allocator teardown never races with a dying thread.
-        var thread_wait: usize = 0;
-        while (thread_wait < 500 and self.live_threads.load(.acquire) != 0) : (thread_wait += 1) {
-            io.sleep(.fromMilliseconds(10), .awake) catch {};
-        }
     }
 
     fn stopGroupPanes(g: *PaneGroup) void {
         for (g.panes[0..g.len]) |p| p.sess.stop(true);
     }
 
-    /// True while a pane of the group still runs or a reader thread or stream
-    /// still holds a reference. The primary pane also has the terminal reference.
-    fn groupBusy(g: *PaneGroup) bool {
-        const primary = g.primary();
-        for (g.panes[0..g.len]) |p| {
-            const owners: usize = if (p.sess == primary) 2 else 1;
-            if (!p.sess.exited.load(.acquire) or p.sess.ref_count.load(.acquire) > owners) return true;
-        }
-        return false;
+    /// No worker can start after deinit has signaled the last session.
+    fn lockForSpawn(self: *PtyManager, io: std.Io) !void {
+        self.mu.lockUncancelable(io);
+        errdefer self.mu.unlock(io);
+        if (self.shutting_down.isSet()) return error.DaemonStopping;
     }
 
     fn ensureConfigLocked(self: *PtyManager) !*CliConfig {
@@ -2702,7 +2681,7 @@ pub const PtyManager = struct {
 
     pub fn spawn(self: *PtyManager, id: []const u8, shell: []const u8, cwd: []const u8, cols: u16, rows: u16, cb: ?OutputCallback, cb_ctx: ?*anyopaque) !*PtySession {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
         try self.requireDirectoryLocked(cwd);
         if (self.sessions.get(id)) |existing| return existing;
@@ -2715,7 +2694,7 @@ pub const PtyManager = struct {
             .login_shell = false,
             .on_output = cb,
             .on_output_ctx = cb_ctx,
-            .owner_live_threads = &self.live_threads,
+            .workers = &self.workers,
         });
         errdefer sess.close();
         try self.sessions.put(self.allocator, sess.id, sess);
@@ -2863,7 +2842,7 @@ pub const PtyManager = struct {
     /// KEPHAL_PANE_ID is a display origin and never authorizes terminal I/O.
     pub fn attachThreadTerminal(self: *PtyManager, thread_id: []const u8, caller_thread: []const u8, cwd: []const u8, cols: u16, rows: u16, reopen: bool) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
 
         const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
@@ -2897,7 +2876,7 @@ pub const PtyManager = struct {
             .on_exit = onThreadSessionExit,
             .on_exit_ctx = self,
             .pane_key = caller_thread,
-            .owner_live_threads = &self.live_threads,
+            .workers = &self.workers,
         });
         sess.thread_owner = @import("../agenticfs/path.zig").hash(caller_thread);
         errdefer {
@@ -2935,6 +2914,7 @@ pub const PtyManager = struct {
         try self.requireDirectoryLocked(options.cwd);
         var opts = options;
         opts.data_dir = self.data_dir;
+        opts.workers = &self.workers;
         if (!std.ascii.eqlIgnoreCase(opts.agent_kind, "codex")) return PtySession.spawnEx(a, block_id, opts);
 
         var host = try discover.Env.initProcess(a);
@@ -2960,7 +2940,7 @@ pub const PtyManager = struct {
         rows: u16,
     ) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
 
         const a = self.allocator;
@@ -2989,7 +2969,6 @@ pub const PtyManager = struct {
             .on_exit_ctx = self,
             .pane_key = block_id,
             .pane_scope = "cli",
-            .owner_live_threads = &self.live_threads,
             .keeper_exe = if (ksock != null) self.keeper_exe else "",
             .keeper_sock = ksock orelse "",
         });
@@ -3083,7 +3062,7 @@ pub const PtyManager = struct {
 
     pub fn reopenCliTab(self: *PtyManager, block_id: []const u8, cols: u16, rows: u16) !bool {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
         for (self.cli_tabs.items) |tab| {
             if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
@@ -3118,7 +3097,6 @@ pub const PtyManager = struct {
                 .on_exit_ctx = self,
                 .pane_key = tab.block_id,
                 .pane_scope = "cli",
-                .owner_live_threads = &self.live_threads,
                 .keeper_exe = if (ksock != null) self.keeper_exe else "",
                 .keeper_sock = ksock orelse "",
             });
@@ -3130,7 +3108,7 @@ pub const PtyManager = struct {
 
     pub fn attachCliPty(self: *PtyManager, block_id: []const u8, cols: u16, rows: u16) !bool {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
         for (self.cli_tabs.items) |tab| {
             if (!std.mem.eql(u8, tab.block_id, block_id)) continue;
@@ -3153,7 +3131,6 @@ pub const PtyManager = struct {
                 .on_exit_ctx = self,
                 .pane_key = tab.block_id,
                 .pane_scope = "cli",
-                .owner_live_threads = &self.live_threads,
             });
             return true;
         }
@@ -3276,7 +3253,7 @@ pub const PtyManager = struct {
     /// terminal cwd, starts with the size of the split pane and becomes active.
     pub fn splitPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, caller_thread: []const u8, pane: u32, vertical: bool) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
+        try self.lockForSpawn(io);
         defer self.mu.unlock(io);
         const g = try self.ensureGroupLocked(kind, key);
         try self.requireDirectoryLocked(g.cwd);
@@ -3310,7 +3287,7 @@ pub const PtyManager = struct {
                 .cli => "cli",
             },
             .pane_id = new_id,
-            .owner_live_threads = &self.live_threads,
+            .workers = &self.workers,
         });
         g.addSplit(self.allocator, target_id, vertical, new_id, sess) catch |err| {
             sess.stop(true);
@@ -4029,6 +4006,40 @@ test "Codex CLI uses its private profile on open, reopen and fresh attach" {
             if (std.mem.indexOf(u8, delta.bytes, "PRIVATE_PROFILE") != null) break;
         } else return error.MissingCodexProfile;
     }
+}
+
+test "PtyManager.deinit drains a removed tab's exit callback and rejects a late attach" {
+    const t = std.testing;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ExitSink = struct {
+        manager: *PtyManager,
+        entered: std.Io.Event = .unset,
+        rejected: bool = false,
+
+        fn onExit(ctx: *anyopaque, id: []const u8, _: i32) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const callback_io = std.Io.Threaded.global_single_threaded.io();
+            // The tab has already left the map. Re-enter the manager only
+            // after teardown begins, while the worker still owns the session.
+            self.entered.set(callback_io);
+            self.manager.shutting_down.waitUncancelable(callback_io);
+            _ = self.manager.attachCliPty(id, 80, 24) catch |err| {
+                self.rejected = err == error.DaemonStopping;
+                return;
+            };
+        }
+    };
+    var mgr: PtyManager = .{ .allocator = t.allocator };
+    var sink: ExitSink = .{ .manager = &mgr };
+    mgr.setExitCallback(&sink, ExitSink.onExit);
+    {
+        defer mgr.deinit();
+        const id = try mgr.spawnCliTab("", "", "shell", "exit", "");
+        defer t.allocator.free(id);
+        try sink.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        try t.expect(mgr.retainCliSession(id) == null);
+    }
+    try t.expect(sink.rejected);
 }
 
 test "PtyManager.deinit waits for recently closed CLI tabs before returning" {
