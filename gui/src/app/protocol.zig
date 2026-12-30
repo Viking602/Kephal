@@ -1088,6 +1088,9 @@ pub const EditRunParams = struct {
     Attachments: ?[]const Attachment = null,
 };
 
+pub const RuntimeCommandsParams = wire.RuntimeCommandsParams;
+pub const SkillCatalogParams = wire.SkillCatalogParams;
+pub const SkillCatalog = wire.SkillCatalog;
 pub const HistoryParams = wire.HistoryParams;
 
 pub const History = struct {

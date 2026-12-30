@@ -9,7 +9,7 @@ const workspace = @import("../workspace/workspace.zig");
 const Allocator = std.mem.Allocator;
 
 const is_windows = builtin.os.tag == .windows;
-const known_runtimes = [_][]const u8{ "codex", "claude", "agy", "pi", "dim" };
+pub const known_runtimes = [_][]const u8{ "codex", "claude", "agy", "pi", "dim", "opencode" };
 
 const max_skill_bytes: usize = 512 << 10;
 const max_config_bytes: usize = 8 << 20;
@@ -632,6 +632,7 @@ fn hookEventSupportsRuntime(ev_raw: []const u8, rt: []const u8) bool {
 }
 
 fn isolatedSourcesForRuntime(rt: []const u8) []const []const u8 {
+    if (eqlIgnoreCase(rt, "opencode")) return &.{ "~/.config/opencode", "~/.agents/skills", ".opencode/" };
     if (eqlIgnoreCase(rt, "claude")) return &.{ "~/.claude/skills", "~/.claude/plugins", "~/.claude/settings.json", "~/.claude.json", ".claude/", ".mcp.json" };
     if (eqlIgnoreCase(rt, "codex")) return &.{ "~/.codex/config.toml", "~/.codex/skills", "~/.codex/plugins", "~/.codex/hooks.json", "codex_apps" };
     if (eqlIgnoreCase(rt, "agy")) return &.{ "~/.gemini/config", "~/.gemini/antigravity-cli/skills" };
@@ -658,6 +659,33 @@ fn collapseSpaces(a: Allocator, s: []const u8) ![]const u8 {
     }
     const trimmed = std.mem.trimEnd(u8, out.items, " ");
     return try a.dupe(u8, trimmed);
+}
+
+/// The catalog, command list and native launchers need the same metadata.
+/// Only retain frontmatter, even when the skill has a large Markdown body.
+pub fn readSkillMetadata(a: Allocator, path: []const u8) !?Frontmatter {
+    const io = getIo();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = false }) catch return null;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var prefix: std.ArrayList(u8) = .empty;
+    defer prefix.deinit(a);
+    while (prefix.items.len < max_skill_bytes) {
+        const n = file.readPositionalAll(io, &buf, prefix.items.len) catch return null;
+        const chunk = buf[0..n];
+        if (prefix.items.len == 0) {
+            const text = if (std.mem.startsWith(u8, chunk, "\xef\xbb\xbf")) chunk[3..] else chunk;
+            if (!std.mem.startsWith(u8, text, "---\n") and !std.mem.startsWith(u8, text, "---\r\n")) return Frontmatter{};
+        }
+        // Include the previous three bytes when a delimiter straddles reads.
+        const start = @max(3, prefix.items.len -| 3);
+        try prefix.appendSlice(a, chunk);
+        if (std.mem.indexOf(u8, prefix.items[start..], "\n---")) |i| {
+            return try parseFrontmatter(a, prefix.items[0 .. start + i + 4]);
+        }
+        if (n < buf.len) return Frontmatter{};
+    }
+    return null;
 }
 
 pub fn parseFrontmatter(a: Allocator, raw: []const u8) !Frontmatter {
@@ -1011,6 +1039,12 @@ fn existingAgentsRoots(a: Allocator, base: []const u8) ![]const []const u8 {
 }
 
 pub fn scanSkillRoot(a: Allocator, skills_dir: []const u8, origin: []const u8) ![]const RawSkillEntry {
+    return scanSkillRootMode(a, skills_dir, origin, .metadata);
+}
+
+pub const SkillScan = enum { metadata, paths };
+
+fn scanSkillRootMode(a: Allocator, skills_dir: []const u8, origin: []const u8, mode: SkillScan) ![]const RawSkillEntry {
     const io = getIo();
     var dir = std.Io.Dir.cwd().openDir(io, skills_dir, .{ .iterate = true }) catch return &.{};
     defer dir.close(io);
@@ -1021,8 +1055,9 @@ pub fn scanSkillRoot(a: Allocator, skills_dir: []const u8, origin: []const u8) !
         const sub_dir = try std.fs.path.join(a, &.{ skills_dir, entry.name });
         if (!isDirPath(io, sub_dir)) continue;
         const skill_file = try std.fs.path.join(a, &.{ sub_dir, "SKILL.md" });
-        const raw = readFileOpt(a, skill_file, max_skill_bytes) orelse continue;
-        const fm = try parseFrontmatter(a, raw);
+        const fm = if (mode == .metadata)
+            (try readSkillMetadata(a, skill_file)) orelse continue
+        else if (isFilePath(io, skill_file)) Frontmatter{} else continue;
         const name = if (fm.name.len > 0) fm.name else try a.dupe(u8, entry.name);
         if (std.mem.startsWith(u8, name, "__")) continue;
         try out.append(a, .{
@@ -1038,6 +1073,10 @@ pub fn scanSkillRoot(a: Allocator, skills_dir: []const u8, origin: []const u8) !
 }
 
 pub fn discoverVisibleSkills(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8) ![]SkillItem {
+    return discoverSkillItems(a, settings, home, worktree, .metadata);
+}
+
+pub fn discoverSkillItems(a: Allocator, settings: *const ExtensionSettings, home: []const u8, worktree: []const u8, mode: SkillScan) ![]SkillItem {
     var out: std.ArrayList(SkillItem) = .empty;
     var seen_key: std.StringHashMapUnmanaged(void) = .empty;
     var seen_canon: std.StringHashMapUnmanaged(void) = .empty;
@@ -1077,13 +1116,13 @@ pub fn discoverVisibleSkills(a: Allocator, settings: *const ExtensionSettings, h
 
     for (try existingAgentsRoots(a, worktree)) |root| {
         const sd = try std.fs.path.join(a, &.{ root, "skills" });
-        for (try scanSkillRoot(a, sd, "project-agents")) |e| {
+        for (try scanSkillRootMode(a, sd, "project-agents", mode)) |e| {
             try Helper.add(a, settings, &out, &seen_key, &seen_canon, e);
         }
     }
     for (try existingAgentsRoots(a, home)) |root| {
         const sd = try std.fs.path.join(a, &.{ root, "skills" });
-        for (try scanSkillRoot(a, sd, "shared-agents")) |e| {
+        for (try scanSkillRootMode(a, sd, "shared-agents", mode)) |e| {
             try Helper.add(a, settings, &out, &seen_key, &seen_canon, e);
         }
     }
@@ -1092,11 +1131,10 @@ pub fn discoverVisibleSkills(a: Allocator, settings: *const ExtensionSettings, h
         const skill_file = try std.fs.path.join(a, &.{ sk.path, "SKILL.md" });
         var name = sk.name;
         var desc = sk.description;
-        if (readFileOpt(a, skill_file, max_skill_bytes)) |raw| {
-            const fm = try parseFrontmatter(a, raw);
+        if (mode == .metadata) if (try readSkillMetadata(a, skill_file)) |fm| {
             if (fm.name.len > 0) name = fm.name;
             if (fm.description.len > 0) desc = fm.description;
-        }
+        };
         if (name.len == 0) name = std.fs.path.basename(sk.path);
         const key = try std.fmt.allocPrint(a, "managed:{s}", .{try toLowerAlloc(a, sk.id)});
         if (seen_key.contains(key)) continue;
@@ -2589,6 +2627,8 @@ fn itemSourceOf(key: []const u8, plugin_id: []const u8, builtin_prefix: []const 
 pub fn effectiveProjectOverride(a: Allocator, settings: *const ExtensionSettings, project_path: []const u8, worktree: []const u8) ?ProjectExtensionOverride {
     if (settings.project_overrides.count() == 0) return null;
     for ([_][]const u8{ project_path, worktree }) |cand| {
+        // project.settings.save preserves the project's original Windows path.
+        if (cand.len > 0) if (settings.project_overrides.get(cand)) |ov| return ov;
         const k = canonicalDirKey(a, cand);
         if (k.len > 0) {
             if (settings.project_overrides.get(k)) |ov| return ov;
@@ -2602,6 +2642,25 @@ pub fn applyBoolOverride(global_enabled: bool, map_opt: ?std.StringArrayHashMapU
     if (m.get(key)) |forced| return forced;
     return global_enabled;
 }
+
+pub fn skillEnabled(sk: SkillItem, project: ?ProjectExtensionOverride, rt: []const u8) bool {
+    return applyBoolOverride(sk.enabled, if (project) |po| po.skills else null, sk.key) and runtimeFilterAllows(sk.runtimes, rt);
+}
+
+/// The runtime can discover shared skills independently of our command menu.
+/// Resolve the same keys without loading any skill bodies on the turn path.
+pub const DisabledSkills = struct {
+    files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    names: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn add(self: *DisabledSkills, a: Allocator, path: []const u8) !void {
+        try self.files.put(a, canonicalDirKey(a, path), path);
+    }
+
+    pub fn contains(self: *const DisabledSkills, a: Allocator, path: []const u8) bool {
+        return self.files.count() != 0 and path.len != 0 and self.files.contains(canonicalDirKey(a, path));
+    }
+};
 
 fn summarizeRuntime(
     a: Allocator,
@@ -2621,8 +2680,7 @@ fn summarizeRuntime(
     var dis_skills: i64 = 0;
     var seen_skill: std.StringHashMapUnmanaged(void) = .empty;
     for (visible_skills) |sk| {
-        const eff = applyBoolOverride(sk.enabled, if (proj_ov) |po| po.skills else null, sk.key);
-        if (eff and runtimeFilterAllows(sk.runtimes, rt)) {
+        if (skillEnabled(sk, proj_ov, rt)) {
             en_skills += 1;
             try seen_skill.put(a, try toLowerAlloc(a, sk.name), {});
         } else {
@@ -3863,6 +3921,29 @@ pub fn upsertManagedPluginAlloc(
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
+
+test "skill metadata keeps a split CRLF header and discards the private body" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const header = "\xef\xbb\xbf---\r\nname: from-manifest\r\ndescription: sample\r\n#";
+    const pad = try a.alloc(u8, 4094 - header.len);
+    @memset(pad, 'x');
+    const body = try a.alloc(u8, max_skill_bytes);
+    @memset(body, 'b');
+    const raw = try std.mem.concat(a, u8, &.{ header, pad, "\r\n---\r\nprivate text", body });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "SKILL.md", .data = raw });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "SKILL.md", a);
+    const fm = (try readSkillMetadata(a, path)).?;
+    try t.expectEqualStrings("from-manifest", fm.name);
+    try t.expectEqualStrings("sample", fm.description);
+    try t.expectEqualStrings("", fm.body);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "SKILL.md", .data = "private body\n---\nname: ignored\n---\n" });
+    try t.expectEqualDeep(Frontmatter{}, (try readSkillMetadata(a, path)).?);
+}
 
 test "ExtensionsStore scans SKILL.md frontmatter and serializes cleanly" {
     const a = std.testing.allocator;

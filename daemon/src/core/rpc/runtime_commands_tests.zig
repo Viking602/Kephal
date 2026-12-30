@@ -219,6 +219,41 @@ test "discoverManaged keeps managed skills and only builtin, system and host pro
     try testing.expect(find(full, "probe-user") != null);
 }
 
+test "skill switches filter direct scans and stale probes before merging same-name copies" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = try Tmp.init(a);
+    defer tmp.tmp.cleanup();
+    try tmp.put("home/.agents/skills/one/SKILL.md", "---\nname: same-name\ndescription: allowed copy\n---\n");
+    try tmp.put("home/.agents/skills/two/SKILL.md", "---\nname: renamed\ndescription: hidden\n---\n");
+    try tmp.put("wt/.agents/skills/local/SKILL.md", "---\nname: same-name\ndescription: hidden copy\n---\n");
+    const hidden = try tmp.sub(a, "home/.agents/skills/two/SKILL.md");
+    const req: commands.Request = .{
+        .runtime = "codex",
+        .home = try tmp.sub(a, "home"),
+        .worktree = try tmp.sub(a, "wt"),
+        .probed = &.{
+            .{ .name = "renamed", .kind = "skill", .scope = "host", .path = hidden },
+            .{ .name = "$Renamed", .kind = "skill", .scope = "host" },
+            .{ .name = "regular-command", .kind = "command", .scope = "host" },
+        },
+    };
+    var settings = try ext.loadSettings(a, "",
+        \\{"shared_skill_overrides":{"shared:two":{"disabled":true},"project:local":{"runtimes":["pi"]}}}
+    );
+    for ([_]bool{ true, false }) |clean| {
+        settings.clean_startup = clean;
+        const out = try commands.discoverManaged(a, &settings, req);
+        try testing.expect(find(out, "renamed") == null);
+        try testing.expectEqualStrings("allowed copy", find(out, "same-name").?.description);
+        try testing.expect(find(out, "regular-command") != null);
+    }
+    const restored = try commands.discoverManaged(a, &.{}, req);
+    try testing.expect(find(restored, "renamed") != null);
+    try testing.expectEqualStrings("hidden copy", find(restored, "same-name").?.description);
+}
+
 test "probedCommands reads the Commands of an available runtime only" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();

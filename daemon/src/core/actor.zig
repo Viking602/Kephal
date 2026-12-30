@@ -2295,6 +2295,7 @@ pub const Daemon = struct {
             "providers.fetch_models",
             "providers.detect_magpie",
             "extensions.skill.read",
+            "tool.skill_catalog",
             "extensions.pi_market.search",
             "tool.session_messages",
             "shutdown",

@@ -65,6 +65,10 @@ each runtime and omit raw terminal output. One-time links and device codes are o
 available while authentication is in progress. The fixture is
 `rpc-fixtures/runtime_operations.json`.
 
+## Skill catalog
+
+The workspace bridge binds `ThreadID` for [tool.skill_catalog](rpc-fixtures/skill-catalog.json). The caller may supply a `key` to recheck one skill. The daemon resolves the runtime and workspace from the bound thread and applies current project and runtime settings. A disabled or missing key returns an empty `skills` list. Each result contains the key, name, description and path. Reading the file still requires the runtime’s file tool.
+
 ## Selected conversation history
 
 See the [performance results and benchmark instructions](../docs/history-performance.md) for the desktop and streaming read paths.

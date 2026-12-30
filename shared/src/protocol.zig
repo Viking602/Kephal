@@ -909,6 +909,25 @@ pub const ThreadParams = struct {
     KnownRevs: ?[6]u64 = null,
 };
 
+/// One catalog per native runtime, worktree and project. Paths are opaque.
+pub const RuntimeCommandsParams = struct {
+    Runtime: String = "",
+    Worktree: String = "",
+    ProjectPath: String = "",
+};
+
+/// ThreadID is bound by the workspace bridge. Only the optional key
+/// comes from the caller. File contents require a separate read.
+pub const SkillCatalogParams = struct {
+    ThreadID: String = "",
+    key: String = "",
+};
+
+pub const SkillCatalog = struct {
+    pub const Item = struct { key: String, name: String, description: String, path: String };
+    skills: []const Item,
+};
+
 pub const HistoryParams = struct {
     /// Native child ID in ThreadID (Codex legacy alias). The daemon resolves
     /// the parent session from this Kephal run, never from a caller-supplied path.

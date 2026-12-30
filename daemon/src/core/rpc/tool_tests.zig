@@ -259,6 +259,53 @@ fn releaseLater(r: *Runner) void {
     r.release.store(true, .release);
 }
 
+test "skill_catalog rechecks switches in an active session and ignores supplied runtime and paths" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rc = @import("runtime_commands.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, ".agents/skills/demo");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".agents/skills/demo/SKILL.md", .data = "---\nname: sample\ndescription: allowed-metadata\n---\nnever-send-body" });
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(home);
+    rc.home_override = home;
+    defer rc.home_override = null;
+    const env = try Env.create(a, test_tmp.path("skill-catalog"));
+    defer env.destroy();
+    const parent = try env.createThread(env.project_id, "Skills");
+    defer a.free(parent);
+    const run = try env.startRun(parent);
+    defer a.free(run);
+    var b = env.bridge(.workspace, parent);
+    defer b.deinit();
+    const before = try callTool(&b, "skill_catalog", "{}");
+    defer before.deinit(a);
+    try t.expect(!before.is_error and before.has("shared:demo") and before.has("allowed-metadata") and !before.has("never-send-body"));
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        if (env.d.extensions_settings_json) |s| a.free(s);
+        env.d.extensions_settings_json = try a.dupe(u8,
+            \\{"shared_skill_overrides":{"shared:demo":{"runtimes":["opencode"]}}}
+        );
+    }
+    const after = try callTool(&b, "skill_catalog",
+        \\{"key":"shared:demo","Runtime":"opencode","ThreadID":"another","Worktree":"untrusted"}
+    );
+    defer after.deinit(a);
+    try t.expect(!after.is_error and after.has("\"skills\":[]") and !after.has("demo"));
+    {
+        env.d.actor_mu.lockUncancelable(io());
+        defer env.d.actor_mu.unlock(io());
+        a.free(env.d.extensions_settings_json.?);
+        env.d.extensions_settings_json = null;
+    }
+    const again = try callTool(&b, "skill_catalog", "{\"key\":\"shared:demo\"}");
+    defer again.deinit(a);
+    try t.expect(!again.is_error and again.has("allowed-metadata"));
+}
+
 // -- tool.thread_list --------------------------------------------------------
 
 test "bridge thread_list shows the caller and its project siblings with claimed files" {

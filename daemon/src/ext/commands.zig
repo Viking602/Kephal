@@ -63,15 +63,23 @@ fn lowerTrim(a: Allocator, s: []const u8) ![]u8 {
 /// A later item with the same name (case ignored) fills the empty fields of the first item.
 /// The result is sorted by `sortRank`, then by name with case ignored. The sort is stable.
 pub fn merge(a: Allocator, lists: []const []const AgentCommand) ![]AgentCommand {
+    return mergeFiltered(a, lists, &.{});
+}
+
+fn mergeFiltered(a: Allocator, lists: []const []const AgentCommand, disabled: *const ext.DisabledSkills) ![]AgentCommand {
     var out: std.ArrayList(AgentCommand) = .empty;
     var seen: std.StringHashMapUnmanaged(usize) = .empty;
     for (lists) |list| {
         for (list) |item| {
+            // Filter before deduplication so a disabled copy cannot shadow an
+            // enabled skill with the same name or return via a cached probe.
+            if (disabled.contains(a, item.path)) continue;
             var it = item;
             it.name = std.mem.trim(u8, std.mem.trimStart(u8, item.name, "/$"), whitespace);
             if (it.name.len == 0 or std.mem.startsWith(u8, it.name, "__")) continue;
             if (it.kind.len == 0) it.kind = kind_command;
             const key = try std.ascii.allocLowerString(a, it.name);
+            if (it.path.len == 0 and eql(it.kind, kind_skill) and disabled.names.contains(key)) continue;
             if (seen.get(key)) |idx| {
                 enrich(&out.items[idx], it);
                 continue;
@@ -269,8 +277,7 @@ pub fn scanSkillsDir(a: Allocator, dir: []const u8, source: []const u8, scope: [
 /// Adds the skill in `skill_dir` to `out`. The frontmatter name wins over `fallback_name`.
 fn readSkill(a: Allocator, out: *std.ArrayList(AgentCommand), skill_dir: []const u8, fallback_name: []const u8, source: []const u8, scope: []const u8) !void {
     const skill_md = try std.fs.path.join(a, &.{ skill_dir, "SKILL.md" });
-    const raw = ext.readFileOpt(a, skill_md, max_file_bytes) orelse return;
-    const fm = try ext.parseFrontmatter(a, raw);
+    const fm = try ext.readSkillMetadata(a, skill_md) orelse return;
     var name = std.mem.trim(u8, fm.name, whitespace);
     if (name.len == 0) name = fallback_name;
     if (name.len == 0 or std.mem.startsWith(u8, name, "__")) return;
@@ -437,6 +444,15 @@ const runtime_scans = [_]RuntimeScans{
         .{ .kind = .skills, .sub = &.{ ".agents", "skills" }, .scope = "user" },
         .{ .kind = .markdown, .sub = &.{ ".pi", "agent", "prompts" }, .scope = "user" },
     } },
+    .{ .runtime = "opencode", .probed_after_user = false, .project = &.{
+        .{ .kind = .skills, .sub = &.{ ".agents", "skills" }, .scope = "project" },
+        .{ .kind = .skills, .sub = &.{ ".opencode", "skills" }, .scope = "project" },
+        .{ .kind = .markdown, .sub = &.{ ".opencode", "commands" }, .scope = "project" },
+    }, .user = &.{
+        .{ .kind = .skills, .sub = &.{ ".agents", "skills" }, .scope = "user" },
+        .{ .kind = .skills, .sub = &.{ ".config", "opencode", "skills" }, .scope = "user" },
+        .{ .kind = .markdown, .sub = &.{ ".config", "opencode", "commands" }, .scope = "user" },
+    } },
     .{ .runtime = "dim", .probed_after_user = false, .project = &.{
         .{ .kind = .skills, .sub = &.{ ".agents", "skills" }, .scope = "project" },
         .{ .kind = .skills, .sub = &.{ ".dimcode", "skills" }, .scope = "project" },
@@ -456,7 +472,10 @@ fn findScans(rt: []const u8) ?*const RuntimeScans {
 /// adds `probed` and the built-in commands, and merges all lists.
 /// An unknown runtime gives an empty catalog.
 pub fn discoverRuntimeCommands(a: Allocator, runtime_id: []const u8, worktree: []const u8, home: []const u8, probed: []const AgentCommand) ![]const AgentCommand {
-    const rt = try lowerTrim(a, runtime_id);
+    return discoverUnisolated(a, try lowerTrim(a, runtime_id), worktree, home, probed, &.{});
+}
+
+fn discoverUnisolated(a: Allocator, rt: []const u8, worktree: []const u8, home: []const u8, probed: []const AgentCommand, disabled: *const ext.DisabledSkills) ![]const AgentCommand {
     const spec = findScans(rt) orelse return &.{};
     const wt = std.mem.trim(u8, worktree, whitespace);
     var lists: std.ArrayList([]const AgentCommand) = .empty;
@@ -465,7 +484,7 @@ pub fn discoverRuntimeCommands(a: Allocator, runtime_id: []const u8, worktree: [
     if (home.len > 0) try appendScans(a, &lists, home, spec.user, rt);
     if (spec.probed_after_user and probed.len > 0) try lists.append(a, probed);
     try lists.append(a, try builtinCommands(a, rt));
-    return merge(a, lists.items);
+    return mergeFiltered(a, lists.items, disabled);
 }
 
 fn appendScans(a: Allocator, lists: *std.ArrayList([]const AgentCommand), base: []const u8, scans: []const Scan, source: []const u8) !void {
@@ -503,21 +522,26 @@ fn systemScan(a: Allocator, rt: []const u8, home: []const u8, sub: []const []con
 // -- Managed catalog (Go extensions.DiscoverManagedCommands) ------------------
 
 /// Returns the composer catalog of one runtime.
-/// With clean startup off, it returns `discoverRuntimeCommands` for the worktree.
+/// With clean startup off, keep native commands but still honor explicit skill exclusions.
 /// With clean startup on, it merges the enabled managed skills, the probed commands of scope
 /// builtin, system or host, the system skills, and the built-in commands.
 /// Go also adds the slash commands of moejs script plugins first.
 /// The Zig plugin model has no script commands, so that list is not added.
 pub fn discoverManaged(a: Allocator, settings: *const ext.ExtensionSettings, req: Request) ![]const AgentCommand {
     const rt = try lowerTrim(a, req.runtime);
-    if (!settings.clean_startup) return discoverRuntimeCommands(a, rt, req.worktree, req.home, req.probed);
+    var disabled: ext.DisabledSkills = .{};
+    const selected = try skillCommands(a, rt, try enabledSkills(a, settings, rt, req, &disabled));
+    if (!settings.clean_startup) {
+        const native = try discoverUnisolated(a, rt, firstNonEmpty(req.worktree, req.project_path), req.home, req.probed, &disabled);
+        return merge(a, &.{ native, selected });
+    }
     const lists = [_][]const AgentCommand{
-        try skillCommands(a, rt, try enabledSkills(a, settings, rt, req)),
+        selected,
         try filterScopes(a, req.probed, &.{ "builtin", "system", "host" }),
         try systemCommands(a, rt, req.home),
         try builtinCommands(a, rt),
     };
-    return merge(a, &lists);
+    return mergeFiltered(a, &lists, &disabled);
 }
 
 fn firstNonEmpty(x: []const u8, y: []const u8) []const u8 {
@@ -527,18 +551,22 @@ fn firstNonEmpty(x: []const u8, y: []const u8) []const u8 {
 
 /// Returns the skills that the plan enables for `rt` (the skill part of Go buildResolvedPlan).
 /// Standalone skills come first. A skill of an enabled plugin follows when its name is new.
-fn enabledSkills(a: Allocator, settings: *const ext.ExtensionSettings, rt: []const u8, req: Request) ![]const ext.SkillItem {
+fn enabledSkills(a: Allocator, settings: *const ext.ExtensionSettings, rt: []const u8, req: Request, disabled: *ext.DisabledSkills) ![]const ext.SkillItem {
     const work_root = firstNonEmpty(req.worktree, req.project_path);
     const proj_ov = ext.effectiveProjectOverride(a, settings, req.project_path, req.worktree);
-    const skill_ov: ?std.StringArrayHashMapUnmanaged(bool) = if (proj_ov) |po| po.skills else null;
     const plugin_ov: ?std.StringArrayHashMapUnmanaged(bool) = if (proj_ov) |po| po.plugins else null;
     var out: std.ArrayList(ext.SkillItem) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (try ext.discoverVisibleSkills(a, settings, req.home, work_root)) |sk| {
-        if (!ext.applyBoolOverride(sk.enabled, skill_ov, sk.key) or !ext.runtimeFilterAllows(sk.runtimes, rt)) continue;
+        if (!ext.skillEnabled(sk, proj_ov, rt)) {
+            try disabled.add(a, sk.skill_file);
+            try disabled.names.put(a, try std.ascii.allocLowerString(a, sk.name), {});
+            continue;
+        }
         try out.append(a, sk);
         try seen.put(a, try std.ascii.allocLowerString(a, sk.name), {});
     }
+    if (!settings.clean_startup) return out.items;
     for (try visiblePlugins(a, settings, req.home, work_root)) |up| {
         if (!ext.applyBoolOverride(up.item.enabled, plugin_ov, up.item.key) or !ext.runtimeFilterAllows(up.item.runtimes, rt)) continue;
         for (up.skills) |sk| {

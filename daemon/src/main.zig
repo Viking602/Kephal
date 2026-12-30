@@ -474,6 +474,7 @@ test {
     _ = @import("runtime/agy_history.zig");
     _ = @import("runtime/claude_history.zig");
     _ = @import("runtime/opencode_history.zig");
+    _ = @import("runtime/pi_profile.zig");
     _ = @import("runtime/preview.zig");
     _ = @import("runtime/dim_live.zig");
     _ = runtime;
