@@ -215,12 +215,6 @@ fn lossyUtf8Alloc(a: Allocator, bytes: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-fn stripTrailingDigits(text: []const u8) []const u8 {
-    var end = text.len;
-    while (end > 0 and feats.isDigit(text[end - 1])) : (end -= 1) {}
-    return text[0..end];
-}
-
 const FrameDelims = struct { index: usize, size: usize };
 
 fn findFrameEnd(buf: []const u8) ?FrameDelims {
@@ -242,7 +236,11 @@ const Sampler = struct {
     truncated: bool = false,
     raw: std.ArrayList(u8) = .empty,
     sse_buf: std.ArrayList(u8) = .empty,
+    event_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
+    numbers: feats.NumberScanner = .{},
+    received: usize = 0,
     body_buf: std.ArrayList(u8) = .empty,
+    body_started: bool = false,
     is_sse: bool = false,
     status: u16 = 0,
     started_ms: i64,
@@ -267,36 +265,36 @@ const Sampler = struct {
     }
 
     fn acceptText(self: *Sampler, text: []const u8, final: bool) !void {
-        const owned_raw = try self.ar.dupe(u8, text);
-        self.sample.raw_text = owned_raw;
-        const parsed_src = if (final) owned_raw else stripTrailingDigits(owned_raw);
-        const numbers = try feats.parseNumbersAlloc(self.ar, parsed_src);
-        self.sample.count = numbers.len;
-        self.sample.text = owned_raw;
-        if (!self.opts.strict and numbers.len >= self.expected) {
-            self.sample.text = try feats.joinNumbersAlloc(self.ar, numbers[0..self.expected]);
+        // Stream callbacks borrow the growing answer. Only a final replacement
+        // needs copying out of an event's scratch arena.
+        const raw = if (final) try self.ar.dupe(u8, text) else text;
+        self.sample.raw_text = raw;
+        self.sample.text = raw;
+        const run = self.numbers.scan(raw, final);
+        self.sample.count = run.len;
+        if (!self.opts.strict and run.len >= self.expected) {
+            const numbers = try run.valuesAlloc(self.ar, self.expected);
+            self.sample.text = try feats.joinNumbersAlloc(self.ar, numbers);
             self.sample.count = self.expected;
-            self.truncated = !final or numbers.len > self.expected;
+            self.truncated = !final or run.len > self.expected;
         }
         self.report();
     }
 
     fn appendText(self: *Sampler, part: []const u8) !void {
-        if (part.len == 0) return;
+        if (part.len == 0 or self.truncated) return;
         try self.raw.appendSlice(self.ar, part);
-        if (!self.truncated) {
-            try self.acceptText(self.raw.items, false);
-        }
+        try self.acceptText(self.raw.items, false);
     }
 
     fn captureMetadata(self: *Sampler, data: std.json.ObjectMap) !void {
         const model_field = if (self.opts.api == .gemini) "modelVersion" else "model";
         const id_field = if (self.opts.api == .gemini) "responseId" else "id";
         if (jsonOptStr(data.get(model_field))) |m| {
-            self.sample.response_model = try self.ar.dupe(u8, m);
+            if (!std.mem.eql(u8, self.sample.response_model orelse "", m)) self.sample.response_model = try self.ar.dupe(u8, m);
         }
         if (jsonOptStr(data.get(id_field))) |id| {
-            self.sample.response_id = try self.ar.dupe(u8, id);
+            if (!std.mem.eql(u8, self.sample.response_id orelse "", id)) self.sample.response_id = try self.ar.dupe(u8, id);
         }
     }
 
@@ -356,25 +354,30 @@ const Sampler = struct {
         return text.toOwnedSlice(self.ar);
     }
 
-    fn processEvent(self: *Sampler, frame: []const u8) !?[]const u8 {
+    fn processEvent(self: *Sampler, bytes: []const u8) !?[]const u8 {
+        // Dynamic JSON, multi-line joins and replacement characters live
+        // for one event. Persist only fields that the sample actually uses.
+        defer _ = self.event_arena.reset(.{ .retain_with_limit = 256 << 10 });
+        const temp = self.event_arena.allocator();
+        const frame = if (std.unicode.utf8ValidateSlice(bytes)) bytes else try lossyUtf8Alloc(temp, bytes);
         var data_lines: std.ArrayList([]const u8) = .empty;
         var it = std.mem.tokenizeAny(u8, frame, "\r\n");
         while (it.next()) |line| {
             if (std.mem.startsWith(u8, line, "data:")) {
                 var payload = line["data:".len..];
                 if (payload.len > 0 and payload[0] == ' ') payload = payload[1..];
-                try data_lines.append(self.ar, payload);
+                try data_lines.append(temp, payload);
             }
         }
         if (data_lines.items.len == 0) return null;
-        const text = try std.mem.join(self.ar, "\n", data_lines.items);
+        const text = if (data_lines.items.len == 1) data_lines.items[0] else try std.mem.join(temp, "\n", data_lines.items);
         if (text.len == 0) return null;
         if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "[DONE]")) {
             self.terminal = true;
             return null;
         }
 
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.ar, text, .{ .allocate = .alloc_always }) catch {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, temp, text, .{ .allocate = .alloc_if_needed }) catch {
             return "The SSE response contains invalid JSON.";
         };
         const data = jsonObj(parsed) orelse return null;
@@ -555,13 +558,15 @@ const Sampler = struct {
 
     fn httpStatusErrorAlloc(self: *Sampler) ![]const u8 {
         const body = try lossyUtf8Alloc(self.ar, self.body_buf.items);
-        var detail: []const u8 = body;
+        var detail: []const u8 = if (std.mem.startsWith(u8, std.mem.trimStart(u8, body, " \t\r\n"), "<")) "The server returned HTML instead of a model response." else body;
         if (std.json.parseFromSliceLeaky(std.json.Value, self.ar, self.body_buf.items, .{ .allocate = .alloc_always })) |parsed| {
             if (jsonObj(parsed)) |data| {
                 const err_obj = jsonObj(data.get("error"));
                 const msg = firstNonEmpty(&.{
                     if (err_obj) |eo| eo.get("message") else null,
                     data.get("message"),
+                    data.get("detail"),
+                    data.get("error"),
                 });
                 if (msg.len > 0) detail = msg;
             }
@@ -579,6 +584,48 @@ const Sampler = struct {
         self.is_sse = shared.HttpClient.isEventStream(head);
     }
 
+    // Some gateways drop the MIME type or replace it with application/json.
+    // Buffer only until the first field is identifiable, even if the UTF-8
+    // BOM or "data:" is split across callbacks. Never retry a paid request.
+    fn startBody(self: *Sampler, chunk: []const u8) !?[]const u8 {
+        try self.body_buf.appendSlice(self.ar, chunk);
+        const bom = "\xef\xbb\xbf";
+        var payload = std.mem.trimStart(u8, self.body_buf.items, " \t\r\n");
+        if (payload.len != 0 and payload.len < bom.len and std.mem.startsWith(u8, bom, payload)) return null;
+        if (std.mem.startsWith(u8, payload, bom)) payload = std.mem.trimStart(u8, payload[bom.len..], " \t\r\n");
+        if (payload.len == 0) {
+            self.body_buf.clearRetainingCapacity();
+            return null;
+        }
+        if (payload[0] == '<') {
+            self.stream_err = "The server returned HTML instead of a model response.";
+            return null;
+        }
+        if (payload[0] == '{' or payload[0] == '[') {
+            self.is_sse = false;
+        } else {
+            for ([_][]const u8{ "data:", "event:", "id:", "retry:", ":" }) |field| {
+                if (std.mem.startsWith(u8, payload, field)) {
+                    self.is_sse = true;
+                    break;
+                }
+                if (std.mem.startsWith(u8, field, payload)) return null;
+            }
+        }
+        self.body_started = true;
+        self.markFirstByte();
+        if (!self.is_sse) {
+            // Keep the JSON body contiguous without a leading BOM.
+            const body = self.body_buf.items;
+            if (payload.len != body.len) std.mem.copyForwards(u8, body[0..payload.len], payload);
+            self.body_buf.items.len = payload.len;
+            return null;
+        }
+        self.sample.state = "streaming";
+        self.report();
+        return payload;
+    }
+
     fn onChunk(ctx_ptr: *anyopaque, chunk: []const u8) bool {
         const self: *Sampler = @ptrCast(@alignCast(ctx_ptr));
         if (chunk.len == 0) return true;
@@ -589,36 +636,42 @@ const Sampler = struct {
             }
             return true;
         }
-        if (!self.is_sse) {
-            if (self.body_buf.items.len + chunk.len > max_response_bytes) {
-                self.stream_err = "The server did not return valid JSON or SSE.";
-                return false;
-            }
+        if (chunk.len > max_response_bytes -| self.received) {
+            self.stream_err = "The model response exceeded the size limit.";
+            return false;
+        }
+        self.received += chunk.len;
+        const bytes = if (!self.body_started) blk: {
+            const initial = self.startBody(chunk) catch return false;
+            break :blk initial orelse return self.stream_err == null;
+        } else if (!self.is_sse) {
             self.body_buf.appendSlice(self.ar, chunk) catch return false;
             return true;
-        }
-        if (!self.first_byte_seen) {
-            self.markFirstByte();
-            self.sample.state = "streaming";
-            self.report();
-        }
+        } else chunk;
         if (self.terminal or self.truncated) {
             self.early_stopped = true;
             return false;
         }
-        self.sse_buf.appendSlice(self.ar, chunk) catch return false;
+        // A delimiter can straddle callbacks. Scan each completed frame
+        // once and compact only the final incomplete suffix of this chunk.
+        var search = self.sse_buf.items.len -| 3;
+        self.sse_buf.appendSlice(self.ar, bytes) catch return false;
+        var consumed: usize = 0;
         while (!self.terminal and !self.truncated) {
-            const delim = findFrameEnd(self.sse_buf.items) orelse break;
-            const frame = lossyUtf8Alloc(self.ar, self.sse_buf.items[0..delim.index]) catch return false;
-            const maybe_err = self.processEvent(frame) catch return false;
-            const drop = delim.index + delim.size;
-            const rem_len = self.sse_buf.items.len - drop;
-            std.mem.copyForwards(u8, self.sse_buf.items[0..rem_len], self.sse_buf.items[drop..]);
-            self.sse_buf.items.len = rem_len;
+            const delim = findFrameEnd(self.sse_buf.items[search..]) orelse break;
+            const end = search + delim.index;
+            const maybe_err = self.processEvent(self.sse_buf.items[consumed..end]) catch return false;
+            consumed = end + delim.size;
+            search = consumed;
             if (maybe_err) |emsg| {
                 self.stream_err = emsg;
                 return false;
             }
+        }
+        if (consumed > 0) {
+            const rest = self.sse_buf.items[consumed..];
+            std.mem.copyForwards(u8, self.sse_buf.items[0..rest.len], rest);
+            self.sse_buf.items.len = rest.len;
         }
         if (self.terminal or self.truncated) {
             self.early_stopped = true;
@@ -657,6 +710,7 @@ pub fn requestSampleAlloc(
         .started_ms = Sampler.nowMs(),
         .cb = cb,
     };
+    defer sampler.event_arena.deinit();
     sampler.report();
 
     if (cancel) |flag| {
@@ -707,11 +761,12 @@ pub fn requestSampleAlloc(
             err_msg = try sampler.httpStatusErrorAlloc();
         } else if (sampler.stream_err) |se| {
             err_msg = se;
+        } else if (!sampler.body_started) {
+            err_msg = "The server returned an empty response.";
         } else if (sampler.is_sse) {
             const trailing = std.mem.trim(u8, sampler.sse_buf.items, " \t\r\n");
             if (!sampler.terminal and !sampler.truncated and trailing.len > 0) {
-                const frame = try lossyUtf8Alloc(ar, sampler.sse_buf.items);
-                err_msg = try sampler.processEvent(frame);
+                err_msg = try sampler.processEvent(sampler.sse_buf.items);
             }
         } else {
             err_msg = try sampler.processJsonBody(sampler.body_buf.items);
@@ -763,4 +818,51 @@ pub fn requestSampleAlloc(
     }
     sampler.report();
     return sampler.sample;
+}
+
+test "fingerprint detects split field names and BOM and still reports live deltas" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const opts = (try req_mod.validateOptions(ar, .{
+        .base_url = "https://example.invalid",
+        .api_key = "test",
+        .model = "test",
+        .api = "responses",
+    })).ok;
+    for ([_][]const u8{ "", "\xef\xbb\xbf", "  \n", "event: response.output_text.delta\r\n", ":ping\r\n\r\n" }) |prefix| {
+        var s = Sampler{ .ar = ar, .opts = opts, .expected = 90, .sample = .{}, .status = 200, .started_ms = Sampler.nowMs() };
+        defer s.event_arena.deinit();
+        for ([_][]const u8{ prefix, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"12,34, \"}\r\n\r\n" }) |part| {
+            for (0..part.len) |i| try std.testing.expect(Sampler.onChunk(&s, part[i..][0..1]));
+        }
+        try std.testing.expectEqualStrings("streaming", s.sample.state);
+        try std.testing.expectEqualStrings("12,34, ", s.sample.raw_text);
+        try std.testing.expectEqual(2, s.sample.count);
+        try std.testing.expect(!Sampler.onChunk(&s, "data: {\"type\":\"response.completed\"}\n\n"));
+        try std.testing.expect(s.terminal and s.early_stopped and s.stream_err == null);
+    }
+}
+
+test "fingerprint stream handles packed frames, a split delimiter and cumulative size limits" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const opts = (try req_mod.validateOptions(ar, .{ .base_url = "https://example.invalid", .api_key = "test", .model = "test", .api = "responses" })).ok;
+    var s = Sampler{ .ar = ar, .opts = opts, .expected = 20, .sample = .{}, .status = 200, .started_ms = Sampler.nowMs() };
+    defer s.event_arena.deinit();
+    const first = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"12,3\"}\r\n\r\n";
+    const second = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"4, \"}\r\n\r\n";
+    try t.expect(Sampler.onChunk(&s, first ++ second ++ first[0 .. first.len - 1]));
+    try t.expectEqual(2, s.sample.count);
+    try t.expectEqualStrings("12,34, ", s.sample.raw_text);
+    try t.expect(Sampler.onChunk(&s, "\n" ++ second));
+    try t.expectEqual(4, s.sample.count);
+    try t.expectEqual(0, s.sse_buf.items.len);
+    try t.expectEqualStrings("12,34, 12,34, ", s.sample.raw_text);
+    try t.expectEqual(2 * (first.len + second.len), s.received);
+    s.received = max_response_bytes - 1;
+    try t.expect(!Sampler.onChunk(&s, ":ping\n\n"));
+    try t.expect(s.stream_err != null);
 }

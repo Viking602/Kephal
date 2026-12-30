@@ -242,6 +242,7 @@ pub fn resolveProviderConfigAlloc(ar: Allocator, data_dir: []const u8, p: Provid
         if (auth.account_id.len > 0) try extra.append(ar, .{ .name = "ChatGPT-Account-Id", .value = auth.account_id });
         return .{
             .base_url = providers.default_codex_oauth_upstream ++ "/codex/responses",
+            .codex_oauth = true,
             .api_key = auth.access_token,
             .model = model,
             .api = "responses",
@@ -442,22 +443,23 @@ const Job = struct {
         self.mu.lockUncancelable(io());
         if (index < self.status.samples.len) {
             const dst: [*]JobSample = @constCast(self.status.samples.ptr);
-            const prev_state = dst[index].state;
-            const prev_count = dst[index].count;
+            const old = dst[index];
             const ar = self.status_arena.allocator();
+            const model = s.response_model orelse "";
+            const err_text = s.@"error" orelse "";
+            const changed = !std.mem.eql(u8, old.state, s.state);
             dst[index] = .{
                 .index = index,
-                .state = ar.dupe(u8, s.state) catch prev_state,
+                .state = if (changed) ar.dupe(u8, s.state) catch old.state else old.state,
                 .count = s.count,
                 .expected_count = s.expected_count,
                 .first_byte_ms = s.first_byte_ms,
-                .response_model = if (s.response_model) |m| (ar.dupe(u8, m) catch "") else "",
-                .@"error" = if (s.@"error") |e| (ar.dupe(u8, e) catch "") else "",
+                .response_model = if (std.mem.eql(u8, old.response_model, model)) old.response_model else ar.dupe(u8, model) catch "",
+                .@"error" = if (std.mem.eql(u8, old.@"error", err_text)) old.@"error" else ar.dupe(u8, err_text) catch "",
             };
-            // Throttle streaming progress notifications to every >=15 numbers or state transitions.
-            should_emit = !std.mem.eql(u8, prev_state, s.state) or
-                s.count == s.expected_count or
-                (s.count >= prev_count + 15);
+            // Small deltas must also notify when a 15-number interval is crossed.
+            should_emit = changed or s.count / 15 > old.count / 15 or
+                (s.count == s.expected_count and s.count != old.count);
         }
         self.mu.unlock(io());
         if (should_emit) self.emit();
