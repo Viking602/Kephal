@@ -3368,83 +3368,13 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         steered_cache_read: i64 = 0,
         steered_cache_write: i64 = 0,
         steered_total: i64 = 0,
-        pending_invokes: std.ArrayList(PendingInvoke) = .empty,
-        seen_invoke_ids: std.StringHashMapUnmanaged(void) = .empty,
         seen_agy_subagents: usize = 0,
-
-        const PendingInvoke = struct {
-            tool_id: []u8,
-            input_json: []u8 = &.{},
-
-            fn deinit(self: *PendingInvoke, alloc: Allocator) void {
-                if (self.tool_id.len > 0) alloc.free(self.tool_id);
-                if (self.input_json.len > 0) alloc.free(self.input_json);
-                self.* = .{ .tool_id = &.{} };
-            }
-        };
 
         fn deinit(st: *@This()) void {
             st.transcript_tail.deinit();
             if (st.session_id.len > 0) st.a.free(st.session_id);
             st.held_warning_raw.deinit(st.a);
             if (st.held_warning_msg.len > 0) st.a.free(st.held_warning_msg);
-            for (st.pending_invokes.items) |*pi| pi.deinit(st.a);
-            st.pending_invokes.deinit(st.a);
-            var it = st.seen_invoke_ids.keyIterator();
-            while (it.next()) |k| st.a.free(k.*);
-            st.seen_invoke_ids.deinit(st.a);
-        }
-
-        fn noteAgyInvokeTool(st: *@This(), upd: std.json.ObjectMap) void {
-            const tid = std.mem.trim(u8, jsonObjStr(upd, "toolCallId"), " \t\r\n");
-            if (tid.len == 0) return;
-            var tname = jsonObjStr(upd, "name");
-            if (tname.len == 0) {
-                if (upd.get("_meta")) |mv| if (mv == .object) {
-                    const tn = jsonObjStr(mv.object, "toolName");
-                    tname = if (tn.len > 0) tn else jsonObjStr(mv.object, "name");
-                };
-            }
-            const is_invoke = std.ascii.eqlIgnoreCase(tname, "invoke_subagent");
-            if (!is_invoke and !st.seen_invoke_ids.contains(tid)) return;
-
-            var input_s: ?[]u8 = null;
-            if (upd.get("rawInput") orelse upd.get("args")) |iv| {
-                if (iv != .null) {
-                    if (std.json.Stringify.valueAlloc(st.a, iv, .{})) |enc| {
-                        if (enc.len > 0 and !std.mem.eql(u8, enc, "null") and !std.mem.eql(u8, enc, "{}")) {
-                            input_s = enc;
-                        } else {
-                            st.a.free(enc);
-                        }
-                    } else |_| {}
-                }
-            }
-            defer if (input_s) |s| st.a.free(s);
-
-            for (st.pending_invokes.items) |*pi| {
-                if (std.mem.eql(u8, pi.tool_id, tid)) {
-                    if (input_s) |s| {
-                        if (st.a.dupe(u8, s)) |copy| {
-                            if (pi.input_json.len > 0) st.a.free(pi.input_json);
-                            pi.input_json = copy;
-                        } else |_| {}
-                    }
-                    return;
-                }
-            }
-            if (st.seen_invoke_ids.contains(tid)) return;
-            const k = st.a.dupe(u8, tid) catch return;
-            st.seen_invoke_ids.put(st.a, k, {}) catch {
-                st.a.free(k);
-                return;
-            };
-            const tid_dup = st.a.dupe(u8, tid) catch return;
-            const in_dup: []u8 = if (input_s) |s| (st.a.dupe(u8, s) catch &.{}) else &.{};
-            st.pending_invokes.append(st.a, .{ .tool_id = tid_dup, .input_json = in_dup }) catch {
-                st.a.free(tid_dup);
-                if (in_dup.len > 0) st.a.free(in_dup);
-            };
         }
 
         fn emitAgySubagentEvents(st: *@This()) void {
@@ -3470,9 +3400,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                         if (ev.log_uri.len > 0) out_rb.fieldString(st.a, &f, "logAbsoluteUri", ev.log_uri) catch continue;
                         out_rb.endObject(st.a) catch continue;
 
-                        if (st.pending_invokes.items.len > 0) {
-                            var inv = st.pending_invokes.orderedRemove(0);
-                            defer inv.deinit(st.a);
+                        if (st.acp_rt.takeInvocation()) |inv| {
                             const combined = if (inv.input_json.len > 0)
                                 std.fmt.allocPrint(st.a, "{s}\n{s}", .{ inv.input_json, out_rb.bytes() }) catch continue
                             else
@@ -3763,13 +3691,10 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                                 if (pv.object.get("update")) |uv| {
                                     if (uv == .object) {
                                         const kind = if (uv.object.get("sessionUpdate")) |kv| (if (kv == .string) kv.string else "") else "";
-                                        if (std.mem.eql(u8, kind, "tool_call") or std.mem.eql(u8, kind, "tool_call_update")) {
-                                            st.noteAgyInvokeTool(uv.object);
-                                        }
                                         if (std.mem.eql(u8, kind, "usage_update") or
                                             std.mem.eql(u8, kind, "tool_call") or
                                             std.mem.eql(u8, kind, "tool_call_update") or
-                                            ((st.pending_invokes.items.len > 0 or st.seen_agy_subagents > 0) and
+                                            ((st.acp_rt.awaitingChild() or st.seen_agy_subagents > 0) and
                                                 (std.mem.eql(u8, kind, "agent_thought_chunk") or std.mem.eql(u8, kind, "agent_message_chunk"))))
                                         {
                                             poll_transcript = true;
