@@ -124,9 +124,8 @@ pub const Window = struct {
     offset: u64,
     agent_path: Str,
 
-    /// Read one page plus a delimiter byte. On older pages, use spare space
-    /// after the cursor for later tool results. Give a long cursor record the
-    /// whole budget if it would be split by the usual half-window.
+    /// Read one page plus a delimiter byte. On older pages, reserve space
+    /// after the cursor for later tool results.
     fn load(a: A, io: std.Io, file: std.Io.File, from: u64, size: u64, end: u64, agent_path: Str) !?Window {
         var start = @max(from, @min(size -| max_bytes, end -| (max_bytes / 2)));
         var begin = if (start > from) start - 1 else start;
@@ -134,19 +133,25 @@ pub const Window = struct {
         if (start == from or end == size) {
             if (try file.readPositionalAll(io, bytes, begin) != bytes.len) return null;
         } else {
-            const prefix: usize = @intCast(end - begin);
+            var prefix: usize = @intCast(end - begin);
             if (try file.readPositionalAll(io, bytes[0..prefix], begin) != prefix) return null;
-            if (std.mem.indexOfScalar(u8, bytes[0 .. prefix - 1], '\n') != null) {
-                if (try file.readPositionalAll(io, bytes[prefix..], end) != bytes.len - prefix) return null;
-            } else {
-                start = @max(from, end -| max_bytes);
-                const prev = if (start > from) start - 1 else start;
-                const shift: usize = @intCast(begin - prev);
-                bytes = bytes[0 .. shift + prefix];
-                std.mem.copyBackwards(u8, bytes[shift..], bytes[0..prefix]);
-                if (try file.readPositionalAll(io, bytes[0..shift], prev) != shift) return null;
-                begin = prev;
+            if (std.mem.indexOfScalar(u8, bytes[0 .. prefix - 1], '\n') == null) {
+                // The cursor record is longer than the usual look-back.
+                // Extend it in blocks, keeping the rest of the budget for results.
+                std.mem.copyBackwards(u8, bytes[bytes.len - prefix ..], bytes[0..prefix]);
+                while (prefix < bytes.len and begin > from) {
+                    const n: usize = @intCast(@min(64 * 1024, bytes.len - prefix, begin - from));
+                    const block = bytes[bytes.len - prefix - n ..][0..n];
+                    begin -= n;
+                    if (try file.readPositionalAll(io, block, begin) != n) return null;
+                    prefix += n;
+                    if (std.mem.indexOfScalar(u8, block, '\n') != null) break;
+                }
+                std.mem.copyForwards(u8, bytes[0..prefix], bytes[bytes.len - prefix ..]);
+                start = if (begin == from and prefix <= max_bytes) from else begin + 1;
+                if (start == from) bytes = bytes[0..max_bytes];
             }
+            if (try file.readPositionalAll(io, bytes[prefix..], end) != bytes.len - prefix) return null;
         }
         const skip = if (begin == start) 0 else if (std.mem.indexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else bytes.len;
         const stop = if (begin + bytes.len == size) bytes.len else if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |nl| nl + 1 else 0;

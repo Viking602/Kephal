@@ -405,10 +405,12 @@ test "Claude child pagination keeps every block of a record larger than half a w
     try file.writeStreamingAll(t.io, "{\"type\":\"user\",\"message\":{\"content\":\"early\"}}");
     for (0..2) |_| try file.writeStreamingAll(t.io, pad);
     try file.writeStreamingAll(t.io, "\n" ++
-        \\{"type":"assistant","message":{"content":[{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"text","text":"three"}]}}
+        \\{"type":"assistant","message":{"content":[{"type":"text","text":"one"},{"type":"tool_use","name":"Read","id":"long-tool"},{"type":"text","text":"three"}]}}
     );
     for (0..3) |_| try file.writeStreamingAll(t.io, pad);
-    try file.writeStreamingAll(t.io, "\n");
+    try file.writeStreamingAll(t.io, "\n" ++
+        \\{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"long-tool","content":"two"}]}}
+    );
 
     var params = wire.HistoryParams{ .ThreadID = "child", .Limit = 1 };
     for ([_]Str{ "three", "two", "one", "early" }, 0..) |expected, i| {
@@ -417,8 +419,20 @@ test "Claude child pagination keeps every block of a record larger than half a w
         const page = try historyInConfigDir(arena.allocator(), t.io, cfg, "parent", "", params);
         try t.expectEqual(1, page.Entries.?.len);
         const row = page.Entries.?[0];
-        try t.expectEqualStrings(expected, row.Text);
+        if (i == 1) {
+            try t.expectEqualStrings("Read", row.Title);
+            try t.expectEqualStrings("completed", row.Status);
+            try t.expectEqualStrings(expected, row.OutputHead);
+        } else {
+            try t.expectEqualStrings(expected, row.Text);
+        }
         try t.expectEqual(i < 3, page.HasOlder);
+        // Shift the tail past the beginning of the record before paging
+        // through it. The tool result must stay attached to the older row.
+        if (i == 0) {
+            try file.writeStreamingAll(t.io, "\n");
+            for (0..2) |_| try file.writeStreamingAll(t.io, pad);
+        }
         if (i != 0) try t.expect(row.Seq < params.Before);
         params.Before = row.Seq;
         params.NativeKnownBytes = page.NativeBytes;
