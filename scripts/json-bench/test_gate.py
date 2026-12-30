@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 import gate
+import prepare
 
 
 def fixture():
@@ -18,6 +19,20 @@ def fixture():
         for engine in gate.engines(name)
         for r in gate.ROUNDS
     ]
+
+
+class AdapterTests(unittest.TestCase):
+    def test_checkout_and_archive_have_the_same_pinned_inputs(self):
+        fixtures = prepare.read_adapter()
+        self.assertEqual(set(fixtures), {"go.mod", "engine.go", "run.go", "original.zig"})
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory)
+            for name, data in fixtures.items():
+                (archive / name).write_bytes(data.replace(b"\n", b"\r\n"))
+            self.assertEqual(prepare.read_adapter(archive), fixtures)
+            (archive / "run.go").write_bytes(b"unverified")
+            with self.assertRaisesRegex(ValueError, "adapter mismatch for run.go"):
+                prepare.read_adapter(archive)
 
 
 class GateTests(unittest.TestCase):

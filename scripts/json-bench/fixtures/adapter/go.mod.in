@@ -1,0 +1,4 @@
+module github.com/MoeForge/moego/bench/json
+go 1.27.0
+require github.com/MoeForge/moego v0.0.0
+replace github.com/MoeForge/moego => ./moego

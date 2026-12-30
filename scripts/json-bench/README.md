@@ -4,18 +4,21 @@
 
 ## 准备程序
 
-使用 Python 3.10 以上、Git、Zig 0.17.1 和 Go 1.27.4。Go 仅用于在临时目录编译对照程序。项目的构建和运行不需要 Go。提前在本机准备好 [固定版本的 MoeGo](https://github.com/MoeForge/moego/tree/3242c34380924b06c6add198f7d38a1aa7f4245e) 干净检出、Go 工具链和依赖。准备脚本关闭 Go 模块代理，不会修改检出。复测包的 `adapter` 目录含独立的 Go 适配器和旧版 `original.zig`。四个输入文件的 SHA-256 固定在 `corpus.json`。解压后可以直接在复测包根目录运行，也可以在完整 Kephal 仓库中运行并把 `$adapter` 指向解压目录。
+使用 Python 3.10 以上、Git、Zig 0.17.1 和 Go 1.27.4。Go 仅用于在临时目录编译对照程序。准备脚本关闭 Go 模块代理，请提前在本机准备好工具链和依赖。
+
+仓库内的[基准夹具](fixtures/adapter/)包含三个 Go 对照程序输入和[旧版解码器](https://github.com/Viking602/Kephal/blob/874075f1f485d740a72412a4b5fe3b2e3aad8888/shared/src/timeline_json.zig)。`prepare.py` 统一换行后按 [corpus.json](corpus.json) 中的 SHA-256 校验四个文件，仅在工作目录中去掉 `.in` 后缀。持有旧复测包的用户也可以用 `--adapter <目录>` 指向解压后的 `adapter` 目录，其中的文件应使用原名并通过同一组校验。
 
 以下 PowerShell 示例在 Windows x64 上使用逻辑处理器 10。请按本机可用的逻辑处理器调整 `--cpu`。Linux 使用 `sched_setaffinity`。脚本要求能够设置并验证 CPU 亲和性。
 
 ```powershell
-$moego = 'D:\vendor\moego'
-$adapter = 'D:\replay\adapter'
 $scratch = Join-Path $env:TEMP ("kephal-json-" + [guid]::NewGuid())
+$moego = Join-Path $scratch 'moego'
+git clone --no-checkout https://github.com/MoeForge/moego.git $moego
+git -C $moego checkout --detach 3242c34380924b06c6add198f7d38a1aa7f4245e
 $work = Join-Path $scratch 'work'
 $results = Join-Path $scratch 'results'
 $env:PYTHONUTF8 = '1'
-python -B scripts/json-bench/prepare.py $work --moego $moego --adapter $adapter --zig zig
+python -B scripts/json-bench/prepare.py $work --moego $moego --zig zig
 python -B scripts/json-bench/run.py $work (Join-Path $scratch 'check') --verify-only --cpu 10
 python -B scripts/json-bench/run.py $work $results --cpu 10
 ```
@@ -26,7 +29,7 @@ python -B scripts/json-bench/run.py $work $results --cpu 10
 
 ```powershell
 $control = Join-Path $scratch 'control-v4'
-python -B scripts/json-bench/prepare.py $control --moego $moego --adapter $adapter --zig zig --goamd64 v4
+python -B scripts/json-bench/prepare.py $control --moego $moego --zig zig --goamd64 v4
 python -B scripts/json-bench/run.py $control (Join-Path $scratch 'results-v4') --cpu 10
 ```
 
@@ -35,7 +38,7 @@ python -B scripts/json-bench/run.py $control (Join-Path $scratch 'results-v4') -
 ```powershell
 $profile = 'portable-safe'
 $portable = Join-Path $scratch $profile
-python -B scripts/json-bench/prepare.py $portable --moego $moego --adapter $adapter --zig zig --profile $profile
+python -B scripts/json-bench/prepare.py $portable --moego $moego --zig zig --profile $profile
 python -B scripts/json-bench/run.py $portable (Join-Path $scratch "results-$profile") --cpu 10
 ```
 
@@ -66,10 +69,12 @@ zig test "$portable/avx2.obj" "$portable/vbmi.obj" -target x86_64-windows-gnu -f
 
 ## 公开语法测试集
 
-复测包的 `fixtures/JSONTestSuite` 附带 [JSONTestSuite 1ef36fa0](https://github.com/nst/JSONTestSuite/tree/1ef36fa01286573e846ac449e8683f8833c5b26a) 的两个样本目录及许可。也可将 `$suite` 指向该版本的本地检出。样本包含故意损坏的 UTF-8 和换行，请保留原始字节，使用 Git 时关闭自动换行转换。
+使用 [JSONTestSuite 1ef36fa0](https://github.com/nst/JSONTestSuite/tree/1ef36fa01286573e846ac449e8683f8833c5b26a)。样本包含故意损坏的 UTF-8 和换行，请保留原始字节，使用 Git 时关闭自动换行转换。
 
 ```powershell
-$suite = (Resolve-Path 'fixtures/JSONTestSuite').Path
+$suite = Join-Path $env:TEMP ("kephal-suite-" + [guid]::NewGuid())
+git -c core.autocrlf=false clone --no-checkout https://github.com/nst/JSONTestSuite.git $suite
+git -C $suite -c core.autocrlf=false checkout --detach 1ef36fa01286573e846ac449e8683f8833c5b26a
 zig run -fllvm -lc -O ReleaseSafe -mcpu=native --dep timeline_json "-Mroot=scripts/json-bench/conformance.zig" -O ReleaseSafe -mcpu=native "-Mtimeline_json=shared/src/timeline_json.zig" -- "$suite"
 ```
 
@@ -77,15 +82,15 @@ zig run -fllvm -lc -O ReleaseSafe -mcpu=native --dep timeline_json "-Mroot=scrip
 
 ## 只复核原始记录
 
+在本机生成数据后，对 `$results` 中的 `timings.csv` 运行以下命令。不同配置应分别使用对应的结果目录。
+
 ```powershell
-python -B scripts/json-bench/gate.py measurements/timings.csv --mode all
-python -B scripts/json-bench/gate.py measurements/timings.csv --mode copy
-python -B scripts/json-bench/gate.py measurements/timings.csv --mode pages
-python -B scripts/json-bench/gate.py measurements/control-v4/timings.csv --mode pages
-python -B scripts/json-bench/gate.py measurements/portable-safe/timings.csv --mode pages
-python -B scripts/json-bench/gate.py measurements/portable-fast/timings.csv --mode pages
-python -B scripts/json-bench/gate.py measurements/timings.csv --mode borrow
-python -B scripts/json-bench/gate.py measurements/timings.csv --mode all --require 10
+$timings = Join-Path $results 'timings.csv'
+python -B scripts/json-bench/gate.py $timings --mode all
+python -B scripts/json-bench/gate.py $timings --mode copy
+python -B scripts/json-bench/gate.py $timings --mode pages
+python -B scripts/json-bench/gate.py $timings --mode borrow
+python -B scripts/json-bench/gate.py $timings --mode all --require 10
 python -B -m unittest discover -s scripts/json-bench -p 'test_*.py' -v
 ```
 

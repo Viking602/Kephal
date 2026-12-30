@@ -16,6 +16,19 @@ from run import check_corpus, digest
 HERE = Path(__file__).resolve().parent
 
 
+def read_adapter(directory=None):
+    """Validate the exact bytes staged in scratch, including archive overrides."""
+    root = directory if directory is not None else HERE / "fixtures" / "adapter"
+    suffix = "" if directory is not None else ".in"
+    files = {}
+    for name, expected in MANIFEST["adapter_sha256"].items():
+        data = (root / (name + suffix)).read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError(f"adapter mismatch for {name}")
+        files[name] = data
+    return files
+
+
 def type_of(go):
     if go.startswith("*"):
         # Nullable scalars are optional values. Recursive messages need indirection.
@@ -113,7 +126,7 @@ def main():
     parser.add_argument("workdir", type=Path)
     parser.add_argument("--repo", type=Path, default=HERE.parents[1])
     parser.add_argument("--moego", type=Path, required=True, help="clean, pinned MoeGo checkout")
-    parser.add_argument("--adapter", type=Path, required=True, help="adapter directory from the replay archive")
+    parser.add_argument("--adapter", type=Path, help="override bundled fixtures with an unpacked replay adapter")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--profile", default="native",
                         choices=("native", "portable-fast", "portable-safe", "baseline-fast", "baseline-safe"),
@@ -121,7 +134,7 @@ def main():
     parser.add_argument("--goamd64", choices=("v1", "v4"), default="v1",
                         help="keep the v1 reference or build a separate v4 control on compatible CPUs")
     args = parser.parse_args()
-    repo, moego, adapter, work = (p.resolve() for p in (args.repo, args.moego, args.adapter, args.workdir))
+    repo, moego, work = (p.resolve() for p in (args.repo, args.moego, args.workdir))
     if work.is_relative_to(repo) or work.is_relative_to(moego):
         raise ValueError("use a new scratch directory outside both repositories")
     zig = shutil.which(args.zig)
@@ -134,10 +147,7 @@ def main():
     if (read("git", "-C", moego, "rev-parse", "HEAD") != MANIFEST["moego"] or
             read("git", "-C", moego, "status", "--porcelain")):
         raise RuntimeError(f"expected clean MoeGo checkout at {MANIFEST['moego']}")
-    for name, expected in MANIFEST["adapter_sha256"].items():
-        data = (adapter / name).read_bytes().replace(b"\r\n", b"\n")
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError(f"adapter mismatch for {name}")
+    adapter = read_adapter(args.adapter)
     work.mkdir(parents=True, exist_ok=False)
     os.chdir(work)
     for name in ("timeline_json.zig", "protocol.zig", "tailnet.zig"):
@@ -146,14 +156,14 @@ def main():
     for name in ("zbench.zig", "meter.zig", "raw.zig"):
         shutil.copy(HERE / name, name)
     for name in ("original.zig", "run.go"):
-        shutil.copy(adapter / name, name)
+        Path(name).write_bytes(adapter[name])
     for package in ("codec", "race"):
         Path(package).mkdir()
         for source in (moego / "bench/json" / package).glob("*.go"):
             if source.name in {"data.go", "data2.go", "data3.go", "dto.go", "dto2.go"}:
                 shutil.copy(source, package)
-    shutil.copy(adapter / "engine.go", "codec")
-    module = (adapter / "go.mod").read_text(encoding="utf8")
+    Path("codec/engine.go").write_bytes(adapter["engine.go"])
+    module = adapter["go.mod"].decode("utf8")
     Path("go.mod").write_text(module.replace("./moego", json.dumps(moego.as_posix(), ensure_ascii=False)),
                               encoding="utf8")
     write_schema()

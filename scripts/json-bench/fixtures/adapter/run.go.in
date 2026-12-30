@@ -1,0 +1,126 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"github.com/MoeForge/moego/bench/json/codec"
+	m "github.com/MoeForge/moego/json"
+	"os"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+type QuestionReply struct {
+	QuestionID  string
+	QuestionSeq int64
+	Choices     []string
+}
+type Attachment struct {
+	ID, Name, Path, MimeType string
+	SizeBytes                int64
+}
+type Entry struct {
+	ID, ThreadID, RunID, Runtime string
+	Seq                          int64
+	Kind                         string
+	Phase                        *string
+	Title, Status, Text          string
+	AskReply                     *QuestionReply
+	OutputHead, OutputTail       string
+	DetailDeferred               *bool
+	ExitCode                     *int32
+	StartedAt, EndedAt, At       string
+	Attachments                  []Attachment
+}
+
+func check(e error) {
+	if e != nil {
+		panic(e)
+	}
+}
+func save(n string, b []byte) { check(os.WriteFile(n+".json", b, 0600)); fmt.Println(n, len(b)) }
+func generate() {
+	for _, s := range codec.Sizes {
+		save("W1-"+s.Name, codec.RequestBody(s.N))
+	}
+	save("W1t-16KiB", codec.TextChatBody())
+	for _, s := range codec.LongChats {
+		save("W1t-"+s.Name, codec.LongChatBody(s.N))
+	}
+	for _, s := range []int{0, 2} {
+		sz := codec.Sizes[s]
+		save("W2-claude-"+sz.Name, codec.ClaudeBody(sz.N))
+		save("W2-responses-"+sz.Name, codec.ResponsesBody(sz.N))
+	}
+	for _, c := range codec.Chunks {
+		save("W3-"+c.Name, c.Body)
+	}
+	for _, k := range []int{1, 16} {
+		save(fmt.Sprintf("W6-%dx1536", k), codec.EmbeddingBody(k))
+	}
+}
+func run[T any](n string, body []byte, mode string, ms string) {
+	if mode == "verify" {
+		var want T
+		codec.Use = codec.Engine{Marshal: json.Marshal, Unmarshal: json.Unmarshal}
+		check(json.Unmarshal(body, &want))
+		for _, fn := range []func([]byte, any) error{m.Unmarshal, m.UnmarshalNoCopy} {
+			codec.Use = codec.Engine{Marshal: m.Marshal, Unmarshal: fn}
+			var got T
+			check(fn(body, &got))
+			if !reflect.DeepEqual(got, want) {
+				panic("different outputs " + n)
+			}
+		}
+		codec.Use = codec.Engine{Marshal: json.Marshal, Unmarshal: json.Unmarshal}
+		ref, err := json.Marshal(&want)
+		check(err)
+		check(os.WriteFile("ref-"+n+".json", ref, 0600))
+		return
+	}
+	testing.Init()
+	check(flag.Set("test.benchtime", ms+"ms"))
+	if mode == "borrow" {
+		codec.Use.Unmarshal = m.UnmarshalNoCopy
+	}
+	e := codec.Use
+	res := testing.Benchmark(func(b *testing.B) {
+		op := func() error { var v T; return e.Unmarshal(body, &v) }
+		check(op())
+		runtime.GC()
+		for b.Loop() {
+			if err := op(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	fmt.Printf("%.3f %d %d %d\n", float64(res.T.Nanoseconds())/float64(res.N), res.N, res.AllocedBytesPerOp(), res.AllocsPerOp())
+}
+func main() {
+	if os.Args[1] == "create" {
+		generate()
+		return
+	}
+	n, mode, ms := os.Args[1], os.Args[2], os.Args[3]
+	body, err := os.ReadFile(n + ".json")
+	check(err)
+	switch {
+	case strings.HasPrefix(n, "W1"):
+		run[codec.GeneralOpenAIRequest](n, body, mode, ms)
+	case strings.HasPrefix(n, "W2-claude"):
+		run[codec.ClaudeRequest](n, body, mode, ms)
+	case strings.HasPrefix(n, "W2-responses"):
+		run[codec.OpenAIResponsesRequest](n, body, mode, ms)
+	case strings.HasPrefix(n, "W3"):
+		run[codec.ChatCompletionsStreamResponse](n, body, mode, ms)
+	case strings.HasPrefix(n, "W6"):
+		run[codec.OpenAIEmbeddingResponse](n, body, mode, ms)
+	case strings.HasPrefix(n, "K128"):
+		run[[]Entry](n, body, mode, ms)
+	default:
+		panic(n)
+	}
+}

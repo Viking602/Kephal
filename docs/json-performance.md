@@ -213,8 +213,8 @@ Windows [GUI 构建脚本](../scripts/build-gui-windows.ps1) 使用通用的 x86
 - 共享模块的原生测试 78 项通过、4 项跳过，通用 ReleaseSafe 测试 77 项通过、5 项跳过。守护进程 629 项通过、139 项跳过，19 个构建步骤全部成功。GUI 应用 78 项通过、1 项跳过，工作台 211 项通过，桌面 110 项通过、3 项跳过，20 个构建步骤全部成功。
 - Windows 守护进程的本机和通用 ReleaseFast 版本已构建。交叉编译了 x86-64 Linux、ARM64 Linux、ARM64 macOS 的解析测试程序，并链接了 x86-64 Linux 的通用版与两份专用代码，未在这些系统上运行。
 - Windows 的通用 ReleaseSafe 正式版和开发版、本机 ReleaseFast 正式版均构建成功。三个 GUI 均使用隔离目录运行离线 GPU 冒烟测试，创建窗口并以 0 退出。窗口状态工具未能取得截图，未验收画面细节。未替换已安装的应用。
-- 自动计分器的 7 项测试全部通过，覆盖 2 倍和 10 倍的精确边界、缺项、重复记录、错误指纹、时长不足、单项失败和不一致的 CPU 编号。
+- 自动计分与基准准备的 8 项测试全部通过，覆盖 2 倍和 10 倍的精确边界、缺项、重复记录、错误指纹、时长不足、单项失败、不一致的 CPU 编号和适配器完整性。
 
-解压复测包后可直接打开 `index.html`，离线切换五种配置和两条验收线，展开每项查看原始轮次和分配记录。五组共 3,540 条原始计时与 310 条汇总，均从对应版本的 CSV 重算核对。
+按[复测说明](../scripts/json-bench/README.md)从当前仓库生成新记录。四个[对照程序输入](../scripts/json-bench/fixtures/adapter/)随仓库提供。旧版复测包中的 `index.html` 和测量记录独立存放，五组共 3,540 条原始计时与 310 条汇总，均从对应版本的 CSV 重算核对。
 
 详见[复测说明](../scripts/json-bench/README.md)。复测包中的 `measurements/timings.csv`、`scores.csv`、`memory.csv` 和 `verified.json` 分别保留原始计时、配对得分、分配记录和构建摘要。额外的 v4 记录在 `measurements/control-v4/`，通用版和基础版分别在同级目录的 `portable-safe/`、`portable-fast/` 和 `baseline-safe/`，文件名相同。`gate.py` 默认检查两倍线，加上 `--require 10` 可检查十倍线。返回 1 表示数据有效但所选验收线未通过，返回 2 表示数据无效。
