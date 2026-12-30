@@ -142,10 +142,16 @@ test "agenticFS daemon session creation, GUI file RPCs and thread forks keep dis
     try t.expectEqualStrings("worktree", field(wt, "WorkspaceMode").string);
     try t.expect(wt.object.get("WorkspaceToken") == null);
     const old_thread = field(wt, "ID").string;
+    // Legacy worktrees retain the spelling of TMPDIR (e.g. /var on macOS).
+    // AgenticFS records Git's canonical checkout path when it takes ownership.
+    const old_path = try fs.canonical(a, field(wt, "Worktree").string);
+    const old_inode = try fs.inode(old_path);
     const migrated = try app.call("agenticfs.new", "migrate", .{ .ThreadID = old_thread });
     const ret = try app.call("agenticfs.switch", "previous", .{ .ThreadID = old_thread, .WorkspaceToken = field(field(migrated, "current"), "WorkspaceToken").string });
     try t.expectEqualStrings("worktree", field(ret, "backend").string);
-    try t.expectEqualStrings(field(wt, "Worktree").string, field(field(ret, "current"), "Worktree").string);
+    const restored_path = field(field(ret, "current"), "Worktree").string;
+    try t.expectEqualStrings(old_path, restored_path);
+    try t.expectEqual(old_inode, try fs.inode(restored_path));
     const managed = try app.call("thread.create", "isolated", .{ .ProjectID = "project", .WorkspaceMode = "isolated" });
     const thread = field(managed, "ID").string;
     const token = field(managed, "WorkspaceToken").string;
