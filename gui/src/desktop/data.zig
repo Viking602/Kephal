@@ -160,6 +160,7 @@ pub const Models = struct {
     runtimes: []const p.RuntimeInfo = &.{},
     extensions: p.ExtensionsState = .{},
     extensions_ticket: u64 = 0,
+    extensions_save_ticket: ?u64 = null,
     extensions_preview: ?p.ExtensionsState = null,
     market: []const root.settings.MarketItem = &.{},
     quotas: []const p.ProviderQuotaInfo = &.{},
@@ -639,6 +640,7 @@ pub fn invalidateRuntimeCommands(d: *D) void {
 pub fn previewExtensionSave(d: *D, ticket: u64, settings: p.ExtensionSettings) !void {
     const m = &d.catalog;
     m.extensions_ticket = ticket;
+    m.extensions_save_ticket = ticket;
     invalidateRuntimeCommands(d);
     const arena = if (m.arenas[@backingInt(Slot.extensions)]) |*slot| slot else return;
     const a = arena.allocator();
@@ -3088,6 +3090,15 @@ fn consume(d: *D, node: *const Item) !void {
     }
     if (same(method, "cli.status")) clearCliStatusPending(&m.cli_status_pending_ticket, node.ticket);
     if (same(method, "extensions.get") or same(method, "extensions.save")) {
+        if (same(method, "extensions.save") and m.extensions_save_ticket == node.ticket) {
+            m.extensions_save_ticket = null;
+            if (node.ticket < m.extensions_ticket) {
+                // A reload for the current project overtook a pending write.
+                // Fetch that scope again without installing the old response.
+                d.rpc("extensions.get", extensionsQuery(d)) catch {};
+                return;
+            }
+        }
         if (node.ticket < m.extensions_ticket) return;
         if (same(method, "extensions.save")) {
             // Roll back optimistic values on a failed save. Refresh in case
@@ -5287,6 +5298,29 @@ test "skill switches reflect consecutive edits before save replies arrive" {
     );
     try t.expect(d.catalog.extensions_preview == null);
     try t.expect(!d.catalog.extensions.skills.?[0].enabled and !d.catalog.extensions.skills.?[1].enabled);
+}
+
+test "a newer extensions query that overtakes a save is refreshed after the write" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    const initial =
+        \\{"settings":{},"skills":[{"key":"shared:one","enabled":true}]}
+    ;
+    try ProviderTest.reply(&d, "extensions.get", 1, initial);
+    try previewExtensionSave(&d, 2, d.catalog.extensions.settings);
+    try ProviderTest.reply(&d, "extensions.get", 3, initial);
+    try ProviderTest.reply(&d, "extensions.save", 2, "{}");
+    const reload = try ProviderTest.take(&d, "extensions.get");
+    defer reload.deinit();
+    try t.expect(d.catalog.extensions_save_ticket == null);
+    try t.expectEqual(3, d.catalog.extensions_ticket);
+    try t.expect(d.catalog.extensions.skills.?[0].enabled);
+    try ProviderTest.reply(&d, "extensions.get", 4,
+        \\{"skills":[{"key":"shared:one","enabled":false}]}
+    );
+    try t.expect(!d.catalog.extensions.skills.?[0].enabled);
 }
 
 test "runtime command scopes retain long opaque paths and failed scans retry after five seconds" {
