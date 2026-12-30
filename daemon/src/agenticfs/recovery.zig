@@ -252,11 +252,14 @@ const WindowsExport = struct {
         var attrs = original.toAttributes();
         if (stat.kind != .file or stat.nlink != 1 or attrs.REPARSE_POINT) return error.UnsafeAgenticHardlink;
         if (attrs.READONLY) {
-            const metadata = try reopen(file, 0x100); // FILE_WRITE_ATTRIBUTES
-            defer metadata.close(io());
+            // Wine may deny reopening a read-only file for FILE_WRITE_ATTRIBUTES
+            // while allowing its owner to change attributes on the original handle.
+            const attr_handle: ?File = reopen(file, 0x100) catch null;
+            defer if (attr_handle) |handle| handle.close(io());
+            const metadata = attr_handle orelse file;
             attrs.READONLY = false;
             if (@as(u32, @bitCast(attrs)) == 0) attrs.NORMAL = true;
-            try metadata.setPermissions(io(), @fromBackingInt(@intCast(@as(u32, @bitCast(attrs)))));
+            try metadata.setPermissions(io(), @fromBackingInt(@as(u32, @bitCast(attrs))));
             errdefer metadata.setPermissions(io(), original) catch {};
             const writer = try reopen(file, 0x40000000); // GENERIC_WRITE
             defer writer.close(io());
