@@ -64,6 +64,7 @@ pub const Options = struct {
     role: []const u8 = "",
     /// Bound Dim session from an earlier turn. Empty opens a new session.
     session_id: []const u8 = "",
+    skill_plan: @import("skills.zig").Plan = .{},
     /// Kephal executable and thread for the temporary MCP lease. Empty
     /// self_exe skips the lease.
     self_exe: []const u8 = "",
@@ -79,6 +80,9 @@ pub const Options = struct {
 pub const Hooks = struct {
     ctx: *anyopaque,
     cancelled: *const fn (ctx: *anyopaque) bool,
+    /// Dim binds its skill selection when the native session is created.
+    /// Carry the Kephal conversation over if that selection is now stale.
+    skill_handoff: ?*const fn (ctx: *anyopaque, a: Allocator) anyerror!?[]u8 = null,
     /// Shows an approval card and blocks until the user decides. Returns the owned
     /// raw decision, or null when the run is cancelled or the card expires.
     ask: ?*const fn (ctx: *anyopaque, a: Allocator, method: []const u8, summary_json: []const u8) ?[]u8 = null,
@@ -430,6 +434,7 @@ const Turn = struct {
     hooks: Hooks,
     session_id: []const u8 = "",
     branch_id: []const u8 = "main",
+    skill_handoff_prompt: ?[]const u8 = null,
     pending_input: []const u8 = "",
     consumed: bool = false,
     observed: []const u8 = "",
@@ -816,6 +821,58 @@ const Turn = struct {
         if (b.len > 0) self.branch_id = self.dup(b);
     }
 
+    fn staleSkills(self: *Turn, opts: Options, notice: ?[]const u8) !bool {
+        // An unrestricted native session has no marker. A filtered one needs
+        // a fresh selection on both enable and disable, including after restart.
+        if (opts.thread_id.len > 0) {
+            const id = try std.json.Stringify.valueAlloc(self.ar, .{ .sessionId = self.session_id }, .{});
+            if (self.client.call("session.host_config.get", id, 5000)) |config| {
+                defer self.a.free(config);
+                const host = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, config, .{});
+                if (host == .object) {
+                    const saved = getStr(host.object, "appendSystemPrompt");
+                    if (std.mem.startsWith(u8, saved, @import("skills.zig").dim_prefix))
+                        return !std.mem.eql(u8, saved, notice orelse "");
+                }
+            } else |err| if (err != error.DimRpcError) return err;
+        }
+        if (!opts.skill_plan.restricted) return false;
+        const params = try std.json.Stringify.valueAlloc(self.ar, .{ .sessionId = self.session_id, .branchId = self.branch_id }, .{});
+        const raw = try self.client.call("session.skills", params, 5000);
+        defer self.a.free(raw);
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, raw, .{});
+        if (result != .object or !result.object.contains("skills")) return error.InvalidSkillCatalog;
+        for (getArr(result.object, "skills")) |item| {
+            if (item == .object and opts.skill_plan.denies(getStr(item.object, "name"))) return true;
+        }
+        return false;
+    }
+
+    // Native Dim skills.set_enabled changes every session in the product
+    // home. Use the per-session name list and retain enabled plugin skills.
+    fn selectedSkills(self: *Turn, opts: Options) !?[]const []const u8 {
+        if (!opts.skill_plan.restricted) return null;
+        var selected: std.StringArrayHashMapUnmanaged(void) = .empty;
+        for (opts.skill_plan.allowed_names) |name| {
+            if (!opts.skill_plan.denies(name)) try selected.put(self.ar, name, {});
+        }
+        const params = try std.json.Stringify.valueAlloc(self.ar, .{ .cwd = opts.cwd }, .{});
+        const raw = try self.client.call("skills.catalog", params, 5000);
+        defer self.a.free(raw);
+        const result = try std.json.parseFromSliceLeaky(std.json.Value, self.ar, raw, .{ .allocate = .alloc_always });
+        if (result != .object) return error.InvalidSkillCatalog;
+        for (getArr(result.object, "entries")) |item| {
+            if (item != .object) continue;
+            const enabled = item.object.get("enabled") orelse continue;
+            if (enabled != .bool or !enabled.bool) continue;
+            const source = getStr(item.object, "source");
+            if (!std.mem.startsWith(u8, source, "plugin:") and !std.mem.eql(u8, source, "builtin")) continue;
+            const name = getStr(item.object, "name");
+            if (name.len > 0 and !opts.skill_plan.denies(name)) try selected.put(self.ar, name, {});
+        }
+        return selected.keys();
+    }
+
     /// Go openSession: attach to the bound session, else create a new one.
     /// A custom provider model binds through startup.connection (Go
     /// resolveDimCustomModelWithTier).
@@ -833,16 +890,22 @@ const Turn = struct {
         const effort = mapEffort(opts.effort);
         // A custom model runs at the standard tier: the Go tier proxy routes are not ported.
         const tier = if (startup != null) "" else wireTier(opts.service_tier);
+        const notice = try @import("skills.zig").dimNotice(self.ar, opts.skill_plan);
         if (opts.session_id.len > 0) {
             if (self.attach(opts.session_id)) {
-                self.syncPermissions(preset);
-                if (sel) |model| self.syncModel(model, effort, tier, startup) catch |err| {
-                    // The stored model or proxy token may belong to an older
-                    // daemon. Do not submit a shared turn if rebinding failed.
-                    if (shared_codex) return err;
-                };
-                self.restoreQuestions();
-                return;
+                if (!try self.staleSkills(opts, notice)) {
+                    self.syncPermissions(preset);
+                    if (sel) |model| self.syncModel(model, effort, tier, startup) catch |err| {
+                        // The stored model or proxy token may belong to an older
+                        // daemon. Do not submit a shared turn if rebinding failed.
+                        if (shared_codex) return err;
+                    };
+                    self.restoreQuestions();
+                    return;
+                }
+                if (self.hooks.skill_handoff) |handoff| self.skill_handoff_prompt = try handoff(self.hooks.ctx, self.ar);
+                self.session_id = "";
+                self.branch_id = "main";
             } else |err| {
                 if (err != error.DimRpcError) return err;
                 // Go isSessionNotFound: fall through and create a new session.
@@ -851,6 +914,7 @@ const Turn = struct {
         const role = std.mem.trim(u8, opts.role, " \t");
         const no_tools = std.ascii.eqlIgnoreCase(role, "title") or std.ascii.eqlIgnoreCase(role, "reviewer");
         const empty_tools: []const []const u8 = &.{};
+        const selected = try self.selectedSkills(opts);
         var cur_tier = tier;
         const created: []u8 = blk: while (true) {
             const params = try std.json.Stringify.valueAlloc(self.a, .{
@@ -859,6 +923,8 @@ const Turn = struct {
                 .permissionPolicy = .{ .preset = preset },
                 .modelPreferences = buildPrefs(effort, cur_tier),
                 .tools = if (no_tools) empty_tools else null,
+                .skills = selected,
+                .appendSystemPrompt = notice,
                 .startup = startup,
             }, json_opts);
             defer self.a.free(params);
@@ -1239,7 +1305,7 @@ pub fn runWithClient(a: Allocator, client: *Client, opts: Options, sink: core.Tu
     };
     sink.emit(.{ .kind = .session_bound, .id = t.session_id });
     if (hooks.cancelled(hooks.ctx)) return;
-    const prompt = std.mem.trim(u8, opts.prompt, " \t\r\n");
+    const prompt = std.mem.trim(u8, t.skill_handoff_prompt orelse opts.prompt, " \t\r\n");
     if (prompt.len == 0) return t.fail("empty user input");
     if (std.mem.eql(u8, prompt, "/compact") or std.mem.startsWith(u8, prompt, "/compact ")) return t.runCompact();
     t.attachMcp(opts);

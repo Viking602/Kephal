@@ -12,6 +12,7 @@ const reg = @import("registry.zig");
 const discover = @import("discover.zig");
 const auth_probe = @import("auth.zig");
 const codex_profile = @import("codex_profile.zig");
+const skills = @import("skills.zig");
 const pi_profile = @import("pi_profile.zig");
 const warm_pool = @import("warm_pool.zig");
 const thread_lock = @import("thread_lock.zig");
@@ -78,6 +79,7 @@ pub const LiveTurnSpec = struct {
     provider_id: []u8,
     cwd: []u8,
     project_path: []u8 = &.{},
+    skill_plan: skills.Plan = .{},
     workspace_token: []u8 = &.{},
     build_cache: []u8 = &.{},
     prompt: []u8,
@@ -1711,10 +1713,21 @@ pub fn buildClaudeSettingsJsonAlloc(
     computer_use_enabled: bool,
     route: ?providers.ClaudeRoute,
 ) ![]u8 {
+    return claudeSettingsWithSkills(a, self_exe, computer_use_enabled, route, &.{});
+}
+
+fn claudeSettingsWithSkills(a: Allocator, self_exe: []const u8, computer_use_enabled: bool, route: ?providers.ClaudeRoute, denied: []const []const u8) ![]u8 {
     var rb: shared.json_raw.RawBuilder = .{};
     errdefer rb.deinit(a);
     var top_first = true;
     try rb.beginObject(a);
+    if (denied.len > 0) {
+        try rb.fieldKey(a, &top_first, "skillOverrides");
+        try rb.beginObject(a);
+        var first = true;
+        for (denied) |name| try rb.fieldString(a, &first, name, "off");
+        try rb.endObject(a);
+    }
     if (self_exe.len > 0) {
         const cmd = try buildDesktopGuardCommandAlloc(a, self_exe, "claude", computer_use_enabled);
         defer a.free(cmd);
@@ -1947,7 +1960,7 @@ fn runCodexLive(
     var reused_warm = false;
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| {
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
                 if (warm.session_id.len > 0 and (spec.provider_id.len == 0 or std.mem.eql(u8, warm.session_id, spec.provider_id))) {
                     reused_warm = true;
                     break :blk warm;
@@ -2056,7 +2069,7 @@ fn runCodexLive(
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -2118,6 +2131,7 @@ fn runCodexLive(
         stdin_f: *std.Io.File,
         codex_rt: *reg.codex.CodexAdapter,
         usage: reg.codex.TurnUsage,
+        skills_config: []const u8,
         spec: *const LiveTurnSpec,
         effective_model: []const u8,
         sink: *LiveSink,
@@ -2360,6 +2374,7 @@ fn runCodexLive(
             if (include_resume_id and st.spec.provider_id.len > 0) {
                 rb.fieldString(st.a, &pf, "threadId", st.spec.provider_id) catch return;
             }
+            if (st.skills_config.len > 0) rb.fieldRaw(st.a, &pf, "config", st.skills_config) catch return;
             if (st.spec.cwd.len > 0) rb.fieldString(st.a, &pf, "cwd", st.spec.cwd) catch return;
             if (st.effective_model.len > 0) rb.fieldString(st.a, &pf, "model", st.effective_model) catch return;
             if (st.full_access) {
@@ -2393,10 +2408,13 @@ fn runCodexLive(
         }
 
         fn sendInjectItems(st: *@This()) bool {
-            const opts = st.codexHandoffOpts() orelse return false;
+            const resumed_with_exclusions = !st.tried_fresh_thread and st.skills_config.len > 0;
+            const opts = if (std.mem.indexOf(u8, st.spec.prompt, "<session_handoff") == null) st.codexHandoffOpts() else null;
+            if (!resumed_with_exclusions and opts == null) return false;
             const clean_prompt = if (st.spec.raw_prompt.len > 0) st.spec.raw_prompt else st.spec.prompt;
-            const items_json = (session_handoff.buildCodexInjectItemsFromSpecAlloc(st.a, st.daemon, st.spec, clean_prompt, opts) catch return false) orelse return false;
-            defer st.a.free(items_json);
+            const handoff = if (opts) |o| session_handoff.buildCodexInjectItemsFromSpecAlloc(st.a, st.daemon, st.spec, clean_prompt, o) catch return false else null;
+            defer if (handoff) |items| st.a.free(items);
+            if (handoff == null and !resumed_with_exclusions) return false;
 
             var rb: shared.json_raw.RawBuilder = .{};
             defer rb.deinit(st.a);
@@ -2409,9 +2427,18 @@ fn runCodexLive(
             var pf = true;
             rb.beginObject(st.a) catch return false;
             rb.fieldString(st.a, &pf, "threadId", st.bound_thread_id) catch return false;
-            rb.fieldRaw(st.a, &pf, "items", items_json) catch return false;
+            rb.fieldKey(st.a, &pf, "items") catch return false;
+            rb.beginArray(st.a) catch return false;
+            var first = true;
+            // The handoff renderer returns a JSON array of message objects.
+            if (handoff) |items| {
+                if (items.len > 2) rb.appendArrayRawItem(st.a, &first, items[1 .. items.len - 1]) catch return false;
+            }
+            if (resumed_with_exclusions) rb.appendArrayRawItem(st.a, &first, skills.resume_notice) catch return false;
+            rb.endArray(st.a) catch return false;
             rb.endObject(st.a) catch return false;
             rb.endObject(st.a) catch return false;
+            st.injected_handoff = handoff != null;
             st.writeLine(rb.bytes());
             return true;
         }
@@ -2657,11 +2684,9 @@ fn runCodexLive(
                 };
                 st.usage.thread_id = st.bound_thread_id;
                 st.daemon.registerCodexControlWithSplit(st.spec.run_id, st.spec.thread_id, st.spec.epoch, st.io, st.stdin_f, st.bound_thread_id, &st.sink.pending_steer_split);
-                if (st.supports_inject_items and std.mem.indexOf(u8, st.spec.prompt, "<session_handoff") == null and st.codexHandoffOpts() != null) {
-                    if (st.sendInjectItems()) {
-                        st.phase = .wait_inject;
-                        return;
-                    }
+                if (st.supports_inject_items and st.sendInjectItems()) {
+                    st.phase = .wait_inject;
+                    return;
                 }
                 st.phase = .wait_turn;
                 st.sendTurnStart();
@@ -2672,8 +2697,6 @@ fn runCodexLive(
                     // Older Codex CLI returning -32601 or error falls back cleanly to inline handoff.
                     st.a.free(emsg);
                     st.injected_handoff = false;
-                } else {
-                    st.injected_handoff = true;
                 }
                 st.phase = .wait_turn;
                 st.sendTurnStart();
@@ -2699,6 +2722,7 @@ fn runCodexLive(
         .lock_guard = lock_guard,
         .stdin_f = stdin_f,
         .codex_rt = &codex_rt,
+        .skills_config = spec.skill_plan.codex_config,
         .usage = .{ .resumed = spec.provider_id.len > 0, .thread_id = spec.provider_id },
         .spec = spec,
         .effective_model = effective_model,
@@ -3231,7 +3255,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     var reused_warm = false;
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| {
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
                 if (warm.session_id.len > 0 and (spec.provider_id.len == 0 or std.mem.eql(u8, warm.session_id, spec.provider_id))) {
                     reused_warm = true;
                     break :blk warm;
@@ -3260,6 +3284,9 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
         try argv.appendSlice(a, &.{ exe, "acp" });
+        // AGY ACP has a single discovery switch. In clean-startup mode,
+        // load the selected project/shared skills through the live bridge.
+        if (spec.skill_plan.isolate_agy) try argv.append(a, "--include-default-customizations=false");
         if (profile) |p| {
             try argv.appendSlice(a, &.{ "--gemini-dir", p.gemini_dir });
         }
@@ -3280,7 +3307,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -4001,7 +4028,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
-        if (warm_pool.acquire(pool_key)) |warm| {
+        if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
             // Verify the parked server is still reachable via a fast loopback check.
             if (warm.port > 0) {
                 if (opencodeHttpReq(a, &oc_http, warm.port, .GET, "/api/location", &warm.opencode_basic, null)) |r| {
@@ -4017,6 +4044,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         warm_pool.applyFastStartupEnv(env);
         try opencode.applyProfileEnv(a, io, daemon.data_dir, env);
         if (oc_route) |r| try env.put("OPENCODE_CONFIG_CONTENT", r.config_content);
+        try spec.skill_plan.applyOpenCode(a, env);
 
         try discover.requireOpenCode2(a, exe, env);
         var secret: [16]u8 = undefined;
@@ -4040,7 +4068,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         });
         const err_f = child.stderr;
         child.stderr = null;
-        const fresh = try warm_pool.createEntry(pool_key, child, err_f);
+        const fresh = try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
         errdefer fresh.killAndDestroy();
         _ = std.base64.standard.Encoder.encode(&fresh.opencode_basic, "opencode:" ++ password);
 
@@ -4465,6 +4493,8 @@ pub fn runOpenCodeEphemeral(
         null;
     defer if (oc_route) |r| r.deinit(a);
     if (oc_route) |r| try env.put("OPENCODE_CONFIG_CONTENT", r.config_content);
+    // This ephemeral process generates a title and never runs user skills.
+    try (skills.Plan{ .denied_names = &.{"*"} }).applyOpenCode(a, &env);
     var secret: [16]u8 = undefined;
     try io.randomSecure(&secret);
     const password = std.fmt.bytesToHex(secret, .lower);
@@ -4857,7 +4887,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
 
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| break :blk warm;
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| break :blk warm;
         }
         var env = try probe_env.clone(a);
         defer env.deinit();
@@ -4942,10 +4972,10 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             if (!claude_full) try argv.appendSlice(a, &.{ "--allowedTools", claudeAllowedMcpTools(spec.permission_mode, cua_enabled) });
         }
         const guard_exe: []const u8 = if (has_daemon_mcp) daemon.self_exe else "";
-        if (claude_route) |r| {
-            const merged_json = try buildClaudeSettingsJsonAlloc(a, guard_exe, cua_enabled, r);
+        if (claude_route != null or guard_exe.len > 0 or spec.skill_plan.denied_names.len > 0) {
+            const merged_json = try claudeSettingsWithSkills(a, guard_exe, cua_enabled, claude_route, spec.skill_plan.denied_names);
             defer a.free(merged_json);
-            if (daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
+            if (claude_route != null and daemon.data_dir.len > 0 and !std.mem.eql(u8, daemon.data_dir, ":memory:")) {
                 // Stage route settings in a private 0600 file under `runtime-profiles/claude/`
                 // so credentials override `~/.claude/settings.json` `env` without exposing tokens on argv.
                 claude_settings_arg = try stageClaudeRouteSettingsFileAlloc(a, io, daemon.data_dir, session_hint, merged_json);
@@ -4953,11 +4983,6 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             } else {
                 claude_settings_arg = try a.dupe(u8, merged_json);
                 try argv.appendSlice(a, &.{ "--settings", claude_settings_arg.? });
-            }
-        } else if (guard_exe.len > 0) {
-            claude_settings_arg = buildClaudeDesktopGuardSettingsJsonAlloc(a, guard_exe, cua_enabled) catch null;
-            if (claude_settings_arg) |guard_json| {
-                try argv.appendSlice(a, &.{ "--settings", guard_json });
             }
         }
 
@@ -4974,7 +4999,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -5131,6 +5156,10 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         daemon: *Daemon,
         spec: *const LiveTurnSpec,
         sink: *const LiveSink,
+        fn skillHandoff(p: *anyopaque, al: Allocator) !?[]u8 {
+            const c: *@This() = @ptrCast(@alignCast(p));
+            return buildSessionHandoffPromptAlloc(al, c.daemon, c.spec, c.spec.prompt);
+        }
         fn cancelled(p: *anyopaque) bool {
             const c: *@This() = @ptrCast(@alignCast(p));
             return c.daemon.isRunCancelled(c.spec.run_id) or c.daemon.stopping.load(.acquire) or c.sink.isWatchdogSettled();
@@ -5161,13 +5190,14 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         .permission_mode = spec.permission_mode,
         .service_tier = spec.service_tier,
         .session_id = spec.provider_id,
+        .skill_plan = spec.skill_plan,
         .self_exe = daemon.self_exe,
         .thread_id = spec.thread_id,
         .run_id = spec.run_id,
         .settings_json = settings orelse "",
         .shared_codex = spec.shared_codex,
         .steer = &inbox,
-    }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask });
+    }, .{ .ctx = sink, .emit_fn = LiveSink.onEvent }, .{ .ctx = &ctx, .cancelled = Ctx.cancelled, .ask = Ctx.ask, .skill_handoff = Ctx.skillHandoff });
 }
 
 fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []const u8, sink: *LiveSink) !void {
@@ -5194,7 +5224,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     var reused_warm = false;
     var entry: *warm_pool.WarmEntry = blk: {
         if (!spec.branch) {
-            if (warm_pool.acquire(pool_key)) |warm| {
+            if (warm_pool.acquireForSkills(pool_key, spec.skill_plan.fingerprint)) |warm| {
                 reused_warm = true;
                 break :blk warm;
             }
@@ -5215,6 +5245,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         try argv.append(a, launch.exe);
         if (launch.prefix_arg) |pa| try argv.append(a, pa);
         try argv.appendSlice(a, &pi_profile.rpc_args);
+        try spec.skill_plan.appendPiArgs(a, &argv);
         if (has_mcp) try argv.appendSlice(a, &pi_profile.mcp_args);
         if (pi_route) |r| try argv.appendSlice(a, &.{ "--provider", r.provider_id });
         if (eff_model.len > 0) try argv.appendSlice(a, &.{ "--model", eff_model });
@@ -5240,7 +5271,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         });
         const err_f = child.stderr;
         child.stderr = null;
-        break :blk try warm_pool.createEntry(pool_key, child, err_f);
+        break :blk try warm_pool.createForSkills(pool_key, child, err_f, spec.skill_plan.fingerprint);
     };
     if (entry.child.id) |pid| daemon.registerActivePid(spec.run_id, pid);
 
@@ -5572,10 +5603,20 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
         var model_arena = std.heap.ArenaAllocator.init(a);
         defer model_arena.deinit();
         defer spec.shared_codex = .{};
+        // Queued turns may wait on a workspace or session lock. Take the
+        // latest saved snapshot here, then scan paths outside actor_mu.
+        var extensions_json: ?[]const u8 = null;
+        var skill_error: ?anyerror = null;
         const exe_opt: ?[]u8 = blk: {
             const io = std.Io.Threaded.global_single_threaded.io();
             daemon.actor_mu.lockUncancelable(io);
             const pcopy = a.dupe(u8, daemon.probe_json) catch "";
+            if (daemon.extensions_settings_json) |settings| {
+                extensions_json = model_arena.allocator().dupe(u8, settings) catch |err| failed: {
+                    skill_error = err;
+                    break :failed null;
+                };
+            }
             daemon.actor_mu.unlock(io);
             defer if (pcopy.len > 0) a.free(pcopy);
             for (providers.codex_oauth_shared_agents) |agent| {
@@ -5587,6 +5628,11 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
         };
         if (exe_opt) |exe| {
             defer a.free(exe);
+            spec.skill_plan = skills.resolve(model_arena.allocator(), daemon.data_dir, extensions_json, null, spec.project_path, spec.cwd, rt) catch |err| blk: {
+                skill_error = err;
+                break :blk .{};
+            };
+            defer spec.skill_plan = .{};
 
             // OS sandbox of the agent CLI (Go applySandboxToSpec). Backend "none" keeps the host.
             var sb = agent_sandbox.prepare(a, daemon, spec.thread_id, rt, exe, spec.cwd);
@@ -5628,6 +5674,16 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+            if (has_workspace_mcp and std.mem.eql(u8, rt, "agy") and
+                !session_handoff.isPureControlSlashCommand(original))
+            {
+                const informed = std.mem.concat(a, u8, &.{ skills.live_notice, spec.prompt }) catch null;
+                if (informed) |prompt| {
+                    if (expanded) |prev| a.free(prev);
+                    expanded = prompt;
+                    spec.prompt = prompt;
+                }
+            }
             if (has_workspace_mcp and spec.thread_id.len > 0 and spec.role.len == 0 and std.ascii.eqlIgnoreCase(rt, "pi") and std.mem.eql(u8, spec.permission_mode, "full-access")) {
                 if (piWorkspacePrompt(a, spec.prompt) catch null) |with_workspace| {
                     if (expanded) |prompt| a.free(prompt);
@@ -5774,6 +5830,7 @@ fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config
             var wd_host: WatchdogHost = .{ .a = a, .daemon = daemon, .spec = spec, .sink = &sink };
 
             const run_err: ?anyerror = blk: {
+                if (skill_error) |err| break :blk err;
                 if (sb.err.len > 0) {
                     sink.outcome.error_message = a.dupe(u8, sb.err) catch &.{};
                     break :blk error.SandboxUnavailable;
@@ -7737,15 +7794,16 @@ test "CUA proactive guidance, Claude allowlists, and desktop-input guard hooks" 
         .{ .key = "ANTHROPIC_CUSTOM_HEADERS", .value = "x-opencode-org-id: org-1\nx-opencode-session: ses_thr-1" },
     };
     const sample_strip = [_][]const u8{ "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX" };
-    const route_cfg = try buildClaudeSettingsJsonAlloc(a, "/opt/kephal", true, .{
+    const route_cfg = try claudeSettingsWithSkills(a, "/opt/kephal", true, .{
         .env_vars = &sample_env,
         .strip_env = &sample_strip,
         .upstream_model = "deepseek-v4.1-flash",
-    });
+    }, &.{"blocked-skill"});
     defer a.free(route_cfg);
     const rp = try std.json.parseFromSlice(std.json.Value, a, route_cfg, .{});
     defer rp.deinit();
     try std.testing.expect(rp.value.object.get("hooks") != null);
+    try std.testing.expectEqualStrings("off", rp.value.object.get("skillOverrides").?.object.get("blocked-skill").?.string);
     const renv = rp.value.object.get("env").?.object;
     try std.testing.expectEqualStrings("https://opencode.ai/inference/go/anthropic", renv.get("ANTHROPIC_BASE_URL").?.string);
     try std.testing.expectEqualStrings("tok-go", renv.get("ANTHROPIC_AUTH_TOKEN").?.string);
@@ -8411,6 +8469,7 @@ test "subagent lifecycle guidance fires once per interactive thread and marks su
 }
 
 test {
+    _ = skills;
     _ = session_handoff;
     _ = turn_watchdog;
 }
