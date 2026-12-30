@@ -34,6 +34,7 @@
 //!        if wedged), marks lingering hung tools `interrupted`, emits a visible
 //!        `diagnostic` warning banner, and settles the turn cleanly as `completed`.
 const std = @import("std");
+const agy_transcript = @import("agy_transcript.zig");
 const builtin = @import("builtin");
 const shared = @import("shared");
 const core = @import("core.zig");
@@ -486,6 +487,48 @@ pub fn isSafeAgySessionId(sid: []const u8) bool {
     return std.mem.indexOf(u8, sid, "..") == null;
 }
 
+pub const AgySubagentEvent = struct {
+    pub const Kind = enum { started, completed };
+
+    kind: Kind,
+    conversation_id: []u8,
+    log_uri: []u8 = &.{},
+    role: []u8 = &.{},
+    type_name: []u8 = &.{},
+    prompt: []u8 = &.{},
+    model: []u8 = &.{},
+    summary: []u8 = &.{},
+    timestamp: []u8 = &.{},
+
+    pub fn deinit(self: *AgySubagentEvent, a: Allocator) void {
+        if (self.conversation_id.len > 0) a.free(self.conversation_id);
+        if (self.log_uri.len > 0) a.free(self.log_uri);
+        if (self.role.len > 0) a.free(self.role);
+        if (self.type_name.len > 0) a.free(self.type_name);
+        if (self.prompt.len > 0) a.free(self.prompt);
+        if (self.model.len > 0) a.free(self.model);
+        if (self.summary.len > 0) a.free(self.summary);
+        if (self.timestamp.len > 0) a.free(self.timestamp);
+        self.* = .{ .kind = .started, .conversation_id = &.{} };
+    }
+
+    fn clone(self: *const AgySubagentEvent, a: Allocator) !AgySubagentEvent {
+        var out: AgySubagentEvent = .{
+            .kind = self.kind,
+            .conversation_id = try a.dupe(u8, self.conversation_id),
+        };
+        errdefer out.deinit(a);
+        if (self.log_uri.len > 0) out.log_uri = try a.dupe(u8, self.log_uri);
+        if (self.role.len > 0) out.role = try a.dupe(u8, self.role);
+        if (self.type_name.len > 0) out.type_name = try a.dupe(u8, self.type_name);
+        if (self.prompt.len > 0) out.prompt = try a.dupe(u8, self.prompt);
+        if (self.model.len > 0) out.model = try a.dupe(u8, self.model);
+        if (self.summary.len > 0) out.summary = try a.dupe(u8, self.summary);
+        if (self.timestamp.len > 0) out.timestamp = try a.dupe(u8, self.timestamp);
+        return out;
+    }
+};
+
 pub const AgyTranscriptTracker = struct {
     a: Allocator,
     path: []u8 = &.{},
@@ -506,6 +549,26 @@ pub const AgyTranscriptTracker = struct {
     last_final_reply_step: i64 = -1,
     active_bg_commands: std.StringHashMapUnmanaged(BgCommand) = .empty,
     active_bg_other: std.StringHashMapUnmanaged(BgOther) = .empty,
+    active_subagents: std.StringHashMapUnmanaged(void) = .empty,
+    pending_spawns: std.ArrayList(PendingSpawn) = .empty,
+    next_result: usize = 0,
+    subagent_events: std.ArrayList(AgySubagentEvent) = .empty,
+
+    const PendingSpawn = struct {
+        ordinal: usize,
+        role: []u8 = &.{},
+        type_name: []u8 = &.{},
+        prompt: []u8 = &.{},
+        model: []u8 = &.{},
+
+        fn deinit(self: *PendingSpawn, a: Allocator) void {
+            if (self.role.len > 0) a.free(self.role);
+            if (self.type_name.len > 0) a.free(self.type_name);
+            if (self.prompt.len > 0) a.free(self.prompt);
+            if (self.model.len > 0) a.free(self.model);
+            self.* = .{ .ordinal = 0 };
+        }
+    };
 
     const BgCommand = struct {
         description: []u8 = &.{},
@@ -529,6 +592,7 @@ pub const AgyTranscriptTracker = struct {
         step_index: i64 = -1,
         type: ?[]const u8 = null,
         status: ?[]const u8 = null,
+        created_at: ?[]const u8 = null,
         content: ?[]const u8 = null,
         input_tokens: ?i64 = null,
         cache_read_tokens: ?i64 = null,
@@ -545,6 +609,9 @@ pub const AgyTranscriptTracker = struct {
         self.clearMaps();
         self.active_bg_commands.deinit(self.a);
         self.active_bg_other.deinit(self.a);
+        self.active_subagents.deinit(self.a);
+        self.pending_spawns.deinit(self.a);
+        self.subagent_events.deinit(self.a);
         if (self.path.len > 0) self.a.free(self.path);
         self.carry.deinit(self.a);
         self.* = .{ .a = self.a };
@@ -560,6 +627,32 @@ pub const AgyTranscriptTracker = struct {
         var oit = self.active_bg_other.keyIterator();
         while (oit.next()) |k| self.a.free(k.*);
         self.active_bg_other.clearRetainingCapacity();
+        var sit = self.active_subagents.keyIterator();
+        while (sit.next()) |k| self.a.free(k.*);
+        self.active_subagents.clearRetainingCapacity();
+        self.clearPendingSpawns();
+        for (self.subagent_events.items) |*ev| ev.deinit(self.a);
+        self.subagent_events.clearRetainingCapacity();
+    }
+
+    fn clearPendingSpawns(self: *AgyTranscriptTracker) void {
+        for (self.pending_spawns.items) |*ps| ps.deinit(self.a);
+        self.pending_spawns.clearRetainingCapacity();
+        self.next_result = 0;
+    }
+
+    pub fn drainSubagentEvents(self: *AgyTranscriptTracker, dst_a: Allocator, out: *std.ArrayList(AgySubagentEvent)) void {
+        if (self.subagent_events.items.len == 0) return;
+        out.ensureUnusedCapacity(dst_a, self.subagent_events.items.len) catch return;
+        if (self.a.ptr == dst_a.ptr and self.a.vtable == dst_a.vtable) {
+            out.appendSliceAssumeCapacity(self.subagent_events.items);
+        } else {
+            for (self.subagent_events.items) |*ev| {
+                if (ev.clone(dst_a)) |cloned| out.appendAssumeCapacity(cloned) else |_| {}
+                ev.deinit(self.a);
+            }
+        }
+        self.subagent_events.clearRetainingCapacity();
     }
 
     pub fn beginTurn(self: *AgyTranscriptTracker, io: std.Io, brain_dir: []const u8, session_id: []const u8) void {
@@ -596,6 +689,7 @@ pub const AgyTranscriptTracker = struct {
 
         const typ = parsed.value.type orelse "";
         const status = parsed.value.status orelse "";
+        const created_at = parsed.value.created_at orelse "";
         const content = parsed.value.content orelse "";
 
         self.has_seen_lines = true;
@@ -614,6 +708,10 @@ pub const AgyTranscriptTracker = struct {
                 self.usage_dirty = true;
                 usage_updated = true;
             }
+            self.clearPendingSpawns();
+            if (parsed.value.tool_calls) |calls| {
+                self.recordPlannerToolCalls(calls);
+            }
             const has_tools = if (parsed.value.tool_calls) |tc| tc.len > 0 else false;
             const has_text = std.mem.trim(u8, content, " \t\r\n").len > 0;
             if (std.mem.eql(u8, status, "DONE") and !has_tools and has_text) {
@@ -630,11 +728,102 @@ pub const AgyTranscriptTracker = struct {
                 } else {
                     self.recordCancelledBackgroundTask(content);
                 }
+                self.recordSubagentSpawnOutput(content, created_at);
             } else if (std.mem.eql(u8, typ, "SYSTEM_MESSAGE")) {
-                self.recordSystemMessageTaskEvent(content);
+                self.recordSystemMessageTaskEvent(content, created_at);
             }
         }
         return usage_updated;
+    }
+
+    fn unwrapJsonArgAlloc(a: Allocator, v_opt: ?std.json.Value) []u8 {
+        const v = v_opt orelse return &.{};
+        if (v != .string or v.string.len == 0) return &.{};
+        const raw = std.mem.trim(u8, v.string, " \t\r\n");
+        if (raw.len >= 2 and raw[0] == '"') {
+            if (std.json.parseFromSlice([]const u8, a, raw, .{})) |p| {
+                defer p.deinit();
+                return a.dupe(u8, p.value) catch &.{};
+            } else |_| {}
+        }
+        return a.dupe(u8, raw) catch &.{};
+    }
+
+    fn recordPlannerToolCalls(self: *AgyTranscriptTracker, calls: []const std.json.Value) void {
+        for (calls, 0..) |cv, ordinal| {
+            if (cv != .object) continue;
+            const name_v = cv.object.get("name") orelse continue;
+            if (name_v != .string) continue;
+            const args_obj = if (cv.object.get("args")) |av| (if (av == .object) av.object else null) else null;
+            if (std.mem.eql(u8, name_v.string, "invoke_subagent")) {
+                var ps: PendingSpawn = .{ .ordinal = ordinal };
+                if (args_obj) |ao| {
+                    ps.role = unwrapJsonArgAlloc(self.a, ao.get("Role"));
+                    ps.type_name = unwrapJsonArgAlloc(self.a, ao.get("TypeName"));
+                    ps.prompt = unwrapJsonArgAlloc(self.a, ao.get("Prompt"));
+                    ps.model = unwrapJsonArgAlloc(self.a, ao.get("Model"));
+                }
+                self.pending_spawns.append(self.a, ps) catch ps.deinit(self.a);
+            } else if (std.mem.eql(u8, name_v.string, "manage_subagents")) {
+                if (args_obj) |ao| {
+                    const act = unwrapJsonArgAlloc(self.a, ao.get("Action"));
+                    defer if (act.len > 0) self.a.free(act);
+                    if (std.ascii.eqlIgnoreCase(act, "kill")) {
+                        if (ao.get("ConversationIds")) |ids_v| {
+                            if (ids_v == .string) {
+                                if (std.json.parseFromSlice([]const []const u8, self.a, ids_v.string, .{})) |p| {
+                                    defer p.deinit();
+                                    for (p.value) |cid| self.removeSubagent(cid);
+                                } else |_| {}
+                            } else if (ids_v == .array) {
+                                for (ids_v.array.items) |it| {
+                                    if (it == .string) self.removeSubagent(it.string);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn recordSubagentSpawnOutput(self: *AgyTranscriptTracker, content: []const u8, created_at: []const u8) void {
+        // GENERIC rows are ordered like the preceding planner calls. An
+        // unrelated shell result can contain JSON with a conversationId.
+        if (self.pending_spawns.items.len == 0) return;
+        defer self.next_result += 1;
+        if (self.pending_spawns.items[0].ordinal != self.next_result) return;
+        var ps = self.pending_spawns.orderedRemove(0);
+        defer ps.deinit(self.a);
+        const parsed = (agy_transcript.spawn(self.a, content) catch return) orelse return;
+        defer parsed.deinit();
+        const cid = std.mem.trim(u8, parsed.value.conversationId, " \t\r\n");
+        if (!isSafeAgySessionId(cid) or self.active_subagents.contains(cid)) return;
+        self.subagent_events.ensureUnusedCapacity(self.a, 1) catch return;
+        self.active_subagents.ensureUnusedCapacity(self.a, 1) catch return;
+        const key = self.a.dupe(u8, cid) catch return;
+        const copy = self.a.dupe(u8, cid) catch {
+            self.a.free(key);
+            return;
+        };
+        self.active_subagents.putAssumeCapacity(key, {});
+        self.subagent_events.appendAssumeCapacity(.{
+            .kind = .started,
+            .conversation_id = copy,
+            .log_uri = self.a.dupe(u8, parsed.value.logAbsoluteUri) catch &.{},
+            .timestamp = self.a.dupe(u8, created_at) catch &.{},
+            .role = ps.role,
+            .type_name = ps.type_name,
+            .prompt = ps.prompt,
+            .model = ps.model,
+        });
+        ps = .{ .ordinal = 0 };
+    }
+
+    fn removeSubagent(self: *AgyTranscriptTracker, cid: []const u8) void {
+        if (self.active_subagents.fetchRemove(cid)) |kv| {
+            self.a.free(kv.key);
+        }
     }
 
     fn recordRunningBackgroundTask(self: *AgyTranscriptTracker, content: []const u8) void {
@@ -693,7 +882,7 @@ pub const AgyTranscriptTracker = struct {
         }
     }
 
-    fn recordSystemMessageTaskEvent(self: *AgyTranscriptTracker, content: []const u8) void {
+    fn recordSystemMessageTaskEvent(self: *AgyTranscriptTracker, content: []const u8, created_at: []const u8) void {
         // Ignore progress notifications ("is still running") so a NotificationTimeoutSeconds
         // ping never prematurely clears an active command.
         const still_running = std.ascii.findIgnoreCase(content, "still running") != null;
@@ -705,11 +894,23 @@ pub const AgyTranscriptTracker = struct {
             std.ascii.findIgnoreCase(content, "completed") != null or
             std.ascii.findIgnoreCase(content, "failed") != null);
 
-        if (extractTokenAfter(content, "sender=")) |sender_id| {
+        if (agy_transcript.message(content)) |message| {
+            const sender_id = message.sender;
             if (cmd_terminal) self.removeCommandTask(sender_id);
             if (!still_running) {
                 if (self.active_bg_other.get(sender_id)) |info| {
                     if (!info.is_cron) self.removeOtherTask(sender_id);
+                }
+                if (self.active_subagents.contains(sender_id)) {
+                    self.removeSubagent(sender_id);
+                    var ev: AgySubagentEvent = .{
+                        .kind = .completed,
+                        .conversation_id = self.a.dupe(u8, sender_id) catch return,
+                    };
+                    const msg = message.content;
+                    if (msg.len > 0) ev.summary = self.a.dupe(u8, clipUtf8(msg, 8192)) catch &.{};
+                    if (created_at.len > 0) ev.timestamp = self.a.dupe(u8, created_at) catch &.{};
+                    self.subagent_events.append(self.a, ev) catch ev.deinit(self.a);
                 }
             }
         }
@@ -853,14 +1054,6 @@ fn extractLineValue(content: []const u8, marker: []const u8) ?[]const u8 {
     const start = idx + marker.len;
     const end = std.mem.indexOfAnyPos(u8, content, start, "\r\n") orelse content.len;
     const val = std.mem.trim(u8, content[start..end], " \t");
-    return if (val.len > 0) val else null;
-}
-
-fn extractTokenAfter(content: []const u8, marker: []const u8) ?[]const u8 {
-    const idx = std.mem.indexOf(u8, content, marker) orelse return null;
-    const start = idx + marker.len;
-    const end = std.mem.indexOfAnyPos(u8, content, start, " \t\r\n") orelse content.len;
-    const val = content[start..end];
     return if (val.len > 0) val else null;
 }
 
@@ -1050,6 +1243,12 @@ pub const TurnStallWatchdog = struct {
         return res.usage;
     }
 
+    pub fn drainAgySubagentEvents(self: *TurnStallWatchdog, dst_a: Allocator, out: *std.ArrayList(AgySubagentEvent)) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        self.agy_tracker.drainSubagentEvents(dst_a, out);
+    }
+
     pub fn noteActivity(self: *TurnStallWatchdog) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1142,7 +1341,7 @@ pub const TurnStallWatchdog = struct {
             // For AGY, require ground-truth transcript confirmation when available.
             if (self.agy_tracker.path.len > 0) {
                 if (!self.agy_tracker.last_step_is_final_reply) return null;
-                if (self.agy_tracker.active_bg_other.count() > 0) return null;
+                if (self.agy_tracker.active_bg_other.count() > 0 or self.agy_tracker.active_subagents.count() > 0) return null;
                 if (self.suppressed_agy_step >= 0 and self.suppressed_agy_step == self.agy_tracker.last_final_reply_step) return null;
             }
             const has_cmd = self.open_command_tools > 0 or self.agy_tracker.active_bg_commands.count() > 0;
@@ -1792,6 +1991,64 @@ test "AgyTranscriptTracker distinguishes final reply, hung command, schedule tim
     try std.testing.expectEqual(@as(i64, 150), tr.live_input);
     try std.testing.expectEqual(@as(i64, 500), tr.live_cache_read);
     try std.testing.expectEqual(@as(i64, 140), tr.live_output);
+}
+
+test "AGY live children only accept matching call results and a single completion" {
+    const t = std.testing;
+    var tr = AgyTranscriptTracker{ .a = t.allocator };
+    defer tr.deinit();
+    _ = tr.parseLine(
+        \\{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"},{"name":"invoke_subagent","args":{"Role":"Reviewer"}}]}
+    );
+    _ = tr.parseLine(
+        \\{"type":"GENERIC","content":"{\"conversationId\":\"shell-output\"}"}
+    );
+    try t.expectEqual(0, tr.active_subagents.count());
+    _ = tr.parseLine(
+        \\{"type":"GENERIC","content":"{\"conversationId\":\"155f0218-9066-4eda-93b6-2f79d5518ee6\"}"}
+    );
+    try t.expectEqual(1, tr.active_subagents.count());
+    const done =
+        \\{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] sender=155f0218-9066-4eda-93b6-2f79d5518ee6 content=All done.\n</SYSTEM_MESSAGE>"}
+    ;
+    _ = tr.parseLine(done);
+    _ = tr.parseLine(done);
+    try t.expectEqual(0, tr.active_subagents.count());
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var events: std.ArrayList(AgySubagentEvent) = .empty;
+    tr.drainSubagentEvents(arena.allocator(), &events);
+    try t.expectEqual(2, events.items.len);
+    try t.expectEqualStrings("Reviewer", events.items[0].role);
+    try t.expectEqualStrings("All done.", events.items[1].summary);
+}
+
+test "AgyTranscriptTracker extracts invoke_subagent conversationId and SYSTEM_MESSAGE completion events" {
+    const a = std.testing.allocator;
+    var tr: AgyTranscriptTracker = .{ .a = a };
+    defer tr.deinit();
+
+    _ = tr.parseLine("{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-12-29T14:37:20Z\",\"tool_calls\":[{\"name\":\"invoke_subagent\",\"args\":{\"Role\":\"\\\"Settings Auditor\\\"\",\"TypeName\":\"\\\"research\\\"\",\"Prompt\":\"\\\"Audit settings\\\"\"}}]}");
+    _ = tr.parseLine("{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-29T14:37:23Z\",\"content\":\"Created At: 2026-12-29T22:37:20+08:00\\nCompleted At: 2026-12-29T22:37:23+08:00\\nCreated the following subagent:\\n{\\n  \\\"conversationId\\\": \\\"155f0218-9066-4eda-93b6-2f79d5518ee6\\\",\\n  \\\"logAbsoluteUri\\\": \\\"file:///tmp/transcript.jsonl\\\"\\n}\"}");
+    try std.testing.expectEqual(@as(usize, 1), tr.active_subagents.count());
+
+    _ = tr.parseLine("{\"step_index\":3,\"type\":\"SYSTEM_MESSAGE\",\"status\":\"DONE\",\"created_at\":\"2026-12-29T14:40:00Z\",\"content\":\"<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-29T14:40:00Z sender=155f0218-9066-4eda-93b6-2f79d5518ee6 priority=MESSAGE_PRIORITY_HIGH content=Settings audit complete.\\n</SYSTEM_MESSAGE>\"}");
+    try std.testing.expectEqual(@as(usize, 0), tr.active_subagents.count());
+
+    var events: std.ArrayList(AgySubagentEvent) = .empty;
+    defer {
+        for (events.items) |*ev| ev.deinit(a);
+        events.deinit(a);
+    }
+    tr.drainSubagentEvents(a, &events);
+    try std.testing.expectEqual(@as(usize, 2), events.items.len);
+    try std.testing.expectEqual(AgySubagentEvent.Kind.started, events.items[0].kind);
+    try std.testing.expectEqualStrings("155f0218-9066-4eda-93b6-2f79d5518ee6", events.items[0].conversation_id);
+    try std.testing.expectEqualStrings("Settings Auditor", events.items[0].role);
+    try std.testing.expectEqualStrings("Audit settings", events.items[0].prompt);
+    try std.testing.expectEqual(AgySubagentEvent.Kind.completed, events.items[1].kind);
+    try std.testing.expectEqualStrings("155f0218-9066-4eda-93b6-2f79d5518ee6", events.items[1].conversation_id);
+    try std.testing.expectEqualStrings("Settings audit complete.", events.items[1].summary);
 }
 
 test "TurnStallWatchdog evaluates non-AGY and AGY candidates, interactive keep-waiting, and auto-settle" {

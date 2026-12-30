@@ -3224,6 +3224,10 @@ const AgyTranscriptUsageTail = struct {
     fn poll(self: *AgyTranscriptUsageTail, io: std.Io, include_context: bool) ?core.TurnEvent {
         return self.ensure().poll(io, include_context).usage;
     }
+
+    fn drainSubagentEvents(self: *AgyTranscriptUsageTail, dst_a: Allocator, out: *std.ArrayList(turn_watchdog.AgySubagentEvent)) void {
+        if (self.inner) |*tr| tr.drainSubagentEvents(dst_a, out);
+    }
 };
 
 fn resolveAgyBrainDirAlloc(a: Allocator, data_dir: []const u8) ?[]u8 {
@@ -3364,12 +3368,177 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         steered_cache_read: i64 = 0,
         steered_cache_write: i64 = 0,
         steered_total: i64 = 0,
+        pending_invokes: std.ArrayList(PendingInvoke) = .empty,
+        seen_invoke_ids: std.StringHashMapUnmanaged(void) = .empty,
+        seen_agy_subagents: usize = 0,
+
+        const PendingInvoke = struct {
+            tool_id: []u8,
+            input_json: []u8 = &.{},
+
+            fn deinit(self: *PendingInvoke, alloc: Allocator) void {
+                if (self.tool_id.len > 0) alloc.free(self.tool_id);
+                if (self.input_json.len > 0) alloc.free(self.input_json);
+                self.* = .{ .tool_id = &.{} };
+            }
+        };
 
         fn deinit(st: *@This()) void {
             st.transcript_tail.deinit();
             if (st.session_id.len > 0) st.a.free(st.session_id);
             st.held_warning_raw.deinit(st.a);
             if (st.held_warning_msg.len > 0) st.a.free(st.held_warning_msg);
+            for (st.pending_invokes.items) |*pi| pi.deinit(st.a);
+            st.pending_invokes.deinit(st.a);
+            var it = st.seen_invoke_ids.keyIterator();
+            while (it.next()) |k| st.a.free(k.*);
+            st.seen_invoke_ids.deinit(st.a);
+        }
+
+        fn noteAgyInvokeTool(st: *@This(), upd: std.json.ObjectMap) void {
+            const tid = std.mem.trim(u8, jsonObjStr(upd, "toolCallId"), " \t\r\n");
+            if (tid.len == 0) return;
+            var tname = jsonObjStr(upd, "name");
+            if (tname.len == 0) {
+                if (upd.get("_meta")) |mv| if (mv == .object) {
+                    const tn = jsonObjStr(mv.object, "toolName");
+                    tname = if (tn.len > 0) tn else jsonObjStr(mv.object, "name");
+                };
+            }
+            const is_invoke = std.ascii.eqlIgnoreCase(tname, "invoke_subagent");
+            if (!is_invoke and !st.seen_invoke_ids.contains(tid)) return;
+
+            var input_s: ?[]u8 = null;
+            if (upd.get("rawInput") orelse upd.get("args")) |iv| {
+                if (iv != .null) {
+                    if (std.json.Stringify.valueAlloc(st.a, iv, .{})) |enc| {
+                        if (enc.len > 0 and !std.mem.eql(u8, enc, "null") and !std.mem.eql(u8, enc, "{}")) {
+                            input_s = enc;
+                        } else {
+                            st.a.free(enc);
+                        }
+                    } else |_| {}
+                }
+            }
+            defer if (input_s) |s| st.a.free(s);
+
+            for (st.pending_invokes.items) |*pi| {
+                if (std.mem.eql(u8, pi.tool_id, tid)) {
+                    if (input_s) |s| {
+                        if (st.a.dupe(u8, s)) |copy| {
+                            if (pi.input_json.len > 0) st.a.free(pi.input_json);
+                            pi.input_json = copy;
+                        } else |_| {}
+                    }
+                    return;
+                }
+            }
+            if (st.seen_invoke_ids.contains(tid)) return;
+            const k = st.a.dupe(u8, tid) catch return;
+            st.seen_invoke_ids.put(st.a, k, {}) catch {
+                st.a.free(k);
+                return;
+            };
+            const tid_dup = st.a.dupe(u8, tid) catch return;
+            const in_dup: []u8 = if (input_s) |s| (st.a.dupe(u8, s) catch &.{}) else &.{};
+            st.pending_invokes.append(st.a, .{ .tool_id = tid_dup, .input_json = in_dup }) catch {
+                st.a.free(tid_dup);
+                if (in_dup.len > 0) st.a.free(in_dup);
+            };
+        }
+
+        fn emitAgySubagentEvents(st: *@This()) void {
+            var events: std.ArrayList(turn_watchdog.AgySubagentEvent) = .empty;
+            defer {
+                for (events.items) |*ev| ev.deinit(st.a);
+                events.deinit(st.a);
+            }
+            if (st.sink.watchdog) |wd| {
+                wd.drainAgySubagentEvents(st.a, &events);
+            } else {
+                st.transcript_tail.drainSubagentEvents(st.a, &events);
+            }
+            for (events.items) |ev| {
+                switch (ev.kind) {
+                    .started => {
+                        st.seen_agy_subagents += 1;
+                        var out_rb: shared.json_raw.RawBuilder = .{};
+                        defer out_rb.deinit(st.a);
+                        var f = true;
+                        out_rb.beginObject(st.a) catch continue;
+                        out_rb.fieldString(st.a, &f, "conversationId", ev.conversation_id) catch continue;
+                        if (ev.log_uri.len > 0) out_rb.fieldString(st.a, &f, "logAbsoluteUri", ev.log_uri) catch continue;
+                        out_rb.endObject(st.a) catch continue;
+
+                        if (st.pending_invokes.items.len > 0) {
+                            var inv = st.pending_invokes.orderedRemove(0);
+                            defer inv.deinit(st.a);
+                            const combined = if (inv.input_json.len > 0)
+                                std.fmt.allocPrint(st.a, "{s}\n{s}", .{ inv.input_json, out_rb.bytes() }) catch continue
+                            else
+                                st.a.dupe(u8, out_rb.bytes()) catch continue;
+                            defer st.a.free(combined);
+                            LiveSink.onEvent(st.sink, .{
+                                .kind = .tool_end,
+                                .id = inv.tool_id,
+                                .title = "invoke_subagent",
+                                .text = combined,
+                                .status = "completed",
+                                .replace = true,
+                                .background = true,
+                            });
+                        } else {
+                            var act: shared.json_raw.RawBuilder = .{};
+                            defer act.deinit(st.a);
+                            var af = true;
+                            act.beginObject(st.a) catch continue;
+                            act.fieldString(st.a, &af, "type", "subAgentActivity") catch continue;
+                            act.fieldString(st.a, &af, "runtime", "agy") catch continue;
+                            act.fieldString(st.a, &af, "kind", "started") catch continue;
+                            act.fieldString(st.a, &af, "agentThreadId", ev.conversation_id) catch continue;
+                            if (ev.role.len > 0) act.fieldString(st.a, &af, "role", ev.role) catch continue;
+                            if (ev.type_name.len > 0) act.fieldString(st.a, &af, "TypeName", ev.type_name) catch continue;
+                            if (ev.prompt.len > 0) act.fieldString(st.a, &af, "prompt", ev.prompt) catch continue;
+                            if (ev.model.len > 0) act.fieldString(st.a, &af, "model", ev.model) catch continue;
+                            act.endObject(st.a) catch continue;
+                            const eid = std.fmt.allocPrint(st.a, "agy-sub-start-{s}", .{ev.conversation_id}) catch continue;
+                            defer st.a.free(eid);
+                            LiveSink.onEvent(st.sink, .{
+                                .kind = .tool_end,
+                                .id = eid,
+                                .title = "subAgentActivity",
+                                .text = act.bytes(),
+                                .status = "completed",
+                                .replace = true,
+                                .background = true,
+                            });
+                        }
+                    },
+                    .completed => {
+                        var act: shared.json_raw.RawBuilder = .{};
+                        defer act.deinit(st.a);
+                        var af = true;
+                        act.beginObject(st.a) catch continue;
+                        act.fieldString(st.a, &af, "type", "subAgentActivity") catch continue;
+                        act.fieldString(st.a, &af, "runtime", "agy") catch continue;
+                        act.fieldString(st.a, &af, "kind", "completed") catch continue;
+                        act.fieldString(st.a, &af, "agentThreadId", ev.conversation_id) catch continue;
+                        if (ev.summary.len > 0) act.fieldString(st.a, &af, "message", ev.summary) catch continue;
+                        act.endObject(st.a) catch continue;
+                        const eid = std.fmt.allocPrint(st.a, "agy-sub-done-{s}", .{ev.conversation_id}) catch continue;
+                        defer st.a.free(eid);
+                        LiveSink.onEvent(st.sink, .{
+                            .kind = .tool_end,
+                            .id = eid,
+                            .title = "subAgentActivity",
+                            .text = act.bytes(),
+                            .status = "completed",
+                            .replace = true,
+                            .background = true,
+                        });
+                    },
+                }
+            }
         }
 
         fn pollTranscriptUsage(st: *@This()) void {
@@ -3377,11 +3546,12 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                 if (wd.pollAgyUsage(st.sink.usage_context_tokens == 0)) |uev| {
                     LiveSink.onEvent(st.sink, uev);
                 }
-                return;
+            } else {
+                if (st.transcript_tail.poll(st.io, st.sink.usage_context_tokens == 0)) |uev| {
+                    LiveSink.onEvent(st.sink, uev);
+                }
             }
-            if (st.transcript_tail.poll(st.io, st.sink.usage_context_tokens == 0)) |uev| {
-                LiveSink.onEvent(st.sink, uev);
-            }
+            st.emitAgySubagentEvents();
         }
 
         fn clearHeldWarning(st: *@This()) void {
@@ -3593,7 +3763,15 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                                 if (pv.object.get("update")) |uv| {
                                     if (uv == .object) {
                                         const kind = if (uv.object.get("sessionUpdate")) |kv| (if (kv == .string) kv.string else "") else "";
-                                        if (std.mem.eql(u8, kind, "usage_update") or std.mem.eql(u8, kind, "tool_call")) {
+                                        if (std.mem.eql(u8, kind, "tool_call") or std.mem.eql(u8, kind, "tool_call_update")) {
+                                            st.noteAgyInvokeTool(uv.object);
+                                        }
+                                        if (std.mem.eql(u8, kind, "usage_update") or
+                                            std.mem.eql(u8, kind, "tool_call") or
+                                            std.mem.eql(u8, kind, "tool_call_update") or
+                                            ((st.pending_invokes.items.len > 0 or st.seen_agy_subagents > 0) and
+                                                (std.mem.eql(u8, kind, "agent_thought_chunk") or std.mem.eql(u8, kind, "agent_message_chunk"))))
+                                        {
                                             poll_transcript = true;
                                         }
                                         if (std.mem.eql(u8, kind, "agent_message_chunk")) {
@@ -3783,7 +3961,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                             }
                         };
                     };
-                    if (!got_result_usage) st.pollTranscriptUsage();
+                    if (!got_result_usage) st.pollTranscriptUsage() else st.emitAgySubagentEvents();
                     st.flushHeldWarning();
                     LiveSink.onEvent(st.sink, .{ .kind = .completed });
                 }
