@@ -91,6 +91,15 @@ const unix_pty = if (!is_windows) struct {
     pub const TIOCSWINSZ: c_ulong = if (builtin.os.tag == .macos) 0x80087467 else 0x5414;
     pub const TIOCSCTTY: c_ulong = if (builtin.os.tag == .macos) 0x20007461 else 0x540E;
 
+    // Only the master is nonblocking. The child's slave keeps normal tty semantics.
+    fn makeNonBlocking(fd: c_int) !void {
+        const flags = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        if (flags < 0) return error.OpenPtyFailed;
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (flags & nonblock == 0 and std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0)
+            return error.OpenPtyFailed;
+    }
+
     // Keep both ends until the last session reference is dropped. A concurrent
     // stop can then never write to a recycled descriptor or a closed reader.
     fn wakePipe() ![2]c_int {
@@ -585,6 +594,7 @@ pub const PtySession = struct {
             if (master >= 0) _ = std.c.close(master);
             if (slave >= 0) _ = std.c.close(slave);
         }
+        try unix_pty.makeNonBlocking(master);
 
         const shell_str = if (opts.shell_path.len > 0) opts.shell_path else defaultUnixShell();
         const shell_z = try a.dupeSentinel(u8, shell_str, 0);
@@ -785,6 +795,8 @@ pub const PtySession = struct {
         const self = try prepare(a, id, opts, opts.cwd, "Terminal", opts.cols, opts.rows);
         errdefer self.release();
         self.wake_pipe = try unix_pty.wakePipe();
+        // Older keepers may hand us a blocking master.
+        try unix_pty.makeNonBlocking(claimed.master);
         self.master_fd = claimed.master;
         self.child_pid = claimed.pid;
         self.keeper_sock = claimed.sock;
@@ -1183,24 +1195,58 @@ pub const PtySession = struct {
         }
     };
 
-    fn wakeReader(self: *PtySession) void {
-        // One byte on the first close or detach. The pipe is otherwise empty.
+    fn wakeIo(self: *PtySession) void {
+        // Leave the byte in the pipe so readers and writers all see shutdown.
         while (std.c.write(self.wake_pipe[1], "x", 1) < 0) {
             if (std.c.errno(-1) != .INTR) return;
         }
     }
 
-    fn readUnix(self: *PtySession, buf: []u8) usize {
+    fn waitUnix(self: *PtySession, fd: c_int, events: i16) bool {
         var fds = [_]std.posix.pollfd{
-            .{ .fd = self.master_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            .{ .fd = fd, .events = events, .revents = 0 },
             .{ .fd = self.wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
         };
-        while (true) {
-            _ = std.posix.poll(&fds, -1) catch return 0;
-            if (fds[1].revents != 0) return 0;
+        _ = std.posix.poll(&fds, -1) catch return false;
+        return fds[1].revents == 0 and fds[0].revents & events != 0;
+    }
+
+    fn readUnix(self: *PtySession, buf: []u8) usize {
+        while (self.waitUnix(self.master_fd, std.posix.POLL.IN)) {
             const n = std.c.read(self.master_fd, buf.ptr, buf.len);
             if (n >= 0) return @intCast(n);
-            if (std.c.errno(n) != .INTR) return 0;
+            switch (std.c.errno(n)) {
+                .INTR, .AGAIN => continue,
+                else => return 0,
+            }
+        }
+        return 0;
+    }
+
+    fn writeUnix(self: *PtySession, data: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var pos: usize = 0;
+        while (pos < data.len) {
+            // Serialize only the nonblocking syscall with closing the master.
+            // A wakeup can race a second writer or the descriptor being reused.
+            self.mu.lockUncancelable(io);
+            const fd = self.master_fd;
+            if (fd < 0 or self.closed.load(.acquire) or self.detached.load(.acquire)) {
+                self.mu.unlock(io);
+                return error.Closed;
+            }
+            const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
+            const err = std.c.errno(n);
+            self.mu.unlock(io);
+            if (n > 0) {
+                pos += @intCast(n);
+                continue;
+            }
+            switch (err) {
+                .INTR => continue,
+                .AGAIN => if (!self.waitUnix(fd, std.posix.POLL.OUT)) return error.Closed,
+                else => return error.IoWriteFailed,
+            }
         }
     }
 
@@ -1208,11 +1254,14 @@ pub const PtySession = struct {
     // cannot have its PID recycled between our nonblocking wait and kill.
     // A keeper reaps its own program, so also check the terminal session ID.
     fn finishUnix(self: *PtySession) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         defer {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            self.wakeIo();
             _ = std.c.close(self.master_fd);
             self.master_fd = -1;
         }
-        const io = std.Io.Threaded.global_single_threaded.io();
         const waited = if (self.keeper_pid > 0) self.keeper_pid else self.child_pid;
         const keeper_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 3000;
         var kill_at: ?i64 = null;
@@ -1340,56 +1389,30 @@ pub const PtySession = struct {
     }
 
     fn writeRawReply(self: *PtySession, data: []const u8) void {
-        if (self.closed.load(.acquire) or self.exited.load(.acquire)) return;
-        if (is_windows) {
-            const h = self.win_in_write orelse return;
-            var pos: usize = 0;
-            while (pos < data.len) {
-                const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
-                var written: win_pty.DWORD = 0;
-                if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) return;
-                pos += @intCast(written);
-            }
-            return;
-        }
-        const fd = self.master_fd;
-        if (fd < 0) return;
-        var pos: usize = 0;
-        while (pos < data.len) {
-            const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
-            if (n <= 0) return;
-            pos += @intCast(n);
-        }
+        self.writeBytes(data, .reply) catch {};
     }
 
     pub fn write(self: *PtySession, data: []const u8) !void {
-        if (self.closed.load(.acquire) or self.exited.load(.acquire)) return error.Closed;
-        {
+        return self.writeBytes(data, .input);
+    }
+
+    fn writeBytes(self: *PtySession, data: []const u8, source: enum { input, reply }) !void {
+        if (self.closed.load(.acquire) or self.exited.load(.acquire) or self.detached.load(.acquire)) return error.Closed;
+        if (source == .input) {
             const io = std.Io.Threaded.global_single_threaded.io();
             self.mu.lockUncancelable(io);
             self.loc.noteInput(data);
             self.mu.unlock(io);
         }
-        if (is_windows) {
-            const h = self.win_in_write orelse return error.Closed;
-            var pos: usize = 0;
-            while (pos < data.len) {
-                const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
-                var written: win_pty.DWORD = 0;
-                if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0) {
-                    return error.IoWriteFailed;
-                }
-                pos += @intCast(written);
-            }
-            return;
-        }
-        const fd = self.master_fd;
-        if (fd < 0) return error.Closed;
+        if (!is_windows) return self.writeUnix(data);
+        const h = self.win_in_write orelse return error.Closed;
         var pos: usize = 0;
         while (pos < data.len) {
-            const n = std.c.write(fd, data[pos..].ptr, data.len - pos);
-            if (n <= 0) return error.IoWriteFailed;
-            pos += @intCast(n);
+            const chunk_len: win_pty.DWORD = @intCast(@min(data.len - pos, 65536));
+            var written: win_pty.DWORD = 0;
+            if (win_pty.WriteFile(h, data[pos..].ptr, chunk_len, &written, null) == 0 or written == 0)
+                return error.IoWriteFailed;
+            pos += @intCast(written);
         }
     }
 
@@ -1455,19 +1478,18 @@ pub const PtySession = struct {
             self.cols = c_clamped;
             self.rows = r_clamped;
             self.recordResizeMarkLocked(self.total_bytes, c_clamped, r_clamped);
-        }
-        if (is_windows) {
-            self.win_mu.lockUncancelable(io);
-            defer self.win_mu.unlock(io);
-            if (self.win_hpc) |h| {
-                _ = win_pty.ResizePseudoConsole(h, .{ .X = @intCast(c_clamped), .Y = @intCast(r_clamped) });
+            if (!is_windows) {
+                if (self.master_fd < 0) return;
+                var ws: WinSize = .{ .ws_row = r_clamped, .ws_col = c_clamped };
+                _ = unix_pty.ioctl(self.master_fd, unix_pty.TIOCSWINSZ, &ws);
+                return;
             }
-            return;
         }
-        const fd = self.master_fd;
-        if (fd < 0) return;
-        var ws: WinSize = .{ .ws_row = r_clamped, .ws_col = c_clamped };
-        _ = unix_pty.ioctl(fd, unix_pty.TIOCSWINSZ, &ws);
+        self.win_mu.lockUncancelable(io);
+        defer self.win_mu.unlock(io);
+        if (self.win_hpc) |h| {
+            _ = win_pty.ResizePseudoConsole(h, .{ .X = @intCast(c_clamped), .Y = @intCast(r_clamped) });
+        }
     }
 
     pub fn replayAlloc(self: *PtySession, a: Allocator) ![]u8 {
@@ -1568,7 +1590,7 @@ pub const PtySession = struct {
             };
             if (hpc) |h| win_pty.ClosePseudoConsole(h);
         } else if (!was_closed and !self.exited.load(.acquire)) {
-            self.wakeReader();
+            self.wakeIo();
         }
         self.mu.lockUncancelable(io);
         self.cv.broadcast(io);
@@ -2546,7 +2568,7 @@ pub const PtyManager = struct {
         if (!is_windows) for (self.cli_tabs.items) |tab| {
             if (tab.session) |s| if (s.hasKeeper() and !s.exited.load(.acquire) and !s.closed.load(.acquire)) {
                 s.detached.store(true, .release);
-                s.wakeReader();
+                s.wakeIo();
             };
         };
         for (self.cli_tabs.items) |tab| {
@@ -3815,6 +3837,66 @@ test "Issue #25: VtQueryResponder answers DA1/DA2/DSR/XTVERSION across split chu
     sink.buf.clearRetainingCapacity();
     r.feed("\x1b]0;title \x1b[c\x07\xe4\xb8\x9b[c\x1b(c", &sink, Sink.emit);
     try std.testing.expectEqual(@as(usize, 0), sink.buf.items.len);
+}
+
+test "PTY replies survive a full input queue and a second blocked reply cannot pin a keeper" {
+    if (!keeper.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const Pair = struct {
+        extern "c" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, fds: *[2]c_int) c_int;
+
+        fn fill(fd: c_int) !usize {
+            const chunk: [4096]u8 = @splat('x');
+            var sent: usize = 0;
+            while (sent < 8 << 20) {
+                const n = std.c.write(fd, &chunk, chunk.len);
+                if (n > 0) {
+                    sent += @intCast(n);
+                } else switch (std.c.errno(n)) {
+                    .AGAIN => return sent,
+                    .INTR => continue,
+                    else => return error.IoWriteFailed,
+                }
+            }
+            return error.QueueDidNotFill;
+        }
+    };
+    // A full-duplex pair stands in for a quiet keeper. Its input capacity is
+    // finite and the test decides exactly when the other end starts reading.
+    var mgr: PtyManager = .{ .allocator = t.allocator };
+    defer mgr.deinit();
+    var fds: [2]c_int = undefined;
+    if (Pair.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
+    mgr.adoptCliTab(.{ .block_id = "vpty-8", .rows = 1 }, .{ .master = fds[0], .sock = fds[1], .pid = 0 }) catch |err| {
+        unix_pty.closePipe(fds);
+        return err;
+    };
+    const sess = mgr.retainCliSession("vpty-8") orelse return error.MissingCliSession;
+    defer sess.release();
+    const flags = std.c.fcntl(fds[0], std.c.F.GETFL, @as(c_int, 0));
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    try t.expect(flags >= 0 and flags & nonblock != 0);
+
+    const filled = try Pair.fill(fds[0]);
+    const reply = "\x1b[?62;22c";
+    try t.expectEqual(3, std.c.write(fds[1], "\x1b[c", 3));
+    try expectPtyOutput(sess, "\x1b[c");
+    const bytes = try t.allocator.alloc(u8, filled + reply.len);
+    defer t.allocator.free(bytes);
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        var peer = [_]std.posix.pollfd{.{ .fd = fds[1], .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&peer, 2000) == 0) return error.MissingPtyReply;
+        const n = std.c.read(fds[1], bytes[pos..].ptr, bytes.len - pos);
+        if (n <= 0) return error.MissingPtyReply;
+        pos += @intCast(n);
+    }
+    try t.expectEqualStrings(reply, bytes[filled..]);
+
+    _ = try Pair.fill(fds[0]);
+    try t.expectEqual(4, std.c.write(fds[1], "\x1b[>c", 4));
+    try expectPtyOutput(sess, "\x1b[>c");
+    // Leave the queue full. Manager teardown must wake the reply writer.
 }
 
 test "Issue #25: live PTY responds to fish-style DA1 query automatically" {
