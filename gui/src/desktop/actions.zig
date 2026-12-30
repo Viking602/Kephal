@@ -5,6 +5,7 @@ const wb = root.wb;
 const st = root.settings;
 const p = root.app.protocol;
 const data = @import("data.zig");
+const provider_sync = @import("provider_sync.zig");
 const bots = @import("bot.zig");
 const platform = root.ui.platform;
 const Str = root.Str;
@@ -159,7 +160,9 @@ fn activeProject(d: *D) ?p.Project {
 fn workspaceRoot(d: *D) !Str {
     const snap = (d.store.snapshot orelse return error.NoActiveProject).value;
     for (snap.Threads orelse &.{}) |thread| {
-        if (same(thread.ID, d.store.active_thread) and thread.Worktree.len != 0) return thread.Worktree;
+        if (!same(thread.ID, d.store.active_thread)) continue;
+        if (thread.Worktree.len != 0) return thread.Worktree;
+        if (same(thread.WorkspaceMode, "agenticfs")) return error.WorkspaceNeedsActivation;
     }
     if (activeProject(d)) |project| {
         if (project.Path.len != 0) return project.Path;
@@ -917,7 +920,7 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 if (d.store.snapshot) |snap| {
                     for (snap.value.Projects orelse &.{}) |proj| {
                         if (same(proj.ID, target)) {
-                            d.work.workspace_mode = try d.own(proj.WorkspaceMode);
+                            d.work.workspace_mode = try d.own(p.projectWorkspaceMode(proj.WorkspaceMode));
                             break;
                         }
                     }
@@ -1159,7 +1162,17 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 }
             } else try d.settingsTab(.about);
         },
-        .open_usage_settings => try d.settingsTab(.usage),
+        .open_usage_settings, .open_provider_usage => {
+            d.return_to_quota = true;
+            d.modal.usage_filter = 0;
+            d.modal.usage_target = switch (action) {
+                .open_provider_usage => |target| target,
+                else => null,
+            };
+            d.modal.usage_highlight = null;
+            d.modal.pages[@backingInt(st.SettingsTab.usage)].offset = 0;
+            try d.settingsTab(.usage);
+        },
         .open_dag_run => |v| {
             try d.switchMode(.dag);
             d.studio.dag.run_id = try d.own(v.run_id);
@@ -1204,9 +1217,28 @@ pub fn workAction(d: *D, action: wb.WorkbenchAction) anyerror!void {
                 };
             }
         },
+        .workspace_action => |v| {
+            const thread = d.store.active_thread;
+            if (thread.len == 0) return;
+            switch (v.kind) {
+                .status => try d.rpc("agenticfs.status", .{ .ThreadID = thread }),
+                .create => {
+                    const settings = d.store.settings orelse return;
+                    const control = settings.value.agenticfs orelse return;
+                    if (!control.enabled) return;
+                    try d.rpc("agenticfs.new", .{ .ThreadID = thread, .mode = "agenticfs", .control_revision = control.revision });
+                },
+                .worktree => try d.rpc("agenticfs.new", .{ .ThreadID = thread, .mode = "worktree" }),
+                .select => try d.rpc("agenticfs.switch", .{ .ThreadID = thread, .workspace_id = v.id }),
+                .activate => _ = try d.agentic.activate(d),
+                .preview_main => try d.rpc("agenticfs.preview", .{ .ThreadID = thread, .target = "main", .require_validation = true }),
+                .preview => try d.rpc("agenticfs.preview", .{ .ThreadID = thread, .require_validation = true }),
+                .retain => try d.rpc("agenticfs.suspend", .{ .ThreadID = thread }),
+            }
+        },
         .set_workspace_mode => |mode| {
             d.work.workspace_mode = try d.own(mode);
-            if (d.store.active_project.len > 0) try d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = d.store.active_project, .WorkspaceMode = mode });
+            if (d.store.active_project.len > 0) try d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = d.store.active_project, .WorkspaceMode = p.projectWorkspaceMode(mode) });
         },
         .save_draft => |v| {
             const tid = wb.fallback(v.thread_id, d.store.active_thread);
@@ -1351,6 +1383,7 @@ pub fn resumeSettingsSave(d: *D, response: Str) !void {
     d.catalog.cli_save_ticket = null;
     errdefer d.catalog.cli_save_ticket = ticket;
     try saveSettings(d, staged);
+    provider_sync.resumeDeferred(d);
     d.catalog.deferred_settings_save = false;
 }
 fn runtimeForDefault(d: *D, choice: st.ModelChoice) !st.RuntimeDefault {
@@ -1467,6 +1500,13 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     var patch = try jsonValue(a, v);
     if (patch == .object) try stripAgyAgents(a, &patch.object);
     const index = entryIndex(providers.array.items, v.id);
+    // A new provider is the only save that starts discovery. Subsequent
+    // model edits and the catalog write itself must never start another fetch.
+    if (index == null and provider_sync.busy(d, v.id)) return;
+    const adding = if (index == null) try provider_sync.prepare(d, v.id) else null;
+    errdefer if (adding) |job| {
+        job.* = .{ .phase = .save_failed };
+    };
     var entry: std.json.Value = if (index) |i| providers.array.items[i] else .{ .object = .empty };
     const staged = if (same(d.catalog.fetched_provider, v.id)) d.catalog.fetched_json else null;
     if (patch.object.get("models") orelse staged) |models| {
@@ -1494,18 +1534,44 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     }
     if (supportsPatches(d)) {
         try submitPatch(d, "providers.save", patch);
-        d.catalog.clearProviderDraft(v.id);
-        return;
+    } else {
+        try mergeFields(a, &entry, patch);
+        if (entry == .object) try stripAgyAgents(a, &entry.object);
+        if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
+        try snapshot.object.put(a, "model_providers", providers);
+        try saveSettings(d, snapshot);
     }
-    try mergeFields(a, &entry, patch);
-    if (entry == .object) try stripAgyAgents(a, &entry.object);
-    if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
-    try snapshot.object.put(a, "model_providers", providers);
-    try saveSettings(d, snapshot);
+    if (adding) |job| {
+        job.* = .{
+            .phase = .saving,
+            .added = true,
+            .ticket = provider_sync.saveTicket(d),
+            .wizard_defaults = if (d.modal.new_provider != null) d.modal.provider_wizard_defaults else null,
+        };
+    } else provider_sync.cancel(d, v.id);
     d.catalog.clearProviderDraft(v.id);
+    d.c.requestFrame();
+}
+
+/// Apply only the new catalog. Never write a stale form or a different
+/// provider's credentials back when an asynchronous fetch completes.
+pub fn saveProviderModels(d: *D, id: Str, models: std.json.Value) !void {
+    const a = d.c.temp();
+    var snapshot = try editableSettings(d);
+    const providers = try providerList(a, snapshot);
+    const index = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
+    if (supportsPatches(d)) {
+        try submitPatch(d, "providers.save", .{ .id = id, .models = models });
+    } else {
+        try providers.array.items[index].object.put(a, "models", models);
+        try snapshot.object.put(a, "model_providers", providers);
+        try saveSettings(d, snapshot);
+    }
+    d.catalog.clearProviderDraft(id);
 }
 
 pub fn deleteProvider(d: *D, id: Str) !void {
+    provider_sync.cancel(d, id);
     if (supportsPatches(d)) {
         try submitPatch(d, "providers.delete", .{ .id = id });
         d.catalog.clearProviderDraft(id);
@@ -1544,14 +1610,40 @@ pub fn testProviderConnection(d: *D, cfg: p.ProviderConfig, test_model: Str) !vo
     });
 }
 
+pub fn startProviderFingerprint(d: *D, req: root.settings.ProviderFingerprintRequest) !void {
+    const cfg = req.provider;
+    var native_endpoints: ?[]const Str = null;
+    if (cfg.models) |models| {
+        for (models) |m_entry| {
+            if (same(m_entry.id, req.model)) {
+                native_endpoints = m_entry.native_endpoints;
+                break;
+            }
+        }
+    }
+    d.catalog.fingerprint = .{ .phase = "loading_data" };
+    try d.rpc("providers.fingerprint.start", p.ProviderFingerprintStartParams{
+        .provider_id = if (req.codex_oauth) "codex_oauth" else cfg.id,
+        .api = if (req.codex_oauth) "openai-responses" else cfg.api,
+        .base_url = if (req.codex_oauth) "" else cfg.base_url,
+        .protocol_urls = if (req.codex_oauth) null else cfg.protocol_urls,
+        .auth_mode = if (req.codex_oauth) "" else effectiveProviderAuthMode(d, cfg),
+        .api_key = if (req.codex_oauth) "" else cfg.api_key,
+        .headers = if (req.codex_oauth) null else cfg.headers,
+        .model = req.model,
+        .native_endpoints = native_endpoints,
+        .effort = req.effort,
+        .count = if (req.count == 0) 3 else req.count,
+        .strict = req.strict,
+    });
+}
+
 pub fn fetchProviderModels(d: *D, cfg: p.ProviderConfig) !void {
     try fetchProviderModelsEx(d, cfg, false);
 }
 
-pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !void {
-    const copy = try d.a.dupe(u8, cfg.id);
-    errdefer d.a.free(copy);
-    d.catalog.fetch_ticket = try d.submit("providers.fetch_models", p.FetchProviderModelsParams{
+pub fn submitProviderFetch(d: *D, cfg: p.ProviderConfig) !u64 {
+    return d.submit("providers.fetch_models", p.FetchProviderModelsParams{
         .provider_id = cfg.id,
         .api = cfg.api,
         .base_url = cfg.base_url,
@@ -1559,20 +1651,22 @@ pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !voi
         .api_key = cfg.api_key,
         .headers = cfg.headers,
     });
+}
+
+pub fn fetchProviderModelsEx(d: *D, cfg: p.ProviderConfig, auto_save: bool) !void {
+    if (auto_save) return provider_sync.refresh(d, cfg);
+    const copy = try d.a.dupe(u8, cfg.id);
+    errdefer d.a.free(copy);
+    d.catalog.fetch_ticket = try submitProviderFetch(d, cfg);
     if (d.catalog.fetch_id) |old| d.a.free(old);
     d.catalog.fetch_id = copy;
-    d.catalog.fetch_auto_save = auto_save;
 }
 
 pub fn refreshModels(d: *D) !void {
     const sel = d.modal.provider orelse root.settings.model_studio.providerId("codex", true);
     // 1. If a saved custom provider is selected, fetch its fresh upstream models and auto-save.
-    const providers = d.modal.data.settings.model_providers orelse &.{};
-    for (providers) |cfg| {
-        if (root.settings.model_studio.providerId(cfg.id, false) == sel) {
-            try fetchProviderModelsEx(d, cfg, true);
-            return;
-        }
+    if (root.settings.model_studio.selectedProvider(&d.modal.data, sel)) |cfg| {
+        return fetchProviderModelsEx(d, cfg, true);
     }
     // 2. If a built-in runtime is selected, force-probe that runtime directly so it gets the full upstream budget.
     for ([_]Str{ "codex", "agy", "claude", "dim", "pi", "opencode" }) |rid| {
@@ -1657,7 +1751,10 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .set_theme_preset => |v| appearance(d, v, null, null),
         .set_dark_mode => |v| appearance(d, null, v, null),
         .set_glass_transparency => |v| pref.GlassTransparency = v,
-        .set_wallpaper => |s| pref.Wallpaper = try d.own(s),
+        .set_wallpaper => |s| {
+            pref.Wallpaper = try d.own(s);
+            d.wallpaper.invalidate();
+        },
         .choose_wallpaper_file => if (try platform.selectPath(d.a, d.window, .file)) |s| {
             defer d.a.free(s);
             const stored = if (d.config.dir.len > 0)
@@ -1895,6 +1992,7 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return;
         },
         .project_update => |v| return d.rpc("project.update", v),
+        .set_agenticfs => |v| return d.rpc("agenticfs.configure", .{ .enabled = v.enabled, .control_revision = v.revision }),
         .project_pin => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Pinned = v.enabled }),
         .project_archive => |v| return d.rpc("project.update", p.ProjectUpdateParams{ .ProjectID = v.id, .Archived = v.enabled }),
         .project_remove => |id| return d.rpc("project.remove", .{ .ProjectID = id }),
@@ -2023,6 +2121,8 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
         .provider_oauth_start => |v| return d.rpc("providers.oauth.start", .{ .provider_id = v.provider_id, .base_url = v.base_url }),
         .provider_oauth_cancel => |id| return d.rpc("providers.oauth.cancel", .{ .provider_id = id }),
         .provider_oauth_logout => |id| return d.rpc("providers.oauth.logout", .{ .provider_id = id }),
+        .provider_fingerprint_start => |req| return startProviderFingerprint(d, req),
+        .provider_fingerprint_cancel => |job_id| return d.rpc("providers.fingerprint.cancel", p.ProviderFingerprintJobParams{ .job_id = job_id }),
         .set_terminal => |v| {
             try v.apply(pref, d.prefs.arena.allocator());
             d.pane.terminal.font_size = @floatFromInt(v.size);
@@ -2149,7 +2249,7 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         .save_file => |v| {
             const files = &d.pane.files;
             if (files.save_ticket != null) return;
-            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest });
+            files.save_ticket = try d.submit("file.save", .{ .ThreadID = tid, .ProjectID = pid, .Path = v.path, .Text = v.text, .Digest = v.digest, .WorkspaceRevision = files.workspace_revision });
             files.switch_after_save = v.switch_after;
             d.c.requestFrame();
         },
@@ -2352,7 +2452,8 @@ pub fn workspaceAction(d: *D, a: root.workspace.WorkspaceAction) anyerror!void {
         },
         .browser_engine_action => |act| switch (act) {
             .install => try d.rpc("browser.install", .{}),
-            .retry, .restart => try d.rpc("browser.ensure", .{ .force = true }),
+            .retry => if (d.pane.browser.surface_unavailable) @import("browser.zig").retry(d) else try d.rpc("browser.ensure", .{ .force = true }),
+            .restart => try d.rpc("browser.ensure", .{ .force = true }),
         },
         .browser_clear_data => |v| {
             const kind: Str = if (v.cache and v.cookies) "all" else if (v.cookies) "cookies" else "cache";

@@ -8,6 +8,7 @@ const catalog = @import("../../providers/catalog.zig");
 const magpie = @import("../../providers/magpie.zig");
 const oauth = @import("../../providers/opencode_oauth.zig");
 const magpie_sync = @import("../../providers/magpie_sync.zig");
+const fingerprint = @import("../../providers/fingerprint/mod.zig");
 const Daemon = @import("../actor.zig").Daemon;
 const http = @import("../../net/http.zig");
 const Allocator = std.mem.Allocator;
@@ -20,6 +21,10 @@ pub const methods = [_]rpc.Method{
     .{ .method = "providers.oauth.logout", .handle = oauthLogout, .blocking = true },
     .{ .method = "providers.oauth.status", .handle = oauthStatus },
     .{ .method = "providers.oauth.cancel", .handle = oauthCancel },
+    .{ .method = "providers.fingerprint.start", .handle = fingerprintStart, .blocking = true },
+    .{ .method = "providers.fingerprint.status", .handle = fingerprintStatus },
+    // Cancellation emits a notification synchronously, which takes actor_mu.
+    .{ .method = "providers.fingerprint.cancel", .handle = fingerprintCancel, .blocking = true },
 };
 
 const nowMs = @import("shared").time.awakeMs;
@@ -315,6 +320,103 @@ fn oauthLogout(ctx: *const rpc.Ctx) ![]u8 {
     return statusJson(ctx.a, try m.logout(ar, p.provider_id));
 }
 
+// -- Model Fingerprint Detection (`providers.fingerprint.*`) -----------------
+
+fn notifyFingerprintEvent(ctx_ptr: *anyopaque, job_id: []const u8) void {
+    const d: *Daemon = @ptrCast(@alignCast(ctx_ptr));
+    const io = std.Io.Threaded.global_single_threaded.io();
+    d.actor_mu.lockUncancelable(io);
+    _ = d.store.emitEvent("ProviderFingerprintUpdated", "providers", job_id, "", 0, null) catch 0;
+    d.actor_mu.unlock(io);
+    d.event_cv.broadcast(io);
+}
+
+fn fillSavedProviderDefaults(ar: Allocator, settings_json: []const u8, req: *fingerprint.ProviderRequest) void {
+    const pid = std.mem.trim(u8, req.provider_id, " \t");
+    if (pid.len == 0) return;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, ar, settings_json, .{ .allocate = .alloc_always }) catch return;
+    if (root != .object) return;
+    const inner = if (root.object.get("settings")) |v| (if (v == .object) v.object else root.object) else root.object;
+    const list = inner.get("model_providers") orelse return;
+    if (list != .array) return;
+    for (list.array.items) |it| {
+        if (it != .object) continue;
+        const id_v = it.object.get("id") orelse continue;
+        if (id_v != .string or !std.ascii.eqlIgnoreCase(id_v.string, pid)) continue;
+        if (req.api.len == 0) if (it.object.get("api")) |v| if (v == .string) {
+            req.api = v.string;
+        };
+        if (req.base_url.len == 0) if (it.object.get("base_url")) |v| if (v == .string) {
+            req.base_url = v.string;
+        };
+        if (req.auth_mode.len == 0) if (it.object.get("auth_mode")) |v| if (v == .string) {
+            req.auth_mode = v.string;
+        };
+        if (req.api_key.len == 0) if (it.object.get("api_key")) |v| if (v == .string) {
+            req.api_key = v.string;
+        };
+        if (req.protocol_urls == null) if (it.object.get("protocol_urls")) |v| if (v == .object) {
+            var map: std.json.ArrayHashMap([]const u8) = .{};
+            var pit = v.object.iterator();
+            while (pit.next()) |kv| {
+                if (kv.value_ptr.* == .string) map.map.put(ar, kv.key_ptr.*, kv.value_ptr.string) catch {};
+            }
+            if (map.map.count() > 0) req.protocol_urls = map;
+        };
+        if (req.headers == null) if (it.object.get("headers")) |v| if (v == .object) {
+            var map: std.json.ArrayHashMap([]const u8) = .{};
+            var hit = v.object.iterator();
+            while (hit.next()) |kv| {
+                if (kv.value_ptr.* == .string) map.map.put(ar, kv.key_ptr.*, kv.value_ptr.string) catch {};
+            }
+            if (map.map.count() > 0) req.headers = map;
+        };
+        if (req.native_endpoints == null and req.model.len > 0) if (it.object.get("models")) |mv| if (mv == .array) {
+            for (mv.array.items) |m_item| {
+                if (m_item != .object) continue;
+                const mid_v = m_item.object.get("id") orelse continue;
+                if (mid_v != .string or !std.mem.eql(u8, mid_v.string, req.model)) continue;
+                if (m_item.object.get("native_endpoints")) |nev| if (nev == .array) {
+                    var eps: std.ArrayList([]const u8) = .empty;
+                    for (nev.array.items) |ev| if (ev == .string) eps.append(ar, ev.string) catch {};
+                    if (eps.items.len > 0) req.native_endpoints = eps.items;
+                };
+                break;
+            }
+        };
+        break;
+    }
+}
+
+fn fingerprintStart(ctx: *const rpc.Ctx) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(ctx.a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var p = try parseLeaky(ctx, ar, fingerprint.ProviderRequest);
+    if (p.provider_id.len > 0 and (p.base_url.len == 0 or p.api_key.len == 0 or p.protocol_urls == null or p.headers == null or p.native_endpoints == null)) {
+        const snap = try ctx.daemon.snapshotSettingsJsonAlloc();
+        defer ctx.daemon.allocator.free(snap);
+        fillSavedProviderDefaults(ar, try ar.dupe(u8, snap), &p);
+    }
+    return fingerprint.sharedManager().startJsonAlloc(ctx.a, ctx.daemon.data_dir, p, ctx.daemon, notifyFingerprintEvent);
+}
+
+const FingerprintJobParams = struct { job_id: []const u8 = "" };
+
+fn fingerprintStatus(ctx: *const rpc.Ctx) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(ctx.a);
+    defer arena.deinit();
+    const p = try parseLeaky(ctx, arena.allocator(), FingerprintJobParams);
+    return fingerprint.sharedManager().statusJsonAlloc(ctx.a, p.job_id);
+}
+
+fn fingerprintCancel(ctx: *const rpc.Ctx) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(ctx.a);
+    defer arena.deinit();
+    const p = try parseLeaky(ctx, arena.allocator(), FingerprintJobParams);
+    return fingerprint.sharedManager().cancelJsonAlloc(ctx.a, p.job_id);
+}
+
 test "QuotaPoller starts and stops promptly without blocking shutdown" {
     const a = std.testing.allocator;
     const d = try Daemon.init(a, ":memory:", "0.1.0", "test-quota-poller", "");
@@ -334,5 +436,6 @@ test {
     _ = magpie;
     _ = oauth;
     _ = magpie_sync;
+    _ = fingerprint;
     _ = http;
 }

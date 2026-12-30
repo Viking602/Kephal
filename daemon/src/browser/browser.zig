@@ -338,8 +338,8 @@ fn openWithSystem(a: Allocator, target: []const u8) !void {
     th.detach();
 }
 
-fn browserEngineEnvironment(a: Allocator) !std.process.Environ.Map {
-    var env = try workspace.processEnviron().createMap(a);
+fn browserEngineEnvironment(a: Allocator, inherited: std.process.Environ) !std.process.Environ.Map {
+    var env = try inherited.createMap(a);
     errdefer env.deinit();
     for ([_][]const u8{
         "CLAUDECODE",
@@ -396,6 +396,12 @@ pub const BrowserManager = struct {
     /// The tabs that the GUI shows (browser.visible), or null before the
     /// first report: then every tab is visible.
     visible_tabs: ?std.AutoArrayHashMapUnmanaged(u64, void) = null,
+    /// The desktop has one foreground conversation and one active page.
+    /// Only tool workers take reveal_mu, never the actor or engine reader.
+    watch_thread_id: []u8 = &.{},
+    reveal_mu: std.Io.Mutex = .init,
+    next_reveal: u64 = 1,
+    reveal: ?shared.protocol.BrowserReveal = null,
     /// CDP replies from the engine ("cdp_response"), guarded by "mu". "cdp_cv" wakes
     /// the "cdpCallAlloc" waiters.
     cdp_cv: std.Io.Condition = .init,
@@ -474,6 +480,7 @@ pub const BrowserManager = struct {
         for (self.closed_tabs.items) |c| c.deinit(a);
         self.closed_tabs.deinit(a);
         if (self.visible_tabs) |*v| v.deinit(a);
+        a.free(self.watch_thread_id);
         a.free(self.downloads_dir);
         if (self.data_dir.len > 0) a.free(self.data_dir);
         if (self.self_exe.len > 0) a.free(self.self_exe);
@@ -1250,14 +1257,23 @@ pub const BrowserManager = struct {
     /// Go SetVisibleTabs ("browser.visible"): only these tabs send frames to the
     /// GUI. A visible tab becomes active again; an active tab that is not
     /// visible becomes hidden. Hibernated tabs keep their phase.
-    pub fn setVisibleTabs(self: *BrowserManager, tab_ids: []const u64) !void {
+    pub fn setVisibleTabs(self: *BrowserManager, report: shared.protocol.BrowserVisibleParams) !void {
         const a = self.allocator;
         var next: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
         errdefer next.deinit(a);
-        for (tab_ids) |id| try next.put(a, id, {});
+        for (report.tab_ids orelse &.{}) |id| try next.put(a, id, {});
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        if (report.watch_thread_id) |id| {
+            if (!std.mem.eql(u8, self.watch_thread_id, id)) try replaceOwned(a, &self.watch_thread_id, id);
+        }
+        if (self.reveal) |request| {
+            if (report.reveal_id == request.id and next.contains(request.tab_id)) {
+                self.reveal = null;
+            }
+            self.cdp_cv.broadcast(io);
+        }
         if (self.visible_tabs) |*old| old.deinit(a);
         self.visible_tabs = next;
         for (self.tabs.items) |*t| {
@@ -1288,6 +1304,10 @@ pub const BrowserManager = struct {
 
     /// Ensure the bundled pure-Zig CEF 158 sidecar is running and connected over local NDJSON IPC.
     pub fn ensureRunning(self: *BrowserManager) !void {
+        return self.ensureRunningWithEnv(workspace.processEnviron());
+    }
+
+    fn ensureRunningWithEnv(self: *BrowserManager, inherited: std.process.Environ) !void {
         const io0 = std.Io.Threaded.global_single_threaded.io();
         self.start_mu.lockUncancelable(io0);
         defer self.start_mu.unlock(io0);
@@ -1346,7 +1366,7 @@ pub const BrowserManager = struct {
             owned_start = 7;
         }
         for (proxy_sw) |sw| try argv.append(a, try std.fmt.allocPrint(a, "--proxy-switch={s}", .{sw}));
-        var child_env = try browserEngineEnvironment(a);
+        var child_env = try browserEngineEnvironment(a, inherited);
         defer child_env.deinit();
         var child = std.process.spawn(io, .{
             .argv = argv.items,
@@ -1647,6 +1667,7 @@ pub const BrowserManager = struct {
             if (t.tab_id == tab_id) {
                 if (agent_epoch) |epoch| try self.checkAgentTabLocked(&t, epoch);
                 var rem = self.tabs.orderedRemove(i);
+                self.cdp_cv.broadcast(io);
                 self.control.closedLocked(a, rem, self.tabs.items);
                 self.rememberClosedTabLocked(rem);
                 const pinned = rem.pinned;
@@ -2356,6 +2377,12 @@ pub const BrowserManager = struct {
         if (has_err) try rb.fieldString(a, &inf, "error", self.last_error);
         try rb.endObject(a);
         try rb.appendRaw(a, "}");
+        if (thread_id == null) if (self.reveal) |request| {
+            const json = try std.json.Stringify.valueAlloc(a, request, .{});
+            defer a.free(json);
+            var top = false;
+            try rb.fieldRaw(a, &top, "reveal", json);
+        };
         if (thread_id) |tid| {
             var top = false;
             try rb.fieldString(a, &top, "ownership", "agent");
@@ -2671,19 +2698,14 @@ test "languageTagFor maps app languages to engine tags" {
 test "BrowserManager passes inherited runtime environment to the browser engine without agent tokens" {
     if (builtin.os.tag == .windows) return;
     const a = std.testing.allocator;
-    const EnvC = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-
-    var env = try browserEngineEnvironment(a);
+    var env = try browserEngineEnvironment(a, workspace.processEnviron());
     defer env.deinit();
     if (std.c.getenv("PATH")) |path| {
         try std.testing.expectEqualStrings(std.mem.span(path), env.get("PATH") orelse return error.MissingPath);
     }
     try std.testing.expect(env.get("KEPHAL_WORKSPACE_TOKEN") == null);
 
-    // Spawn a mock browser engine via ensureRunning() and verify it receives CEF_PATH / PATH
+    // Spawn a mock browser engine and verify it receives CEF_PATH / PATH
     // while internal agent-session tokens are stripped.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2706,24 +2728,18 @@ test "BrowserManager passes inherited runtime environment to the browser engine 
     defer a.free(engine_z);
     _ = std.c.chmod(engine_z.ptr, 0o755);
 
-    const prev_cef = if (std.c.getenv("CEF_PATH")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        if (prev_cef) |v| {
-            _ = EnvC.setenv("CEF_PATH", v.ptr, 1);
-            a.free(v);
-        } else {
-            _ = EnvC.unsetenv("CEF_PATH");
-        }
-    }
-    _ = EnvC.setenv("CEF_PATH", "/nix/store/fake-cef-158", 1);
-    _ = EnvC.setenv("KEPHAL_WORKSPACE_TOKEN", "secret-token", 1);
-    defer _ = EnvC.unsetenv("KEPHAL_WORKSPACE_TOKEN");
+    // Keep the process environment stable for other tests and shared spawn I/O.
+    const inherited: std.process.Environ = .{ .block = .{ .slice = &.{
+        "PATH=/usr/bin:/bin",
+        "CEF_PATH=/nix/store/fake-cef-158",
+        "KEPHAL_WORKSPACE_TOKEN=secret-token",
+    } } };
 
     var bm = try BrowserManager.init(a, dir_path, "");
     defer bm.deinit();
     a.free(bm.engine_bin);
     bm.engine_bin = try a.dupe(u8, engine_path);
-    try std.testing.expectError(error.BrowserEngineStartFailed, bm.ensureRunning());
+    try std.testing.expectError(error.BrowserEngineStartFailed, bm.ensureRunningWithEnv(inherited));
 
     const dumped = try tmp.dir.readFileAlloc(std.testing.io, "env.txt", a, .limited(1024));
     defer a.free(dumped);

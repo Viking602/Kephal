@@ -5,7 +5,20 @@ const Io = std.Io;
 const a = t.allocator;
 const Str = []const u8;
 
+// Zig binds sockets with Windows AFD control codes. Wine uses private AFD
+// codes and returns BAD_DEVICE_TYPE before a loopback test can start.
+fn requireNativeAfd() !void {
+    if (@import("builtin").os.tag != .windows) return;
+    const win = struct {
+        extern "kernel32" fn GetModuleHandleW([*:0]const u16) callconv(.winapi) ?*anyopaque;
+        extern "kernel32" fn GetProcAddress(*anyopaque, [*:0]const u8) callconv(.winapi) ?*anyopaque;
+    };
+    const ntdll = win.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral("ntdll.dll")) orelse return error.MissingNtDll;
+    if (win.GetProcAddress(ntdll, "wine_get_version") != null) return error.SkipZigTest;
+}
+
 fn listen() !Io.net.Server {
+    try requireNativeAfd();
     const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
     return addr.listen(t.io, .{});
 }
@@ -772,6 +785,7 @@ test "Windows QUIC cancels idle UDP reads with and without a deadline and reuses
         }
     };
     const ip = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    try requireNativeAfd();
     const peer = try ip.bind(t.io, .{ .mode = .dgram, .protocol = .udp });
     defer peer.close(t.io);
     const udp = try Udp.open(peer.address);

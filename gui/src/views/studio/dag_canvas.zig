@@ -1142,7 +1142,7 @@ fn drawNode(c: *g.C, s: *studio.StudioState, n: p.DAGNode) !void {
     const radius = (if (is_running) 6 + 2 * ring_pulse else @as(f32, 6)) * z;
     try c.border(rect(ring.x - radius, ring.y - radius, radius * 2, radius * 2), radius, c.palette.panel_opaque, tint, 1.7 * z);
     try g.dot(c, ring, 2.3 * z, tint);
-    try c.box(rect(r.x + z, r.y + 38 * z, r.w - 2 * z, z), 0, c.palette.border_subtle);
+    try c.box(rect(r.x + z, r.y + 38 * z, r.w - 2 * z, z), 0, g.theme.dividerColor(c.palette));
 
     // Input port dot + hit region
     const in_pt = Point{ .x = r.x, .y = r.y + 56 * z };
@@ -1512,7 +1512,7 @@ fn inspector(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     y += 33;
     if (try g.button(c, g.id("dag.terminal"), rect(x, y, w, 28), tr(lang, "Open terminal", "打开终端"), .subtle)) s.emit(.{ .dag_open_node_terminal = target });
     y += 36;
-    try c.box(rect(x, y, w, 1), 0, c.palette.border);
+    try c.divider(rect(x, y, w, 1));
     y += 8;
     try c.labelWeight(rect(x, y, w, 22), tr(lang, "Run output", "运行输出"), 12.5, .medium, c.palette.text, false);
     y += 24;
@@ -1544,7 +1544,7 @@ fn workflowSettings(c: *g.C, x: f32, y0: f32, w: f32, s: *studio.StudioState) !v
         d.wf_synced = true;
     }
     var y = y0;
-    try c.box(rect(x, y, w, 1), 0, c.palette.border);
+    try c.divider(rect(x, y, w, 1));
     y += 10;
     try c.labelWeight(rect(x, y, w, 22), tr(lang, "Workflow settings", "工作流设置"), 12.5, .medium, c.palette.text, false);
     y += 28;
@@ -1768,7 +1768,7 @@ fn pluginDraft(d: *State, c: *g.C) !?p.NodePlugin {
 fn pluginSchema(c: *g.C, r: Rect, s: *studio.StudioState, readonly: bool) !void {
     const d = &s.dag;
     try c.labelWeight(rect(r.x + 14, r.y, r.w - 28, 42), tr(s.language, "Declarative Schema & Sandbox", "节点声明、沙盒与参数"), 12.5, .semibold, c.palette.text, false);
-    try c.box(rect(r.x, r.y + 41, r.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(r.x, r.y + 41, r.w, 1));
     const body = r.inset(.{ .top = 42 });
     const owner = g.id("dag.plugin.form");
     const clip = try g.Clip.begin(c, body, owner);
@@ -1797,11 +1797,15 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const d = &s.dag;
     const lw = @min(r.w * 0.45, if (r.w < 760) @as(f32, 176) else if (r.w < 1040) @as(f32, 208) else 248);
     const rail = rect(r.x, r.y, lw, r.h);
-    try c.box(rail, 0, g.theme.withAlpha(c.palette.surface, 0.55));
-    try c.box(rect(rail.right() - 1, rail.y, 1, rail.h), 0, c.palette.border_subtle);
-    try c.box(rect(rail.x, rail.y + 41, rail.w, 1), 0, c.palette.border_subtle);
-    if ((try g.w.button(c, g.id("dag.plugin.new"), rect(rail.right() - 65, rail.y + 7, 57, 27), .{ .leading = .plus, .label = tr(s.language, "New", "新建"), .variant = .primary, .disabled = d.plugin_command == null })).clicked) d.plugin_command.?(s.action_context, .create, .{});
-    try c.labelWeight(rect(rail.x + 12, rail.y, lw - 24, 42), tr(s.language, "Node Plugins", "节点插件库"), 12.5, .semibold, c.palette.text, false);
+    try c.box(rail, 0, g.theme.surfaceFor(c.palette, .rail));
+    try c.divider(rect(rail.right() - 1, rail.y, 1, rail.h));
+    try c.divider(rect(rail.x, rail.y + 41, rail.w, 1));
+    const new_label = tr(s.language, "New", "新建");
+    const text_width = (try c.text.measure(new_label, .{ .px = 12.5 * c.scale, .weight = .semibold }, 0)).width / c.scale;
+    const new_width = @min(lw * 0.5, @max(78, @ceil(text_width + 44)));
+    const new_rect = rect(rail.right() - 8 - new_width, rail.y + 7, new_width, 28);
+    if ((try g.w.button(c, g.id("dag.plugin.new"), new_rect, .{ .leading = .plus, .label = new_label, .variant = .primary, .disabled = d.plugin_command == null })).clicked) d.plugin_command.?(s.action_context, .create, .{});
+    try c.labelWeight(rect(rail.x + 12, rail.y, @max(0, new_rect.x - rail.x - 18), 42), tr(s.language, "Node Plugins", "节点插件库"), 12.5, .semibold, c.palette.text, false);
     const p_search_r = rect(rail.x + 10, rail.y + 50, lw - 20, 28);
     _ = try g.w.textInput(c, g.id("dag.plugin.search"), p_search_r, &d.plugin_search, .{ .placeholder = tr(s.language, "Filter plugins…", "筛选节点插件…"), .font = .{ .px = 12 }, .leading_inset = 20 });
     try c.icon(.search, rect(p_search_r.x + 8, p_search_r.y + 7.5, 13, 13), c.palette.icon_muted);
@@ -1854,7 +1858,7 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     if (wide or d.plugin_section == 0) try pluginSchema(c, rect(body.x, body.y, if (wide) form_w else body.w, body.h), s, plug.builtin or d.plugin_code_mode == 1);
     if (!wide and d.plugin_section == 0) return;
     const code = body.inset(.{ .left = if (wide) form_w else 0 });
-    try c.box(rect(code.x, code.y, 1, code.h), 0, c.palette.border_subtle);
+    try c.divider(rect(code.x, code.y, 1, code.h));
     const mode = try g.pageSegments(c, g.id("dag.plugin.mode"), rect(code.x + 10, code.y + 6, if (wide) @min(171, @max(0, code.w - 143)) else @min(171, code.w - 20), 29), .{ tr(s.language, "Script", "脚本"), "node.json" }, null, d.plugin_code_mode);
     if (mode != d.plugin_code_mode) if (try pluginDraft(d, c)) |draft| {
         if (mode == 1) try d.plugin_json.setText(try std.json.Stringify.valueAlloc(c.temp(), draft, .{ .whitespace = .indent_2 })) else try loadPluginForm(d, c, draft);
@@ -1862,7 +1866,7 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     };
     if (wide) try pluginActions(c, code, s, plug);
     const filename = d.plugin_code_mode == 0;
-    try c.box(rect(code.x, code.y + 41, code.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(code.x, code.y + 41, code.w, 1));
     const label = try std.fmt.allocPrint(c.temp(), "nodes/{s}/{s}", .{ plug.id, if (filename) "" else "node.json" });
     const path_w = @min(code.w * 0.5, 12 + (try c.text.measure(label, .{ .mono = true, .px = 11 * c.scale }, 0)).width / c.scale);
     try c.labelStyled(rect(code.x + 10, code.y + 42, path_w, 30), label, .{ .px = 11, .mono = true, .color = c.palette.text_subtle });
@@ -1958,7 +1962,7 @@ fn paintTemplate(c: *g.C, stage: Rect, r: Rect, narrow: bool, s: *studio.StudioS
         const clip = try g.Clip.begin(c, v, canvas_id);
         defer clip.end(c);
         try c.region(canvas_id, v, true, .grab);
-        try c.box(v, 0, c.palette.bg2);
+        try c.box(v, 10, g.theme.surfaceFor(c.palette, .inset));
         var step = 24 * d.zoom;
         while (step < 16) step *= 2;
         while (step > 48) step *= 0.5;
@@ -2085,7 +2089,7 @@ fn launchCapsule(c: *g.C, cap: Rect, s: *studio.StudioState) !void {
         try c.runtimeBrand(lead_agents[d.lead_agent], rect(runner.x + 3, runner.y + 5, 14, 14), null);
         try c.labelWeight(rect(runner.x + 22, runner.y, runner.w - 22, runner.h), names[d.lead_agent], 12, g.w.numericWeight(560), c.palette.text, false);
     }
-    try c.box(rect(runner.right() + 6, cap.y + 8, 1, 14), 0, c.palette.border_subtle);
+    try c.divider(rect(runner.right() + 6, cap.y + 8, 1, 14));
     const run = rect(cap.right() - 85, cap.y + 3, 82, 24);
     const field = rect(runner.right() + 12, cap.y + 3, @max(0, run.x - runner.right() - 17), 24);
     const typed = try g.w.textInput(c, g.id("dag.goal"), field, &d.goal, .{ .placeholder = tr(lang, "Optional goal…", "输入任务目标（可选）…"), .font = .{ .px = 12 }, .borderless = true, .read_only = d.launch_flow == null });

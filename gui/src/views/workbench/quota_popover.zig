@@ -12,11 +12,10 @@ const eql = std.ascii.eqlIgnoreCase;
 const sweep_id = b.id("quota.bucket.sweep");
 const shimmer_id = b.id("quota.shimmer.fold");
 
-fn isBalance(q: Provider) bool {
-    return eql(q.kind, "balance");
-}
-
-const runtime_ids = [_][]const u8{ "codex", "claude", "agy", "dim", "pi" };
+const quota_view = b.app.quota_display;
+const isBalance = quota_view.balance;
+// OpenCode quotas come from configured providers, not runtime accounts.
+const runtime_ids = quota_view.order[0 .. quota_view.order.len - 1].*;
 
 fn isBuiltin(id: []const u8) bool {
     for (runtime_ids) |key| if (eql(id, key)) return true;
@@ -139,16 +138,7 @@ fn runtimeProvider(f: *b.Frame, id: []const u8) !?Provider {
     return row;
 }
 
-const OrderedProvider = struct {
-    provider: Provider,
-    config_index: usize,
-
-    fn lessThan(_: void, a: OrderedProvider, z: OrderedProvider) bool {
-        if (isBalance(a.provider) != isBalance(z.provider)) return !isBalance(a.provider);
-        if (a.config_index != z.config_index) return a.config_index < z.config_index;
-        return std.mem.lessThan(u8, a.provider.provider_id, z.provider.provider_id);
-    }
-};
+const OrderedProvider = quota_view.Row;
 
 pub fn providers(f: *b.Frame) ![]const Provider {
     const a = f.c.temp();
@@ -165,9 +155,7 @@ pub fn providers(f: *b.Frame) ![]const Provider {
             if (!hasQuotaData(q)) continue;
         }
         var row = q;
-        const index = for (configs, 0..) |cfg, i| {
-            if (eql(cfg.id, q.provider_id)) break i;
-        } else configs.len;
+        const index = quota_view.configIndex(configs, q);
         if (index < configs.len) {
             if (!configs[index].enabled) continue;
             if (std.mem.trim(u8, row.provider_name, " \t\r\n").len == 0) row.provider_name = configs[index].name;
@@ -457,7 +445,7 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        try c.icon(.puzzle, rect(r.x + 10, y + 8, 12, 12), if (s.quota_open) c.palette.accent else c.palette.text_muted);
+        try c.icon(.puzzle, rect(r.x + 10, y + 8, 12, 12), if (s.quota_open) b.ui.glass.buttonInk(c.palette, .subtle, false) else c.palette.text_muted);
         try c.labelWeight(rect(r.x + 28, y, tw + 1, 28), label, 11.5, .medium, c.palette.text, false);
         if (pct) |value| {
             const ink = if (value <= 20) health(c, value) else cols.bar;
@@ -675,11 +663,25 @@ fn bucketRow(f: *b.Frame, r: b.R, q: Provider, bucket: Bucket, index: usize, ent
     try fuel(c, rect(r.x, r.y + 22, r.w, 6), shown, color, pillColors(c.palette).track);
 }
 
+fn detailLink(f: *b.Frame, q: Provider, r: b.R) !void {
+    if (!hasQuotaData(q) or q.provider_id.len == 0) return;
+    const c = f.c;
+    const id = b.w.childId(b.id("quota.details"), quota_view.target(q));
+    const hit = try c.control(id, r, true);
+    if (hit.hovered or (hit.focused and c.focus_visible)) {
+        try c.border(r, 7, c.palette.surface_hover, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 1 / c.scale);
+    }
+    if (hit.clicked and f.s.quota_open) {
+        f.s.quota_open = false;
+        try f.emit(.{ .open_provider_usage = quota_view.target(q) });
+    }
+}
+
 fn balances(f: *b.Frame, rows: []const Provider, r: b.R, draw: bool) !f32 {
     const c = f.c;
     const p = c.palette;
     if (draw) {
-        try c.box(rect(r.x, r.y, r.w, 1), 0, p.border_subtle);
+        try c.divider(rect(r.x, r.y, r.w, 1));
         try c.labelWeight(rect(r.x, r.y + 8, r.w, 16), f.s.tr("API balances", "API 余额"), 10.5, .medium, p.text_subtle, false);
     }
     var x = r.x;
@@ -695,7 +697,8 @@ fn balances(f: *b.Frame, rows: []const Provider, r: b.R, draw: bool) !f32 {
         if (draw) {
             const chip = rect(x, y, width, 24);
             const ink = if (eql(q.balance_status, "empty")) p.danger else if (eql(q.balance_status, "low")) p.warning else p.text;
-            try c.border(chip, 8, p.surface, p.border_subtle, 1);
+            try c.border(chip, 8, p.surface, p.border_subtle, 1 / c.scale);
+            try detailLink(f, q, chip);
             try c.runtimeBrand(q.provider_id, rect(x + 8, y + 5.75, 12.5, 12.5), null);
             const value_rect = rect(chip.right() - 8 - value_w, y, value_w, 24);
             try c.labelWeight(rect(x + 25.5, y, value_rect.x - x - 30.5, 24), provider, 11, .medium, p.text_muted, false);
@@ -742,13 +745,15 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
     }
     var y = r.y + 2;
     if (index > 0) {
-        try c.box(rect(r.x, r.y + 5, r.w, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(r.x, r.y + 5, r.w, 1));
         y += 13;
     }
     const family = agyFamily(f, q);
     const status = quotaStatus(f, q, tightest(q, family));
     const width = 12 + try b.textWidth(c, status.label, 10.5, .medium);
     const badge = rect(r.right() - width, y + 0.5, width, 19);
+    const link = q.provider_id.len > 0 and hasQuotaData(q);
+    if (link) try detailLink(f, q, rect(r.x - 2, y - 2, r.w + 4, 24));
     const tile = rect(r.x, y, 20, 20);
     if (isBuiltin(q.provider_id)) {
         try c.agentTile(q.provider_id, tile, false);
@@ -757,10 +762,12 @@ fn section(c: *b.C, index: usize, area: b.R) !void {
         try c.runtimeBrand(q.provider_id, tile.inset(.all(3.5)), null);
     }
     const x = tile.right() + 8;
-    const name_width = @min(@max(0, badge.x - 8 - x), try b.textWidth(c, name(q), 12.5, .semibold));
+    const end = badge.x - @as(f32, if (link) 20 else 8);
+    if (link) try c.icon(.chevron_right, rect(badge.x - 16, y + 4, 12, 12), c.palette.icon_muted);
+    const name_width = @min(@max(0, end - x), try b.textWidth(c, name(q), 12.5, .semibold));
     try c.labelWeight(rect(x, y, name_width, 20), name(q), 12.5, .semibold, c.palette.text, false);
     const plan_x = x + name_width + 8;
-    try c.label(rect(plan_x, y, badge.x - 8 - plan_x, 20), q.plan, 11, c.palette.text_subtle, false);
+    try c.label(rect(plan_x, y, @max(0, end - plan_x), 20), q.plan, 11, c.palette.text_subtle, false);
     try c.border(badge, 9.5, alpha(status.ink, if (c.palette.dark) 0.14 else 0.10), alpha(status.ink, 0.28), 1 / c.scale);
     try c.labelWeight(badge, status.label, 10.5, .medium, status.ink, true);
 
@@ -877,7 +884,7 @@ fn content(c: *b.C, r: b.R) !void {
     } else if (!body.isEmpty()) {
         try b.w.virtualListView(c, b.id("quota.list"), body, &s.quota_list, s.quota_list.itemCount(), section);
     }
-    try c.box(divider, 0, c.palette.border_subtle);
+    try c.divider(divider);
     const footer_hit = try c.control(b.id("quota.cockpit"), footer, true);
     const hot = footer_hit.hovered or (footer_hit.focused and c.focus_visible);
     const accent = c.palette.accent;
@@ -1123,10 +1130,10 @@ test "quota snapshot merges runtime and provider data in display order and local
     };
     var f = b.Frame{ .c = tester.ctx, .s = &s, .store = &store, .snap = .{} };
     const rows = try providers(&f);
-    const ids = [_][]const u8{ "codex", "claude", "agy", "dim", "pi", "opencode", "another", "a-extra", "z-extra", "balance" };
+    const ids = [_][]const u8{ "codex", "claude", "agy", "pi", "dim", "opencode", "another", "a-extra", "z-extra", "balance" };
     try t.expectEqual(ids.len, rows.len);
     for (ids, rows) |id, q| try t.expectEqualStrings(id, q.provider_id);
-    try t.expectEqualStrings("Pi", name(rows[4]));
+    try t.expectEqualStrings("Pi", name(rows[3]));
     try t.expectEqualStrings("OpenCode Go", name(rows[5]));
     try t.expectEqualStrings("Google 账号", rows[2].plan);
     const codex = rows[0];

@@ -18,6 +18,8 @@ pub const BrowserAgentControl = wire.BrowserAgentControl;
 pub const BrowserTakeControl = wire.BrowserTakeControl;
 pub const BrowserStopTask = wire.BrowserStopTask;
 pub const BrowserStatusParams = wire.BrowserStatusParams;
+pub const BrowserVisibleParams = wire.BrowserVisibleParams;
+pub const BrowserReveal = wire.BrowserReveal;
 pub const BrowserReturnControl = wire.BrowserReturnControl;
 pub const Map = std.json.ArrayHashMap;
 pub const Value = std.json.Value;
@@ -119,6 +121,15 @@ pub const WorkspaceFolder = struct {
     Path: String = "",
 };
 
+/// Versioned, additive projection used by the workspace selector. Detailed
+/// candidate inputs and write journals remain owned by the daemon.
+pub const projectWorkspaceMode = wire.projectWorkspaceMode;
+pub const AgenticFSControl = wire.AgenticFSControl;
+pub const AgenticFSStatus = wire.AgenticFSStatus;
+pub const WorkspaceInfo = wire.WorkspaceInfo;
+pub const WorkspaceSelection = wire.WorkspaceSelection;
+pub const WorkspaceProjection = wire.WorkspaceProjection;
+
 pub const Project = struct {
     ID: String = "",
     Kind: String = "",
@@ -160,6 +171,18 @@ pub const Thread = struct {
     Model: String = "",
     ProviderID: String = "",
     Worktree: String = "",
+    WorkspaceID: String = "",
+    WorkspaceName: String = "",
+    WorkspaceState: String = "",
+    WorkspaceToken: String = "",
+    WorkspaceRoot: String = "",
+    WorkspaceFormat: String = "",
+    WorkspaceRevision: u64 = 0,
+    LeaseEpoch: u64 = 0,
+    BindingSeq: u64 = 0,
+    TerminalID: String = "",
+    WorkspaceInode: u64 = 0,
+    BuildCache: String = "",
     Branch: String = "",
     BaseCommit: String = "",
     Draft: String = "",
@@ -335,6 +358,12 @@ pub const Task = struct {
     CheckRunID: String = "",
     SnapshotID: String = "",
     EvidenceID: String = "",
+    CandidateID: String = "",
+    CandidateRoot: String = "",
+    TargetRoot: String = "",
+    SourceValidation: String = "",
+    MergeClean: bool = false,
+    CandidateValidation: String = "",
     ReviewerThreadID: String = "",
     ReviewRunID: String = "",
     ReviewID: String = "",
@@ -722,6 +751,8 @@ pub const EventsParams = struct {
 };
 
 pub const SettingsState = struct {
+    /// Absent on earlier daemons. Never included in settings.save payloads.
+    agenticfs: ?AgenticFSControl = null,
     settings: Settings = .{},
     settings_api: u32 = 1,
     previews: ?Map(LaunchPreview) = null,
@@ -733,14 +764,27 @@ pub const SettingsState = struct {
 
 pub const SettingsChange = wire.SettingsChange;
 
+test "agenticFS legacy project backends become isolation, existing threads keep their mode" {
+    const t = std.testing;
+    for ([_]String{ "worktree", "AgenticFS", "isolated" }) |mode|
+        try t.expectEqualStrings("isolated", projectWorkspaceMode(mode));
+    try t.expectEqualStrings("", projectWorkspaceMode(""));
+    try t.expectEqualStrings("local", projectWorkspaceMode("direct"));
+    const existing = try parse(Thread, t.allocator, "{\"WorkspaceMode\":\"worktree\"}");
+    defer existing.deinit();
+    try t.expectEqualStrings("worktree", existing.value.WorkspaceMode);
+}
+
 test "settings protocol defaults to legacy saves and decodes v2 change receipts" {
     const a = std.testing.allocator;
     const legacy = try parse(SettingsState, a, "{\"settings\":{}}");
     defer legacy.deinit();
     try std.testing.expectEqual(1, legacy.value.settings_api);
-    const current = try parse(SettingsState, a, "{\"settings_api\":2,\"settings\":{\"runtimes\":{\"pi\":{\"model\":\"x\"}}}}");
+    try std.testing.expect(legacy.value.agenticfs == null);
+    const current = try parse(SettingsState, a, "{\"settings_api\":2,\"agenticfs\":{\"enabled\":true,\"revision\":3},\"settings\":{\"runtimes\":{\"pi\":{\"model\":\"x\"}}}}");
     defer current.deinit();
     try std.testing.expectEqual(2, current.value.settings_api);
+    try std.testing.expectEqual(AgenticFSControl{ .enabled = true, .revision = 3 }, current.value.agenticfs.?);
     try std.testing.expectEqualStrings("x", current.value.settings.runtimes.?.map.get("pi").?.model);
     const ack = try parse(SettingsChange, a, "{\"probe\":true,\"quotas\":false}");
     defer ack.deinit();
@@ -1010,6 +1054,7 @@ pub const DeleteThreadParams = struct {
 };
 
 pub const TextParams = struct {
+    WorkspaceToken: ?String = null,
     RunID: String = "",
     ThreadID: String = "",
     Text: String = "",
@@ -1133,6 +1178,76 @@ pub const TestProviderConnectionResult = struct {
     version: String = "",
     sample_model: String = "",
     @"error": String = "",
+};
+
+pub const ProviderFingerprintStartParams = struct {
+    provider_id: String = "",
+    api: String = "",
+    base_url: String = "",
+    protocol_urls: ?Map(String) = null,
+    auth_mode: String = "",
+    api_key: String = "",
+    headers: ?Map(String) = null,
+    model: String = "",
+    native_endpoints: ?[]const String = null,
+    effort: String = "",
+    service_tier: String = "",
+    count: usize = 3,
+    strict: bool = false,
+    no_stream: bool = false,
+};
+
+pub const ProviderFingerprintJobParams = struct {
+    job_id: String = "",
+};
+
+pub const ProviderFingerprintSample = struct {
+    index: usize = 0,
+    state: String = "queued",
+    count: usize = 0,
+    expected_count: usize = 0,
+    first_byte_ms: ?i64 = null,
+    response_model: String = "",
+    @"error": String = "",
+};
+
+pub const ProviderFingerprintCandidate = struct {
+    model: String = "",
+    display_name: String = "",
+    family: String = "",
+    family_name: String = "",
+    score: f64 = 0,
+    probability: ?f64 = null,
+};
+
+pub const ProviderFingerprintStatus = struct {
+    job_id: String = "",
+    phase: String = "idle",
+    provider_id: String = "",
+    model: String = "",
+    api: String = "",
+    built_at: String = "",
+    reference_models: usize = 0,
+    downloaded_bytes: u64 = 0,
+    total_bytes: u64 = 0,
+    samples: ?[]const ProviderFingerprintSample = null,
+    decision: String = "",
+    prediction: String = "",
+    prediction_name: String = "",
+    family_prediction: String = "",
+    family_prediction_name: String = "",
+    ranking_score: ?f64 = null,
+    probability: ?f64 = null,
+    probability_status: String = "",
+    used_outputs: usize = 0,
+    evidence_label: String = "",
+    evidence_reason: String = "",
+    candidates: ?[]const ProviderFingerprintCandidate = null,
+    @"error": String = "",
+
+    pub fn isRunning(self: ProviderFingerprintStatus) bool {
+        return std.mem.eql(u8, self.phase, "loading_data") or std.mem.eql(u8, self.phase, "sampling");
+    }
 };
 
 pub const AuthStatusResponse = struct {
@@ -1515,6 +1630,7 @@ pub const FileParams = struct {
 };
 
 pub const File = struct {
+    WorkspaceRevision: u64 = 0,
     Path: String = "",
     Text: String = "",
     Digest: String = "",
@@ -2191,3 +2307,29 @@ pub const DAGRunSnapshot = struct {
 pub const DAGRunListResult = struct {
     runs: ?[]const DAGRunRecord = null,
 };
+
+test "provider fingerprint protocol structs decode canonical RPC shapes" {
+    const t = std.testing;
+    const raw =
+        \\{"start":{"provider_id":"custom-openai","api":"openai-responses","base_url":"https://api.example.com/v1","model":"gpt-5.4","count":3},
+        \\ "job":{"job_id":"fp_0123456789abcdef"},
+        \\ "status":{"job_id":"fp_0123456789abcdef","phase":"done","provider_id":"custom-openai","model":"gpt-5.4","api":"responses","reference_models":90,
+        \\  "samples":[{"index":0,"state":"complete","count":304,"expected_count":304,"first_byte_ms":412,"response_model":"gpt-5.4"}],
+        \\  "decision":"scored","prediction":"gpt-5.4","prediction_name":"gpt-5.4","family_prediction":"gpt","family_prediction_name":"GPT",
+        \\  "ranking_score":3.412,"probability":0.942,"probability_status":"reference_calibrated","used_outputs":3,
+        \\  "candidates":[{"model":"gpt-5.4","display_name":"gpt-5.4","family":"gpt","family_name":"GPT","score":3.412,"probability":0.942}]}}
+    ;
+    const Fixture = struct {
+        start: ProviderFingerprintStartParams,
+        job: ProviderFingerprintJobParams,
+        status: ProviderFingerprintStatus,
+    };
+    const parsed = try parse(Fixture, t.allocator, raw);
+    defer parsed.deinit();
+    try t.expectEqualStrings("gpt-5.4", parsed.value.start.model);
+    try t.expectEqualStrings("fp_0123456789abcdef", parsed.value.job.job_id);
+    try t.expect(!parsed.value.status.isRunning());
+    try t.expectEqual(@as(usize, 90), parsed.value.status.reference_models);
+    try t.expectEqual(@as(usize, 1), parsed.value.status.samples.?.len);
+    try t.expectEqual(@as(usize, 1), parsed.value.status.candidates.?.len);
+}

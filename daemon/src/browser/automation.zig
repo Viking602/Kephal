@@ -183,6 +183,42 @@ fn uniquePrefix(options: []const Choice, index: usize) ?S {
     }
     return null;
 }
+
+// On macOS the arrow keys open a native popup and Home/End do not change a
+// collapsed select. Blink type-ahead also supports duplicate labels by
+// cycling through enabled matches from the current option in document order.
+fn macSelectKeys(options: []const Choice, current: ?usize, index: usize, buf: []u8) ?S {
+    if (uniquePrefix(options, index)) |prefix| return prefix;
+    const label = std.mem.trimStart(u8, options[index].label, " \t\r\n");
+    if (label.len == 0 or !std.ascii.isAlphanumeric(label[0])) return null;
+    var n: usize = 0;
+    var i = if (current) |cur| (cur + 1) % options.len else 0;
+    while (true) : (i = (i + 1) % options.len) {
+        const opt = options[i];
+        if (!opt.disabled and std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, opt.label, " \t\r\n"), label[0..1])) {
+            if (n == buf.len) return null;
+            buf[n] = label[0];
+            n += 1;
+        }
+        if (i == index) return if (n != 0) buf[0..n] else null;
+    }
+}
+
+test "mac select type-ahead cycles repeated names from the current option" {
+    const t = std.testing;
+    const options = [_]Choice{
+        .{ .index = 0, .label = "Choose", .value = "", .disabled = false },
+        .{ .index = 1, .label = "Beta", .value = "a", .disabled = false },
+        .{ .index = 2, .label = "Beta", .value = "b", .disabled = true },
+        .{ .index = 3, .label = "Beta", .value = "c", .disabled = false },
+    };
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("BB", macSelectKeys(&options, 0, 3, &buf).?);
+    try t.expectEqualStrings("B", macSelectKeys(&options, 3, 1, &buf).?);
+    try t.expectEqualStrings("C", macSelectKeys(&options, 1, 0, &buf).?);
+    try t.expect(macSelectKeys(&options, 0, 3, buf[0..1]) == null);
+}
+
 pub const Details = struct {
     role: S,
     label: S,
@@ -1273,6 +1309,7 @@ pub const Page = struct {
 
     const OptionMatch = struct {
         node: Description,
+        focused: bool,
         label: S,
         options: []const Choice,
         index: usize,
@@ -1290,7 +1327,7 @@ pub const Page = struct {
         const options = choices.items;
         const index = try pick.find(options);
         if (options[index].disabled) return error.Disabled;
-        return .{ .node = node, .label = ax.name.str(), .options = options, .index = index, .multiple = multiple };
+        return .{ .node = node, .focused = ax.has("focused"), .label = ax.name.str(), .options = options, .index = index, .multiple = multiple };
     }
 
     const SelectAnchor = struct { selector: S, frame: Frame };
@@ -1432,12 +1469,21 @@ pub const Page = struct {
             }
         }
         const size = std.fmt.parseInt(usize, node.attribute("size") orelse "1", 10) catch 1;
-        const prefix = if (moves > 32) uniquePrefix(options, index) else null;
+        const mac = @import("builtin").os.tag == .macos;
+        var buf: [32]u8 = undefined;
+        const prefix = if (mac) macSelectKeys(options, current, index, &buf) else if (moves > 32) uniquePrefix(options, index) else null;
         if (size > 1) {
             // A rendered listbox has real option rectangles. Click exactly
             // one checked hit target even in lists with thousands of items.
             try self.selectRow(target, node, index, false);
         } else if (prefix) |seq| {
+            // Blink retains a one-second text buffer on the focused control.
+            // Wait before the first key only, never replay a dispatched action.
+            if (mac and match.focused) {
+                try self.delay(1050);
+                const rechecked = try self.selectedOptions(target, options.len);
+                if (rechecked.first != current) return error.SequenceInterrupted;
+            }
             try self.selectPrefix(target, seq);
         } else {
             if (moves > 256) return error.OptionTooFar;

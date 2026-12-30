@@ -98,6 +98,7 @@ typedef struct KephalMacWindow {
     dispatch_source_t wake_timer;
     NSInteger window_id;
     id appearance_observer;
+    id accessibility_observer;
     id lock_observer;
     id unlock_observer;
     id ws_session_resign_observer;
@@ -1708,6 +1709,18 @@ KephalMacWindow *kephal_macos_window_open_ex(const KephalMacCallbacks *cb, bool 
                             kephal_macos_window_post_wake(del.owner);
                         }
                     }];
+        w->accessibility_observer = [wsCenter
+            addObserverForName:NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        KephalWindowDelegate *del = weakDel;
+                        if (del && del.owner && !del.owner->closed) {
+                            del.owner->appearance_changed = true;
+                            kephal_macos_window_post_wake(del.owner);
+                        }
+                    }];
         w->lock_observer = [distCenter
             addObserverForName:@"com.apple.screenIsLocked"
                         object:nil
@@ -1878,6 +1891,10 @@ void kephal_macos_window_close(KephalMacWindow *w) {
         }
         NSDistributedNotificationCenter *distCenter = [NSDistributedNotificationCenter defaultCenter];
         NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+        if (w->accessibility_observer) {
+            [wsCenter removeObserver:w->accessibility_observer];
+            w->accessibility_observer = nil;
+        }
         if (w->appearance_observer) {
             [distCenter removeObserver:w->appearance_observer];
             w->appearance_observer = nil;
@@ -2072,6 +2089,15 @@ void kephal_macos_test_post_workspace_notification(uint8_t kind) {
 
 bool kephal_macos_window_focused(const KephalMacWindow *w) {
     return w && w->window.isKeyWindow;
+}
+
+uint8_t kephal_macos_accessibility_flags(void) {
+    @autoreleasepool {
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        return (ws.accessibilityDisplayShouldReduceMotion ? 1 : 0) |
+               (ws.accessibilityDisplayShouldReduceTransparency ? 2 : 0) |
+               (ws.accessibilityDisplayShouldIncreaseContrast ? 4 : 0);
+    }
 }
 
 bool kephal_macos_window_take_appearance_changed(KephalMacWindow *w) {

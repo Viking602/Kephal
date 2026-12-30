@@ -164,6 +164,11 @@ fn retryDelay(peer: Str, failures: u8) f64 {
 
 const Group = root.wb.machines.Group;
 
+const CachedCatalog = struct {
+    snapshot: std.json.Parsed(t.Snapshot),
+    catalog: root.wb.remote.Catalog,
+};
+
 const Creation = struct {
     ticket: u64 = 0,
     id: [32]u8 = undefined,
@@ -180,6 +185,7 @@ const Creation = struct {
 
 pub const Model = struct {
     groups: std.ArrayList(Group) = .empty,
+    folded: [3]?CachedCatalog = @splat(null),
     tree_revision: u64 = 0,
     status_hash: ?u64 = null,
     new_project: Label = .{},
@@ -251,6 +257,21 @@ pub const Model = struct {
         m.tree_revision +%= 1;
     }
 
+    fn fold(m: *Model, a: A, i: usize) void {
+        defer m.removeGroup(a, i);
+        const g = &m.groups.items[i];
+        const snap = g.snapshot orelse return;
+        // Retain only catalog data in memory, never a scoped conversation.
+        if (g.scope.len != 0 or snap.value.Timeline.len != 0 or snap.value.Runs.len != 0 or
+            snap.value.Approvals.len != 0 or snap.arena.queryCapacity() > 4 << 20) return;
+        var at: usize = 0;
+        while (at < m.folded.len - 1 and m.folded[at] != null) at += 1;
+        if (m.folded[at]) |old| old.snapshot.deinit();
+        while (at != 0) : (at -= 1) m.folded[at] = m.folded[at - 1];
+        m.folded[0] = .{ .snapshot = snap, .catalog = g.catalog };
+        g.snapshot = null;
+    }
+
     fn expand(m: *Model, a: A, host: t.Peer) !void {
         if (m.groupIndex(host.peer_id) != null) return;
         if (!host.outgoing or host.pending or host.peer_id.len == 0 or host.node_id.len == 0) return error.Unpaired;
@@ -260,7 +281,20 @@ pub const Model = struct {
         errdefer a.free(node);
         const scope = try a.dupe(u8, host.thread_id);
         errdefer a.free(scope);
-        try m.groups.append(a, .{ .peer_id = peer, .node_id = node, .scope = scope });
+        const g = try m.groups.addOne(a);
+        g.* = .{ .peer_id = peer, .node_id = node, .scope = scope };
+        for (&m.folded) |*slot| if (slot.*) |entry| {
+            const snap = entry.snapshot.value;
+            if (!eq(peer, snap.PeerID)) continue;
+            slot.* = null;
+            if (eq(node, snap.NodeID) and eq(scope, snap.ThreadID)) {
+                g.snapshot = entry.snapshot;
+                g.catalog = entry.catalog;
+                // Suppress old running indicators until the refresh succeeds.
+                g.failed = true;
+            } else entry.snapshot.deinit();
+            break;
+        };
         m.tree_revision +%= 1;
     }
 
@@ -354,6 +388,11 @@ pub const Model = struct {
     }
 
     fn purgeCache(m: *Model, peer: Str) void {
+        for (&m.folded) |*slot| if (slot.*) |entry| {
+            if (peer.len != 0 and !eq(entry.snapshot.value.PeerID, peer)) continue;
+            entry.snapshot.deinit();
+            slot.* = null;
+        };
         for (&m.cache) |*slot| if (slot.*) |entry| {
             if (peer.len != 0 and !eq(entry.snapshot.value.PeerID, peer)) continue;
             entry.snapshot.deinit();
@@ -471,7 +510,8 @@ pub const Model = struct {
         const result = try parse(t.Status, a, bytes);
         const initial = m.status == null;
         m.status_error.len = 0;
-        clear(&m.status);
+        const previous = m.status;
+        defer if (previous) |old| old.deinit();
         m.status = result;
         const status_hash = settings.id(bytes);
         if (m.status_hash != status_hash) m.tree_revision +%= 1;
@@ -481,10 +521,21 @@ pub const Model = struct {
             gi -= 1;
             const g = &m.groups.items[gi];
             for (result.value.peers) |peer| {
-                if (peer.outgoing and !peer.pending and eq(peer.peer_id, g.peer_id) and eq(peer.node_id, g.node_id) and
-                    eq(peer.thread_id, g.scope) and enabled(result.value, peer.mode)) break;
+                if (!peer.outgoing or peer.pending or !eq(peer.peer_id, g.peer_id) or !eq(peer.node_id, g.node_id) or
+                    !eq(peer.thread_id, g.scope) or !enabled(result.value, peer.mode)) continue;
+                // A returning service can bypass the retry delay. Discovery
+                // alone never authorizes the response or changes the target.
+                if (g.failed and g.ticket == 0 and root.wb.machines.advertised(result.value, peer) and
+                    (previous == null or !root.wb.machines.advertised(previous.?.value, peer))) g.next_refresh = 0;
+                break;
             } else m.removeGroup(a, gi);
         }
+        for (&m.folded) |*slot| if (slot.*) |entry| {
+            if (!reusable(result.value, entry.snapshot.value)) {
+                entry.snapshot.deinit();
+                slot.* = null;
+            }
+        };
         for (&m.cache) |*slot| if (slot.*) |entry| {
             if (!reusable(result.value, entry.snapshot.value)) {
                 entry.snapshot.deinit();
@@ -812,11 +863,25 @@ pub fn machine(d: *D, action: root.wb.machines.Action) !void {
         .new_current => try newCurrent(d),
         .expand => |peer| {
             if (m.groupIndex(peer)) |i| {
-                m.removeGroup(d.a, i);
+                if (d.worker) |worker| worker.cancelTailnetCatalog(m.groups.items[i].ticket);
+                m.fold(d.a, i);
             } else {
                 const host = try outgoing(m, peer);
                 try m.expand(d.a, host);
+                m.next_status = 0;
+                m.first_probe = true;
             }
+            d.c.requestFrame();
+            try poll(d);
+        },
+        .retry_catalog => |peer| {
+            const i = m.groupIndex(peer) orelse return;
+            const g = &m.groups.items[i];
+            if (!g.failed or g.ticket != 0) return;
+            _ = try outgoing(m, peer);
+            g.next_refresh = 0;
+            m.next_status = 0;
+            m.first_probe = true;
             d.c.requestFrame();
             try poll(d);
         },
@@ -1022,6 +1087,70 @@ fn pendingStatus(m: *Model) bool {
     return false;
 }
 
+fn catalogFailure(m: *Model, g: *Group, reason: Str, now: f64) void {
+    g.ticket = 0;
+    g.failed = true;
+    g.next_refresh = now + 15;
+    g.notice = if (eq(reason, "Timeout") or eq(reason, "DeliveryUnknown"))
+        .no_reply
+    else if (eq(reason, "Offline") or eq(reason, "NotConnected") or eq(reason, "PeerUnavailable") or eq(reason, "UnknownPeer"))
+        .offline
+    else if (eq(reason, "Unpaired") or eq(reason, "Forbidden") or eq(reason, "WrongTarget") or
+        eq(reason, "LocalIdentityChanged") or eq(reason, "PeerChanged") or eq(reason, "NodeExpired"))
+        .denied
+    else
+        .unavailable;
+    if (g.notice == .denied) {
+        clear(&g.snapshot);
+        g.catalog = .{};
+        m.purgeCache(g.peer_id);
+    }
+    m.tree_revision +%= 1;
+}
+
+fn pollCatalog(d: *D, g: *Group) void {
+    const m = &d.catalog.tailnet;
+    const c = d.c;
+    const worker = d.worker orelse return;
+    if (g.ticket == 0) {
+        if (m.on_stage and m.snapshot != null and !m.cached and eq(m.peer_id.get(), g.peer_id) and g.snapshot != null and !g.failed) return;
+        if (g.next_refresh > c.now) return c.scheduleRefresh(g.next_refresh - c.now);
+        g.ticket = d.submitWithTimeout(names.call, .{
+            .peer_id = g.peer_id,
+            .method = "snapshot",
+            .params = t.SyncParams{ .ThreadID = g.scope },
+        }, t.read_ipc_ms) catch |err| {
+            catalogFailure(m, g, @errorName(err), c.now);
+            c.requestFrame();
+            return c.scheduleRefresh(g.next_refresh - c.now);
+        };
+        g.started_at = c.now;
+        g.notice = .loading;
+        if (g.failed) {
+            m.tree_revision +%= 1;
+            c.requestFrame();
+        }
+    }
+
+    // One wake for slow initial loads and a final guard for a stranded
+    // queue entry. Progressing transfers keep the full IPC deadline.
+    const elapsed = c.now - g.started_at;
+    const deadline = @as(f64, t.read_ipc_ms) / 1000 + 1;
+    if (elapsed >= deadline) {
+        worker.cancelTailnetCatalog(g.ticket);
+        catalogFailure(m, g, "Timeout", c.now);
+        c.requestFrame();
+        return c.scheduleRefresh(g.next_refresh - c.now);
+    }
+    if (g.snapshot == null and g.notice == .loading) {
+        if (elapsed < 3) return c.scheduleRefresh(3 - elapsed);
+        g.notice = .waiting;
+        m.tree_revision +%= 1;
+        c.requestFrame();
+    }
+    c.scheduleRefresh(deadline - elapsed);
+}
+
 pub fn poll(d: *D) !void {
     if (d.worker == null or !d.c.scheduler.window_visible) return;
     const m = &d.catalog.tailnet;
@@ -1033,15 +1162,7 @@ pub fn poll(d: *D) !void {
         if (m.next_status <= d.c.now) try refresh(d) else d.c.scheduleRefresh(m.next_status - d.c.now);
     }
     if (d.work.surface == .desktop and d.work.side.mode != .hidden) {
-        for (m.groups.items) |*g| {
-            if (g.ticket != 0) continue;
-            if (m.on_stage and m.snapshot != null and !m.cached and eq(m.peer_id.get(), g.peer_id) and g.snapshot != null) continue;
-            if (g.next_refresh > d.c.now) {
-                d.c.scheduleRefresh(g.next_refresh - d.c.now);
-                continue;
-            }
-            g.ticket = try d.submitWithTimeout(names.call, .{ .peer_id = g.peer_id, .method = "snapshot", .params = t.SyncParams{ .ThreadID = g.scope } }, t.read_ipc_ms);
-        }
+        for (m.groups.items) |*g| pollCatalog(d, g);
     }
     if (!m.on_stage or m.new_project.len != 0) return;
     const view = m.view();
@@ -1176,6 +1297,7 @@ fn created(d: *D, node: *const Item) !void {
     if (!eq(host.node_id, cmd.node.get()) or host.thread_id.len != 0 or !host.control) return error.WrongTarget;
     if (m.groupIndex(host.peer_id)) |idx| {
         const g = &m.groups.items[idx];
+        if (d.worker) |worker| worker.cancelTailnetCatalog(g.ticket);
         g.ticket = 0;
         g.next_refresh = 0;
     }
@@ -1209,21 +1331,17 @@ pub fn complete(d: *D, node: *const Item) !void {
         if (node.ticket != g.ticket) continue;
         g.ticket = 0;
         const revision = m.tree_revision;
-        const failed = g.failed;
         var failure = Label{};
         if (response(node, &failure)) |bytes| {
             m.updateGroup(d.a, g, bytes) catch |err| failure.set(@errorName(err));
         }
-        g.failed = failure.len != 0;
-        if (g.failed and (eq(failure.get(), "Unpaired") or eq(failure.get(), "Forbidden") or eq(failure.get(), "WrongTarget"))) {
-            clear(&g.snapshot);
-            g.catalog = .{};
-            m.tree_revision +%= 1;
-            try refresh(d);
+        if (failure.len != 0) {
+            catalogFailure(m, g, failure.get(), d.c.now);
+            if (g.notice == .denied) m.next_status = 0;
+        } else {
+            g.next_refresh = d.c.now + 8;
         }
-        if (g.failed != failed) m.tree_revision +%= 1;
         if (revision != m.tree_revision) d.c.requestFrame();
-        g.next_refresh = d.c.now + @as(f64, if (g.failed) 15 else 8);
         return poll(d);
     }
     if (node.ticket == m.save_ticket) {
@@ -1722,6 +1840,16 @@ test "tailnet sidebar opens a remote thread, isolates same-ID drafts and restore
     try press(&d, desk, 2.2);
     try press(&d, laptop, 2.4);
     try check.expect(!m.on_stage and !d.work.side.scope_open and m.groups.items.len == 2);
+    m.groups.items[0].ticket = 80;
+    m.groups.items[1].ticket = 81;
+    try complete(&d, &.{ .allocator = d.a, .ticket = 80, .method = names.call, .outcome = .{ .rpc = error.DeliveryUnknown } });
+    try check.expect(m.groups.items[0].notice == .no_reply and m.groups.items[0].next_refresh > d.c.now);
+    _ = try d.frame(1280, 800, 1, 2.6, false);
+    try press(&d, wb.keyId(wb.id("machine.retry.catalog"), "a"), 2.7);
+    try check.expectEqual(0, m.groups.items[0].next_refresh);
+    try check.expectEqual(81, m.groups.items[1].ticket);
+    try check.expect(!m.on_stage and eq(d.store.active_thread, "one"));
+    m.groups.items[1].ticket = 0;
     try m.updateGroup(d.a, &m.groups.items[0],
         \\{"NodeID":"first","PeerID":"a","Projects":[{"ID":"p","Name":"Remote"}],"Threads":[{"ID":"one","ProjectID":"p","Title":"Test"}]}
     );
@@ -1899,6 +2027,83 @@ test "tailnet device expansion loads the catalog and leaves the active session u
     try check.expectEqualStrings("old", m.thread_id.get());
     try check.expectEqualStrings("message", m.conversation.entries[0].Text);
     try check.expect(m.cached and !m.machines(0).ready);
+}
+
+test "tailnet device catalogs recover on rediscovery and reject late replies across a fold" {
+    const check = std.testing;
+    var d = try D.init(check.allocator, check.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.bind(null);
+    const m = &d.catalog.tailnet;
+    const paired =
+        \\{"networks":[{"mode":"system","enabled":true,"state":"online","peers":[{"id":"mac","usable":true,"online":true}]}],
+        \\"peers":[{"mode":"system","peer_id":"grant","device_id":"mac","node_id":"host","outgoing":true}]}
+    ;
+    const reachable =
+        \\{"networks":[{"mode":"system","enabled":true,"state":"online","peers":[{"id":"mac","node_id":"host","usable":true,"online":true}]}],
+        \\"peers":[{"mode":"system","peer_id":"grant","device_id":"mac","node_id":"host","outgoing":true}]}
+    ;
+    try m.updateStatus(d.a, paired);
+    try machine(&d, .{ .expand = "grant" });
+    const g = &m.groups.items[0];
+    g.ticket = 101;
+    try complete(&d, &.{ .allocator = d.a, .ticket = 101, .method = names.call, .outcome = .{ .rpc = error.DeliveryUnknown } });
+    try check.expect(g.failed and g.notice == .no_reply and g.snapshot == null);
+    try m.updateStatus(d.a, paired);
+    try check.expect(g.next_refresh > 0);
+    try m.updateStatus(d.a, reachable);
+    try check.expectEqual(0, g.next_refresh);
+    g.ticket = 102;
+    const reply = try root.app.ipc_client.framing.decodeResponse(d.a,
+        \\{"version":1,"request_id":"new","result":{"NodeID":"host","PeerID":"grant","StateID":"same","Threads":[{"ID":"one","Title":"Loaded"}]}}
+    , "new");
+    defer reply.deinit();
+    try complete(&d, &.{ .allocator = d.a, .ticket = 102, .method = names.call, .outcome = .{ .rpc = reply } });
+    try check.expect(!g.failed and g.catalog.threads.len == 1);
+    g.ticket = 103;
+    try machine(&d, .{ .expand = "grant" });
+    try check.expect(m.groups.items.len == 0 and m.folded[0] != null);
+    try machine(&d, .{ .expand = "grant" });
+    const reopened = &m.groups.items[0];
+    try check.expect(reopened.failed and reopened.snapshot != null);
+    try check.expectEqualStrings("Loaded", reopened.catalog.threads[0].Title);
+    reopened.ticket = 104;
+    try complete(&d, &.{ .allocator = d.a, .ticket = 103, .method = names.call, .outcome = .{ .rpc = error.Forbidden } });
+    try check.expectEqual(104, reopened.ticket);
+    try complete(&d, &.{ .allocator = d.a, .ticket = 104, .method = names.call, .outcome = .{ .rpc = reply } });
+    try check.expect(!reopened.failed and reopened.catalog.threads.len == 1);
+    catalogFailure(m, reopened, "Timeout", 30);
+    try check.expect(reopened.failed and reopened.catalog.threads.len == 1);
+    catalogFailure(m, reopened, "WrongTarget", 50);
+    try check.expect(reopened.notice == .denied and reopened.snapshot == null and reopened.catalog.threads.len == 0);
+    try check.expect(!m.on_stage);
+}
+
+test "tailnet folded device catalogs cannot outlive a grant or retain a scoped transcript" {
+    const check = std.testing;
+    var m: Model = .{};
+    const a = check.allocator;
+    defer m.deinit(a);
+    try m.updateStatus(a,
+        \\{"networks":[{"mode":"system","enabled":true}],"peers":[{"peer_id":"a","node_id":"old","outgoing":true}]}
+    );
+    try m.expand(a, m.status.?.value.peers[0]);
+    try m.updateGroup(a, &m.groups.items[0],
+        \\{"NodeID":"old","PeerID":"a","Threads":[{"ID":"one"}]}
+    );
+    m.fold(a, 0);
+    try check.expect(m.folded[0] != null);
+    try m.updateStatus(a,
+        \\{"networks":[{"mode":"system","enabled":true}],"peers":[{"peer_id":"a","node_id":"old","thread_id":"one","outgoing":true}]}
+    );
+    try check.expect(m.folded[0] == null);
+    try m.expand(a, m.status.?.value.peers[0]);
+    try check.expect(m.groups.items[0].snapshot == null);
+    try m.updateGroup(a, &m.groups.items[0],
+        \\{"NodeID":"old","PeerID":"a","ThreadID":"one","Threads":[{"ID":"one"}],"Timeline":[{"ThreadID":"one","ID":"entry","Seq":2}]}
+    );
+    m.fold(a, 0);
+    try check.expect(m.folded[0] == null);
 }
 
 test "tailnet new chats keep the original peer and draft across a fold and a late reply" {

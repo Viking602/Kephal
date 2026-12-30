@@ -108,6 +108,7 @@ fi
 APP_VERSION="${APP_VERSION#v}"
 APP_VERSION="${APP_VERSION#V}"
 APP_VERSION="${APP_VERSION:-0.2.0}"
+RELEASE_TAG="${KEPHAL_RELEASE_TAG:-v${APP_VERSION}}"
 
 if [[ "$SKIP_BROWSER_BUNDLE" == "1" ]]; then
   NIX_ATTR="kephal-lite"
@@ -281,8 +282,8 @@ Quick offline install from this prebuilt Nix closure archive (no compilation req
 
 Or build/run directly via Nix Flakes:
 
-  nix run github:Viking602/Kephal/v${APP_VERSION}
-  nix profile install github:Viking602/Kephal/v${APP_VERSION}
+  nix run github:Viking602/Kephal/${RELEASE_TAG}
+  nix profile install github:Viking602/Kephal/${RELEASE_TAG}
 README
 
 OUT_FILE="${OUT_DIR}/${ARCHIVE_PREFIX}.tar.zst"

@@ -114,43 +114,18 @@ pub fn glassTint(pal: ui.theme.Palette, light: f32, dark: f32) w.Color {
     return glassFill(pal, light, dark);
 }
 fn glassFill(pal: ui.theme.Palette, light: f32, dark: f32) w.Color {
-    const base = if (pal.dark) (if (pal.surface[3] >= 0.78) pal.surface else ui.theme.mix(pal.panel_opaque, white, 0.06)) else if (pal.surface_raised[3] >= 0.78) pal.surface_raised else white;
-    return ui.theme.withAlpha(base, ui.theme.glassTint(if (pal.dark) dark else light, pal.glass_level));
+    return ui.glass.glassTintColor(pal, light, dark);
 }
 pub fn rim(pal: ui.theme.Palette) w.Color {
-    if (pal.glass_level <= 0.005) return pal.border;
-    if (pal.dark) return ui.theme.mix(pal.border, ui.theme.withAlpha(white, 0.24), 0.34);
-    // Keep light-mode card outer separation hairlines crisp against the light sheet
-    // (the 1px inset inner border in `glassCardRadius` provides the pure white specular rim).
-    return pal.border;
+    return ui.glass.glassCardBorder(pal);
 }
 pub fn hoverGlassAlpha(c: *w.UiContext, r: Rect, radius: f32, opacity: f32) !void {
-    const op = std.math.clamp(opacity, 0, 1);
-    if (op <= 0.005) return;
-    const pal = c.palette;
-    const solid = pal.glass_level <= 0.005 or ui.theme.system_high_contrast;
-    const fill = if (solid)
-        ui.theme.withAlpha(pal.surface_hover, pal.surface_hover[3] * op)
-    else
-        ui.theme.withAlpha(white, (if (pal.dark) @as(f32, 0.085) else 0.60) * op);
-    const edge_base = if (solid)
-        pal.border_subtle
-    else if (pal.dark)
-        ui.theme.withAlpha(white, 0.16)
-    else
-        ui.theme.mix(pal.border, white, 0.56);
-    const edge = ui.theme.withAlpha(edge_base, edge_base[3] * op);
-    try c.border(r, radius, fill, edge, 1 / c.scale);
-    if (!solid and r.w > 12 and r.h > 12) {
-        const top_a: f32 = (if (pal.dark) @as(f32, 0.055) else 0.30) * op;
-        const spec_a: f32 = (if (pal.dark) @as(f32, 0.14) else 0.68) * op;
-        try ui.glass.paintGlassOpticalSheen(c, r, radius, ui.theme.withAlpha(white, top_a), ui.theme.withAlpha(white, spec_a));
-    }
+    return ui.glass.paintGlassRowHighlight(c, r, radius, 0, opacity);
 }
 pub fn hoverGlass(c: *w.UiContext, r: Rect, radius: f32) !void {
     return hoverGlassAlpha(c, r, radius, 1);
 }
-/// Smooth 130ms Liquid Glass specular hover bloom (snaps cleanly under ReduceMotion).
+/// Only the current row changes its fill.
 pub fn hoverGlassTween(c: *w.UiContext, key: u64, r: Rect, radius: f32, hovered: bool) !f32 {
     const t = try c.tweenInteractive(key, if (hovered) 1.0 else 0.0, 0.13, .disclosureOpen);
     if (t > 0.005) try hoverGlassAlpha(c, r, radius, t);
@@ -161,33 +136,7 @@ pub fn glassCard(c: *w.UiContext, card: Rect) !void {
 }
 pub fn glassCardRadius(c: *w.UiContext, card: Rect, radius: f32) !void {
     const pal = c.palette;
-    var shadow = c.pixels(card);
-    shadow[1] += 2.5 * c.scale;
-    const sh_col = ui.glass.glassCardShadow(pal);
-    try c.scene.shadow(shadow, radius * c.scale, sh_col, 6 * c.scale, c.pixels(card), false);
-    try c.border(card, radius, glassFill(pal, 0.46, 0.38), rim(pal), 1 / c.scale);
-    const level = std.math.clamp(pal.glass_level, 0, 1);
-    if (level > 0.005) {
-        const mult: f32 = if (level <= 0.60) level / 0.60 else 1.0 + 0.18 * (level - 0.60) / 0.40;
-        // Molded diagonal studio Fresnel cushion rim matching outer Liquid Glass sheet (0 blur passes).
-        if (card.w > 20 and card.h > 20) {
-            const inner = card.inset(.all(0.8));
-            const iq = c.pixels(inner);
-            const irad = @max(1, radius - 0.8) * c.scale;
-            const key = ui.theme.withAlpha(white, @min(0.96, (if (pal.dark) @as(f32, 0.24) else 0.78) * mult));
-            const bounce = ui.theme.withAlpha(white, @min(0.82, (if (pal.dark) @as(f32, 0.14) else 0.52) * mult));
-            const soft = ui.theme.withAlpha(white, @min(0.52, (if (pal.dark) @as(f32, 0.075) else 0.30) * mult));
-            const contour = ui.theme.withAlpha(white, @min(0.32, (if (pal.dark) @as(f32, 0.035) else 0.14) * mult));
-            try c.scene.conicBorder(iq, irad, @max(1, c.scale * 1.05), -2.25, &.{
-                .{ .at = 0, .color = key },      .{ .at = 0.16, .color = soft }, .{ .at = 0.28, .color = contour }, .{ .at = 0.40, .color = soft },
-                .{ .at = 0.5, .color = bounce }, .{ .at = 0.66, .color = soft }, .{ .at = 0.78, .color = contour }, .{ .at = 0.90, .color = soft },
-                .{ .at = 1, .color = key },
-            });
-        }
-        const top_a: f32 = (if (pal.dark) @as(f32, 0.052) else 0.28) * mult * (1.0 - ui.theme.glassClearMix(level));
-        const spec_a: f32 = (if (pal.dark) @as(f32, 0.16) else 0.80) * mult;
-        try ui.glass.paintGlassOpticalSheen(c, card, radius, ui.theme.withAlpha(white, top_a), ui.theme.withAlpha(white, spec_a));
-    }
+    try c.border(card, radius, ui.glass.glassCardFill(pal), ui.glass.glassCardBorder(pal), 1 / c.scale);
 }
 /// Small loading indicators run on the subtle clock, independently of
 /// streaming content behind the sheet.
@@ -199,7 +148,7 @@ pub fn loadingIcon(c: *w.UiContext, icon: w.IconId, r: Rect, ink: w.Color) !void
     if (moving) c.animateSubtle();
 }
 
-fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, icon_ink: w.Color, label_ink: w.Color, loading: bool) !void {
+fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, ink: w.Color, loading: bool) !void {
     const body = r.inset(.symmetric(@min(12, r.w * 0.25), 0));
     const effective_icon: ?w.IconId = icon orelse (if (loading) w.IconId.loader_circle else null);
     if (effective_icon) |image| {
@@ -211,7 +160,7 @@ fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, i
         };
         if (label.len == 0) {
             const glyph = rect(r.x + (r.w - icon_side) / 2, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
-            if (loading) try loadingIcon(c, spin_icon, glyph, icon_ink) else try c.icon(image, glyph, icon_ink);
+            if (loading) try loadingIcon(c, spin_icon, glyph, ink) else try c.icon(image, glyph, ink);
             return;
         }
         const avail_text = @max(0, body.w - icon_side - gap);
@@ -219,46 +168,35 @@ fn paintButtonContent(c: *w.UiContext, r: Rect, label: m.Str, icon: ?w.IconId, i
         const tw = @min(avail_text, measured.width / c.scale);
         const start_x = body.x + @max(0, (body.w - (icon_side + gap + tw)) / 2);
         const glyph = rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side);
-        if (loading) try loadingIcon(c, spin_icon, glyph, icon_ink) else try c.icon(image, glyph, icon_ink);
-        try c.labelWeight(rect(start_x + icon_side + gap, body.y, @max(0, body.right() - (start_x + icon_side + gap)), body.h), label, 12, w.numericWeight(580), label_ink, false);
+        if (loading) try loadingIcon(c, spin_icon, glyph, ink) else try c.icon(image, glyph, ink);
+        try c.labelWeight(rect(start_x + icon_side + gap, body.y, @max(0, body.right() - (start_x + icon_side + gap)), body.h), label, 12, w.numericWeight(580), ink, false);
     } else if (label.len > 0) {
-        try c.labelWeight(body, label, 12, w.numericWeight(580), label_ink, true);
+        try c.labelWeight(body, label, 12, w.numericWeight(580), ink, true);
     }
 }
-/// Solid primary SendGrad CTA button (e.g. "+ Add provider", "Update to vX.Y.Z", "Save & Apply").
+/// Primary action with the same material and foreground as the composer.
 pub fn accentButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
     return accentButtonState(c, key, r, label, icon, enabled, false);
 }
 pub fn accentButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
+    return actionButton(c, key, r, label, icon, .accent, enabled, loading);
+}
+fn actionButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, tone: ui.glass.ButtonTone, enabled: bool, loading: bool) !bool {
     if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
     const clickable = enabled and !loading;
-    const input = if (clickable) try c.control(key, r, true) else w.Interaction{};
+    const disabled = !enabled and !loading;
+    var input = if (clickable) try c.control(key, r, true) else w.Interaction{};
+    // Navigation can replace or move this button under a stationary pointer.
+    // The previous hit tree still owns the click, but hover belongs to the new rect.
+    if (clickable and c.instant_transition and c.layer.modal and c.layer.trap == c.layout.focus_trap and c.pressed == null) {
+        input.hovered = r.intersect(c.layer.hitClip()).contains(c.pointer);
+    }
     const press = try w.ButtonPress.begin(c, key, input);
     defer press.apply(c, r);
     if (clickable) press.trackPointer(c, r);
-    const radius = w.ControlMetrics.radius(r.h);
-    const moving = loading and !c.scheduler.reduce_motion and !c.paused();
-    const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
-    const alpha_mul: f32 = if (clickable or loading) 1.0 else 0.42;
-    try ui.glass.paintLiquidButtonEx(
-        c,
-        r,
-        radius,
-        .accent,
-        clickable and input.hovered,
-        clickable and input.pressed,
-        input.focused,
-        !clickable and !loading,
-        press.hover,
-        press.lean(c, r),
-        std.math.clamp(press.amount, 0, 1),
-        press.light,
-    );
-    if (loading) {
-        try c.box(r, radius, ui.theme.withAlpha(white, 0.06 + 0.08 * pulse));
-    }
-    const ink = ui.theme.withAlpha(white, alpha_mul);
-    try paintButtonContent(c, r, label, icon, ink, ink, loading);
+    try ui.glass.paintLiquidButtonEx(c, r, w.ControlMetrics.radius(r.h), tone, input.hovered, input.pressed, input.focused, disabled, press.hover, press.lean(c, r), press.amount, press.light);
+    const ink = ui.glass.buttonInk(c.palette, tone, disabled);
+    try paintButtonContent(c, r, label, icon, ink, loading);
     return input.clicked;
 }
 pub fn buttonWidth(c: *w.UiContext, label: m.Str, icon: ?w.IconId) !f32 {
@@ -270,7 +208,7 @@ pub fn settingsGlassButton(c: *w.UiContext, key: u64, area: Rect, label: m.Str, 
     return settingsGlassButtonState(c, key, area, label, icon, enabled, false);
 }
 pub fn settingsGlassButtonState(c: *w.UiContext, key: u64, area: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
-    const width = @min(area.w, try buttonWidth(c, label, icon orelse (if (loading) w.IconId.loader_circle else null)));
+    const width = @min(area.w, try buttonWidth(c, label, icon orelse w.IconId.loader_circle));
     const h = @min(area.h, w.ControlMetrics.regular);
     const r = rect(area.right() - width, area.y + (area.h - h) / 2, width, h);
     return glassButtonState(c, key, r, label, icon, enabled, loading);
@@ -318,63 +256,10 @@ pub fn glassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.Ic
     return glassButtonState(c, key, r, label, icon, enabled, false);
 }
 pub fn glassButtonState(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool, loading: bool) !bool {
-    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
-    const clickable = enabled and !loading;
-    const input = if (clickable) try c.control(key, r, true) else w.Interaction{};
-    const press = try w.ButtonPress.begin(c, key, input);
-    defer press.apply(c, r);
-    if (clickable) press.trackPointer(c, r);
-    const radius = w.ControlMetrics.radius(r.h);
-    const pal = c.palette;
-    const moving = loading and !c.scheduler.reduce_motion and !c.paused();
-    const pulse: f32 = if (moving) @floatCast(0.5 + 0.5 * @sin(c.now * 4.2)) else 0;
-    try ui.glass.paintLiquidButtonEx(
-        c,
-        r,
-        radius,
-        .glass,
-        clickable and input.hovered,
-        clickable and input.pressed,
-        input.focused,
-        !clickable and !loading,
-        press.hover,
-        press.lean(c, r),
-        std.math.clamp(press.amount, 0, 1),
-        press.light,
-    );
-    if (loading) {
-        try c.border(r, radius, ui.theme.withAlpha(pal.accent_surface, 0.35 + 0.25 * pulse), ui.theme.withAlpha(pal.accent, 0.34 + 0.22 * pulse), 1 / c.scale);
-    }
-    // Keep resting & hovered button icons neutral crisp ink (no cyan bleed on hover).
-    const icon_ink = if (loading) pal.accent else if (!clickable) pal.text_subtle else ui.theme.mix(pal.icon_muted, pal.text, press.hover);
-    const label_ink = if (clickable or loading) pal.text else pal.text_subtle;
-    try paintButtonContent(c, r, label, icon, icon_ink, label_ink, loading);
-    return input.clicked;
+    return actionButton(c, key, r, label, icon, .glass, enabled, loading);
 }
 pub fn dangerGlassButton(c: *w.UiContext, key: u64, r: Rect, label: m.Str, icon: ?w.IconId, enabled: bool) !bool {
-    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
-    const input = if (enabled) try c.control(key, r, true) else w.Interaction{};
-    const press = try w.ButtonPress.begin(c, key, input);
-    defer press.apply(c, r);
-    if (enabled) press.trackPointer(c, r);
-    const radius = w.ControlMetrics.radius(r.h);
-    try ui.glass.paintLiquidButtonEx(
-        c,
-        r,
-        radius,
-        .danger,
-        enabled and input.hovered,
-        enabled and input.pressed,
-        input.focused,
-        !enabled,
-        press.hover,
-        press.lean(c, r),
-        std.math.clamp(press.amount, 0, 1),
-        press.light,
-    );
-    const ink = ui.theme.withAlpha(white, if (enabled) 1.0 else 0.42);
-    try paintButtonContent(c, r, label, icon, ink, ink, false);
-    return input.clicked;
+    return actionButton(c, key, r, label, icon, .danger, enabled, false);
 }
 pub const DraftAction = enum { none, reset, save };
 pub fn draftFooter(p: *Pane, key: u64, reset_key: u64, save_key: u64, reset_label: m.Str, saving: bool) !DraftAction {
@@ -384,7 +269,7 @@ pub fn draftFooter(p: *Pane, key: u64, reset_key: u64, save_key: u64, reset_labe
     const foot = rect(p.body.x, p.view.bottom() - 53, p.body.w, 53);
     try c.region(key, foot, false, .default);
     try c.box(foot, 0, glassFill(c.palette, 0.72, 0.64));
-    try c.box(rect(foot.x, foot.y, foot.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(foot.x, foot.y, foot.w, 1));
     const save = if (saving) s.local("Saving…", "正在保存…") else s.local("Save & apply", "保存并应用");
     const sw = @min(foot.w * 0.44, try buttonWidth(c, save, .save));
     const rw = @min(foot.w * 0.32, try buttonWidth(c, reset_label, .rotate_ccw));
@@ -457,10 +342,7 @@ pub fn selected(options: []const m.Str, current: m.Str) usize {
     return 0;
 }
 pub fn choiceSurface(c: *w.UiContext, r: Rect, input: w.Interaction, active: bool) !void {
-    const pal = c.palette;
-    const fill = if (active) ui.theme.mix(pal.panel_opaque, pal.accent_fill, if (pal.dark) 0.20 else 0.11) else if (input.hovered) ui.glass.glassHoverBg(pal) else glassFill(pal, 0.54, 0.46);
-    const edge = if (input.focused and c.focus_visible) pal.focus else if (active) pal.accent else if (input.hovered) ui.glass.glassHoverBorder(pal) else rim(pal);
-    try c.border(r, 9, fill, edge, if (active) 1.5 else 1 / c.scale);
+    try ui.glass.paintLiquidButton(c, r, w.ControlMetrics.radius(r.h), if (active) .accent_subtle else .glass, input.hovered, input.pressed, input.focused, false, 0, 0, .{});
 }
 pub fn modelPicker(p: *Pane, key: u64, anchor: Rect, value: m.ModelChoice, empty: m.Str, allow_effort: bool) !?m.ModelChoice {
     return m.model_picker.paint(p, key, anchor, value, .{
@@ -485,9 +367,8 @@ pub fn pickerReset(c: *w.UiContext, key: u64, r: Rect, label: m.Str) !bool {
     const tw = @min(avail_tw, measured.width / c.scale);
     const content_w = icon_side + gap + tw;
     const start_x = inner.x + @max(0, (inner.w - content_w) * 0.5);
-    const icon_ink = if (hit.hovered or hit.pressed) c.palette.text else c.palette.icon_muted;
-    const label_ink = if (hit.hovered or hit.pressed) c.palette.text else c.palette.text_muted;
-    try c.icon(.rotate_ccw, rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side), icon_ink);
+    const label_ink = ui.glass.buttonInk(c.palette, .glass, false);
+    try c.icon(.rotate_ccw, rect(start_x, r.y + (r.h - icon_side) / 2, icon_side, icon_side), label_ink);
     try c.labelWeight(rect(start_x + icon_side + gap, inner.y, @min(avail_tw, tw + 1), inner.h), label, 11, w.numericWeight(520), label_ink, false);
     return hit.clicked;
 }
@@ -532,10 +413,7 @@ fn scrollbarThumbColor(pal: ui.theme.Palette, state: f32) w.Color {
         std.math.lerp(spec.hover, spec.active, (state - 0.5) * 2.0);
     return ui.theme.rgba(spec.r, spec.g, spec.b, a);
 }
-/// Spatial Liquid Glass sub-page depth focus with early-finish crystal fade.
-/// Combines subtle optical scale-focus (`0.976 -> 1.0`) around the active clip center with a
-/// whisper directional cue (`0.4x` travel). Caps Frame-0 dt after idle pauses so transitions
-/// never skip in a single frame and settle strictly to 0 FPS at rest.
+/// Used by the standalone project picker and live runtime feedback.
 pub const PageSlide = struct {
     first: usize,
     clips: usize,
@@ -547,37 +425,25 @@ pub const PageSlide = struct {
     opacity: f32 = 1.0,
 
     pub fn begin(c: *w.UiContext, key: u64, selection: usize, distance: f32, duration: f64) !PageSlide {
-        return beginAxis(c, key, selection, selection, distance, duration, .horizontal);
+        return beginAxis(c, key, selection, distance, duration, .horizontal);
     }
 
-    /// Vertical directional transition keyed by stable item identity + true vertical display order.
-    /// Prevents random direction flips when item IDs are hashes (e.g. vertical provider sidebar).
-    pub fn beginVerticalKeyed(c: *w.UiContext, key: u64, item_key: u64, order_index: usize, distance: f32, duration: f64) !PageSlide {
-        return beginAxis(c, key, item_key, order_index, distance, duration, .vertical);
-    }
-
-    /// Subtle upward spatial focus bloom (ideal for filter changes over a card grid).
     pub fn beginRise(c: *w.UiContext, key: u64, selection: usize, distance: f32, duration: f64) !PageSlide {
-        return beginAxis(c, key, selection, selection, distance, duration, .rise);
+        return beginAxis(c, key, selection, distance, duration, .rise);
     }
 
-    const Axis = enum { horizontal, vertical, rise };
+    const Axis = enum { horizontal, rise };
 
-    fn beginAxis(c: *w.UiContext, key: u64, item_key: u64, order_index: usize, distance: f32, duration: f64, axis: Axis) !PageSlide {
+    fn beginAxis(c: *w.UiContext, key: u64, selection: usize, distance: f32, duration: f64, axis: Axis) !PageSlide {
         const mem = try c.memory(key);
         var starting = false;
         if (!mem.flag) {
             mem.flag = true;
-            mem.index = item_key;
-            mem.first = order_index;
+            mem.index = selection;
             mem.tween = .init(1, 1, 0, .disclosureOpen);
-        } else if (mem.index != item_key) {
-            mem.scalar = switch (axis) {
-                .rise => 1,
-                .horizontal, .vertical => if (order_index >= mem.first) 1 else -1,
-            };
-            mem.index = item_key;
-            mem.first = order_index;
+        } else if (mem.index != selection) {
+            mem.scalar = if (axis == .rise or selection > mem.index) 1 else -1;
+            mem.index = selection;
             mem.tween = .init(0, 1, duration, .disclosureOpen);
             starting = true;
         }
@@ -609,31 +475,15 @@ pub const PageSlide = struct {
     }
 };
 
-/// Direction-aware Liquid Glass spatial depth view transition.
-/// Combines optical scale-focus (`0.974 -> 1.0`) around bounds pivot + whisper directional cue +
-/// early-finish crystal opacity. Caps Frame-0 dt after idle pauses, respects reduce_motion,
-/// and settles strictly to 0 FPS at rest (1:1 sharp glyphs once settled).
+/// Feedback for provider sync and save operations.
 pub const ViewTransition = struct {
     first: usize,
     clips: usize,
-    dx: f32,
     dy: f32,
     scale: f32,
     opacity: f32,
     pivot_x: f32,
     pivot_y: f32,
-
-    pub fn begin(
-        c: *w.UiContext,
-        key: u64,
-        selection: usize,
-        bounds: Rect,
-        distance: f32,
-        duration_forward: f64,
-        duration_back: f64,
-    ) !ViewTransition {
-        return beginAxis(c, key, selection, bounds, distance, duration_forward, duration_back, false);
-    }
 
     pub fn beginVertical(
         c: *w.UiContext,
@@ -643,19 +493,6 @@ pub const ViewTransition = struct {
         distance: f32,
         duration_forward: f64,
         duration_back: f64,
-    ) !ViewTransition {
-        return beginAxis(c, key, selection, bounds, distance, duration_forward, duration_back, true);
-    }
-
-    fn beginAxis(
-        c: *w.UiContext,
-        key: u64,
-        selection: usize,
-        bounds: Rect,
-        distance: f32,
-        duration_forward: f64,
-        duration_back: f64,
-        vertical: bool,
     ) !ViewTransition {
         const mem = try c.memory(key);
         var starting = false;
@@ -691,18 +528,17 @@ pub const ViewTransition = struct {
         return .{
             .first = c.scene.items.items.len,
             .clips = c.scene.clips.items.len,
-            .dx = if (vertical) 0.0 else delta,
-            .dy = if (vertical) delta else 0.0,
+            .dy = delta,
             .scale = sc,
             .opacity = opacity,
-            .pivot_x = (bounds.x + bounds.w * (if (vertical) @as(f32, 0.5) else 0.5 + 0.14 * mem.scalar)) * c.scale,
+            .pivot_x = (bounds.x + bounds.w * 0.5) * c.scale,
             .pivot_y = (bounds.y + bounds.h * 0.46) * c.scale,
         };
     }
 
     pub fn finish(t: ViewTransition, c: *w.UiContext) void {
-        if (t.dx != 0 or t.dy != 0 or t.scale != 1 or t.opacity < 0.999) {
-            c.scene.applyPoseAndOpacity(t.first, t.clips, t.dx, t.dy, t.scale, t.scale, t.pivot_x, t.pivot_y, t.opacity);
+        if (t.dy != 0 or t.scale != 1 or t.opacity < 0.999) {
+            c.scene.applyPoseAndOpacity(t.first, t.clips, 0, t.dy, t.scale, t.scale, t.pivot_x, t.pivot_y, t.opacity);
         }
     }
 };
@@ -879,7 +715,7 @@ pub const Pane = struct {
             // The final row determines the height. Move the card's paint commands
             // behind its children without measuring twice or replaying input.
             const count = c.scene.items.items.len - g.first_item;
-            try glassCard(c, card);
+            try c.box(card, 11, ui.theme.surfaceFor(c.palette, .section));
             const items = c.scene.items.items[g.first_item..];
             std.mem.rotate(@TypeOf(items[0]), items, count);
             c.refraction.shift(c.scene, g.first_item, items.len - count);
@@ -901,7 +737,7 @@ pub const Pane = struct {
     pub fn cardDivider(p: *Pane) !void {
         if (p.group == null) return;
         const r = rect(p.body.x - 16, p.y, p.body.w + 32, 1);
-        if (!r.intersect(p.view).isEmpty()) try p.f.c.box(r, 0, p.f.c.palette.border_subtle);
+        if (!r.intersect(p.view).isEmpty()) try p.f.c.divider(r);
         p.y += 1;
     }
     pub fn note(p: *Pane, text: m.Str) !void {
@@ -932,7 +768,7 @@ pub const Pane = struct {
         if (!row_rect.intersect(p.view).isEmpty()) {
             try c.labelWeight(rect(row_rect.x, y, tw, 19), title, 13.5, w.numericWeight(560), c.palette.text, false);
             if (desc.len > 0) try lines.emitGlyphs(c.scene, row_rect.x * c.scale, (y + 22) * c.scale, c.palette.text_muted);
-            if (divider) try c.box(rect(row_rect.x - 16, row_rect.bottom() - 1, row_rect.w + 32, 1), 0, c.palette.border_subtle);
+            if (divider) try c.divider(rect(row_rect.x - 16, row_rect.bottom() - 1, row_rect.w + 32, 1));
         }
         return rect(row_rect.right() - cw, row_rect.y + pad_y + (if (stacked) th + 8 else (h - height) / 2), cw, height);
     }
@@ -956,6 +792,12 @@ pub const Pane = struct {
         return p.segmentAt(key, try p.field(text), opts, index);
     }
     pub fn segmentAt(p: *Pane, key: u64, r: Rect, opts: []const m.Str, index: usize) !?usize {
+        return p.segments(key, r, opts, index, false);
+    }
+    pub fn pageTabs(p: *Pane, key: u64, r: Rect, opts: []const m.Str, index: usize) !?usize {
+        return p.segments(key, r, opts, index, true);
+    }
+    fn segments(p: *Pane, key: u64, r: Rect, opts: []const m.Str, index: usize, page_tabs: bool) !?usize {
         if (r.intersect(p.view).isEmpty()) return null;
         const c = p.f.c;
         const pal = c.palette;
@@ -963,7 +805,8 @@ pub const Pane = struct {
         c.palette.surface = glassFill(pal, 0.34, 0.30);
         c.palette.surface_raised = glassFill(pal, 0.82, 0.68);
         c.palette.border_subtle = rim(pal);
-        const res = try w.segmentedControl(c, key, r, opts, index);
+        const res = try w.segmentedControlOpts(c, key, r, opts, index, .{ .snap_on_change = page_tabs });
+        if (res.changed and page_tabs) c.instant_transition = true;
         return if (res.changed) res.index else null;
     }
     pub fn toggle(p: *Pane, key: u64, text: m.Str, value: bool) !?bool {
@@ -1024,7 +867,7 @@ test "PageSlide and ViewTransition apply spatial scale focus and honor reduce_mo
     try c.beginFrame(800, 600, 1, 1.0);
     c.layer.clip = bounds;
     const cold_slide = try PageSlide.begin(c, slide_key, 0, 16, 0.22);
-    const cold_tr = try ViewTransition.begin(c, tr_key, 0, bounds, 16, 0.22, 0.19);
+    const cold_tr = try ViewTransition.beginVertical(c, tr_key, 0, bounds, 16, 0.22, 0.19);
     try t.expectApproxEqAbs(@as(f32, 1.0), cold_slide.scale, 0.0001);
     try t.expectApproxEqAbs(@as(f32, 1.0), cold_tr.scale, 0.0001);
 
@@ -1033,18 +876,18 @@ test "PageSlide and ViewTransition apply spatial scale focus and honor reduce_mo
     c.instant_transition = false;
     c.layer.clip = bounds;
     const mid_slide = try PageSlide.begin(c, slide_key, 1, 16, 0.22);
-    const mid_tr = try ViewTransition.begin(c, tr_key, 1, bounds, 16, 0.22, 0.19);
+    const mid_tr = try ViewTransition.beginVertical(c, tr_key, 1, bounds, 16, 0.22, 0.19);
     try t.expect(mid_slide.scale >= 0.975 and mid_slide.scale < 0.999);
     try t.expect(mid_tr.scale >= 0.973 and mid_tr.scale < 0.999);
     try t.expect(mid_slide.dx > 0 and mid_slide.dx < 7.0);
-    try t.expect(mid_tr.dx > 0 and mid_tr.dx < 7.0);
+    try t.expect(mid_tr.dy > 0 and mid_tr.dy < 7.0);
 
     // After duration elapses, both settle cleanly to 1:1 scale.
     try c.beginFrame(800, 600, 1, 1.40);
     c.instant_transition = false;
     c.layer.clip = bounds;
     const end_slide = try PageSlide.begin(c, slide_key, 1, 16, 0.22);
-    const end_tr = try ViewTransition.begin(c, tr_key, 1, bounds, 16, 0.22, 0.19);
+    const end_tr = try ViewTransition.beginVertical(c, tr_key, 1, bounds, 16, 0.22, 0.19);
     try t.expectApproxEqAbs(@as(f32, 1.0), end_slide.scale, 0.0001);
     try t.expectApproxEqAbs(@as(f32, 1.0), end_tr.scale, 0.0001);
 
@@ -1054,7 +897,7 @@ test "PageSlide and ViewTransition apply spatial scale focus and honor reduce_mo
     c.instant_transition = false;
     c.layer.clip = bounds;
     const rm_slide = try PageSlide.begin(c, slide_key, 2, 16, 0.22);
-    const rm_tr = try ViewTransition.begin(c, tr_key, 2, bounds, 16, 0.22, 0.19);
+    const rm_tr = try ViewTransition.beginVertical(c, tr_key, 2, bounds, 16, 0.22, 0.19);
     try t.expectApproxEqAbs(@as(f32, 1.0), rm_slide.scale, 0.0001);
     try t.expectApproxEqAbs(@as(f32, 1.0), rm_tr.scale, 0.0001);
 }

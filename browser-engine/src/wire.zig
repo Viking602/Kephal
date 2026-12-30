@@ -217,13 +217,13 @@ pub fn appendFloatField(rb: *shared.json_raw.RawBuilder, a: Allocator, first: *b
 }
 
 /// Fast-path NDJSON line encoder for `shm_frame` (called on every painted frame).
-pub fn encodeShmFrameLine(a: Allocator, tab_id: u64, pool: u64, slot: u32, frame_id: u64, width: u32, height: u32, scale: f32) ![]u8 {
+pub fn encodeShmFrameLine(buf: *[320]u8, tab_id: u64, pool: u64, slot: u32, frame_id: u64, width: u32, height: u32, scale: f32) []const u8 {
     const clean_scale: f32 = if (std.math.isFinite(scale)) scale else 1.0;
-    return std.fmt.allocPrint(
-        a,
+    return std.fmt.bufPrint(
+        buf,
         "{{\"type\":\"shm_frame\",\"tab_id\":{d},\"pool\":{d},\"slot\":{d},\"frame_id\":{d},\"width\":{d},\"height\":{d},\"scale\":{d}}}\n",
         .{ tab_id, pool, slot, frame_id, width, height, clean_scale },
-    );
+    ) catch unreachable;
 }
 
 /// Fast-path NDJSON line encoder for `shm_pool`.
@@ -270,12 +270,18 @@ pub fn encodeTabCursorLine(a: Allocator, tab_id: u64, cursor: []const u8) ![]u8 
 
 test "wire NDJSON fast-path encoders produce valid JSON" {
     const a = std.testing.allocator;
-    const f_line = try encodeShmFrameLine(a, 7, 3, 1, 99, 1280, 800, 2.0);
-    defer a.free(f_line);
+    var frame_buf: [320]u8 = undefined;
+    const f_line = encodeShmFrameLine(&frame_buf, 7, 3, 1, 99, 1280, 800, 2.0);
     const parsed_f = try std.json.parseFromSlice(std.json.Value, a, std.mem.trimEnd(u8, f_line, "\n"), .{});
     defer parsed_f.deinit();
     try std.testing.expectEqualStrings("shm_frame", parsed_f.value.object.get("type").?.string);
     try std.testing.expectEqual(@as(i64, 99), parsed_f.value.object.get("frame_id").?.integer);
+    const max = std.math.maxInt(u64);
+    const dim = std.math.maxInt(u32);
+    for ([_]f32{ -std.math.floatMax(f32), -std.math.floatTrueMin(f32), std.math.inf(f32) }) |scale| {
+        const line = encodeShmFrameLine(&frame_buf, max, max, dim, max, dim, dim, scale);
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+    }
 
     const p_line = try encodeShmPoolLine(a, 7, 3, "/tmp/a.shm", 3, 1280, 800, 5120, 4096000, "bgra");
     defer a.free(p_line);

@@ -77,6 +77,8 @@ pub const LiveTurnSpec = struct {
     role: []u8 = &.{},
     provider_id: []u8,
     cwd: []u8,
+    workspace_token: []u8 = &.{},
+    build_cache: []u8 = &.{},
     prompt: []u8,
     /// Never look up references found in a generated workspace prefix.
     user_offset: usize = 0,
@@ -108,6 +110,8 @@ pub const LiveTurnSpec = struct {
         if (self.role.len > 0) a.free(self.role);
         a.free(self.provider_id);
         a.free(self.cwd);
+        a.free(self.workspace_token);
+        a.free(self.build_cache);
         a.free(self.prompt);
         for (self.attachments) |*att| att.deinit(a);
         if (self.attachments.len > 0) a.free(self.attachments);
@@ -1753,8 +1757,31 @@ test "AGY guard sync never replaces an unreadable or malformed hooks file" {
     }
 }
 
+/// Pi intentionally exposes only the browser over MCP. Its CLI inherits the
+/// current thread and binding. Keep the hint out of history and provider ids.
+fn piWorkspacePrompt(a: Allocator, prompt: []const u8) ![]u8 {
+    const note =
+        \\<kephal_workspace>
+        \\Use the executable in KEPHAL_WORKSPACE_CLI with arguments 'workspace status' for this conversation. Only when the user asks to create a new workspace, use 'workspace new' once. Kephal's global switch selects agenticFS or Git. Use 'workspace enable' or 'workspace disable' only when the user explicitly requests changing the switch for all projects. For a pending switch, stop using this cwd and continue next turn. Follow project build commands and tool-specific cache rules. KEPHAL_BUILD_CACHE is disposable. Run the actual requested tests.
+        \\</kephal_workspace>
+        \\
+        \\
+    ;
+    return std.mem.concat(a, u8, &.{ note, prompt });
+}
+
+fn workspaceEnv(spec: *const LiveTurnSpec, env: *std.process.Environ.Map) !void {
+    _ = env.swapRemove("KEPHAL_WORKSPACE_BINDING");
+    _ = env.swapRemove("KEPHAL_BUILD_CACHE");
+    if (spec.workspace_token.len == 0) return;
+    @import("../agenticfs/git.zig").stripOverrides(env);
+    if (spec.thread_id.len > 0) try env.put("KEPHAL_THREAD_ID", spec.thread_id);
+    try env.put("KEPHAL_WORKSPACE_BINDING", spec.workspace_token);
+    if (spec.build_cache.len > 0) try env.put("KEPHAL_BUILD_CACHE", spec.build_cache);
+}
+
 fn canReuseWarmEntry(daemon: *Daemon, spec: *const LiveTurnSpec, sink: *const LiveSink) bool {
-    if (isSubagentRole(spec.role)) return false;
+    if (isSubagentRole(spec.role) or !daemon.pty.bindings.current(spec.thread_id, spec.workspace_token)) return false;
     return sink.outcome.completed and !sink.outcome.failed and !daemon.isRunCancelled(spec.run_id) and !sink.isWatchdogSettled();
 }
 
@@ -1808,9 +1835,9 @@ fn runCodexLive(
     const auth_fp = codex_profile.authIdentityFingerprint(a, io, &host_env);
 
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}\x00{x}", .{
+    const pool_key = try warm_pool.bindKey(a, try std.fmt.allocPrint(a, "codex\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}\x00{x}", .{
         agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, spec.effort, spec.service_tier, effective_model, route_fp, @intFromBool(cua_enabled), daemon.data_dir, auth_fp,
-    });
+    }), spec.workspace_token);
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -1894,7 +1921,7 @@ fn runCodexLive(
                 try mcp_owned.append(a, args_arg);
                 try argv.appendSlice(a, &.{ "-c", args_arg });
 
-                const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\",\"KEPHAL_THREAD_ID\"]", .{def.name});
+                const env_arg = try std.fmt.allocPrint(a, "mcp_servers.{s}.env_vars=[\"KEPHAL_WORKSPACE_TOKEN\",\"KEPHAL_THREAD_ID\",\"KEPHAL_WORKSPACE_BINDING\"]", .{def.name});
                 try mcp_owned.append(a, env_arg);
                 try argv.appendSlice(a, &.{ "-c", env_arg });
 
@@ -1912,6 +1939,7 @@ fn runCodexLive(
         const sqlite_home = try codex_profile.configureServer(a, io, daemon.data_dir, .home, env);
         defer a.free(sqlite_home);
         try argv.appendSlice(a, &.{ "-c", sqlite_home });
+        try workspaceEnv(spec, env);
         var child = try std.process.spawn(io, .{
             .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -3093,7 +3121,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
         } else |_| break :blk false;
     };
 
-    const pool_key = try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, @intFromBool(cua_enabled) });
+    const pool_key = try warm_pool.bindKey(a, try std.fmt.allocPrint(a, "agy\x00{s}\x00{s}\x00{s}\x00{s}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, spec.permission_mode, @intFromBool(cua_enabled) }), spec.workspace_token);
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -3135,6 +3163,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             try argv.append(a, "--dangerously-skip-permissions");
         }
 
+        try workspaceEnv(spec, &env);
         var child = try std.process.spawn(io, .{
             .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -3635,7 +3664,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     io.randomSecure(&agy_grant_raw) catch {};
     const agy_grant = std.fmt.bytesToHex(agy_grant_raw, .lower);
     const agy_mcp_json: ?[]u8 = if (daemon.self_exe.len > 0 and daemon.data_dir.len > 0)
-        try reg.acp.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &agy_grant)
+        try reg.acp.mcpServersJsonAlloc(a, daemon.self_exe, daemon.data_dir, spec.thread_id, &agy_grant, spec.workspace_token)
     else
         null;
     defer if (agy_mcp_json) |mj| a.free(mj);
@@ -3864,7 +3893,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
     const route_fp: u64 = if (oc_route) |r| r.fingerprint else 0;
 
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, route_fp, @intFromBool(cua_enabled) });
+    const pool_key = try warm_pool.bindKey(a, try std.fmt.allocPrint(a, "opencode2\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, route_fp, @intFromBool(cua_enabled) }), spec.workspace_token);
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -3894,6 +3923,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const argv = try discover.fixedCliArgv(arena.allocator(), exe, &.{ "serve", "--hostname", "127.0.0.1", "--port", "0" }, env);
+        try workspaceEnv(spec, env);
         var child = try std.process.spawn(io, .{
             .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv, env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -3961,7 +3991,7 @@ fn runOpenCodeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe
             .{ .name = "kephal_computer", .cmd = "computer-mcp" },
         };
         for (defs) |def| {
-            const body = try opencode.localMcpPostBodyAlloc(a, daemon.self_exe, def.cmd, daemon.data_dir, spec.thread_id, &grant);
+            const body = try opencode.localMcpPostBodyAlloc(a, daemon.self_exe, def.cmd, daemon.data_dir, spec.thread_id, &grant, spec.workspace_token);
             defer a.free(body);
             const path = try std.fmt.allocPrint(a, "/api/experimental/mcp/{s}", .{def.name});
             defer a.free(path);
@@ -4718,7 +4748,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
     const eff_model: []const u8 = if (claude_route) |r| r.upstream_model else spec.model;
 
     const cua_enabled = computerUseEnabledFromSettings(a, settings_snap);
-    const pool_key = try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled), probe_env.get("CLAUDE_CONFIG_DIR") orelse "" });
+    const pool_key = try warm_pool.bindKey(a, try std.fmt.allocPrint(a, "claude\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{d}\x00{s}", .{ agent_sandbox.poolExe(spec.sandbox, exe), spec.cwd, spec.thread_id, eff_model, spec.effort, spec.permission_mode, route_fp, @intFromBool(cua_enabled), probe_env.get("CLAUDE_CONFIG_DIR") orelse "" }), spec.workspace_token);
     defer a.free(pool_key);
 
     var entry: *warm_pool.WarmEntry = blk: {
@@ -4797,6 +4827,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
                 var ef = true;
                 try rb.beginObject(a);
                 try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_TOKEN", &grant);
+                if (spec.workspace_token.len > 0) try rb.fieldString(a, &ef, "KEPHAL_WORKSPACE_BINDING", spec.workspace_token);
                 if (spec.thread_id.len > 0) try rb.fieldString(a, &ef, "KEPHAL_THREAD_ID", spec.thread_id);
                 try rb.endObject(a);
                 try rb.endObject(a);
@@ -4826,6 +4857,7 @@ fn runClaudeLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: 
             }
         }
 
+        try workspaceEnv(spec, &env);
         var child = try std.process.spawn(io, .{
             .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -4990,6 +5022,7 @@ fn runDimLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
     var env = try buildChildEnv(a);
     defer env.deinit();
     dim_live.stripEnv(&env);
+    try workspaceEnv(spec, &env);
     const Ctx = struct {
         daemon: *Daemon,
         spec: *const LiveTurnSpec,
@@ -5048,10 +5081,10 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
     const route_fp: u64 = if (pi_route) |r| r.fingerprint else 0;
     const eff_model: []const u8 = if (pi_route) |r| r.upstream_model else spec.model;
 
-    const pool_key = try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}\x00{s}\x00{s}", .{
+    const pool_key = try warm_pool.bindKey(a, try std.fmt.allocPrint(a, "pi\x00{s}\x00{s}\x00{s}\x00{s}\x00{s}\x00{x}\x00{s}\x00{s}\x00{s}", .{
         agent_sandbox.poolExe(spec.sandbox, exe),       spec.cwd,        spec.thread_id,  eff_model, thinking, route_fp,
         probe_env.get("PI_CODING_AGENT_DIR") orelse "", daemon.data_dir, daemon.self_exe,
-    });
+    }), spec.workspace_token);
     defer a.free(pool_key);
 
     var reused_warm = false;
@@ -5068,6 +5101,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
         try env.put("PYTHONUTF8", "1");
         try env.put("PYTHONIOENCODING", "utf-8");
         const has_mcp = try pi_profile.prepare(a, io, &env, daemon.self_exe, daemon.data_dir, spec.thread_id, if (pi_route) |r| r.agent_dir else null);
+        if (has_mcp and daemon.self_exe.len > 0) try env.put("KEPHAL_WORKSPACE_CLI", daemon.self_exe);
 
         const launch = try warm_pool.resolvePiDirectLaunchAlloc(a, io, exe, &env);
         defer launch.deinit(a);
@@ -5089,6 +5123,7 @@ fn runPiLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []co
             if (usable) try argv.appendSlice(a, &.{ "--session", spec.provider_id });
         }
 
+        try workspaceEnv(spec, &env);
         var child = try std.process.spawn(io, .{
             .argv = try agent_sandbox.wrapArgv(spec.sandbox, argv.items, &env),
             .cwd = if (spec.cwd.len > 0) .{ .path = spec.cwd } else .inherit,
@@ -5352,6 +5387,10 @@ fn spawnMessageAlloc(a: Allocator, rt: []const u8, exe: []const u8, err: anyerro
 /// Enforces single-writer ownership via cross-process `TurnLockGuard` + monotonic writer `epoch`,
 /// and NEVER releases the thread lease or drains queued runs until AFTER the child process exits.
 pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
+    runLiveTurnWithWatchdog(daemon, spec, null);
+}
+
+fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config: ?turn_watchdog.WatchdogConfig) void {
     const a = daemon.allocator;
     defer {
         spec.deinit(a);
@@ -5421,6 +5460,12 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
     }
 
     if (!sink.outcome.cancelled and !sink.outcome.failed) {
+        @import("../core/agentic.zig").prepareTurn(daemon, spec) catch |err| {
+            sink.outcome.failed = true;
+            sink.outcome.error_message = std.fmt.allocPrint(a, "Workspace activation failed ({s}).", .{@errorName(err)}) catch &.{};
+        };
+    }
+    if (!sink.outcome.cancelled and !sink.outcome.failed) {
         var model_arena = std.heap.ArenaAllocator.init(a);
         defer model_arena.deinit();
         defer spec.shared_codex = .{};
@@ -5480,6 +5525,13 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 }
             }
             const has_workspace_mcp = daemon.self_exe.len > 0 and daemon.data_dir.len > 0;
+            if (has_workspace_mcp and spec.thread_id.len > 0 and spec.role.len == 0 and std.ascii.eqlIgnoreCase(rt, "pi") and std.mem.eql(u8, spec.permission_mode, "full-access")) {
+                if (piWorkspacePrompt(a, spec.prompt) catch null) |with_workspace| {
+                    if (expanded) |prompt| a.free(prompt);
+                    expanded = with_workspace;
+                    spec.prompt = with_workspace;
+                }
+            }
             if (appendSubagentLifecycleContextAlloc(a, rt, spec.role, spec.thread_id, has_workspace_mcp, spec.prompt) catch null) |with_sub| {
                 if (expanded) |prompt| a.free(prompt);
                 expanded = with_sub;
@@ -5546,7 +5598,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 rt,
                 wd_interactive,
                 wd_is_zh,
-                turn_watchdog.WatchdogConfig.fromEnv(a),
+                watchdog_config orelse turn_watchdog.WatchdogConfig.fromEnv(a),
             );
             defer {
                 sink.watchdog = null;
@@ -5740,7 +5792,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
                 spec.provider_id
             else
                 "";
-            const persist_bound_session = effective_bound_sid.len > 0 and (std.mem.eql(u8, final_state, "completed") or
+            const persist_bound_session = daemon.pty.bindings.current(spec.thread_id, spec.workspace_token) and effective_bound_sid.len > 0 and (std.mem.eql(u8, final_state, "completed") or
                 sink.outcome.text_bytes > 0 or
                 sink.outcome.tool_events > 0);
             var rrb: shared.json_raw.RawBuilder = .{};
@@ -7841,22 +7893,6 @@ test "runLiveTurnThread watchdog recovers stalled AGY and Claude turns cleanly o
     const cwd = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(cwd);
 
-    // Override watchdog thresholds via env for fast deterministic execution.
-    const SetEnv = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_POLL_MS", "25", 1);
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_PROMPT_MS", "80", 1);
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_GRACE_MS", "80", 1);
-    _ = SetEnv.setenv("KEPHAL_TURN_WATCHDOG_CANCEL_WAIT_MS", "300", 1);
-    defer {
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_POLL_MS");
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_PROMPT_MS");
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_GRACE_MS");
-        _ = SetEnv.unsetenv("KEPHAL_TURN_WATCHDOG_CANCEL_WAIT_MS");
-    }
-
     // Mock Claude stream-json binary: opens Bash tool, streams final reply, then hangs until interrupt!
     const claude_script =
         \\#!/bin/sh
@@ -7933,7 +7969,14 @@ test "runLiveTurnThread watchdog recovers stalled AGY and Claude turns cleanly o
         .started_at = try a.dupe(u8, "2026-12-20T00:00:00Z"),
     };
     _ = d.active_runs.fetchAdd(1, .acq_rel);
-    runLiveTurnThread(d, spec);
+    // setenv can invalidate the environment slice used by the shared process I/O.
+    runLiveTurnWithWatchdog(d, spec, .{
+        .poll_interval_ms = 25,
+        .cmd_prompt_ms = 80,
+        .grace_ms = 80,
+        .no_tool_grace_ms = 80,
+        .cancel_wait_ms = 300,
+    });
 
     const run_raw = (try d.store.getRunJsonAlloc("r-claude-stall")).?;
     defer a.free(run_raw);

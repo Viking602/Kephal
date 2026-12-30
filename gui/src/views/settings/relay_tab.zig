@@ -94,16 +94,7 @@ fn paintPasswordField(
         .trailing_inset = 26,
     });
     const eye_r = rect(r.right() - 26, r.y + (r.h - 20) / 2, 20, 20);
-    const eye_hit = try c.control(toggle_id, eye_r, true);
-    if (visible.*) {
-        try c.box(eye_r, 6, alpha(c.palette.accent, if (c.palette.dark) 0.18 else 0.12));
-    }
-    _ = try l.hoverGlassTween(c, w.childId(toggle_id, 777), eye_r, 6, !visible.* and eye_hit.hovered and c.pressed == null);
-    try c.icon(
-        .eye,
-        rect(eye_r.x + 3.5, eye_r.y + 3.5, 13, 13),
-        if (visible.*) c.palette.accent else c.palette.icon_muted,
-    );
+    const eye_hit = try w.iconButton(c, toggle_id, eye_r, .eye, .{ .active = visible.*, .icon_size = 13 });
     if (eye_hit.clicked) {
         visible.* = !visible.*;
         c.requestFrame();

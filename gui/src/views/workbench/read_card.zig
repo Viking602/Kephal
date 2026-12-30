@@ -1053,7 +1053,7 @@ pub fn paintReadCode(
 
     if (footer_h > 0) {
         const footer_y = body_rect.bottom();
-        try c.box(rect(inner.x, footer_y, inner.w, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(inner.x, footer_y, inner.w, 1));
         try c.box(rect(inner.x, footer_y + 1, inner.w, footer_h - 1), 0, scaleAlpha(c.palette.surface, 0.72));
         const msg = if (f.s.language == .en)
             try std.fmt.allocPrint(a, "Showing first {d} lines · truncated", .{parsed.lines.len})
@@ -1121,7 +1121,7 @@ fn paintCardChrome(
     } else {
         try c.box(header, 0, c.palette.surface);
     }
-    try c.box(rect(header.x, header.bottom(), header.w, 1), 0, if (light_spring) b.ui.theme.hex(0xECE8DD) else c.palette.code_border);
+    try c.divider(rect(header.x, header.bottom(), header.w, 1));
 
     // Right-to-left controls so nothing collides with the filename.
     var right = header.right() - 8;
@@ -1132,7 +1132,7 @@ fn paintCardChrome(
         if (hit.clicked) try f.emit(.{ .copy_text = parsed.copy_text });
         const copied = try b.markdown_view.copyFeedback(c, &f.s.timeline.markdown, copy_id, hit.clicked);
         if (hit.hovered or (hit.focused and c.focus_visible)) {
-            try c.box(copy_r, 6, if (light_spring) b.ui.theme.hex(0xEEEBE0) else c.palette.surface_hover);
+            try c.box(copy_r, 6, c.palette.surface_hover);
         }
         const ink = if (copied) c.palette.ok_text else c.palette.text_muted;
         try c.icon(if (copied) .check else .copy, rect(copy_r.x + 5, copy_r.y + 5, 12, 12), ink);

@@ -435,10 +435,14 @@ fn cardHeight(c: *g.C, card: Card, width: f32) !f32 {
     if (card.column() != .done or card.item.terminal_block_id.len > 0) height += 34;
     return height;
 }
-fn cardAction(c: *g.C, key: u64, r: Rect, label: []const u8, tint: g.Color, enabled: bool) !bool {
+fn cardAction(c: *g.C, key: u64, r: Rect, label: []const u8, enabled: bool) !bool {
+    const glass = @import("ui").glass;
     const hit = if (enabled) try c.control(key, r, true) else g.w.Interaction{};
-    try c.border(r, 6, g.theme.withAlpha(tint, if (hit.hovered) 0.20 else 0.10), g.theme.withAlpha(tint, 0.35), 1);
-    try c.labelWeight(r, label, 10.5, .medium, tint, true);
+    const press = try g.w.ButtonPress.begin(c, key, hit);
+    defer press.apply(c, r);
+    if (enabled) press.trackPointer(c, r);
+    try glass.paintLiquidButtonEx(c, r, r.h / 2, .glass, hit.hovered, hit.pressed, hit.focused, !enabled, press.hover, press.lean(c, r), press.amount, press.light);
+    try c.labelWeight(r, label, 10.5, .medium, glass.buttonInk(c.palette, .glass, !enabled), true);
     return hit.clicked;
 }
 fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, flight: FlightOffset, exit_start: ?f64) !?Edit {
@@ -460,7 +464,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     const hover_key = g.itemId(g.id("board.card.hover"), it.id);
     const hover_t = if (exit_start != null) 0 else try c.tween(hover_key, if (card_hovered) 1.0 else 0.0, 0.15, .softEase);
 
-    if ((selected or hover_t > 0.01) and !dragging) {
+    if (hover_t > 0.01 and !dragging and c.palette.glass_level > 0.005) {
         var q = c.pixels(r);
         q[1] += (3.0 + 2.0 * hover_t) * c.scale;
         const sh_col = if (selected) g.theme.withAlpha(c.palette.accent, 0.14 + 0.04 * hover_t) else g.theme.withAlpha(c.palette.shadow, 0.12 * hover_t);
@@ -472,7 +476,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
         g.theme.withAlpha(c.palette.accent, 0.75)
     else
         g.theme.mix(c.palette.border_subtle, c.palette.border_strong, hover_t);
-    try c.border(r, 11, c.palette.surface_raised, card_bd, if (selected or dragging) 1.5 else 1);
+    try c.border(r, 11, c.palette.surface_raised, card_bd, if (selected or dragging) 1.5 else 1 / c.scale);
     const pad: f32 = if (r.w + 14 < 236) 10 else 12;
     const x = r.x + pad;
     const inner = r.w - pad * 2;
@@ -511,7 +515,7 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
             const lw = @min(inner, 10 + (try c.text.measure(label, .{ .px = 9.5 * c.scale }, 0)).width / c.scale);
             if (lx + lw > x + inner) break;
             const tr_r = rect(lx, y, lw, 17);
-            try c.border(tr_r, 4.5, g.theme.withAlpha(c.palette.surface, 0.72), c.palette.border_subtle, 1);
+            try c.border(tr_r, 4.5, g.theme.surfaceFor(c.palette, .keycap), c.palette.border_subtle, 1);
             try c.label(tr_r.inset(.symmetric(4, 0)), label, 9.5, c.palette.text_muted, true);
             lx += lw + 4;
         }
@@ -523,17 +527,17 @@ fn drawCard(c: *g.C, r: Rect, card: Card, col: Column, s: *studio.StudioState, f
     const has_terminal = it.terminal_block_id.len != 0;
     var ax = x;
     if (has_terminal or col != .done) {
-        try c.box(rect(x, y, inner, 1), 0, g.theme.withAlpha(c.palette.border_subtle, 0.55));
+        try c.divider(rect(x, y, inner, 1));
         y += 4;
     }
     if (has_terminal or col != .done) {
         const bw = @min(inner * 0.5, if (has_terminal) @as(f32, 64) else 42);
-        if (try cardAction(c, g.w.childId(key, 2), rect(ax, y, bw, 22), if (has_terminal) tr(lang, "Terminal", "终端") else tr(lang, "Run", "运行"), if (has_terminal) c.palette.success else c.palette.accent, exit_start == null)) {
+        if (try cardAction(c, g.w.childId(key, 2), rect(ax, y, bw, 22), if (has_terminal) tr(lang, "Terminal", "终端") else tr(lang, "Run", "运行"), exit_start == null)) {
             if (has_terminal) s.emit(.{ .cli_attach = it.terminal_block_id }) else s.emit(.{ .board_launch_terminal = it.id });
         }
         ax += bw + 4;
     }
-    if (ix < 3 and try cardAction(c, g.w.childId(key, 4), rect(@max(ax, x + inner - 62), y, @min(62, @max(0, x + inner - ax)), 22), tr(lang, "Advance", "推进"), c.palette.text_muted, exit_start == null)) edit = .{ .move = columns[ix + 1] };
+    if (ix < 3 and try cardAction(c, g.w.childId(key, 4), rect(@max(ax, x + inner - 62), y, @min(62, @max(0, x + inner - ax)), 22), tr(lang, "Advance", "推进"), exit_start == null)) edit = .{ .move = columns[ix + 1] };
     const leaving = exit_start != null;
     const start = exit_start orelse card.entered_at orelse c.now;
     const duration: f64 = if (leaving) 0.110 else 0.240;
@@ -575,7 +579,7 @@ fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !boo
         c.requestFrame();
         return false;
     }
-    try c.box(rect(r.x, r.y + 41, r.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(r.x, r.y + 41, r.w, 1));
     if (try g.iconButton(c, g.w.childId(key, 0), rect(inner.right() - 55, inner.y, 24, 24), .trash, tr(lang, "Delete card", "删除卡片"))) {
         return true;
     }
@@ -1058,8 +1062,8 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     for (columns, b.bounds, 0..) |col, q, ix| {
         const tint = colInk(c, col);
         const highlight = if (b.drag) |drag| drag.moving and q.contains(c.pointer) else false;
-        const col_bg = if (highlight) g.theme.withAlpha(c.palette.accent_surface, 0.55) else g.theme.withAlpha(c.palette.surface, if (c.palette.dark) 0.56 else 0.62);
-        try c.border(q, 13, col_bg, if (highlight) tint else g.w.glassCardBorder(c.palette), if (highlight) 2 else 1);
+        const col_bg = if (highlight) g.theme.withAlpha(c.palette.accent_surface, 0.55) else g.theme.surfaceFor(c.palette, .column);
+        try c.border(q, 13, col_bg, if (highlight) tint else c.palette.border_subtle, if (highlight) 2 else 1);
         try c.box(rect(q.x + 12, q.y + 1, @max(0, q.w - 24), 2), 1, g.theme.withAlpha(tint, 0.65));
         try g.dot(c, .{ .x = q.x + 15, .y = q.y + 19 }, 4, tint);
         try c.labelWeight(rect(q.x + 26, q.y, q.w - 94, 38), colName(lang, col), 12.5, g.w.numericWeight(630), c.palette.text, false);

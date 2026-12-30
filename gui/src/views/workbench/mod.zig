@@ -176,6 +176,7 @@ pub const WorkbenchAction = union(enum) {
     refresh_branches: struct { thread_id: []const u8 = "", project_id: []const u8 = "" },
     open_updater,
     open_usage_settings,
+    open_provider_usage: u64,
     open_dag_run: struct { run_id: []const u8 },
     cancel_dag_run: []const u8,
     close_dag_run: []const u8,
@@ -184,6 +185,7 @@ pub const WorkbenchAction = union(enum) {
     set_service_tier: struct { thread_id: []const u8 = "", tier: []const u8 },
     set_orchestrator: struct { thread_id: []const u8 = "", config: p.OrchestratorConfig },
     set_workspace_mode: []const u8,
+    workspace_action: struct { kind: enum { status, create, worktree, select, preview, preview_main, retain, activate }, id: []const u8 = "" },
     save_draft: struct { thread_id: []const u8 = "", text: []const u8 },
     edit_queued_run: struct { run_id: []const u8, thread_id: []const u8 = "", text: []const u8 = "", attachments: ?[]const p.Attachment = null },
     /// An empty entry selects the full session. With text, fork before the
@@ -483,6 +485,7 @@ pub const WorkbenchState = struct {
     branches_loading: bool = false,
     branches_error: []const u8 = "",
     workspace_mode: []const u8 = "local",
+    workspace_status: p.AgenticFSStatus = .{},
     dragging_files: bool = false,
     needs_reconcile: bool = false,
     session_telemetry: SessionTelemetry = .{},
@@ -753,18 +756,6 @@ test "generated titles shimmer only for their request, rise in order and park af
     try t.expectEqual(0, c.animationRate());
 }
 
-pub fn stageColor(pal: ui.theme.Palette) ui.theme.Color {
-    return switch (pal.preset) {
-        .spring_missive => ui.theme.hex(if (pal.dark) 0x171E32 else 0xFCFBF8),
-        .nebula => ui.theme.hex(if (pal.dark) 0x120F28 else 0xFFFFFF),
-        .graphite => pal.surface,
-        .velvet_eclipse => ui.theme.hex(if (pal.dark) 0x120B14 else 0xFAF6F3),
-        .glacier_violet => ui.theme.hex(if (pal.dark) 0x0F1221 else 0xF4F6FC),
-        .wonder_horizon => ui.theme.hex(if (pal.dark) 0x140B1D else 0xFAF4F7),
-        .aurora_slate => ui.theme.hex(if (pal.dark) 0x0B131C else 0xF2F8FA),
-    };
-}
-
 pub const max_column_width: f32 = 780;
 pub fn columnWidth(pane: R) f32 {
     return @min(max_column_width, @max(1, pane.w - 56));
@@ -814,13 +805,13 @@ pub fn latestThreadRun(runs: []const p.Run, thread_id: []const u8) ?p.Run {
     return best;
 }
 
-fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
+fn header(f: *Frame, r: R, live_glass: bool) !void {
     try f.c.region(id("chat.header"), r, false, .default);
-    if (f.s.bot_active) return bot.header(f, r, scroll_y, live_glass);
+    if (f.s.bot_active) return bot.header(f, r, live_glass);
     const c = f.c;
     const s = f.s;
     const p_pal = c.palette;
-    try ui.glass.paintIslandHeaderGlass(c, r, scroll_y, live_glass);
+    try ui.glass.paintIslandHeaderGlass(c, r, live_glass);
     // Align controls to the 42 DIP visible interior (below the 1px stage border and above the 1px divider).
     const bar = rect(r.x, r.y + 1, r.w, @max(@as(f32, 0), r.h - 2));
     if (s.mode != .chat) {
@@ -842,48 +833,16 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
             break;
         }
     }
-    const failed = if (latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID)) |latest|
-        same(latest.State, "failed")
-    else
-        false;
-    const ink = if (f.run != null) p_pal.run_accent else if (needs_reconcile) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.accent_fill;
-    // Thread-switch choreography for header status dot + title (no animation on cold load).
-    const hdr_mem = try c.memory(id("header.thread.switch"));
-    const tid_key: usize = if (f.thread.ID.len > 0) @max(1, @as(usize, @truncate(keyId(id("header.thread.id"), f.thread.ID)))) else 0;
-    var hdr_starting = false;
-    if (tid_key != 0) {
-        if (!hdr_mem.flag) {
-            hdr_mem.flag = true;
-            hdr_mem.index = tid_key;
-            hdr_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-        } else if (hdr_mem.index != tid_key) {
-            hdr_mem.index = tid_key;
-            hdr_starting = true;
-            if (c.scheduler.reduce_motion or c.instant_transition or c.paused()) {
-                hdr_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-            } else {
-                hdr_mem.tween = core.motion.Tween.init(0, 1, 0.24, .disclosureOpen);
-            }
-        }
-    }
-    var hdr_p: f32 = 1.0;
-    if (hdr_mem.tween) |*tw| {
-        const hdr_dt: f64 = if (hdr_starting) @min(c.dt, 1.0 / 60.0) else c.dt;
-        if (c.scheduler.reduce_motion or c.instant_transition) tw.snap() else if (!c.paused() and tw.step(hdr_dt)) c.animate();
-        hdr_p = @floatCast(std.math.clamp(tw.value, 0, 1));
-    }
+    // An active turn takes precedence over older runs in the snapshot.
+    const waiting = if (f.run) |run| sidebar.currentWaitPhase(f, run) != .none else needs_reconcile;
+    const latest = if (f.run == null) latestThreadRun(f.snap.Runs orelse &.{}, f.thread.ID) else null;
+    const failed = latest != null and same(latest.?.State, "failed");
+    const ink = if (waiting) p_pal.wait_accent else if (failed) p_pal.danger else p_pal.marker;
     const dot = rect(bar.x + 16, bar.y + (bar.h - 7) / 2, 7, 7);
-    const dot_first = c.scene.items.items.len;
-    const dot_clips = c.scene.clips.items.len;
-    // Static 7x7 status dot with crisp 2px spread c@0.18 halo (MyGo `atelier-island-hdr`).
-    try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, 0.18));
+    // Keep the preset hue stable as a turn starts and ends. A stronger halo signals activity.
+    const halo: f32 = if (f.run != null or waiting or failed) 0.18 else 0.08;
+    try c.box(rect(dot.x - 2, dot.y - 2, 11, 11), 5.5, ui.theme.withAlpha(ink, halo));
     try c.box(dot, 3.5, ink);
-    if (hdr_p < 0.999) {
-        const dot_u: f32 = @floatCast(core.motion.Easing.sample(.easeOutBack, std.math.clamp(hdr_p / 0.80, 0, 1)));
-        const dot_sc: f32 = 0.54 + 0.46 * dot_u;
-        const dot_op: f32 = std.math.clamp(hdr_p / 0.45, 0, 1);
-        c.scene.applyPoseAndOpacity(dot_first, dot_clips, 0, 0, dot_sc, dot_sc, (dot.x + dot.w * 0.5) * c.scale, (dot.y + dot.h * 0.5) * c.scale, dot_op);
-    }
     var edge = bar.right() - 14;
     const stats_first = c.scene.items.items.len;
     edge = try telemetry.paintSessionPill(f, bar, edge);
@@ -929,7 +888,7 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
             } else try c.tweenInteractive(width_key, target_w, 0.22, .disclosureOpen);
             const width = @max(shown_w, live_w);
             const edge_key = id("header.changes.edge");
-            const raw_edge: f32 = if (hdr_starting or ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
+            const raw_edge: f32 = if (ch_vis < 0.995 or c.scheduler.reduce_motion or c.instant_transition) blk: {
                 (try c.memory(edge_key)).tween = .init(edge, edge, 0, .disclosureOpen);
                 break :blk edge;
             } else try c.tweenInteractive(edge_key, edge, 0.18, .disclosureOpen);
@@ -1052,15 +1011,8 @@ fn header(f: *Frame, r: R, scroll_y: f64, live_glass: bool) !void {
     const show_menu = f.thread.ID.len != 0 and available >= 26;
     const title_w = if (show_menu) @min(available - 26, @ceil(try textWidth(c, name, 13, weight(620))) + 2) else available;
     const title_first_item = c.scene.items.items.len;
-    const title_first_clip = c.scene.clips.items.len;
     try c.labelWeight(rect(title_x, bar.y, title_w, bar.h), name, 13, weight(620), c.palette.text, false);
     try applyGeneratedTitleRise(f, id("header.title.rise"), f.thread, title_first_item);
-    if (hdr_p < 0.999 and title_first_item < c.scene.items.items.len) {
-        const sc: f32 = 0.962 + 0.038 * hdr_p;
-        const dy: f32 = (1.0 - hdr_p) * 3.0 * c.scale;
-        const op: f32 = std.math.clamp(hdr_p / 0.56, 0.0, 1.0);
-        c.scene.applyPoseAndOpacity(title_first_item, title_first_clip, 0, dy, sc, sc, title_x * c.scale, (bar.y + bar.h * 0.5) * c.scale, op);
-    }
     if (show_menu and s.machines.host != null) {
         s.session_menu_open = false;
         try remote.delivery(f, rect(title_x + title_w + 2, bar.y + (bar.h - 24) / 2, 24, 24));
@@ -1311,6 +1263,12 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     // editor. A local row click must reach the local dispatcher unchanged.
     var shelf = f;
     if (on_host) try remote.bind(&f, &conversation) else if (!s.bot_active) try s.compose.bind(&f);
+    // Resolve session-bound controls in place, including the sidebar selection,
+    // composer, header metrics and any in-flight stage transition. Keep this
+    // local to the workbench so overlays and subsequent deltas retain motion.
+    const was_instant = c.instant_transition;
+    defer c.instant_transition = was_instant;
+    if (on_host or !s.bot_active) c.instant_transition = was_instant or chat.snapSession(&f);
     if (c.layout.focus_trap == null) for (c.events.items) |event| {
         if (s.machines.host == null and event.input == .key and event.input.key.mods.primary() and @backingInt(event.input.key.code) == 'K') try f.emit(.open_command_palette);
     };
@@ -1354,6 +1312,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     if (!on_host and s.bot_active) {
         try bot.bind(&f, &conversation);
         try s.compose.bind(&f);
+        c.instant_transition = was_instant or chat.snapSession(&f);
     }
     const side_space = if (width > 0) width + 10 else 0;
     var stage = rect(body.x + side_space, body.y, @max(0, body.w - side_space), body.h);
@@ -1473,7 +1432,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 // behind the translucent Liquid Glass header bar with zero prefix blur stalls.
                 chat_header_rect = hdr;
             } else {
-                try header(&f, hdr, 0, false);
+                try header(&f, hdr, false);
             }
             pane.y += h;
             pane.h -= h;
@@ -1551,7 +1510,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
             c.endLap(.composer, comp_t0);
             if (!chat_header_rect.isEmpty()) {
                 const header_first = c.scene.items.items.len;
-                try header(&f, chat_header_rect, if (f.thread.Archived) 0 else s.timeline.list.scroll_y, !f.thread.Archived);
+                try header(&f, chat_header_rect, !f.thread.Archived);
                 // Reduce Transparency removes the glass effects that
                 // normally delimit these two independently updated areas.
                 if (c.scene.scroll_blit) |*scroll| {
@@ -1565,7 +1524,7 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
                 try chat_annotations.paintContextMenu(&f);
             }
         } else {
-            if (!chat_header_rect.isEmpty()) try header(&f, chat_header_rect, 0, false);
+            if (!chat_header_rect.isEmpty()) try header(&f, chat_header_rect, false);
             s.compose.resetTransition();
         }
         if (stage_p < 0.999) {
@@ -1702,6 +1661,189 @@ test "ChangesFx animates enter, live diff deltas, exit, caps idle dt, snaps on t
     try t.expect(!s.changes_fx.isAnimating());
     try t.expectApproxEqAbs(@as(f64, 0.0), s.changes_fx.vis.value, 0.001);
     try t.expectEqual(@as(u32, 0), c.animationRate());
+}
+
+test "session header follows the current theme and distinguishes blocking approvals and failures" {
+    const t = std.testing;
+    const c = try C.init(t.allocator, null);
+    defer c.deinit();
+    var work = try WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    var store = try Store.init(t.allocator, "session-marker");
+    defer store.deinit();
+    try store.select("p", "t");
+    var f = Frame{ .c = c, .s = &work, .store = &store, .thread = .{ .ID = "t" }, .snap = .{}, .measured_telemetry = .{} };
+    c.user_data = &f;
+    const draw = struct {
+        fn check(frame: *Frame, ink: w.Color, strength: f32) !void {
+            const ctx = frame.c;
+            try ctx.beginFrame(700, 80, 1, ctx.now + 0.1);
+            try header(frame, rect(0, 0, 700, 44), false);
+            const items = ctx.scene.items.items;
+            for (items, 0..) |item, i| {
+                if (item.i.rect[2] != 7 or item.i.rect[3] != 7) continue;
+                try t.expectEqual(ink, item.i.color);
+                try t.expect(i > 0);
+                try t.expectEqual(ui.theme.withAlpha(ink, strength), items[i - 1].i.color);
+                break;
+            } else return error.MissingSessionMarker;
+            _ = try ctx.finishFrame(false);
+        }
+    }.check;
+    for (std.enums.values(ui.theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            c.palette = ui.theme.palette(preset, dark);
+            f.run = null;
+            f.snap = .{};
+            try draw(&f, c.palette.marker, 0.08);
+            f.run = .{ .ID = "r", .ThreadID = "t", .State = "running" };
+            try draw(&f, c.palette.marker, 0.18);
+            f.snap.Approvals = &.{.{ .ThreadID = "t", .RunID = "r", .State = "pending" }};
+            try draw(&f, c.palette.wait_accent, 0.18);
+            f.run = null;
+            f.snap = .{ .Runs = &.{.{ .ThreadID = "t", .ID = "r", .State = "failed" }} };
+            try draw(&f, c.palette.danger, 0.18);
+        }
+    }
+}
+
+test "scrolled replies show through the glass without moving the workspace selector" {
+    const a = std.testing.allocator;
+    const View = struct {
+        fn draw(c: *C, area: R) !void {
+            const f = Frame.get(c);
+            _ = try paintChecked(c, f.s, f.store, area);
+        }
+    };
+    for ([_]bool{ false, true }) |dark| {
+        var store = try Store.init(a, "glass");
+        defer store.deinit();
+        store.connected = true;
+        try store.select("p", "t");
+        const reply = comptime blk: {
+            var body: []const u8 = "";
+            for (0..24) |_| body = body ++ "Scrolling underneath the composer must preserve both text contrast and glass transparency.\\n\\n";
+            break :blk body;
+        };
+        const snapshot =
+            \\{"Projects":[{"ID":"p","Name":"Project","Branch":"main"}],"Threads":[{"ID":"t","ProjectID":"p","Runtime":"codex"}],
+            \\"Timeline":[{"Seq":1,"Kind":"assistant","ID":"a","Text":"
+        ;
+        try store.applySnapshot(try p.parse(p.Snapshot, a, snapshot ++ reply ++ "\"}]}"), "t");
+        store.settings = try p.parse(p.SettingsState, a,
+            \\{"agenticfs":{"enabled":true,"revision":1}}
+        );
+        const t = try ui.tester.Tester.init(a, 740, 560, true);
+        defer t.deinit();
+        var work = try WorkbenchState.init(a);
+        defer work.deinit();
+        var f = Frame{ .c = t.ctx, .s = &work, .store = &store, .snap = .{} };
+        t.setView(View.draw, &f);
+        t.ctx.palette = ui.theme.palette(.spring_missive, dark);
+        t.ctx.scheduler.reduce_motion = true;
+        try t.frame();
+        try t.advance(500);
+        const selector = work.compose.worktree_rect;
+        const dock = work.compose.dock_rect;
+        const before = try t.readbackBGRA(a);
+        defer a.free(before);
+        try t.trackpad(dock.x + dock.w / 2, dock.y - 100, -260);
+        try t.advance(16);
+        try std.testing.expect(!work.timeline.list.following_bottom);
+        try std.testing.expectEqual(dock, work.compose.dock_rect);
+        try std.testing.expectEqual(selector, work.compose.worktree_rect);
+        const after = try t.readbackBGRA(a);
+        defer a.free(after);
+        // Sample the glass between the selector and branch, away from their labels.
+        const x: usize = @intFromFloat(dock.x + dock.w / 2 - 60);
+        const y: usize = @intFromFloat(selector.y + 4);
+        var changed: usize = 0;
+        for (y..y + 20) |row| {
+            for (x..x + 120) |col| {
+                const i = (row * t.width + col) * 4 + 1;
+                if (@abs(@as(i16, before[i]) - after[i]) > 2) changed += 1;
+            }
+        }
+        try std.testing.expect(changed > 120);
+        const px = selector.x + selector.w / 2;
+        const py = selector.y + selector.h / 2;
+        try std.testing.expectEqual(id("composer.worktree"), t.hitIdAt(px, py).?);
+        try t.click(px, py);
+        try t.advance(16);
+        try std.testing.expect(work.compose.worktree_open);
+    }
+}
+
+test "running chat completion repaints only the changing parts of the workbench" {
+    const a = std.testing.allocator;
+    var store = try Store.init(a, "render-transition");
+    defer store.deinit();
+    store.connected = true;
+    try store.select("p", "a");
+    const Host = struct {
+        fn load(st: *Store, state: []const u8) !void {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(a);
+            const running = std.mem.eql(u8, state, "running");
+            try buf.print(a,
+                \\{{"CutoffSeq":{d},"Projects":[{{"ID":"p","Name":"Project"}}],"Threads":[{{"ID":"a","ProjectID":"p","Title":"Chat","Runtime":"codex"}}],
+                \\"Runs":[{{"ID":"r","ThreadID":"a","State":"{s}","Runtime":"codex","StartedAt":"2026-12-26T10:00:00Z"}}],
+                \\"Timeline":[{{"Seq":1,"ID":"input","Kind":"input","RunID":"r","Text":"Review the implementation"}}
+            , .{ if (running) @as(usize, 82) else 83, state });
+            for (0..40) |i| {
+                try buf.print(a,
+                    \\,{{"Seq":{d},"ID":"a{d}","RunID":"r","Kind":"assistant","Phase":"commentary","Status":"completed","Text":"Inspect the changes to the files, check that the content fits and compare step {d}."}}
+                    \\,{{"Seq":{d},"ID":"t{d}","RunID":"r","Kind":"tool","Title":"shell","Status":"completed","Text":"Inspect file number {d}"}}
+                , .{ 2 * i + 2, i, i, 2 * i + 3, i, i });
+            }
+            try buf.print(a,
+                \\,{{"Seq":82,"ID":"final","RunID":"r","Kind":"assistant","Phase":"final_answer","Status":"{s}","Text":"The changes are ready for review."}}]}}
+            , .{state});
+            try st.applySnapshot(try p.parse(p.Snapshot, a, buf.items), "a");
+        }
+    };
+    const width = 1600;
+    const height = 900;
+    const renderer = try ui.gpu.Renderer.open(null, width, height, 1);
+    defer renderer.close();
+    const c = try C.init(a, renderer);
+    defer c.deinit();
+    var work = try WorkbenchState.init(a);
+    defer work.deinit();
+    try Host.load(&store, "running");
+    const list = &work.timeline.list;
+    var marker: usize = 0;
+    var baseline: f64 = 0;
+    var now: f64 = 0;
+    for (0..36) |i| {
+        if (i == 6) try Host.load(&store, "completed");
+        now += if (i < 5) 0.25 else 1.0 / 60.0;
+        try c.beginFrame(width, height, 1, now);
+        _ = try paintChecked(c, &work, &store, c.viewport);
+        const mode = try c.finishFrame(false);
+        if (i == 5) {
+            try std.testing.expect(list.following_bottom and list.scroll_y > 2 * list.viewport_h);
+            // Last commentary row above the final tool, reply and end padding.
+            marker = list.itemCount() - 4;
+            baseline = list.rowOffset(marker) - list.scroll_y;
+            try std.testing.expect(baseline > 0 and baseline < list.viewport_h);
+        }
+        if (i >= 6 and i <= 9) {
+            try std.testing.expect(work.timeline.turn_folds.count() > 0);
+            try std.testing.expect(list.rowHeight(marker) > 0);
+            try std.testing.expectApproxEqAbs(baseline, list.rowOffset(marker) - list.scroll_y, 5);
+        }
+        if (!ui.gpu.tracks_drawables and i >= 5 and mode != .unchanged) {
+            try std.testing.expect(mode != .whole and c.cache.last_damage_rects > 0);
+            var pixels: i64 = 0;
+            for (renderer.damage.items) |area| pixels += area.pixels();
+            try std.testing.expect(pixels < width * height / 2);
+            if (i == 5) try std.testing.expect(pixels < width * height / 10);
+        }
+        if (i == 35) try std.testing.expectEqual(ui.scene.Mode.unchanged, mode);
+    }
+    try std.testing.expectEqual(0, work.timeline.turn_folds.count());
+    try std.testing.expect(list.following_bottom and list.scroll_y == list.maxScroll());
 }
 
 test {

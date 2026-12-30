@@ -1,4 +1,4 @@
-"""Retry CI only when GitHub could not assign a hosted runner."""
+"""Retry CI only for missed hosted assignments, including the Mac queue deadline."""
 
 import json
 import os
@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 # Run attempts include the original run and any manual retries.
 MAX_ATTEMPTS = 4
 NO_RUNNER = "The job was not acquired by Runner of type hosted"
+RELEASE = ".github/workflows/release.yml"
 
 
 def api(path, method="GET"):
@@ -17,14 +18,36 @@ def api(path, method="GET"):
     return json.loads(data) if data.strip() else None
 
 
-def missed_runner(job):
+def missed_runner(job, run):
     if job["conclusion"] not in ("cancelled", "failure", "timed_out"):
         return False
-    if job["runner_id"] or job["runner_name"] or job["steps"]:
+    labels = job.get("labels", [])
+    # Only GitHub-hosted allocation failures can trigger a retry.
+    if "self-hosted" in labels or "namespace-profile-vk-mac" in labels:
         return False
+    # Only a matching queue cancellation can requeue an owner Mac. A runner
+    # may have started setup between the last poll and cancellation. Never
+    # retry if it reached checkout or any later step.
+    expired = (
+        "macos-15" in labels and job["conclusion"] == "cancelled"
+        and run["run_attempt"] == 1 and run["actor"]["id"] == 27732503
+        and run["triggering_actor"]["id"] == 27732503
+        and (run["head_repository"] or {}).get("id") == 1464764238
+        and all(step["name"] in ("Set up job", "Set up runner", "Complete job")
+                or step.get("conclusion") == "skipped" for step in job["steps"])
+    )
+    unassigned = (run["conclusion"] != "cancelled" and not job["runner_id"]
+                  and not job["runner_name"] and not job["steps"])
+    if not (expired or unassigned):
+        return False
+    group = f"macos-hosted-{run['id']}-1"
+    cancellation = f"Canceling since a higher priority waiting request for {group} exists"
     annotations = api(f"check-runs/{job['id']}/annotations")
     return any(
-        a["annotation_level"] == "failure" and a["message"].startswith(NO_RUNNER)
+        a["annotation_level"] == "failure" and (
+            (expired and a["message"] == cancellation) or
+            (unassigned and a["message"].startswith(NO_RUNNER))
+        )
         for a in annotations
     )
 
@@ -54,12 +77,24 @@ def belongs_to_pr(run, pr):
 def still_current(run):
     if not run["head_repository"]:
         return False
+    if run["path"] == RELEASE:
+        # Never re-publish a version tag or a manual release automatically.
+        if run["event"] not in ("pull_request", "merge_group", "schedule"):
+            return False
+    elif run["path"] != ".github/workflows/ci.yml":
+        return False
     pr = None
     if run["event"] == "pull_request":
         pr = open_pr(run)
         if not pr or not belongs_to_pr(run, pr):
             return False
-    elif run["event"] == "push" and run["head_branch"] == "main":
+    elif run["event"] == "merge_group" and run["head_branch"].startswith("gh-readonly-queue/main/"):
+        # A closed merge group has no queue ref left. Matching refs then returns [].
+        branch = f"heads/{run['head_branch']}"
+        refs = api(f"git/matching-refs/{branch}")
+        if not any(r["ref"] == f"refs/{branch}" and r["object"]["sha"] == run["head_sha"] for r in refs):
+            return False
+    elif run["event"] in ("push", "schedule", "workflow_dispatch") and run["head_branch"] == "main":
         if api("git/ref/heads/main")["object"]["sha"] != run["head_sha"]:
             return False
     else:
@@ -77,6 +112,9 @@ def still_current(run):
         if pr is not None:
             if not belongs_to_pr(other, pr):
                 continue
+        elif run["event"] in ("schedule", "merge_group"):
+            if other["event"] != run["event"]:
+                continue
         elif other["event"] not in ("push", "workflow_dispatch"):
             continue
         if other["run_number"] > run["run_number"] or other["status"] != "completed":
@@ -86,21 +124,34 @@ def still_current(run):
 
 def retry(event):
     attempt = event["run_attempt"]
-    if event["conclusion"] != "failure" or attempt >= MAX_ATTEMPTS:
+    if event["conclusion"] not in ("failure", "cancelled") or attempt >= MAX_ATTEMPTS:
         return "CI did not fail or the retry limit was reached."
 
     path = f"actions/runs/{event['id']}"
     result = api(f"{path}/attempts/{attempt}/jobs?per_page=100")
     jobs = result["jobs"]
+    run = api(path)
+    if (run["status"] != "completed" or run["conclusion"] != event["conclusion"]
+            or run["run_attempt"] != attempt):
+        return "This CI attempt is no longer current."
+
     # Never bulk-retry if a job is missing, a real test failed or someone cancelled CI.
     blocked = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
-    if len(jobs) != result["total_count"] or not blocked or not all(missed_runner(j) for j in blocked):
+    if run["path"] == RELEASE and run["event"] in ("pull_request", "merge_group"):
+        # The aggregate check also fails when an upstream runner was unavailable.
+        # Rerunning the upstream job automatically reruns its dependent check.
+        blocked = [j for j in blocked if not (j.get("name") == "Release packages"
+                                              and j.get("runner_id") and j["conclusion"] == "failure")]
+    if len(jobs) != result["total_count"] or not blocked or not all(missed_runner(j, run) for j in blocked):
         return "Skipping automatic retry. Every failed job must have missed its runner."
 
-    run = api(path)
-    if (run["path"] != ".github/workflows/ci.yml" or run["status"] != "completed"
-            or run["conclusion"] != "failure" or run["run_attempt"] != attempt
-            or not still_current(run)):
+    if run["event"] == "workflow_dispatch" and not (
+        run["path"] == ".github/workflows/ci.yml" and len(blocked) == 1
+        and "macos-15" in blocked[0].get("labels", [])
+    ):
+        return "Only a missed Mac assignment in manual CI can be requeued."
+
+    if not still_current(run):
         return "This CI attempt is no longer current."
 
     # GitHub accepts only one re-run request at a time for a given run.

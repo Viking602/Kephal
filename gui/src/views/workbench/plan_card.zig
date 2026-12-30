@@ -314,7 +314,7 @@ fn header(f: *b.Frame, key: u64, r: b.R, plan: PlanData, open: *bool, progress: 
         const left = r.x + padding;
         try inlineHeaderContent(f, rect(left, r.y, toggle_x - 8 - left, r.h), plan, open.*);
     }
-    if (shade or progress > 0) try c.box(rect(r.x, r.bottom() - 1, r.w, 1), 0, alpha(c.palette.border_subtle, if (shade) 0.45 else 0.65));
+    if (shade or progress > 0) try c.divider(rect(r.x, r.bottom() - 1, r.w, 1));
 }
 
 fn renderPlanStepRail(f: *b.Frame, area: b.R, plan: PlanData, clip: b.R) !void {

@@ -1209,7 +1209,7 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                             const choice = try ui.liquid.choose(c, key, &tiles, @intFromBool(source), .{ .bar = true });
                             try choice.paintTrack(c, track, track.h / 2);
                             try choice.lens.paint(c, choice.lens.bounds, 10, 1);
-                            const hov_bg = ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
+                            const hov_bg = p.surface_hover;
                             for ([_][]const u8{ tr(lang, "Diagram", "图表"), tr(lang, "Code", "源码") }, tiles, 0..) |label, segment, i| {
                                 const item = w.childId(key, i);
                                 const active = i == choice.index;
@@ -1260,7 +1260,7 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                     if (header_h > 0) {
                         const code_key = std.hash.Wyhash.hash(block.raw_code.range.start, code);
                         try c.box(rect(area.x + 1, y + 1, area.w - 2, header_h - 1), 7, p.surface);
-                        try c.box(rect(area.x + 1, y + header_h, area.w - 2, 1), 0, p.code_border);
+                        try c.divider(rect(area.x + 1, y + header_h, area.w - 2, 1));
                         const hdr_lbl = if (lang_name.len > 0) lang_name else tr(lang, "Code", "代码");
                         try c.labelStyled(rect(area.x + 10, y, @max(0, area.w - 46), header_h), hdr_lbl, .{ .px = 11, .mono = true, .color = p.text_muted });
                         const cp_r = rect(area.right() - 28, y + 2, 22, 22);
@@ -1363,7 +1363,7 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
             },
             .thematic_break => {
                 if (y + 8 >= cull.y and y <= cull.bottom()) {
-                    try c.box(rect(area.x, y + 4, area.w, 1), 0, p.border);
+                    try c.divider(rect(area.x, y + 4, area.w, 1));
                 }
                 y += 12;
             },

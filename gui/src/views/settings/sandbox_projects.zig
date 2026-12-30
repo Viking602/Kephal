@@ -449,9 +449,9 @@ fn defaults(p: *Pane, pr: pcol.Project) !void {
         try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .DefaultServiceTier = tiers[i] } });
     const ws = try defaultField(p, l.column(pair, 1, 2, 16), s.tr(.workspace_mode));
     if (git.isRepository(pr)) {
-        const modes = [_]m.Str{ "", "worktree", "local" };
-        const names = [_]m.Str{ s.local("Auto", "自动"), s.local("Worktree", "工作树"), s.local("Local", "本地目录") };
-        const mode = if (m.equal(pr.WorkspaceMode, "direct")) "local" else pr.WorkspaceMode;
+        const modes = [_]m.Str{ "", "isolated", "local" };
+        const names = [_]m.Str{ s.local("Auto", "自动"), s.local("Isolated", "隔离"), s.local("Local", "本地目录") };
+        const mode = m.protocol.projectWorkspaceMode(pr.WorkspaceMode);
         if (try p.segmentAt(w.childId(key, 29), ws, &names, l.selected(&modes, mode))) |i|
             try f.emit(.{ .project_update = .{ .ProjectID = pr.ID, .WorkspaceMode = modes[i] } });
     } else {
@@ -867,7 +867,7 @@ pub fn paintSandbox(p: *Pane) !void {
             c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56 * face);
         } else {
             const ht = try c.tweenInteractive(w.childId(m.keyed(id("sandbox.mode"), opt.id), 777), if (input.hovered and !is_sel and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
+            const bg = ui.theme.mixSurface(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
             const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(r, 12, bg, edge, 1 / c.scale);
             if (face < 1) c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, face);
@@ -876,7 +876,6 @@ pub fn paintSandbox(p: *Pane) !void {
 
     if (en_len > 0 and rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
         try lens.paintRest(c, lens.bounds, 12, 1);
-        try c.border(lens.bounds, 12, ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.10) else 0.06) * rest_k), ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.32) * rest_k), 1 / c.scale);
     }
 
     for (options, card_rects, card_inputs, 0..) |opt, r, input, i| {

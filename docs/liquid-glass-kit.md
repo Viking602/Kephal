@@ -2,6 +2,13 @@
 
 Kephal 的桌面控件使用 Zig 和原生绘制列表。交互样册完整对齐 [Liquid Glass UI](https://liquidglass.onemorethink.dev/docs)（参考版本：[bilalgursen/liquid-glass 的 38ed8b9](https://github.com/bilalgursen/liquid-glass/tree/38ed8b9)），覆盖所有核心控件的光学材质、物理弹簧、拖拽形变、按压内光与弹层动效。
 
+## 选择表面
+
+- 静态外壳使用 `paintIslandGlass`，设置预览复用 `staticPanel`。同一壁纸在相邻面板之间连续，面板按各自覆盖区域计算阅读保护。
+- 内容层优先用对齐、留白和细分隔线分组。看板列、菜单轨道、键帽和说明区通过 `theme.surfaceFor` 取色。需要整体淡出时使用 `theme.fade`。
+- 菜单、输入、标题与临时浮层共用 `overlayPalette` 控制透明上限。嵌套弹层复用父层的全窗模糊。控制项与静态指标不再单独追加折射层。
+- 详见[外观与性能规范](../design.md)。三个后端消费同一份绘制参数。单元测试覆盖颜色和绘制指令，原生字体、焦点、缩放与帧耗时需要逐平台验证。
+
 ## 接入桌面端
 
 | 使用场景 | 原生入口 | 交互与动效 |
@@ -15,7 +22,8 @@ Kephal 的桌面控件使用 Zig 和原生绘制列表。交互样册完整对�
 | 自定义选项组 | `ui.liquid.choose` | 可传原有选项 ID 和交互状态数组，支持换行选项组与 `bar` 模式 |
 | 独立模式按钮 | `ui.liquid.latch` | 单个控件启用态过渡抬升与回落 |
 | 列表、侧栏、可滚动标签栏 | `c.liquidPill` 和 `Pose.paint` | 对逻辑选中项建模，滚动偏移在采样后叠加 |
-| 按钮与按钮组 | `ui.widgets.button`、`iconButton`、`buttonGroup`、`selectableCard` | 悬停双轴异相液滴晃动（`hoverX`/`hoverY`），按压膨胀至 `1.08×`（`MAX_GROW_PX=6`），按住拖拽橡皮筋拉伸并如凝胶回弹（`PULL`），按压点注入 `LIGHT` + `GLOW` 内光，命中热区与焦点框保持固定 |
+| 按钮与按钮组 | `ui.widgets.button`、`iconButton`、`buttonGroup`、`selectableCard` | 七套主题共用透明玻璃按钮，亮色深字，暗色浅字。主操作的玻璃层更实，上沿高光更强，带短投影。次操作更透，选中态加强边缘。危险操作只将文字与图标标红。图标工具静止时无底。普通按压目标 `1.018×`，字形保持原尺寸。 |
+| 自绘操作和发送按钮 | `ui.glass.paintLiquidButtonEx`、`buttonInk`、`paintPrimaryTransition` | 前景和材质使用同一按钮角色。发送和确认操作使用过渡函数返回的前景色。键盘焦点使用独立的中性外环。高对比度和减少透明度下用实色，禁用时关闭追光与投影。 |
 | 徽标 | `ui.widgets.badge` | 轻染色液态玻璃胶囊边缘与高光（低透明度/高对比度回退实心底） |
 | 输入框与清除水滴 | `ui.widgets.textInput`、`searchClear` | 非法状态触发 `200ms` 五段水平抖动（`[0,-2,2,-2,2,0]` px），点击注入柔和 `LIGHT`；清除按钮以 `dropletOut`/`dropletIn` 弹簧和 `melt` 粘连桥分离/融回 |
 | 下拉 / 弹泡 / 右键菜单 | `ui.widgets.dropdown`、`popover`、`contextMenu`、`richContextMenu` | 区分三种打开物理：`stretch`（下拉/选择，带 `melt` 粘连颈桥与断裂微回弹，触发器完整按钮按压手感）、`morph`（弹泡，双轴异相展开+轻柔收起）、`grow`（右键菜单，前沿/跨轴双弹簧+中途可逆），选中条目点亮面板 `GLOW.select` |

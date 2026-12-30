@@ -442,6 +442,7 @@ pub const State = struct {
     editor: Editor,
     path: []const u8 = "",
     digest: []const u8 = "",
+    workspace_revision: u64 = 0,
     baseline: []const u8 = "",
     binary: bool = false,
     preview_page: ?struct { index: u64, count: u64, hex: bool } = null,
@@ -696,6 +697,7 @@ pub const State = struct {
         self.path = name;
         self.file_list_visible = false;
         self.digest = digest;
+        self.workspace_revision = file.WorkspaceRevision;
         self.baseline = baseline;
         self.editor = editor;
         self.binary = file.Binary;
@@ -930,6 +932,7 @@ pub const State = struct {
         self.allocator.free(self.digest);
         self.baseline = baseline;
         self.digest = digest;
+        self.workspace_revision = saved.WorkspaceRevision;
         return true;
     }
     fn hasLoadedChildren(self: *const State, dir: []const u8) bool {
@@ -2105,7 +2108,7 @@ fn paintImagePreview(c: *C, r: Rect, s: *State, sink: Sink) !void {
     }
     const bar = rect(r.x, r.bottom() - footer_h, r.w, footer_h);
     try c.box(bar, 0, p.surface);
-    try c.box(rect(bar.x, bar.y, bar.w, 1), 0, p.border_subtle);
+    try c.divider(rect(bar.x, bar.y, bar.w, 1));
     var dim_buf: [64]u8 = undefined;
     const dim_str = if (s.image_tex_w > 0 and s.image_tex_h > 0)
         try std.fmt.bufPrint(&dim_buf, "{d} × {d} px", .{ s.image_tex_w, s.image_tex_h })
@@ -2132,7 +2135,7 @@ fn backButton(c: *C, bar: Rect, id: u64, lang: ws.Language) !bool {
 fn paintBreadcrumbHeader(c: *C, bar: Rect, s: *State, sink: Sink, compact: bool) !void {
     const p = c.palette;
     try c.box(bar, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
-    try c.box(rect(bar.x, bar.bottom() - 1, bar.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(rect(bar.x, bar.bottom() - 1, bar.w, 1));
     var right_edge = bar.right() - 6;
     const icon_only = compact and bar.w < 480;
     const btn_y = bar.y + (bar.h - 26) / 2;

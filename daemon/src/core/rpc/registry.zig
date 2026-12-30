@@ -46,6 +46,7 @@ const domains = .{
     @import("bot.zig"),
     @import("dag.zig"),
     @import("tool.zig"),
+    @import("agenticfs.zig"),
     @import("computer.zig"),
     @import("browser.zig"),
     @import("github.zig"),

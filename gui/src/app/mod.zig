@@ -1,3 +1,4 @@
+pub const quota_display = @import("quota_display.zig");
 pub const model_policy = @import("model_policy.zig");
 pub const time = @import("shared").time;
 pub const http = @import("http.zig");

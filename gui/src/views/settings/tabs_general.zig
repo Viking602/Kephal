@@ -57,8 +57,8 @@ fn appearance(p: *Pane) !void {
     if (try previews.sliderRow(
         p,
         id("glass"),
-        s.local("Frosted effect", "磨砂效果"),
-        s.local("Choose solid (0%), frosted (60%, default), or clear glass (100%). Menus and dialogs keep a soft blur for readability.", "0% 为实心，默认 60% 为磨砂，100% 为透明玻璃。菜单和弹窗会保留轻微磨砂，方便阅读。"),
+        s.local("Glass transparency", "玻璃通透度"),
+        s.local("0% hides the wallpaper. At 60% (default) to 100%, headers, input and menus stay readable.", "0% 为实色并隐藏壁纸，默认 60%。调至 100% 时，标题、输入框和浮层仍保留阅读保护。"),
         .glass,
         pref.GlassTransparency orelse 60,
         true,
@@ -83,7 +83,7 @@ fn appearance(p: *Pane) !void {
     );
     if (try p.toggleAt(id("reduce.motion"), motion, pref.ReduceMotion)) |v| {
         pref.ReduceMotion = v;
-        c.scheduler.reduce_motion = v;
+        if (v) c.scheduler.reduce_motion = true;
         try f.emit(.{ .set_reduce_motion = v });
     }
     try p.section(s.local("Wallpaper", "壁纸"));
@@ -234,7 +234,7 @@ fn agentDisplayName(ridx: usize) m.Str {
 
 // Visual order on the Agent Providers tab: Codex | Claude Code | AGY | Pi | DimAgent | OpenCode
 // while preserving `runtime_ids` indices for widget IDs (`agents[0]=codex`, `agents[1]=agy`, ...).
-const agent_display_order = [_]usize{ 0, 2, 1, 4, 3, 5 };
+const agent_display_order = @import("app").quota_display.indices(runtime_ids);
 
 const perm_mode_values = [_]m.Str{ "approval-required", "auto-accept-edits", "auto", "full-access" };
 
@@ -366,7 +366,7 @@ fn iconSegmentedControl(p: *Pane, key: u64, r: w.Rect, items: []const IconChoice
         try c.border(pill, inner.h / 2, tf, tr, 1);
     }
 
-    const hov_bg = ui.theme.withAlpha(pal.text, if (pal.dark) 0.06 else 0.045);
+    const hov_bg = pal.surface_hover;
     for (items, tiles, 0..) |item, tile, i| {
         const seg_id = w.childId(key, i);
         const sel_i = i == next;
@@ -813,9 +813,8 @@ fn localizedSpeedDesc(s: *const m.SettingsState, tier_id: m.Str, raw_desc: m.Str
     };
 }
 
-/// Keep visual slots separate from runtime indices: the lens and detail slide
-/// travel in display order while focus IDs and configuration stay runtime-keyed.
-fn agentTabs(p: *Pane) !usize {
+/// Keep the visual order independent of the runtime IDs used for focus and configuration.
+fn agentTabs(p: *Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
@@ -834,18 +833,19 @@ fn agentTabs(p: *Pane) !usize {
         tiles[slot] = l.column(row, slot % cols, cols, gap);
         ids[slot] = w.childId(id("agents"), ridx);
     }
-    if (tiles[0].united(tiles[count - 1]).intersect(p.view).isEmpty()) return active;
+    if (tiles[0].united(tiles[count - 1]).intersect(p.view).isEmpty()) return;
 
-    const choice = try ui.liquid.choose(c, id("agents.strip"), &tiles, active, .{ .bar = true, .ids = &ids, .hits = &hits });
+    const choice = try ui.liquid.choose(c, id("agents.strip"), &tiles, active, .{ .bar = true, .snap_on_change = true, .ids = &ids, .hits = &hits });
     if (choice.activated) {
         if (choice.changed) {
+            c.instant_transition = true;
             s.runtime_index = agent_display_order[choice.index];
             s.runtime_subtab = 0;
         }
         s.menu = null;
         c.requestFrame();
     }
-    // Only the crystal GPU lens travels. Keep every separated card face, border,
+    // While dragging only the crystal GPU lens travels. Keep every separated card face, border,
     // 8px gap, brand square, and hit target intact so card splits refract cleanly
     // through the lens instead of being erased by an opaque CPU label slab.
     var lens = choice.lens;
@@ -865,9 +865,6 @@ fn agentTabs(p: *Pane) !usize {
     }
     if (rest_k > 0.01 and !lens.bounds.intersect(p.view).isEmpty()) {
         try lens.paintRest(c, lens.bounds, 12, 1);
-        const tint = rest_k * @as(f32, if (pal.dark) 0.10 else 0.06);
-        const edge = rest_k * @as(f32, if (pal.dark) 0.42 else 0.32);
-        try c.border(lens.bounds, 12, ui.theme.withAlpha(pal.accent, tint), ui.theme.withAlpha(pal.accent, edge), 1 / c.scale);
     }
 
     for (agent_display_order, tiles, hits, 0..) |ridx, tile, input, slot| {
@@ -954,7 +951,6 @@ fn agentTabs(p: *Pane) !usize {
     if (!lens.bounds.intersect(p.view).isEmpty()) {
         try lens.paintTravelOverlay(c, lens.bounds, 12, 1);
     }
-    return choice.index;
 }
 
 test "agent cards keep their gaps and commit runtime IDs in visual order" {
@@ -1042,7 +1038,7 @@ test "agent cards keep their gaps and commit runtime IDs in visual order" {
         try tester.keyDown(.right, .{});
         try tester.advance(16);
         try t.expectEqual(1, state.runtime_index); // Claude Code -> AGY, rightwards despite 2 -> 1.
-        try t.expect(tester.ctx.state.getPtr(id("agents.detail.slide")).?.scalar > 0);
+        try t.expectEqual(0, tester.ctx.animationRate());
         tester.ctx.scheduler.reduce_motion = true;
         try tester.keyDown(.end, .{});
         try tester.advance(16);
@@ -1059,10 +1055,7 @@ fn agents(p: *Pane) !void {
     const c = f.c;
     const pal = c.palette;
 
-    const slot = try agentTabs(p);
-    const slide = try l.PageSlide.begin(c, id("agents.detail.slide"), slot, 16, 0.21);
-    defer slide.finish(c);
-
+    try agentTabs(p);
     const ridx = s.runtime_index;
     const key = runtime_ids[ridx];
     const display_name = agentDisplayName(ridx);
@@ -1334,7 +1327,7 @@ fn agents(p: *Pane) !void {
                 }
             }
             if (logged and rt.Quota != null and !arow_outer.intersect(p.view).isEmpty()) {
-                try c.box(rect(arow_outer.x - 16, arow_outer.bottom() - 1, arow_outer.w + 32, 1), 0, pal.border_subtle);
+                try c.divider(rect(arow_outer.x - 16, arow_outer.bottom() - 1, arow_outer.w + 32, 1));
             }
         }
         if (if (logged) rt.Quota else null) |quota| {
@@ -1419,7 +1412,7 @@ fn agents(p: *Pane) !void {
         }
         const sub_row = p.spacedRow(28, 10);
         const pill_r = rect(sub_row.x, sub_row.y, @min(sub_row.w, sub_w), 28);
-        if (try p.segmentAt(id("pi.subtab"), pill_r, &sub_labels, @min(s.runtime_subtab, 2))) |next_tab| {
+        if (try p.pageTabs(id("pi.subtab"), pill_r, &sub_labels, @min(s.runtime_subtab, 2))) |next_tab| {
             s.runtime_subtab = next_tab;
             if (next_tab == 2 and s.data.market.len == 0 and !s.data.market_loading) try f.emit(.{ .extension_search_market = (try s.editor(id("market.query"), "", false)).text() });
             c.requestFrame();
@@ -1787,6 +1780,20 @@ fn storage(p: *Pane) !void {
     const c = f.c;
     const data = &s.data;
 
+    if (data.agenticfs) |control| {
+        try p.section(s.local("Workspaces", "工作区"));
+        const field = try p.flatRow(
+            "AgenticFS",
+            s.local("Use snapshots for new isolated workspaces in all projects. Turn off to use Git worktrees. Existing workspaces stay available.", "所有项目的新隔离工作区都使用快照。关闭后新建工作区使用 Git 工作树，已有工作区仍可使用。"),
+            w.ControlMetrics.switch_w,
+            24,
+            false,
+        );
+        if (try p.toggleAtEnabled(id("storage.agenticfs"), field, control.enabled, data.connected)) |enabled|
+            try f.emit(.{ .set_agenticfs = .{ .enabled = enabled, .revision = control.revision } });
+        try p.endSection();
+    }
+
     // Storage & Environment summary
     try p.section(s.local("Storage & environment", "存储与运行环境"));
     var ready_agents: usize = 0;
@@ -1818,7 +1825,7 @@ fn storage(p: *Pane) !void {
     const copy_w = try l.buttonWidth(c, copy_lbl, .copy);
     const reveal_w = try l.buttonWidth(c, reveal_lbl, .folder_open);
     const wrap_actions = p.body.w < copy_w + 8 + reveal_w;
-    const dir_row = try p.flatRow(s.tr(.data_directory), s.local("Stores SQLite state, isolated Git worktrees, logs, and settings.", "保存 SQLite 数据、独立 Git 工作树、日志和设置。"), @min(p.body.w, 280 + copy_w + reveal_w + 16), if (wrap_actions) 62 else 28, true);
+    const dir_row = try p.flatRow(s.tr(.data_directory), s.local("Stores databases, workspaces, logs, and settings.", "保存数据库、工作区、日志和设置。"), @min(p.body.w, 280 + copy_w + reveal_w + 16), if (wrap_actions) 62 else 28, true);
     if (!wrap_actions) try c.labelStyled(dir_row.inset(.{ .right = copy_w + reveal_w + 16 }), dir_display, .{ .px = 12, .mono = true, .align_x = .right, .color = c.palette.text_muted });
     if (!dir_row.intersect(p.view).isEmpty()) {
         if (try l.glassButton(c, id("storage.copy_dir"), rect(if (wrap_actions) dir_row.right() - copy_w else dir_row.right() - copy_w - reveal_w - 8, dir_row.y, copy_w, 28), copy_lbl, .copy, dir_has_path)) {

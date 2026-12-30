@@ -1,0 +1,16 @@
+# SHA-256 and file name from https://repo.msys2.org/mingw/mingw64/mingw64.db
+426bd4e0e979118682be881ace475ef4d3ff1668084ac796350fb7e0504b82ef mingw-w64-x86_64-freetype-2.15.0-1-any.pkg.tar.zst
+19a6f937b8944f2bc572c6c12d90cb72989a843febc66dac825930a59e321f72 mingw-w64-x86_64-harfbuzz-15.2.0-3-any.pkg.tar.zst
+f5faf654d61ded9567e078f2976ebe31a142b9c00f84f8dbaf4632b758c49a08 mingw-w64-x86_64-brotli-1.2.1-2-any.pkg.tar.zst
+123768f30ae14ba654a6feb70f8526146a331bc85f831a91a549ffb3f6cbffc7 mingw-w64-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst
+8cf4e17ed9f592d23a5d1f1f8875c6a8da42eaf7772a997908565e94131cfc20 mingw-w64-x86_64-libpng-1.6.59-2-any.pkg.tar.zst
+5b9d8501886814d21a621635c28855737218c21dac97701a71b66e4ae8cd5e7e mingw-w64-x86_64-zlib-1.4-3-any.pkg.tar.zst
+0cfa1cd6f37f66820ffcc8071e7383a6c17b361a8dc6b2194b255ea57c699035 mingw-w64-x86_64-glib2-2.90.3-2-any.pkg.tar.zst
+6ad20d6c16e559f7c4b06fe71248e1201c7edf494d04e5721ed7f9b3f7fd1f74 mingw-w64-x86_64-graphite2-1.3.15-1-any.pkg.tar.zst
+291462cc4399df2f1c0007d0d6d07add25e213f168d31db6f83dcc4e7be4f25f mingw-w64-x86_64-libgcc-16.2.0-9-any.pkg.tar.zst
+af33667bb8265bc908a2f363777fc03cc6e192f04b6cc0f342cda6c6a22af09b mingw-w64-x86_64-libstdc++-16.2.0-9-any.pkg.tar.zst
+3eedf443f19de20214241dcf82c1791ac5c962dc01538fc2c1e17a02d71d91de mingw-w64-x86_64-gettext-runtime-1.0-2-any.pkg.tar.zst
+760633a988e63c378ca854e3d3fa474d4506efd6fca3c5f820128d8d83d965bf mingw-w64-x86_64-libffi-3.8.3-1-any.pkg.tar.zst
+bce52874e5fa65990e479db6ee3312b18346a0e757456fa43ca41b21bfd279b5 mingw-w64-x86_64-pcre2-10.50-2-any.pkg.tar.zst
+d91352e827624a80a91a11bc164453156ff51ef5628098c33ddb4d5316134d07 mingw-w64-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst
+50e915aa36fdbe6c84acc8954e939275609ba051cdb4eeeff3884453c28efde0 mingw-w64-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst

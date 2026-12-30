@@ -6,8 +6,6 @@ const m = @import("mod.zig");
 const l = @import("controls.zig");
 const general = @import("tabs_general.zig");
 const rect = w.rect;
-const alpha = ui.theme.withAlpha;
-const white = ui.theme.hex(0xffffff);
 
 const Kind = enum { palette, picker };
 const max_dir_scan_entries: usize = 2500;
@@ -34,45 +32,9 @@ const builtins = [_]m.Command{
 // Shared Go-Parity Frosted Glass Row Highlight, Keycaps, Header & Submit Btn
 // ============================================================================
 
-fn glassHoverFill(pal: ui.theme.Palette) w.Color {
-    if (pal.glass_level <= 0.005) return pal.surface_hover;
-    return alpha(white, if (pal.dark) 0.085 else 0.60);
-}
-
-fn glassActivePillFill(pal: ui.theme.Palette) w.Color {
-    if (pal.dark) {
-        if (pal.preset == .graphite) return ui.theme.rgba(255, 255, 255, 0.13);
-        return pal.accent_surface;
-    }
-    if (pal.glass_level <= 0.005) return pal.surface_raised;
-    return alpha(white, ui.theme.glassTint(0.76, pal.glass_level));
-}
-
-/// Exact Go `paintGlassRowHighlight(..., selectedMix=1)`: crisp elevated frosted glass pill
-/// with `accent.Alpha(0.32)` border and subtle light shadow (never flat opaque beige).
-fn paintGlassRowHighlight(c: *w.UiContext, r: w.Rect, radius: f32, opacity: f32) !void {
-    const op = std.math.clamp(opacity, 0, 1);
-    if (r.w <= 0.5 or r.h <= 0.5 or op <= 0.01) return;
-    const pal = c.palette;
-    const rad = @min(radius, @min(r.w, r.h) * 0.5);
-    const bg = glassActivePillFill(pal);
-    const bd = alpha(pal.accent, 0.32);
-    if (pal.glass_level > 0.005 and !pal.dark) {
-        var sh = c.pixels(r);
-        sh[1] += 1 * c.scale;
-        try c.scene.shadow(sh, rad * c.scale, alpha(pal.accent_fill, 0.10 * op), 2.5 * c.scale, c.pixels(r), false);
-    }
-    try c.border(r, rad, alpha(bg, bg[3] * op), alpha(bd, bd[3] * op), 1 / c.scale);
-}
-
 fn paintRowHoverWash(c: *w.UiContext, r: w.Rect, radius: f32, pressed: bool) !void {
-    const pal = c.palette;
-    const base = glassHoverFill(pal);
-    if (pressed) {
-        try c.border(r, radius, base, pal.border_subtle, 1 / c.scale);
-    } else {
-        try c.box(r, radius, alpha(base, base[3] * 0.45));
-    }
+    if (pressed) return c.border(r, radius, c.palette.surface_pressed, c.palette.selection_edge, 1 / c.scale);
+    try ui.glass.paintGlassRowHighlight(c, r, radius, 0, 1);
 }
 
 fn textWidth(c: *w.UiContext, label: m.Str, px: f32, weight: w.FontWeight) !f32 {
@@ -135,7 +97,7 @@ fn paintHeaderInput(
     return res;
 }
 
-/// Exact Go `pickerSubmitKeyBtn`: theme gradient CTA with embedded shortcut keycap badge.
+/// Keep the shortcut keycap legible on both primary button polarities.
 fn submitKeyButtonWidth(c: *w.UiContext, label: m.Str, shortcut: m.Str) !f32 {
     const lw = try textWidth(c, label, 12.5, w.numericWeight(580));
     const sw = try monoWidth(c, shortcut, 10.5, w.numericWeight(540)) + 10;
@@ -167,10 +129,10 @@ fn paintSubmitKeyButton(c: *w.UiContext, key: u64, r: w.Rect, label: m.Str, shor
         std.math.clamp(press.amount, 0, 1),
         press.light,
     );
-    const ink = if (enabled) white else alpha(white, 0.48);
+    const ink = ui.glass.buttonInk(pal, .accent, !enabled);
     try c.labelWeight(label_r, label, 12.5, w.numericWeight(600), ink, false);
-    try c.border(badge_r, badge_r.h * 0.5, if (enabled) alpha(white, 0.16) else l.glassTint(pal, 0.32, 0.24), if (enabled) alpha(white, 0.28) else pal.border_subtle, 1 / c.scale);
-    try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = if (enabled) white else pal.text_subtle });
+    try c.border(badge_r, badge_r.h * 0.5, ui.theme.fade(ink, 0.11), ui.theme.fade(ink, 0.24), 1 / c.scale);
+    try c.labelStyled(badge_r, shortcut, .{ .px = 10.5, .mono = true, .weight = w.numericWeight(540), .align_x = .center, .color = ink });
     return enabled and hit.clicked;
 }
 
@@ -751,6 +713,11 @@ pub fn paintProjectPicker(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
 
 pub const dialogScrimColor = ui.glass.modalScrim;
 
+const Overlay = struct {
+    frame: m.Frame,
+    workspace: ?WorkspaceLayout = null,
+};
+
 fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState) ![]const m.SettingsAction {
     const state = if (kind == .palette) &s.palette else &s.picker;
     if (!state.open and c.state.get(w.childId(m.id(if (kind == .palette) "palette.modal" else "picker.modal"), std.math.maxInt(usize) - 2)) == null) return &.{};
@@ -773,9 +740,10 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
             break;
         };
     }
-    var f = m.Frame{ .s = s, .c = c };
+    var overlay = Overlay{ .frame = .{ .s = s, .c = c } };
+    const f = &overlay.frame;
     const old = c.user_data;
-    c.user_data = &f;
+    c.user_data = &overlay;
     defer c.user_data = old;
     const top: f32 = if (kind == .palette) 110 else 84;
     const width = @min(@max(0, view.w - 40), if (kind == .palette) @as(f32, 600) else 560);
@@ -783,29 +751,24 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
     var content_height: f32 = 0;
     if (kind == .palette) {
         var rows: std.ArrayList(Entry) = .empty;
-        try commands(&f, &rows, std.mem.trim(u8, q.text(), " \t"));
+        try commands(f, &rows, std.mem.trim(u8, q.text(), " \t"));
         const target = 88 + @min(360, @max(54, resultHeight(rows.items)));
         content_height = try c.tweenInteractive(m.id("palette.height"), target, 0.18, .disclosureOpen);
     } else switch (s.picker_tab) {
         0 => {
-            const srcs = try sources(&f, std.mem.trim(u8, q.text(), " \t"));
+            const srcs = try sources(f, std.mem.trim(u8, q.text(), " \t"));
             const rows_h: f32 = if (srcs.len == 0) 48 else l.num(srcs.len) * 54 - 2;
             content_height = 52 + 34 + rows_h + 14 + 42;
         },
-        1 => {
-            const path_ed = try ensureLocalPathEditor(&f);
-            const dv = try buildDirView(&f, path_ed.text());
-            const list_h: f32 = if (dv.rows.len == 0) 40 else @min(260, l.num(dv.rows.len) * 34);
+        1, m.workspace_folder_tab => {
+            const path_ed = try ensureLocalPathEditor(f);
+            const dv = try buildDirView(f, path_ed.text());
+            const list_h: f32 = if (dv.rows.len == 0) 40 else @min(8, l.num(dv.rows.len)) * 34;
             content_height = 52 + 32 + list_h + 14 + 42;
         },
-        5 => {
-            const bound_h: f32 = if (s.ws_folders.items.len == 0) 40 else @min(170, l.num(s.ws_folders.items.len) * 36);
-            var repo_count: usize = 0;
-            for (s.data.projects) |pr| if (!pr.isWorkspace() and !pr.Archived) {
-                repo_count += 1;
-            };
-            const quick_h: f32 = if (repo_count > 0) 68 else 0;
-            content_height = 52 + 54 + 30 + bound_h + quick_h + 24 + 46;
+        m.workspace_tab => {
+            overlay.workspace = try WorkspaceLayout.measure(f, width, @max(0, view.h - top - 16));
+            content_height = overlay.workspace.?.height;
         },
         else => {
             const main_key = switch (s.picker_tab) {
@@ -831,16 +794,21 @@ fn paint(comptime kind: Kind, c: *w.UiContext, view: w.Rect, s: *m.SettingsState
         .shadow_blur = if (kind == .palette) 80 else 40,
         .content = if (kind == .palette) paletteBody else pickerBody,
     });
-    if (result.dismissed and f.actions.items.len == 0) try f.emit(if (kind == .palette) .close_palette else .close_project_picker);
+    if (result.dismissed and f.actions.items.len == 0) {
+        if (kind == .picker and s.picker_tab == m.workspace_folder_tab) {
+            s.dismissProjectPicker();
+            c.requestFrame();
+        } else try f.emit(if (kind == .palette) .close_palette else .close_project_picker);
+    }
     return f.actions.items;
 }
 
 fn paletteBody(c: *w.UiContext, r: w.Rect) anyerror!void {
-    try body(.palette, m.Frame.get(c), r);
+    try body(.palette, c, r);
 }
 
 fn pickerBody(c: *w.UiContext, r: w.Rect) anyerror!void {
-    try body(.picker, m.Frame.get(c), r);
+    try body(.picker, c, r);
 }
 
 fn ensureLocalPathEditor(f: *m.Frame) !*m.Editor {
@@ -862,6 +830,18 @@ fn ensureLocalPathEditor(f: *m.Frame) !*m.Editor {
 // Subview 1: Local Folder Fast Directory Browser (Go `projectPickerLocalView`)
 // ============================================================================
 
+fn acceptFolder(f: *m.Frame, path: m.Str) !void {
+    const s = f.s;
+    if (s.picker_tab == m.workspace_folder_tab) {
+        try s.addWorkspaceFolder("", path);
+        s.backFromFolderPicker();
+        f.c.requestFrame();
+    } else {
+        try f.emit(.{ .project_import_path = .{ .path = path } });
+        s.picker.open = false;
+    }
+}
+
 fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     const c = f.c;
     const s = f.s;
@@ -881,12 +861,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     }
 
     // Top bar: [←] | [📂 Folder path input] | [Add Enter/Ctrl Enter]
-    if (try paintBackButton(c, m.id("picker.back"), rect(header.x + 12, header.y + 11, 30, 30))) {
-        s.picker_tab = 0;
-        s.picker_dir_index = -1;
-        c.requestFrame();
-        return;
-    }
+    var go_back = try paintBackButton(c, m.id("picker.back"), rect(header.x + 12, header.y + 11, 30, 30));
 
     const has_hl_dir = s.picker_dir_index >= 0 and s.picker_dir_index < @as(isize, @intCast(dv.rows.len));
     const add_lbl = s.local("Add", "添加");
@@ -911,16 +886,14 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     }
 
     const submit_path = if (dv.query.exact_path.len > 0) try toOsPath(c.temp(), dv.query.exact_path) else "";
-    const add_clicked = try paintSubmitKeyButton(c, m.id("picker.import.submit"), rect(header.right() - 12 - btn_w, header.y + 10, btn_w, 32), add_lbl, add_sc, submit_path.len > 0);
-    if (add_clicked and submit_path.len > 0) {
-        try f.emit(.{ .project_import_path = .{ .path = submit_path } });
-        s.picker.open = false;
-        return;
-    }
+    const for_workspace = s.picker_tab == m.workspace_folder_tab;
+    const can_add = submit_path.len > 0 and (!for_workspace or dv.exact_valid);
+    var submit = try paintSubmitKeyButton(c, m.id("picker.import.submit"), rect(header.right() - 12 - btn_w, header.y + 10, btn_w, 32), add_lbl, add_sc, can_add);
 
     // Keyboard navigation: Up/Down/Tab/Enter/Ctrl+Enter/Backspace
     var keyboard = false;
     for (c.events.items) |e| {
+        if (go_back or submit) break;
         if (c.layer.trap != c.layout.focus_trap or e.input != .key) continue;
         const k = e.input.key;
         switch (k.code) {
@@ -958,19 +931,13 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
             },
             .enter => {
                 if (k.mods.primary()) {
-                    if (submit_path.len > 0) {
-                        try f.emit(.{ .project_import_path = .{ .path = submit_path } });
-                        s.picker.open = false;
-                        return;
-                    }
+                    submit = can_add;
                 } else if (!k.mods.shift and !k.mods.alt) {
                     if (s.picker_dir_index >= 0 and s.picker_dir_index < @as(isize, @intCast(dv.rows.len))) {
                         try browseDirectory(s, c, path_ed, dv.rows[@intCast(s.picker_dir_index)].full_path);
                         dv = try buildDirView(f, path_ed.text());
                     } else if (dv.exact_valid and submit_path.len > 0) {
-                        try f.emit(.{ .project_import_path = .{ .path = submit_path } });
-                        s.picker.open = false;
-                        return;
+                        submit = true;
                     } else if (!dv.truncated and dv.total_matches == 1) {
                         for (dv.rows) |row_it| {
                             if (!row_it.is_up) {
@@ -983,10 +950,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
                 }
             },
             .backspace => if (was_empty and path_ed.text().len == 0) {
-                s.picker_tab = 0;
-                s.picker_dir_index = -1;
-                c.requestFrame();
-                return;
+                go_back = true;
             },
             else => {},
         }
@@ -1000,7 +964,9 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
         try c.labelStyled(rect(sec_head.x + sec_head.w * 0.4, sec_head.y, sec_head.w * 0.6, sec_head.h), s.local("Keep typing to narrow results", "继续输入以缩小结果"), .{ .px = 11, .align_x = .right, .color = pal.text_subtle });
     }
 
-    const list_r = rect(r.x + 10, sec_head.bottom() + 2, r.w - 20, @max(34, footer.y - sec_head.bottom() - 10));
+    const list_r = rect(r.x + 10, sec_head.bottom() + 2, r.w - 20, @max(34, footer.y - sec_head.bottom() - 8));
+    s.picker_dir_scroll.height = @max(1, l.num(dv.rows.len)) * 34 + 8;
+    s.picker_dir_scroll.offset = @min(s.picker_dir_scroll.offset, @max(0, s.picker_dir_scroll.height - list_r.h));
     if (keyboard and s.picker_dir_index >= 0) {
         const idx_u: usize = @intCast(s.picker_dir_index);
         const item_top = l.num(idx_u) * 34;
@@ -1012,7 +978,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
         }
     }
 
-    const has_scroll = l.num(dv.rows.len) * 34 > list_r.h;
+    const has_scroll = s.picker_dir_scroll.height > list_r.h;
     const gutter: f32 = if (has_scroll) 8 else 0;
     {
         var pane = try l.Pane.begin(f, list_r, list_r.w, m.id("picker.dir.list"), &s.picker_dir_scroll);
@@ -1058,7 +1024,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
             if (dir_hl.alpha > 0.01 and !dir_hl.r.isEmpty()) {
                 const before_hl = c.scene.items.items.len;
                 const hl_r = rect(list_r.x + dir_hl.r.x, list_r.y + dir_hl.r.y, dir_hl.r.w, dir_hl.r.h);
-                try paintGlassRowHighlight(c, hl_r, 8, dir_hl.alpha);
+                try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 1, dir_hl.alpha);
                 const slice = c.scene.items.items[rows_first..];
                 std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
             }
@@ -1067,7 +1033,7 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     }
 
     // Footer (42px): keycap hints on left + Native File Explorer button on right
-    try c.box(rect(r.x, footer.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, footer.y, r.w, 1 / c.scale));
     const fm_lbl = if (builtin.os.tag == .macos)
         s.local("Open in Finder", "在访达中打开")
     else if (builtin.os.tag == .windows)
@@ -1077,6 +1043,11 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     const fm_w = try l.buttonWidth(c, fm_lbl, .folder_open);
     const fm_r = rect(footer.right() - 12 - fm_w, footer.y + (footer.h - 28) / 2, fm_w, 28);
     if (try l.glassButton(c, m.id("picker.import.browse"), fm_r, fm_lbl, .folder_open, true)) {
+        if (for_workspace) {
+            // Only the explicit File Manager shortcut opts into a native dialog.
+            if (try ui.platform.selectPath(c.temp(), c.window, .directory)) |picked| try acceptFolder(f, picked);
+            return;
+        }
         try f.emit(.project_import);
         s.picker.open = false;
         return;
@@ -1091,8 +1062,14 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
         hx = try paintKeyHintPair(c, hx, fcy, &.{"Tab"}, s.local("Complete", "补全"));
     }
     if (hx + 58 < fm_r.x) {
-        _ = try paintKeyHintPair(c, hx, fcy, &.{"Esc"}, s.local("Close", "关闭"));
+        _ = try paintKeyHintPair(c, hx, fcy, &.{"Esc"}, if (for_workspace) s.local("Back", "返回") else s.local("Close", "关闭"));
     }
+    // Complete this frame before changing pages so the slide never starts
+    // from a frame containing just the path field.
+    if (go_back) {
+        s.backFromFolderPicker();
+        c.requestFrame();
+    } else if (submit) try acceptFolder(f, submit_path);
 }
 
 // ============================================================================
@@ -1152,7 +1129,7 @@ fn pickerCreateOrCloneView(f: *m.Frame, r: w.Rect, create_mode: bool, github: bo
     const submit_clicked = try paintSubmitKeyButton(c, submit_key, rect(header.right() - 12 - btn_w, header.y + 10, btn_w, 32), submit_lbl, "Enter", raw_main.len > 0);
 
     // Body: Create in / Clone into + parent glass input + [Browse…] + live preview
-    try c.box(rect(r.x, header.bottom(), r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, header.bottom(), r.w, 1 / c.scale));
     const body_r = rect(r.x + 14, header.bottom() + 12, r.w - 28, footer.y - header.bottom() - 20);
     const dest_lbl = if (create_mode) s.local("Create in", "创建到") else s.local("Clone into", "克隆到");
     const dest_lbl_w = try textWidth(c, dest_lbl, 12, .medium);
@@ -1207,7 +1184,7 @@ fn pickerCreateOrCloneView(f: *m.Frame, r: w.Rect, create_mode: bool, github: bo
     }
 
     // Footer (42px)
-    try c.box(rect(r.x, footer.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, footer.y, r.w, 1 / c.scale));
     const fcy = footer.y + footer.h / 2;
     var hx = footer.x + 12;
     hx = try paintKeyHintPair(c, hx, fcy, &.{"Enter"}, submit_lbl);
@@ -1293,7 +1270,7 @@ fn sources(f: *m.Frame, q: m.Str) ![]const Source {
             .icon = .git_branch,
         },
         .{
-            .page = 5,
+            .page = m.workspace_tab,
             .title = s.local("New workspace", "新建工作空间"),
             .detail = s.local("Combine multiple project folders into one unified workspace", "将多个项目文件夹组合为一个统一工作空间"),
             .keywords = "workspace multi folder group 工作空间 多目录 微服务",
@@ -1317,187 +1294,255 @@ fn sources(f: *m.Frame, q: m.Str) ![]const Source {
     return list.items;
 }
 
+fn openFolderPicker(f: *m.Frame, page: u8, initial: m.Str) !void {
+    const s = f.s;
+    const ed = try s.editor(m.id("picker.import.path"), "", false);
+    try ed.setText(try toSlashPath(f.c.temp(), initial));
+    ed.moveDocEnd(false);
+    s.picker_tab = page;
+    s.picker_dir_initialized = initial.len != 0;
+    s.picker_dir_index = -1;
+    s.picker_dir_scroll = .{};
+    s.picker_dir_cache_len = 0;
+    f.c.requestFrame();
+}
+
 fn activateSource(f: *m.Frame, src: Source) !void {
     const s = f.s;
-    const c = f.c;
-    s.picker_tab = src.page;
     s.picker.selected = 0;
-    if (src.page == 1) {
-        s.picker_dir_index = -1;
-        s.picker_dir_scroll = .{};
-        if (src.jump_path.len > 0) {
-            const path_ed = try s.editor(m.id("picker.import.path"), "", false);
-            const norm = try toSlashPath(c.temp(), src.jump_path);
-            try path_ed.setText(norm);
-            path_ed.moveDocEnd(false);
-            s.picker_dir_initialized = true;
-        } else {
-            s.picker_dir_initialized = false;
-            const path_ed = try s.editor(m.id("picker.import.path"), "", false);
-            try path_ed.setText("");
-        }
-    } else if (src.page == 5) {
+    if (src.page == 1) return openFolderPicker(f, src.page, src.jump_path);
+    s.picker_tab = src.page;
+    if (src.page == m.workspace_tab) {
         s.clearWorkspaceDraft();
         try (try s.editor(m.id("picker.ws.name"), "", false)).setText("");
     }
-    c.requestFrame();
+    f.c.requestFrame();
 }
 
-fn pickerWorkspaceView(f: *m.Frame, r: w.Rect) !void {
+fn folderName(alias: m.Str, path: m.Str) m.Str {
+    if (alias.len > 0) return alias;
+    return m.fallback(std.fs.path.basename(std.mem.trimEnd(u8, path, "/\\")), path);
+}
+
+const WorkspaceLayout = struct {
+    const pad = 20;
+    const list_top = 158;
+    const list_inset = 8;
+    const row_h = 48;
+    const quick_header = 32;
+    const chip_step = 36;
+    const footer_h = 60;
+    const Chip = struct { project: usize, name: m.Str, x: f32, row: usize, width: f32 };
+
+    chips: []const Chip,
+    chip_rows: usize,
+    list_h: f32,
+    quick_h: f32,
+    height: f32,
+
+    // Measure once per frame so wrapping, scrolling and the modal use the
+    // same available width. Keep whole rows in each viewport at rest.
+    fn measure(f: *m.Frame, width: f32, limit: f32) !WorkspaceLayout {
+        var chips: std.ArrayList(Chip) = .empty;
+        const inner = @max(1, width - 2 * pad);
+        var rows: usize = 0;
+        var x: f32 = 0;
+        for (f.s.data.projects, 0..) |pr, i| {
+            if (pr.isWorkspace() or pr.Archived or pr.Path.len == 0) continue;
+            const name = folderName(pr.Name, pr.Path);
+            const w_chip = @min(inner, try l.buttonWidth(f.c, name, .plus) + 2);
+            if (rows == 0 or x + w_chip > inner) {
+                x = 0;
+                rows += 1;
+            }
+            try chips.append(f.c.temp(), .{ .project = i, .name = name, .x = x, .row = rows - 1, .width = w_chip });
+            x += w_chip + 8;
+        }
+        const folders = @max(1, l.num(f.s.ws_folders.items.len));
+        const heading: f32 = if (rows == 0) 0 else quick_header;
+        const fixed = list_top + list_inset + heading + footer_h;
+        const available = @max(0, limit - fixed);
+        const max_quick = @max(1, @floor((available - @min(folders, 3) * row_h) / chip_step));
+        const quick_h = @min(l.num(rows), 3, max_quick) * chip_step;
+        const max_folders = @max(1, @floor((available - quick_h) / row_h));
+        const bound_h = @min(folders, 6, max_folders) * row_h;
+        return .{
+            .chips = chips.items,
+            .chip_rows = rows,
+            .list_h = list_inset + bound_h,
+            .quick_h = quick_h,
+            .height = fixed + bound_h + quick_h,
+        };
+    }
+};
+
+fn workspaceHint(c: *w.UiContext, anchor: w.Rect, label: m.Str) !void {
+    const elapsed = c.now - c.hover_since;
+    if (elapsed < 0.45) return c.scheduleWake(0.45 - elapsed);
+    const width = @min(520, @max(1, c.viewport.w - 48));
+    if (try textWidth(c, label, 12, .regular) <= width) return w.tooltip(c, anchor, label);
+
+    // A path can be one uninterrupted string wider than the whole window.
+    var lines = try c.text.layoutLinesReadOnly(c.temp(), label, .{ .px = 12 * c.scale }, width * c.scale, .character, false);
+    defer lines.deinit();
+    const tip = w.placePopover(c.viewport, anchor, width + 20, lines.get().metrics.height / c.scale + 16);
+    try c.pushOverlay(null, false);
+    defer c.popOverlay();
+    c.layer.topmost = true;
+    c.layer.interactive = false;
+    try w.glassCard(c, tip, .{ .radius = 8 });
+    try c.scene.pushClip(c.pixels(tip), 0);
+    defer c.scene.popClip() catch unreachable;
+    try lines.get().emitGlyphs(c.scene, (tip.x + 10) * c.scale, (tip.y + 8) * c.scale, c.palette.text);
+}
+
+fn workspaceFolders(f: *m.Frame, card: w.Rect, has_projects: bool) !void {
+    const c = f.c;
+    const s = f.s;
+    const pal = c.palette;
+    const folders = s.ws_folders.items;
+    const step = WorkspaceLayout.row_h;
+    try l.glassCardRadius(c, card, 12);
+    const view = card.inset(.{ .top = WorkspaceLayout.list_inset, .left = 4, .right = 4 });
+    const scroll = &s.ws_scroll;
+    scroll.height = l.num(@max(1, folders.len)) * step;
+    if (s.ws_reveal) |idx| {
+        const top = l.num(idx) * step;
+        scroll.offset = std.math.clamp(scroll.offset, @max(0, top + step - view.h), top);
+        s.ws_reveal = null;
+    }
+    scroll.offset = @min(scroll.offset, @max(0, scroll.height - view.h));
+    var pane = try l.Pane.begin(f, view, view.w, m.id("picker.ws.list"), scroll);
+    defer pane.restore();
+    var remove: ?usize = null;
+    if (folders.len == 0) {
+        const row = pane.spacedRow(step - 8, 0);
+        const hint = if (has_projects)
+            s.local("Add a folder or choose a project below", "添加文件夹，或从下方选择已有项目")
+        else
+            s.local("Add a folder to get started", "添加文件夹以开始创建工作空间");
+        try c.label(row, hint, 12.5, pal.text_muted, true);
+    }
+    for (folders, 0..) |fl, i| {
+        // Pane.finish adds the last 8 DIP of breathing room.
+        const row = pane.spacedRow(step - 8, if (i + 1 < folders.len) 8 else 0);
+        if (row.intersect(view).isEmpty()) continue;
+        const alias = folderName(fl.alias, fl.path);
+        const text = row.inset(.{ .left = 40, .right = 38 });
+        const key = w.childId(m.id("picker.ws.folder"), i);
+        try c.region(key, row, false, .default);
+        const hovered = c.hovered == key or c.hovered == w.childId(m.id("picker.ws.rm"), i);
+        _ = try l.hoverGlassTween(c, key, row.inset(.symmetric(-4, -2)), 8, hovered);
+        const badge = rect(row.x, row.y + 5, 30, 30);
+        try c.box(badge, 8, pal.accent_surface);
+        try c.icon(.folder, l.centered(badge, 16, 16), pal.accent);
+        try c.labelStyled(rect(text.x, row.y + 1, text.w, 19), alias, .{ .px = 13, .weight = .medium, .color = pal.text, .ellipsis = true });
+        try c.labelStyled(rect(text.x, row.y + 21, text.w, 17), fl.path, .{ .px = 11.5, .color = pal.text_muted, .ellipsis = true });
+        if (c.hovered == key) {
+            const long_name = try textWidth(c, alias, 13, .medium) > text.w;
+            if (long_name or try textWidth(c, fl.path, 11.5, .regular) > text.w)
+                try workspaceHint(c, text, if (long_name) try f.fmt("{s} · {s}", .{ alias, fl.path }) else fl.path);
+        }
+        const rm = rect(row.right() - 30, row.y + 6, 28, 28);
+        if ((try w.iconButton(c, w.childId(m.id("picker.ws.rm"), i), rm, .x, .{ .tooltip = s.local("Remove from workspace", "从工作空间移除") })).clicked) remove = i;
+    }
+    try pane.finish();
+    if (remove) |idx| {
+        s.removeWorkspaceFolder(idx);
+        c.requestFrame();
+    }
+}
+
+fn workspaceQuickAdd(f: *m.Frame, list: w.Rect, layout: WorkspaceLayout) !void {
+    const c = f.c;
+    const s = f.s;
+    const heading = rect(list.x, list.bottom() + 12, list.w, 18);
+    try c.labelWeight(heading, s.local("Add from existing projects", "从已有项目添加"), 12.5, .medium, c.palette.text_muted, false);
+    const view = rect(list.x - 8, list.bottom() + WorkspaceLayout.quick_header, list.w + 16, layout.quick_h);
+    const scroll = &s.ws_quick_scroll;
+    scroll.height = l.num(layout.chip_rows) * WorkspaceLayout.chip_step;
+    scroll.offset = @min(scroll.offset, @max(0, scroll.height - view.h));
+    var pane = try l.Pane.begin(f, view, view.w, m.id("picker.ws.projects"), scroll);
+    defer pane.restore();
+    var row: w.Rect = undefined;
+    for (layout.chips) |chip| {
+        if (chip.x == 0) row = pane.spacedRow(WorkspaceLayout.chip_step - 8, if (chip.row + 1 == layout.chip_rows) 0 else 8);
+        const area = rect(row.x + chip.x, row.y + 4, chip.width, 28);
+        if (area.intersect(view).isEmpty()) continue;
+        const pr = s.data.projects[chip.project];
+        const bound = s.workspaceFolderIndex(pr.Path);
+        const hit = try w.button(c, w.childId(m.id("picker.ws.quick"), chip.project), area, .{
+            .label = chip.name,
+            .leading = if (bound != null) .check else .plus,
+            .variant = if (bound != null) .accent_pill else .secondary,
+        });
+        if (hit.hovered) try workspaceHint(c, area, if (chip.width == list.w) try f.fmt("{s} · {s}", .{ chip.name, pr.Path }) else pr.Path);
+        if (hit.clicked) {
+            if (bound) |idx| s.removeWorkspaceFolder(idx) else try s.addWorkspaceFolder(chip.name, pr.Path);
+            c.requestFrame();
+        }
+    }
+    try pane.finish();
+}
+
+fn pickerWorkspaceView(f: *m.Frame, r: w.Rect, layout: WorkspaceLayout) !void {
     const c = f.c;
     const s = f.s;
     const pal = c.palette;
     const editing = s.ws_edit_id != null;
+    const pad = WorkspaceLayout.pad;
+    const inner = r.inset(.symmetric(pad, 0));
 
-    // Header
-    const header = rect(r.x, r.y, r.w, 50);
-    if (!editing) {
-        const back_r = rect(r.x + 12, r.y + 11, 28, 28);
-        if ((try w.iconButton(c, m.id("picker.ws.back"), back_r, .arrow_left, .{ .tooltip = s.local("Back", "返回") })).clicked) {
-            s.picker_tab = 0;
-            c.requestFrame();
-            return;
-        }
+    if (!editing and try paintBackButton(c, m.id("picker.ws.back"), rect(r.x + 12, r.y + 11, 30, 30))) {
+        s.picker_tab = 0;
+        c.requestFrame();
+        return;
     }
-    const title_x = if (editing) r.x + 18 else r.x + 46;
-    try c.labelWeight(
-        rect(title_x, r.y + 12, r.w - (title_x - r.x) - 44, 26),
-        if (editing) s.local("Manage workspace", "管理工作空间") else s.local("New workspace", "新建工作空间"),
-        14.5,
-        .semibold,
-        pal.text,
-        false,
-    );
-    if ((try w.iconButton(c, m.id("picker.ws.close"), rect(r.right() - 38, r.y + 11, 26, 26), .x, .{})).clicked) {
+    const title_x = if (editing) inner.x else r.x + 52;
+    const title = if (editing) s.local("Manage workspace", "管理工作空间") else s.local("New workspace", "新建工作空间");
+    try c.labelWeight(rect(title_x, r.y + 11, r.right() - title_x - 48, 30), title, 15, w.numericWeight(640), pal.text, false);
+    if ((try w.iconButton(c, m.id("picker.ws.close"), rect(r.right() - 42, r.y + 11, 30, 30), .x, .{ .tooltip = s.local("Close", "关闭") })).clicked) {
         s.picker.open = false;
         try f.emit(.close_project_picker);
         return;
     }
-    try c.box(rect(r.x, header.bottom() - 1, r.w, 1), 0, pal.border_subtle);
 
-    // Footer
-    const footer = rect(r.x, r.bottom() - 46, r.w, 46);
-    try c.box(rect(r.x, footer.y, r.w, 1), 0, pal.border_subtle);
+    const name_id = m.id("picker.ws.name");
+    const name_ed = try s.editor(name_id, "", false);
+    try c.labelWeight(rect(inner.x, r.y + 56, inner.w, 18), s.local("Workspace name", "工作空间名称"), 12.5, .medium, pal.text_muted, false);
+    const name_res = try paintHeaderInput(c, name_id, rect(inner.x, r.y + 80, inner.w, 32), name_ed, s.local("e.g. Full-stack app or microservices", "例如：全栈项目、微服务集合"), .layers, false);
 
-    var y = header.bottom() + 12;
-    const pad_x: f32 = 18;
-    const inner_w = @max(120, r.w - 2 * pad_x);
+    const list = rect(inner.x, r.y + WorkspaceLayout.list_top, inner.w, layout.list_h);
+    const add = s.local("Add folder", "添加文件夹");
+    const add_w = try l.buttonWidth(c, add, .folder_plus);
+    const add_r = rect(inner.right() - add_w, list.y - 36, add_w, 28);
+    const count = try f.fmt("{s} ({d})", .{ s.local("Bound folders", "已绑定目录"), s.ws_folders.items.len });
+    try c.labelStyled(rect(inner.x, add_r.y, inner.w - add_w - 8, add_r.h), count, .{ .px = 12.5, .weight = .medium, .color = pal.text_muted, .tnum = true });
+    const browse = try l.glassButton(c, m.id("picker.ws.add_folder"), add_r, add, .folder_plus, true);
+    try workspaceFolders(f, list, layout.chips.len > 0);
+    if (layout.chips.len > 0) try workspaceQuickAdd(f, list, layout);
 
-    // Workspace name input (display name only, editable anytime)
-    const name_ed = try s.editor(m.id("picker.ws.name"), "", false);
-    try c.labelWeight(rect(r.x + pad_x, y, inner_w, 18), s.local("Workspace name", "工作空间名称"), 12, .medium, pal.text_subtle, false);
-    y += 20;
-    const name_res = try w.textInput(c, m.id("picker.ws.name"), rect(r.x + pad_x, y, inner_w, 32), name_ed, .{
-        .placeholder = s.local("e.g. Full-stack App or Microservices", "例如：全栈项目、微服务集合"),
-    });
-    y += 42;
-
-    // Bound folders header + "Add folder..." button
-    const add_lbl = s.local("Add folder…", "添加文件夹…");
-    const add_w = @min(130, (try textWidth(c, add_lbl, 12, .medium)) + 32);
-    try c.labelWeight(
-        rect(r.x + pad_x, y, inner_w - add_w - 8, 26),
-        try f.fmt("{s} ({d})", .{ s.local("Bound folders", "已绑定目录"), s.ws_folders.items.len }),
-        12,
-        .medium,
-        pal.text_subtle,
-        false,
-    );
-    if ((try w.button(c, m.id("picker.ws.add_folder"), rect(r.x + pad_x + inner_w - add_w, y, add_w, 26), .{ .label = add_lbl, .leading = .folder_plus, .variant = .secondary })).clicked) {
-        if (try ui.platform.selectPath(c.temp(), c.window, .directory)) |picked| {
-            try s.addWorkspaceFolder("", picked);
-            c.requestFrame();
-        }
-    }
-    y += 30;
-
-    // Existing single-folder projects quick-toggle strip (if any)
-    var has_quick = false;
-    for (s.data.projects) |pr| if (!pr.isWorkspace() and !pr.Archived) {
-        has_quick = true;
-        break;
-    };
-    const quick_h: f32 = if (has_quick) 64 else 0;
-    const list_h = @max(40, footer.y - y - quick_h - 12);
-    const list_r = rect(r.x + pad_x, y, inner_w, list_h);
-    try c.border(list_r, 10, pal.surface, pal.border_subtle, 1);
-    {
-        var pane = try l.Pane.begin(f, list_r.inset(.all(4)), list_r.w - 8, m.id("picker.ws.list"), &s.ws_scroll);
-        defer pane.restore();
-        if (s.ws_folders.items.len == 0) {
-            try c.label(pane.spacedRow(32, 0).inset(.symmetric(10, 0)), s.local("No folders added yet — click 'Add folder…' or pick from existing projects below", "尚未添加目录，请点击右上角“添加文件夹…”或从下方已有项目快速勾选"), 12, pal.text_muted, false);
-        } else {
-            var remove_idx: ?usize = null;
-            for (s.ws_folders.items, 0..) |fl, i| {
-                const rr = pane.spacedRow(34, 2);
-                if (rr.intersect(pane.view).isEmpty()) continue;
-                try c.icon(.folder, rect(rr.x + 8, rr.y + 9.5, 15, 15), pal.accent);
-                const alias = if (fl.alias.len > 0) fl.alias else std.fs.path.basename(std.mem.trimEnd(u8, fl.path, "/\\"));
-                const aw = @min(130, (try textWidth(c, alias, 12.5, .medium)) + 8);
-                try c.labelWeight(rect(rr.x + 28, rr.y, aw, rr.h), alias, 12.5, .medium, pal.text, false);
-                try c.label(rect(rr.x + 32 + aw, rr.y, @max(40, rr.w - 64 - aw), rr.h), fl.path, 11.5, pal.text_subtle, false);
-                if ((try w.iconButton(c, w.childId(m.id("picker.ws.rm"), i), rect(rr.right() - 26, rr.y + 5, 24, 24), .x, .{})).clicked) {
-                    remove_idx = i;
-                }
-            }
-            if (remove_idx) |idx| {
-                s.removeWorkspaceFolder(idx);
-                c.requestFrame();
-            }
-        }
-        try pane.finish();
-    }
-    y = list_r.bottom() + 8;
-
-    // Quick-add chips from existing single-folder projects
-    if (has_quick) {
-        try c.labelWeight(rect(r.x + pad_x, y, inner_w, 18), s.local("Quick-add from existing projects", "从已有项目快速勾选"), 11.5, .medium, pal.text_subtle, false);
-        y += 22;
-        var cx = r.x + pad_x;
-        for (s.data.projects, 0..) |pr, idx| {
-            if (pr.isWorkspace() or pr.Archived or pr.Path.len == 0) continue;
-            const pname = if (pr.Name.len > 0) pr.Name else std.fs.path.basename(std.mem.trimEnd(u8, pr.Path, "/\\"));
-            const pw = @min(150, (try textWidth(c, pname, 11.5, .medium)) + 26);
-            if (cx + pw > r.x + pad_x + inner_w) break;
-            var bound_idx: ?usize = null;
-            for (s.ws_folders.items, 0..) |fl, fi| {
-                if (std.ascii.eqlIgnoreCase(fl.path, pr.Path)) {
-                    bound_idx = fi;
-                    break;
-                }
-            }
-            const chip_r = rect(cx, y, pw, 26);
-            const hit = try c.control(w.childId(m.id("picker.ws.quick"), idx), chip_r, true);
-            const selected = bound_idx != null;
-            const bg = if (selected) pal.accent_surface else if (hit.hovered) pal.surface_hover else pal.surface_raised;
-            const bd = if (selected) pal.accent else pal.border_subtle;
-            try c.border(chip_r, 8, bg, bd, 1);
-            try c.icon(if (selected) .check else .plus, rect(chip_r.x + 7, chip_r.y + 6.5, 13, 13), if (selected) pal.accent else pal.icon_muted);
-            try c.labelWeight(rect(chip_r.x + 23, chip_r.y, chip_r.w - 28, chip_r.h), pname, 11.5, .medium, if (selected) pal.accent else pal.text, false);
-            if (hit.clicked) {
-                if (bound_idx) |fi| s.removeWorkspaceFolder(fi) else try s.addWorkspaceFolder(pname, pr.Path);
-                c.requestFrame();
-            }
-            cx += pw + 6;
-        }
-    }
-
-    // Footer buttons
+    const footer = rect(inner.x, r.bottom() - WorkspaceLayout.footer_h, inner.w, WorkspaceLayout.footer_h);
     const can_save = std.mem.trim(u8, name_ed.text(), " \t\r\n").len > 0 and s.ws_folders.items.len > 0;
     const save_lbl = if (editing) s.local("Save workspace", "保存工作空间") else s.local("Create workspace", "创建工作空间");
-    const save_w = @min(148, (try textWidth(c, save_lbl, 12.5, .medium)) + 28);
     const cancel_lbl = s.local("Cancel", "取消");
-    const cancel_w = @min(84, (try textWidth(c, cancel_lbl, 12.5, .medium)) + 24);
-    const save_r = rect(footer.right() - pad_x - save_w, footer.y + 8, save_w, 30);
-    const cancel_r = rect(save_r.x - 8 - cancel_w, footer.y + 8, cancel_w, 30);
-    if ((try w.button(c, m.id("picker.ws.cancel"), cancel_r, .{ .label = cancel_lbl, .variant = .ghost })).clicked) {
+    const save_w = try l.buttonWidth(c, save_lbl, null) + 6;
+    const cancel_w = @max(66, try l.buttonWidth(c, cancel_lbl, null));
+    const save_r = rect(footer.right() - save_w, footer.y + 12, save_w, 32);
+    const cancel_r = rect(save_r.x - 8 - cancel_w, save_r.y, cancel_w, 32);
+    if (try l.glassButton(c, m.id("picker.ws.cancel"), cancel_r, cancel_lbl, null, true)) {
         s.picker.open = false;
         try f.emit(.close_project_picker);
         return;
     }
-    const submitted = (name_res.submitted and can_save) or
-        (try w.button(c, m.id("picker.ws.save"), save_r, .{ .label = save_lbl, .variant = .primary, .disabled = !can_save })).clicked;
-    if (submitted and can_save) {
+    const save = try l.accentButton(c, m.id("picker.ws.save"), save_r, save_lbl, null, can_save);
+    if (browse) {
+        const folders = s.ws_folders.items;
+        const parent = if (folders.len > 0) std.fs.path.dirname(folders[folders.len - 1].path) else null;
+        const start = if (parent) |dir| try formatBrowsedDirPath(c.temp(), dir) else "";
+        return openFolderPicker(f, m.workspace_folder_tab, start);
+    }
+    if ((name_res.submitted or save) and can_save) {
         const ws_name = try c.temp().dupe(u8, std.mem.trim(u8, name_ed.text(), " \t\r\n"));
         const out_folders = try c.temp().alloc(m.protocol.WorkspaceFolder, s.ws_folders.items.len);
         for (s.ws_folders.items, out_folders) |fl, *dst| {
@@ -1516,22 +1561,28 @@ fn pickerWorkspaceView(f: *m.Frame, r: w.Rect) !void {
     }
 }
 
-fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
-    const c = f.c;
+fn body(comptime kind: Kind, c: *w.UiContext, r: w.Rect) !void {
+    const overlay: *Overlay = @ptrCast(@alignCast(c.user_data.?));
+    const f = &overlay.frame;
     const s = f.s;
     const pal = c.palette;
     const picker = kind == .picker;
     const state = if (picker) &s.picker else &s.palette;
     const search_id = m.id(if (picker) "picker.search" else "palette.search");
 
+    const instant = c.instant_transition;
+    defer c.instant_transition = instant;
     if (picker and s.picker_focus_page != s.picker_tab) {
+        // Follow Settings navigation when launched from its Projects page.
+        if (s.open) c.instant_transition = true;
+        const returning = s.picker_focus_page == m.workspace_folder_tab;
         s.picker_focus_page = s.picker_tab;
         c.layer.initial_focus = switch (s.picker_tab) {
-            1 => m.id("picker.import.path"),
+            1, m.workspace_folder_tab => m.id("picker.import.path"),
             2 => m.id("picker.create.name"),
             3 => m.id("picker.clone.url"),
             4 => m.id("picker.github.repo"),
-            5 => m.id("picker.ws.name"),
+            m.workspace_tab => if (returning) m.id("picker.ws.add_folder") else m.id("picker.ws.name"),
             else => search_id,
         };
     }
@@ -1540,10 +1591,10 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
         const slide = try l.PageSlide.begin(c, m.id("picker.slide"), s.picker_tab, 16, 0.22);
         defer slide.finish(c);
         switch (s.picker_tab) {
-            1 => try pickerLocalView(f, r),
+            1, m.workspace_folder_tab => try pickerLocalView(f, r),
             2 => try pickerCreateOrCloneView(f, r, true, false),
             3 => try pickerCreateOrCloneView(f, r, false, false),
-            5 => try pickerWorkspaceView(f, r),
+            m.workspace_tab => try pickerWorkspaceView(f, r, overlay.workspace.?),
             else => try pickerCreateOrCloneView(f, r, false, true),
         }
         return;
@@ -1565,7 +1616,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
         }
         input = try paintHeaderInput(c, search_id, rect(header.x + 50, header.y + 10, @max(100, header.w - 62), 32), query, s.local("Search…", "搜索…"), .search, false);
     } else {
-        try c.box(rect(r.x, header.bottom() - 1, r.w, 1 / c.scale), 0, pal.border_subtle);
+        try c.divider(rect(r.x, header.bottom() - 1, r.w, 1 / c.scale));
         const kbd = rect(header.right() - 46, header.y + (header.h - 22) / 2, 32, 22);
         try w.keycap(c, kbd, "Esc");
         if ((try c.control(w.childId(search_id, 1), kbd, true)).clicked) {
@@ -1621,7 +1672,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
     }
 
     // Footer with Go-parity keycap hints
-    try c.box(rect(r.x, footer.y, r.w, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(r.x, footer.y, r.w, 1 / c.scale));
     {
         const fcy = footer.y + footer.h / 2;
         var hx = footer.x + 12;
@@ -1671,7 +1722,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
         if (src_hl.alpha > 0.01 and !src_hl.r.isEmpty()) {
             const before_hl = c.scene.items.items.len;
             const hl_r = rect(area.x + src_hl.r.x, area.y + src_hl.r.y, src_hl.r.w, src_hl.r.h);
-            try paintGlassRowHighlight(c, hl_r, 8, src_hl.alpha);
+            try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 1, src_hl.alpha);
             const slice = c.scene.items.items[src_first..];
             std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - src_first);
         }
@@ -1764,7 +1815,7 @@ fn body(comptime kind: Kind, f: *m.Frame, r: w.Rect) !void {
     if (pal_hl.alpha > 0.01 and !pal_hl.r.isEmpty()) {
         const before_hl = c.scene.items.items.len;
         const hl_r = rect(area.x + pal_hl.r.x, area.y + pal_hl.r.y, pal_hl.r.w, pal_hl.r.h);
-        try paintGlassRowHighlight(c, hl_r, 8, pal_hl.alpha);
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 1, pal_hl.alpha);
         const slice = c.scene.items.items[rows_first..];
         std.mem.rotate(@TypeOf(slice[0]), slice, before_hl - rows_first);
     }
@@ -1780,4 +1831,159 @@ fn commandRow(c: *w.UiContext, item: Entry, row: w.Rect, selected: bool, hovered
     try c.icon(item.icon, rect(row.x + 8, row.y + 9.5, 15, 15), ic_ink);
     try c.labelWeight(row.inset(.{ .left = 32, .right = row.w * 0.25 }), item.label, 13, w.numericWeight(540), c.palette.text, false);
     try c.labelStyled(row.inset(.{ .left = row.w * 0.75, .right = 8 }), item.detail, .{ .px = 11, .align_x = .right, .color = c.palette.text_muted });
+}
+
+const PickerTest = struct {
+    s: *m.SettingsState,
+    created: usize = 0,
+    updated: usize = 0,
+    imported: usize = 0,
+
+    fn paint(c: *w.UiContext, r: w.Rect) !void {
+        const self: *PickerTest = @ptrCast(@alignCast(c.user_data.?));
+        for (try paintProjectPicker(c, r, self.s)) |action| switch (action) {
+            .workspace_create => |v| {
+                try std.testing.expectEqualStrings("Kit", v.name);
+                self.created += v.folders.len;
+            },
+            .workspace_update => |v| {
+                try std.testing.expectEqualStrings("existing", v.project_id);
+                self.updated += v.folders.len;
+            },
+            .project_import_path => self.imported += 1,
+            else => return error.UnexpectedPickerAction,
+        };
+    }
+
+    fn bounds(t: *ui.tester.Tester, key: u64) !w.Rect {
+        for (t.ctx.layout.hitRegions()) |hit| if (hit.id == key) {
+            const visible = hit.rect.intersect(hit.clip);
+            try std.testing.expect(!visible.isEmpty());
+            try std.testing.expectApproxEqAbs(hit.rect.h, visible.h, 0.1);
+            return visible;
+        };
+        return error.MissingPickerControl;
+    }
+
+    fn click(t: *ui.tester.Tester, key: u64) !void {
+        const r = try bounds(t, key);
+        const x = r.x + r.w / 2;
+        const y = r.y + r.h / 2;
+        try std.testing.expectEqual(key, t.hitIdAt(x, y).?);
+        try t.click(x, y);
+        try t.advance(16);
+        try t.advance(250);
+    }
+};
+
+test "workspace picker uses local browsing and preserves the draft on submit, back and Escape" {
+    const check = std.testing;
+    const t = try ui.tester.Tester.init(check.allocator, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var s = m.SettingsState.init(check.allocator);
+    defer s.deinit();
+    var host = PickerTest{ .s = &s };
+    t.setView(PickerTest.paint, &host);
+    var tmp = check.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(check.io, ".", check.allocator);
+    defer check.allocator.free(path);
+    s.data.projects = &.{.{ .Name = "Kit", .Path = path }};
+    try s.showWorkspaceModal(null);
+    try t.frame();
+    try check.expectEqual(m.id("picker.ws.name"), t.ctx.layout.focused.?);
+    try t.textInput("Kit");
+    try t.advance(16);
+    try PickerTest.click(t, m.id("picker.ws.add_folder"));
+    try check.expectEqual(m.workspace_folder_tab, s.picker_tab);
+    try check.expectEqual(m.id("picker.import.path"), t.ctx.layout.focused.?);
+    const ed = try s.editor(m.id("picker.import.path"), "", false);
+    try ed.setText(path);
+    try t.advance(16);
+    try PickerTest.click(t, m.id("picker.import.submit"));
+    try check.expect(s.picker.open and s.picker_tab == m.workspace_tab);
+    try check.expectEqual(1, s.ws_folders.items.len);
+    try check.expectEqualStrings(path, s.ws_folders.items[0].path);
+    try check.expectEqual(m.id("picker.ws.add_folder"), t.ctx.layout.focused.?);
+    try PickerTest.click(t, m.id("picker.ws.add_folder"));
+    try PickerTest.click(t, m.id("picker.back"));
+    try PickerTest.click(t, m.id("picker.ws.add_folder"));
+    try t.keyDown(.escape, .{});
+    try t.advance(16);
+    try t.advance(250);
+    try check.expect(s.picker.open and s.picker_tab == m.workspace_tab);
+    try check.expectEqualStrings("Kit", (try s.editor(m.id("picker.ws.name"), "", false)).text());
+    try check.expectEqual(0, host.imported);
+    try PickerTest.click(t, m.id("picker.ws.save"));
+    try check.expectEqual(1, host.created);
+
+    try s.showWorkspaceModal(.{ .ID = "existing", .Kind = "workspace", .Name = "Original", .Folders = &.{.{ .Alias = "Original", .Path = path }} });
+    try t.advance(250);
+    try PickerTest.click(t, m.id("picker.ws.add_folder"));
+    try ed.setText(path);
+    try t.keyDown(.enter, .{});
+    try t.advance(16);
+    try t.advance(250);
+    try check.expectEqual(1, s.ws_folders.items.len);
+    try check.expectEqualStrings("Original", s.ws_folders.items[0].alias);
+    try PickerTest.click(t, m.id("picker.ws.save"));
+    try check.expectEqual(1, host.updated);
+    try check.expectEqual(0, host.imported);
+
+    try s.showProjectPicker();
+    s.picker_tab = 1;
+    try ed.setText(path);
+    try t.advance(250);
+    try PickerTest.click(t, m.id("picker.import.submit"));
+    try check.expectEqual(1, host.imported);
+    try check.expect(!s.picker.open);
+}
+
+test "workspace layout fits whole rows and keeps wrapped project buttons reachable at minimum size" {
+    const check = std.testing;
+    const t = try ui.tester.Tester.init(check.allocator, 740, 560, false);
+    defer t.deinit();
+    t.ctx.scheduler.reduce_motion = true;
+    var s = m.SettingsState.init(check.allocator);
+    defer s.deinit();
+    var host = PickerTest{ .s = &s };
+    t.setView(PickerTest.paint, &host);
+    var projects: [14]m.protocol.Project = undefined;
+    for (&projects, 0..) |*pr, i| {
+        pr.* = .{ .Name = "Long project name 组件库", .Path = if (i == projects.len - 1) "/last" else "/project" };
+    }
+    projects[0].Archived = true;
+    projects[1].Kind = "workspace";
+    projects[2].Path = "";
+    s.data.projects = &projects;
+    try s.showWorkspaceModal(null);
+    try s.addWorkspaceFolder("zui", "/code/zui");
+    try s.addWorkspaceFolder("zui-kit", "/code/zui-kit");
+    try t.frame();
+    const view = try PickerTest.bounds(t, m.id("picker.ws.list"));
+    try check.expectEqual(s.ws_scroll.height, view.h);
+    _ = try PickerTest.bounds(t, w.childId(m.id("picker.ws.rm"), 1));
+    const quick = try PickerTest.bounds(t, m.id("picker.ws.projects"));
+    try check.expect(s.ws_quick_scroll.height > quick.h);
+    try check.expect(quick.bottom() <= (try PickerTest.bounds(t, m.id("picker.ws.cancel"))).y);
+    for (0..3) |i| try check.expectError(error.MissingPickerControl, PickerTest.bounds(t, w.childId(m.id("picker.ws.quick"), i)));
+    const first = try PickerTest.bounds(t, w.childId(m.id("picker.ws.quick"), 3));
+    try check.expect(first.w >= try textWidth(t.ctx, projects[3].Name, 12, w.numericWeight(560)) + 41);
+    try t.trackpad(first.x + 4, first.y + 4, 1000);
+    try t.advance(16);
+    try PickerTest.click(t, w.childId(m.id("picker.ws.quick"), projects.len - 1));
+    try check.expectEqualStrings("/last", s.ws_folders.items[2].path);
+    try PickerTest.click(t, w.childId(m.id("picker.ws.rm"), 2));
+    try check.expectEqual(2, s.ws_folders.items.len);
+    try check.expectEqual(0, s.ws_scroll.offset);
+    for (0..8) |i| {
+        var buf: [32]u8 = undefined;
+        try s.addWorkspaceFolder("", try std.fmt.bufPrint(&buf, "/code/folder-{d}", .{i}));
+    }
+    try t.advance(16);
+    try check.expect(s.ws_scroll.offset > 0);
+    try PickerTest.click(t, w.childId(m.id("picker.ws.rm"), 9));
+    _ = try PickerTest.bounds(t, w.childId(m.id("picker.ws.rm"), 8));
+    try check.expectEqual(s.ws_scroll.height - (try PickerTest.bounds(t, m.id("picker.ws.list"))).h, s.ws_scroll.offset);
 }

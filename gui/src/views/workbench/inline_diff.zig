@@ -163,7 +163,7 @@ pub fn paintFile(f: *b.Frame, key: u64, r: b.R, file: FileChange, max_lines: usi
     try c.scene.pushClip(c.pixels(frame.inset(.all(1))), 9 * c.scale);
     defer c.scene.popClip() catch unreachable;
     try c.box(rect(frame.x + 1, frame.y + 1, frame.w - 2, 30), 0, if (c.palette.dark) b.ui.theme.mix(c.palette.panel_opaque, white, 0.05) else b.ui.theme.hex(0xF7F7F8));
-    try c.box(rect(frame.x + 1, frame.y + 31, frame.w - 2, 1), 0, rim);
+    try c.divider(rect(frame.x + 1, frame.y + 31, frame.w - 2, 1));
     var right = frame.right() - 10;
     if (file.diff.len != 0) {
         const copy = rect(right - 22, r.y + 5, 22, 22);

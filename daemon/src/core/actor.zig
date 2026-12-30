@@ -34,6 +34,7 @@ const TailnetManager = @import("../tailnet/manager.zig");
 const err_detail = @import("rpc/err_detail.zig");
 const app_proxy = @import("../net/proxy.zig");
 const task_life = @import("task_life.zig");
+const agentic = @import("agentic.zig");
 const bot_dispatch = @import("../bot/dispatch.zig");
 const Allocator = std.mem.Allocator;
 
@@ -50,6 +51,12 @@ pub const ThreadLease = struct {
     bot_dispatch: bool = false,
     /// Borrowed from run.promote only while awaiting an OpenCode acknowledgement.
     promoting_id: []const u8 = "",
+    workspace_binding: [64]u8 = @splat(0),
+    workspace_path: [64]u8 = @splat(0),
+
+    pub fn binding(self: *const ThreadLease) []const u8 {
+        return if (self.workspace_binding[0] == 0) "" else &self.workspace_binding;
+    }
 
     pub fn deinit(self: *ThreadLease, a: Allocator) void {
         a.free(self.run_id);
@@ -111,6 +118,9 @@ pub const Daemon = struct {
     /// The global single-threaded Io uses Allocator.failing and cannot spawn processes;
     /// all spawns share `workspace.sharedProcIo()` so Windows `process_spawn_mutex` is unified.
     data_dir: []u8,
+    /// Read under actor_mu. New allocations also verify this durable revision
+    /// just before publication, outside the actor.
+    agenticfs: shared.protocol.AgenticFSControl = .{},
     version: []const u8,
     build_id: []u8,
     self_exe: []u8,
@@ -128,6 +138,9 @@ pub const Daemon = struct {
     actor_mu: std.Io.Mutex = .init, // serializes Core Actor execution cleanly across I/O reader threads
     storage_mu: std.Io.Mutex = .init, // one maintenance pass at a time, always acquired before actor_mu
     event_cv: std.Io.Condition = .init,
+    /// Existing desktop long polls double as a liveness check. A daemon can
+    /// outlive its window and continue serving headless browser tools.
+    last_gui_poll_ms: std.atomic.Value(i64) = .init(-1),
     stopping: std.atomic.Value(bool) = .init(false),
     draining: std.atomic.Value(bool) = .init(false),
     active_runs: std.atomic.Value(i64) = .init(0),
@@ -216,6 +229,7 @@ pub const Daemon = struct {
         self.auth_mgr.setNotify(self, onRuntimeAuthChanged);
         cua.setNotify(self, onComputerInstallFinished);
         auth_probe.detachLegacyCodexAuthHardlinks(a, dir_copy);
+        agentic.reconcile(self) catch |err| std.log.warn("agenticFS startup recovery: {s}", .{@errorName(err)});
         return self;
     }
 
@@ -381,7 +395,7 @@ pub const Daemon = struct {
         if (trimmed.len < 2 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') {
             return a.dupe(u8, self.settings_json);
         }
-        const codex_auth = auth_probe.codexAuthJsonAlloc(a, trimmed) catch return a.dupe(u8, trimmed);
+        const codex_auth = auth_probe.codexAuthJsonAlloc(a, trimmed) catch try a.dupe(u8, "null");
         defer a.free(codex_auth);
         const proxy_status = app_proxy.statusJsonAlloc(a) catch try a.dupe(u8, "null");
         defer a.free(proxy_status);
@@ -391,10 +405,13 @@ pub const Daemon = struct {
         const previews = rt_preview.previewsMapJsonAlloc(a, &ids, trimmed, self.probe_json) catch try a.dupe(u8, "{}");
         defer a.free(previews);
         const body = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
-        if (body.len == 0) {
-            return std.fmt.allocPrint(a, "{{\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ previews, codex_auth, proxy_status });
-        }
-        return std.fmt.allocPrint(a, "{{{s},\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{ body, previews, codex_auth, proxy_status });
+        // This read-only projection lives outside "settings". Saving unrelated
+        // preferences, even from an older GUI, cannot roll back the switch.
+        const control = try std.json.Stringify.valueAlloc(a, self.agenticfs, .{});
+        defer a.free(control);
+        return std.fmt.allocPrint(a, "{{{s}{s}\"agenticfs\":{s},\"previews\":{s},\"codex_auth\":{s},\"proxy_status\":{s}}}", .{
+            body, if (body.len == 0) @as([]const u8, "") else ",", control, previews, codex_auth, proxy_status,
+        });
     }
 
     pub fn deinit(self: *Daemon) void {
@@ -787,6 +804,7 @@ pub const Daemon = struct {
     }
 
     fn deliverSteerLocked(self: *Daemon, thread_id: []const u8, lease: ThreadLease, queued_id: ?[]const u8, text: []const u8, attachments: []const rt_core.OwnedAttachment, structured: bool) !SteerEntry {
+        if (!self.pty.bindings.current(thread_id, lease.binding())) return error.StaleWorkspaceBinding;
         const io = std.Io.Threaded.global_single_threaded.io();
         const prompt = try session_context.expandLocked(self.allocator, &self.store, thread_id, text, 0);
         defer if (prompt) |owned| self.allocator.free(owned);
@@ -1332,6 +1350,7 @@ pub const Daemon = struct {
         try appendAttachmentsField(a, &rb, &f, attachments);
         try rb.fieldString(a, &f, "ProviderID", jsonGetStr(thread, "ProviderID"));
         try rb.fieldString(a, &f, "State", "queued");
+        try rb.fieldString(a, &f, "WorkspaceToken", jsonGetStr(thread, "WorkspaceToken"));
         try rb.fieldInt(a, &f, "Epoch", @as(i64, 0));
         try rb.fieldString(a, &f, "CreatedAt", created_at);
         try rb.endObject(a);
@@ -1360,6 +1379,11 @@ pub const Daemon = struct {
         const t_obj = t_parsed.value.object;
         const proj_id = jsonGetStr(t_obj, "ProjectID");
         const worktree_str = jsonGetStr(t_obj, "Worktree");
+        const workspace_token = jsonGetStr(t_obj, "WorkspaceToken");
+        if (!self.pty.bindings.current(thread_id, workspace_token)) return error.StaleWorkspaceBinding;
+        if (queued) |q| if (!std.mem.eql(u8, jsonGetStr(q, "WorkspaceToken"), workspace_token)) return error.StaleWorkspaceBinding;
+        const logical = std.mem.eql(u8, jsonGetStr(t_obj, "WorkspaceMode"), "agenticfs");
+        if (logical and workspace_token.len == 0) return error.MissingWorkspaceBinding;
         const rt = jsonGetStr(t_obj, "Runtime");
         const model = jsonGetStr(t_obj, "Model");
         const effort = try effort_levels.resolve(a, self.probe_json, rt, model, jsonGetStr(t_obj, "Effort"));
@@ -1368,11 +1392,12 @@ pub const Daemon = struct {
         const perm = if (bot_id.len > 0 and !std.mem.eql(u8, saved_permission, "plan")) "approval-required" else saved_permission;
         const tier = jsonGetStr(t_obj, "ServiceTier");
         const prov_id = jsonGetStr(t_obj, "ProviderID");
-        const cwd_opt = if (worktree_str.len > 0)
+        const cwd_opt = if (logical) null else if (worktree_str.len > 0)
             try a.dupe(u8, worktree_str)
         else
             try self.store.resolveWorkspaceDirAlloc(proj_id, thread_id);
         defer if (cwd_opt) |d| a.free(d);
+        try self.pty.requireDirectory(cwd_opt orelse worktree_str);
 
         const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
         defer a.free(iso_now);
@@ -1406,6 +1431,8 @@ pub const Daemon = struct {
                 .epoch = epoch,
                 .has_live_worker = spawn_worker,
                 .bot_dispatch = bot_id.len > 0,
+                .workspace_path = @import("../agenticfs/path.zig").leaseKey(cwd_opt orelse worktree_str),
+                .workspace_binding = if (workspace_token.len == 64) workspace_token[0..64].* else @splat(0),
             });
         }
         errdefer _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
@@ -1418,6 +1445,7 @@ pub const Daemon = struct {
         try rrb.fieldString(a, &rf, "ID", run_id);
         try rrb.fieldString(a, &rf, "ThreadID", thread_id);
         try rrb.fieldString(a, &rf, "Kind", "agent");
+        if (workspace_token.len > 0) try rrb.fieldString(a, &rf, "WorkspaceID", jsonGetStr(t_obj, "WorkspaceID"));
         try rrb.fieldString(a, &rf, "Runtime", effective_rt);
         if (bot_id.len > 0) try rrb.fieldString(a, &rf, "BotID", bot_id);
         if (model.len > 0) try rrb.fieldString(a, &rf, "Model", model);
@@ -1504,6 +1532,7 @@ pub const Daemon = struct {
                 .role = try a.dupe(u8, jsonGetStr(t_obj, "Role")),
                 .provider_id = try a.dupe(u8, prov_id),
                 .cwd = try a.dupe(u8, cwd_opt orelse ""),
+                .workspace_token = try a.dupe(u8, workspace_token),
                 .prompt = prompt_text,
                 .user_offset = prompt_text.len - text.len,
                 .attachments = try dupeOwnedAttachmentsAlloc(a, attachments),
@@ -1706,6 +1735,10 @@ pub const Daemon = struct {
             const q_input = jsonGetStr(obj, "Input");
             const q_created = jsonGetStr(obj, "CreatedAt");
             if (std.mem.eql(u8, jsonGetStr(obj, "Kind"), "check")) {
+                if (!self.pty.bindings.current(thread_id, jsonGetStr(obj, "WorkspaceToken"))) {
+                    try self.failQueuedRunLocked(thread_id, q_id, &parsed, "StaleWorkspaceBinding");
+                    continue;
+                }
                 task_life.startQueuedCheckLocked(self, thread_id, q_id, q_input, q_created) catch |err| {
                     const detail = try std.fmt.allocPrint(parsed.arena.allocator(), "Could not start the verification command: {s}", .{@errorName(err)});
                     try self.failQueuedRunLocked(thread_id, q_id, &parsed, detail);
@@ -2280,6 +2313,7 @@ pub const Daemon = struct {
             "updater.status",
             "browser.status",
             "browser.state",
+            "browser.visible",
             "browser.bookmarks",
             "browser.history",
             "browser.downloads",
@@ -2569,10 +2603,11 @@ pub const Daemon = struct {
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
         if (std.mem.eql(u8, method, "terminal.input")) {
-            const P = struct { ThreadID: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
+            const P = struct { ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "", input: []const u8 = "", pane: u32 = 0 };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            var route_buf: [64]u8 = undefined;
+            const term_id = try self.pty.bindings.resolve(p.value.ThreadID, p.value.WorkspaceToken, &route_buf);
             const sess = try self.pty.retainPaneChecked(.thread, term_id, p.value.pane);
             defer sess.release();
             if (p.value.input.len > 0) {
@@ -2608,12 +2643,14 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "terminal.resize")) {
             const P = struct {
                 ThreadID: []const u8 = "",
+                WorkspaceToken: []const u8 = "",
                 size: struct { Cols: u16 = 80, Rows: u16 = 24 } = .{},
                 pane: u32 = 0,
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            var route_buf: [64]u8 = undefined;
+            const term_id = try self.pty.bindings.resolve(p.value.ThreadID, p.value.WorkspaceToken, &route_buf);
             // Go bounds: columns 1..500, rows 1..200 (contract amendment 1).
             if (!resizeInBounds(p.value.size.Cols, p.value.size.Rows)) return error.InvalidParams;
             // An unknown terminal keeps the old reply (true). An unknown pane fails.
@@ -2630,6 +2667,7 @@ pub const Daemon = struct {
             // Split panes (docs/terminal-panes.md). Every reply is the layout state.
             const P = struct {
                 ThreadID: []const u8 = "",
+                WorkspaceToken: []const u8 = "",
                 block_id: []const u8 = "",
                 pane: u32 = 0,
                 split: u32 = 0,
@@ -2639,13 +2677,14 @@ pub const Daemon = struct {
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
+            var route_buf: [64]u8 = undefined;
             const key = switch (pm.kind) {
                 .cli => p.value.block_id,
-                .thread => if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__",
+                .thread => try self.pty.bindings.resolve(p.value.ThreadID, p.value.WorkspaceToken, &route_buf),
             };
             const body = switch (pm.op) {
                 .layout => try self.pty.paneLayoutJsonAlloc(a, pm.kind, key),
-                .split => try self.pty.splitPane(a, pm.kind, key, p.value.pane, p.value.vertical or p.value.Vertical),
+                .split => try self.pty.splitPane(a, pm.kind, key, p.value.ThreadID, p.value.pane, p.value.vertical or p.value.Vertical),
                 .close_pane => try self.pty.closePane(a, pm.kind, key, p.value.pane),
                 .focus => try self.pty.focusPane(a, pm.kind, key, p.value.pane),
                 .ratio => try self.pty.setPaneRatio(a, pm.kind, key, p.value.split, p.value.ratio orelse return error.InvalidParams),
@@ -2976,6 +3015,15 @@ pub const Daemon = struct {
             defer if (ext_snap) |s| a.free(s);
             return .{ .codec = .json, .body = try ext.getStateJsonAlloc(a, self.data_dir, ext_snap, null, params_json) };
         }
+        const views = @import("agentic_files.zig");
+        var view_arena = std.heap.ArenaAllocator.init(a);
+        defer view_arena.deinit();
+        var view_guard: ?@import("../agenticfs/mod.zig").Project = null;
+        defer if (view_guard) |p| p.close();
+        if (views.relevant(method)) {
+            if (try views.route(self, view_arena.allocator(), method, command_id, params_json, &view_guard)) |body|
+                return .{ .codec = .json, .body = body };
+        }
         if (std.mem.eql(u8, method, "changes")) {
             const P = struct { ProjectID: []const u8 = "", ThreadID: []const u8 = "", Path: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len == 0 or std.mem.eql(u8, params_json, "null")) "{}" else params_json);
@@ -3207,6 +3255,13 @@ pub const Daemon = struct {
             }
         }
 
+        // Internal sends already run under the actor with a selected thread.
+        // External clients must name the binding they saw before sending.
+        if (std.mem.eql(u8, method, "run.send")) {
+            const request = try shared.protocol.parse(struct { ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "" }, a, params_json);
+            defer request.deinit();
+            if (!self.pty.bindings.current(request.value.ThreadID, request.value.WorkspaceToken)) return error.StaleWorkspaceBinding;
+        }
         const result = try self.handleCoreLocked(method, command_id, params_json, is_v2);
 
         if (use_receipt and result.codec == .json) {
@@ -3256,6 +3311,10 @@ pub const Daemon = struct {
                     defer p.deinit();
                     after = p.value.After;
                     wait_ms = @max(0, @min(p.value.WaitMillis, 4000));
+                    if (std.mem.eql(u8, p.value.ClientKind, "gui")) {
+                        const clock = std.Io.Threaded.global_single_threaded.io();
+                        self.last_gui_poll_ms.store(@intCast(std.Io.Clock.awake.now(clock).toMilliseconds()), .monotonic);
+                    }
                 } else |_| {}
             }
             const io = std.Io.Threaded.global_single_threaded.io();
@@ -3388,7 +3447,7 @@ pub const Daemon = struct {
                 if (p.value.DefaultEffort) |v| try parsed.value.object.put(arena, "DefaultEffort", .{ .string = try arena.dupe(u8, v) });
                 if (p.value.DefaultServiceTier) |v| try parsed.value.object.put(arena, "DefaultServiceTier", .{ .string = try arena.dupe(u8, v) });
             }
-            if (p.value.WorkspaceMode) |v| try parsed.value.object.put(arena, "WorkspaceMode", .{ .string = try arena.dupe(u8, v) });
+            if (p.value.WorkspaceMode) |v| try parsed.value.object.put(arena, "WorkspaceMode", .{ .string = try arena.dupe(u8, shared.protocol.projectWorkspaceMode(v)) });
             const updated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
             try self.store.updateProjectJson(p.value.ProjectID, updated);
             _ = try self.store.emitEvent("ProjectUpdated", "core", "", "", 0, null);
@@ -3569,9 +3628,6 @@ pub const Daemon = struct {
             const proj_obj = pp.value.object;
 
             const proj_name = jsonGetStr(proj_obj, "Name");
-            const proj_path = jsonGetStr(proj_obj, "Path");
-            const proj_git_root = jsonGetStr(proj_obj, "GitRoot");
-            const proj_branch = jsonGetStr(proj_obj, "Branch");
             const proj_commit = jsonGetStr(proj_obj, "BaseCommit");
             const cfg = try config_store.runtimes.resolve(pp.arena.allocator(), self.settings_json, pp.value, raw_rt);
             const rt = cfg.runtime;
@@ -3647,17 +3703,9 @@ pub const Daemon = struct {
             }
             const tid = tid_buf[0..24];
 
-            // Prepare workspace (local vs real `git worktree add -b kephal/<tid>`)
-            const ws = try workspace.prepareThreadWorkspaceAlloc(
-                a,
-                self.data_dir,
-                proj_path,
-                proj_git_root,
-                proj_branch,
-                proj_commit,
-                eff_ws_mode,
-                tid,
-            );
+            const parent_token = jsonGetStr(p_obj, "ParentWorkspaceToken");
+            const allocation = try agentic.prepareLocked(self, a, pp.arena.allocator(), proj_obj, tid, raw_parent, eff_ws_mode, proj_commit, if (parent_token.len > 0) parent_token else null);
+            const ws = allocation.ws;
             defer ws.deinit(a);
 
             const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
@@ -3687,6 +3735,7 @@ pub const Daemon = struct {
             if (final_tier.len > 0) try rb.fieldString(a, &f, "ServiceTier", final_tier);
             if (orch_json) |oj| try rb.fieldRaw(a, &f, "Orchestrator", oj);
             if (ws.workspace_mode.len > 0) try rb.fieldString(a, &f, "WorkspaceMode", ws.workspace_mode);
+            try allocation.fields(&rb, a, &f);
             try rb.fieldString(a, &f, "StorageTier", "warm");
             try rb.fieldString(a, &f, "LastActiveAt", iso_now);
             try rb.endObject(a);
@@ -3695,6 +3744,7 @@ pub const Daemon = struct {
 
             const seq = try self.store.emitEvent("ThreadCreated", "host", tid, "", 0, null);
             try self.store.upsertThread(tid, proj_id, ws.worktree, seq, "warm", iso_now, t_json, t_json);
+            try allocation.publishLocked(self, tid);
             // A transaction owner (Bot dispatch) publishes after COMMIT.
             if (@import("../c_libs.zig").sqlite.sqlite3_get_autocommit(self.store.db) != 0) {
                 self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
@@ -3712,7 +3762,7 @@ pub const Daemon = struct {
             if (self.thread_leases.contains(p.value.ThreadID)) return error.ThreadRunning;
             try self.store.deleteThread(p.value.ThreadID);
             @import("../cua/driver_mcp.zig").closeSession(p.value.ThreadID);
-            _ = self.pty.closeSession(p.value.ThreadID);
+            self.pty.closeThreadTerminals(p.value.ThreadID);
             deleteThreadLockFile(a, self.data_dir, p.value.ThreadID);
             const seq = try self.store.emitEvent("ThreadDeleted", "host", p.value.ThreadID, "", 0, null);
             self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
@@ -3848,6 +3898,7 @@ pub const Daemon = struct {
 
         if (std.mem.eql(u8, method, "run.steer")) {
             const P = struct {
+                WorkspaceToken: []const u8 = "",
                 RunID: []const u8 = "",
                 ThreadID: []const u8 = "",
                 Text: []const u8 = "",
@@ -3885,6 +3936,7 @@ pub const Daemon = struct {
             if (target_thread.len == 0) return error.Conflict;
 
             const lease = self.thread_leases.get(target_thread) orelse return error.Conflict;
+            if (!std.mem.eql(u8, lease.binding(), p.value.WorkspaceToken)) return error.StaleWorkspaceBinding;
             if (lease.cancelling) return error.Conflict;
             if (target_run_id.len > 0 and !std.mem.eql(u8, target_run_id, lease.run_id)) return error.Conflict;
             target_run_id = lease.run_id;
@@ -4432,6 +4484,7 @@ pub const Daemon = struct {
             defer p.deinit();
             const root_dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse return error.WorkspaceNotFound;
             defer a.free(root_dir);
+            try self.pty.requireDirectory(root_dir);
             const new_dig = try workspace.saveFileChecked(a, root_dir, p.value.Path, p.value.Digest, p.value.Text);
             _ = self.store.emitEvent("FileSaved", "core", p.value.ThreadID, "", 0, null) catch {};
             task_life.staleForThreadLocked(self, p.value.ThreadID);
@@ -4454,6 +4507,7 @@ pub const Daemon = struct {
             defer p.deinit();
             const root_dir = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, p.value.ThreadID)) orelse return error.WorkspaceNotFound;
             defer a.free(root_dir);
+            try self.pty.requireDirectory(root_dir);
             try workspace.deletePathJailed(a, root_dir, p.value.Path);
             _ = self.store.emitEvent("FileDeleted", "core", p.value.ThreadID, "", 0, null) catch {};
             task_life.staleForThreadLocked(self, p.value.ThreadID);
@@ -4574,27 +4628,32 @@ pub const Daemon = struct {
         if (std.mem.eql(u8, method, "terminal.attach")) {
             const P = struct {
                 ThreadID: []const u8 = "",
+                WorkspaceToken: []const u8 = "",
                 ProjectID: []const u8 = "",
                 Reopen: bool = true,
                 size: struct { Cols: u16 = 0, Rows: u16 = 0 } = .{},
             };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
-            const cwd = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, term_id)) orelse
-                (if (p.value.ProjectID.len == 0 and !std.mem.eql(u8, term_id, "__global__"))
-                    try self.store.resolveWorkspaceDirAlloc(term_id, "")
+            var route_buf: [64]u8 = undefined;
+            const term_id = try self.pty.bindings.resolve(p.value.ThreadID, p.value.WorkspaceToken, &route_buf);
+            const thread_key = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            const cwd = (try self.store.resolveWorkspaceDirAlloc(p.value.ProjectID, thread_key)) orelse
+                (if (p.value.ProjectID.len == 0 and !std.mem.eql(u8, thread_key, "__global__"))
+                    try self.store.resolveWorkspaceDirAlloc(thread_key, "")
                 else
                     null);
             defer if (cwd) |d| a.free(d);
-            try self.pty.attachThreadTerminal(term_id, cwd orelse "", p.value.size.Cols, p.value.size.Rows, p.value.Reopen);
+            if (p.value.WorkspaceToken.len != 0 and (cwd == null or cwd.?.len == 0)) return error.WorkspaceNeedsActivation;
+            try self.pty.attachThreadTerminal(term_id, thread_key, cwd orelse "", p.value.size.Cols, p.value.size.Rows, p.value.Reopen);
             return .{ .codec = .json, .body = try a.dupe(u8, "{\"Protocol\":1}") };
         }
         if (std.mem.eql(u8, method, "terminal.stop")) {
-            const P = struct { ThreadID: []const u8 = "" };
+            const P = struct { ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "" };
             const p = try shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}");
             defer p.deinit();
-            const term_id = if (p.value.ThreadID.len > 0) p.value.ThreadID else "__global__";
+            var route_buf: [64]u8 = undefined;
+            const term_id = try self.pty.bindings.resolve(p.value.ThreadID, p.value.WorkspaceToken, &route_buf);
             _ = self.pty.closeSession(term_id);
             return .{ .codec = .json, .body = try a.dupe(u8, "true") };
         }
@@ -4817,7 +4876,7 @@ pub const Daemon = struct {
         const a = self.allocator;
         const io = std.Io.Threaded.global_single_threaded.io();
         const is_cli = std.mem.eql(u8, method, "cli.pty.stream");
-        const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", after: i64 = 0, pane: u32 = 0 };
+        const P = struct { block_id: []const u8 = "", ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "", after: i64 = 0, pane: u32 = 0 };
         const parsed = shared.protocol.parse(P, a, if (params_json.len > 0 and !std.mem.eql(u8, params_json, "null")) params_json else "{}") catch {
             const err_json = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
                 .version = 1,
@@ -4830,7 +4889,17 @@ pub const Daemon = struct {
         };
         defer parsed.deinit();
 
-        const term_id = if (parsed.value.ThreadID.len > 0) parsed.value.ThreadID else "__global__";
+        var route_buf: [64]u8 = undefined;
+        const term_id = if (is_cli) "" else self.pty.bindings.resolve(parsed.value.ThreadID, parsed.value.WorkspaceToken, &route_buf) catch {
+            const raw = std.json.Stringify.valueAlloc(a, shared.protocol.V1Response{
+                .version = 1,
+                .request_id = request_id,
+                .@"error" = .{ .code = "stale_workspace_binding", .message = "StaleWorkspaceBinding" },
+            }, .{}) catch return;
+            defer a.free(raw);
+            ctx.conn.writeV1Frame(a, raw) catch {};
+            return;
+        };
         // One stream per pane. pane 0 means the first pane that exists (docs/terminal-panes.md).
         const sess = (if (is_cli)
             self.pty.retainPane(.cli, parsed.value.block_id, parsed.value.pane, .stream)
@@ -4861,6 +4930,7 @@ pub const Daemon = struct {
             // The wait also ends on a layout change, so the heartbeat update is prompt.
             const delta = sess.readDeltaPaneAlloc(a, cursor, wait_ms, last_layout_rev) catch break;
             defer a.free(delta.bytes);
+            if (!is_cli and !self.pty.bindings.current(parsed.value.ThreadID, parsed.value.WorkspaceToken)) break;
             const meta = sess.probeAndSnapshotMetaAlloc(a, !sent_initial) catch break;
             defer meta.deinit(a);
 

@@ -1,0 +1,67 @@
+name: macOS queue
+on:
+  workflow_call:
+
+permissions:
+  actions: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      expired: ${{ steps.queue.outputs.expired }}
+    steps:
+      # timeout-minutes on the Mac itself only starts after a runner accepts it.
+      # The jobs API needs no access to repository administration or PR code.
+      - id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100"
+          # Measure the Mac job's own queue age, even if this observer
+          # started late. Allow extra time for API errors and confirmation.
+          queue_seconds=300
+          stop=$(( $(date +%s) + queue_seconds + 90 ))
+          confirmations=0
+          while (( $(date +%s) < stop )); do
+            state="$(timeout 10 gh api "$path" --jq '
+              .jobs[] | select(.labels | index("macos-15")) |
+              if .status == "completed" or .status == "in_progress" or
+                 (.runner_id // 0) != 0 or (.runner_name // "") != "" or
+                 (.steps | length) > 0 then "claimed"
+              elif .status == "queued" or .status == "pending" or
+                   .status == "requested" or .status == "waiting" then
+                (.created_at | fromdateiso8601)
+              else "unknown" end
+            ')" || state=unknown
+            if [[ "$state" == claimed ]]; then
+              echo "A hosted Mac accepted the job or it has already finished."
+              exit 0
+            fi
+            # Never displace a job on a missing, ambiguous or stale response.
+            if [[ "$state" =~ ^[0-9]+$ ]] && (( $(date +%s) - state >= queue_seconds )); then
+              confirmations=$((confirmations + 1))
+              if (( confirmations == 2 )); then
+                echo "expired=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              confirmations=0
+            fi
+            sleep 5
+          done
+          echo "::warning::Hosted queue status unavailable. Leaving the Mac job untouched."
+
+  expire:
+    needs: watch
+    if: needs.watch.outputs.expired == 'true'
+    # Displace just this unassigned Mac. The default-branch workflow_run
+    # handler retries the Mac job on Namespace after this attempt.
+    concurrency:
+      group: macos-hosted-${{ github.run_id }}-${{ github.run_attempt }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "No hosted Mac after 5 minutes. Request namespace-profile-vk-mac through the retry workflow."

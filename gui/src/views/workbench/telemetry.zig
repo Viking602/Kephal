@@ -121,7 +121,14 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
     if (root != .object) return null;
     const f = Fields{ .root = root, .usage = root.object.get("usage") orelse .null };
     const read = f.count(&.{ "cache_read_tokens", "cacheReadTokens", "cachedReadTokens", "cache_read_input_tokens", "cached_input_tokens", "cachedInputTokens", "cached_tokens" });
-    const write = f.count(&.{ "cache_write_tokens", "cacheWriteTokens", "cachedWriteTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens" });
+    const write = f.count(&.{ "cache_write_tokens", "cacheWriteTokens", "cachedWriteTokens", "cacheWriteInputTokens", "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens" });
+    // Raw app-server inputTokens includes cache traffic. Kephal's own
+    // input_tokens and the legacy cacheReadTokens payload already split it.
+    const input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" });
+    const included = if (std.ascii.eqlIgnoreCase(runtime, "codex") and f.get(&.{"input_tokens"}) == .null and f.get(&.{"inputTokens"}) != .null)
+        f.count(&.{"cachedInputTokens"}) +| f.count(&.{"cacheWriteInputTokens"})
+    else
+        0;
     const known = f.get(&.{ "cache_known", "cacheKnown" });
     const est = f.get(&.{"estimated"});
     const tps = f.get(&.{ "tok_per_sec", "tokens_per_sec", "tokPerSec", "tokensPerSec" });
@@ -139,7 +146,7 @@ fn usageFromObject(root: Value, runtime: []const u8) ?Usage {
     const scope = rates.Scope.resolve(runtime, if (tag == .string) tag.string else "", known != .null);
     const m = Usage{
         .total = f.count(&.{ "total_tokens", "totalTokens" }),
-        .input = f.count(&.{ "input_tokens", "inputTokens", "prompt_tokens", "promptTokens" }),
+        .input = @max(input, included) - included,
         .output = output,
         .read = read,
         .write = write,
@@ -273,11 +280,12 @@ pub const Cache = struct {
 
 pub fn measure(f: *b.Frame) !SessionTelemetry {
     const window = try modelWindow(f);
+    const live = b.isAnimatingRun(f, f.run);
     const key = Cache.Key{
         .revision = f.store.generation,
         .thread = b.keyId(b.id("telemetry.thread"), f.thread.ID),
         .run = if (f.run) |r| b.keyId(b.id("telemetry.run"), r.ID) else null,
-        .second = if (b.isAnimatingRun(f, f.run)) f.s.now_unix else 0,
+        .second = if (live) f.s.now_unix else 0,
         .window = window,
         .window_seq = f.thread.ContextWindowSeq,
     };
@@ -285,6 +293,7 @@ pub fn measure(f: *b.Frame) !SessionTelemetry {
     const use_cache = std.meta.eql(f.s.session_telemetry, SessionTelemetry{});
     if (use_cache and cache.key != null and std.meta.eql(cache.key.?, key)) return cache.stats;
     var st = try buildSessionStats(f.c.temp(), f.thread, f.store.timeline, f.snap.Runs orelse &.{}, f.run, f.s.now_unix, window, f.s.session_telemetry);
+    if (!live or f.store.timeline_pending or f.store.bootstrap_hydrated) st.compacting = false;
     if (use_cache) {
         // Parsed JSON strings can belong to the frame arena. Retain the one
         // string in the cached result before that arena is reset.
@@ -298,12 +307,17 @@ pub fn measure(f: *b.Frame) !SessionTelemetry {
     return st;
 }
 
-fn isCompactEventTitle(raw: []const u8) bool {
-    const t = std.mem.trim(u8, raw, " \t\r\n");
+pub fn isCompactionEvent(e: b.p.Entry) bool {
+    if (!b.same(e.Kind, "event")) return false;
+    const t = std.mem.trim(u8, e.Title, " \t\r\n");
     for ([_][]const u8{ "compact", "compaction", "context_compaction", "contextCompaction", "auto_compact", "auto-compact" }) |name| {
         if (std.ascii.eqlIgnoreCase(t, name)) return true;
     }
     return false;
+}
+
+pub fn compactionLabel(f: *const b.Frame) []const u8 {
+    return f.s.tr("Compacting context", "正在压缩上下文");
 }
 
 fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs: []const b.p.Run, active: ?b.p.Run, now: i64, window: i64, supplied: SessionTelemetry) !SessionTelemetry {
@@ -354,14 +368,18 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
                     inflight_stream_ms +|= span_ms;
                 }
             }
-        } else if (b.same(e.Kind, "event") and isCompactEventTitle(e.Title)) {
-            if (b.same(e.Status, "inProgress")) {
-                st.compacting = true;
-            } else if (b.same(e.Status, "failed") or b.same(e.Status, "cancelled")) {
-                st.compacting = false;
-            } else {
-                st.compacting = false;
+        } else if (isCompactionEvent(e)) {
+            // An interrupted turn can leave its last item open in history.
+            // Only the selected running turn owns the live gauge and divider.
+            if (active) |run| {
+                if (e.RunID.len > 0 and b.same(e.RunID, run.ID) and b.same(run.ThreadID, thread.ID)) {
+                    st.compacting = b.same(run.State, "running") and run.Retry == null and
+                        b.same(e.Status, "inProgress") and e.EndedAt.len == 0;
+                }
+            }
+            if (e.Status.len == 0 or b.same(e.Status, "completed")) {
                 st.compact_count += 1;
+                if (e.Text.len == 0) continue;
                 const data = Fields{ .root = try jsonObject(a, e.Text) };
                 const after = @max(data.count(&.{"postTokens"}), data.count(&.{"post_tokens"}));
                 if (after > 0) {
@@ -516,7 +534,6 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
     st.overall_speed = if (average.seconds > 0) @floatCast(average.value()) else st.turn_speed;
     if (!has_usage and st.overall_speed == 0) st.overall_speed = supplied.tok_per_sec;
     st.tok_per_sec = if (st.running) st.turn_speed else st.overall_speed;
-    if (!st.running) st.compacting = false;
     st.has_data = st.turns > 0 or st.steps > 0 or st.total_tokens > 0 or st.running;
     return st;
 }
@@ -583,7 +600,6 @@ pub const ContextFx = struct {
     last_pct: f32 = 0,
     last_tokens: i64 = 0,
     last_compact_count: usize = 0,
-    was_compacting: bool = false,
     last_frame_serial: u64 = 0,
 
     kind: Kind = .idle,
@@ -606,14 +622,13 @@ pub const ContextFx = struct {
             return;
         }
         // Switching model context window (e.g. 200k -> 1M) or pending legacy stats must not fire a fake compaction/rise burst.
-        if (st.context_legacy or (fx.last_window > 0 and st.context_window != fx.last_window)) {
+        if ((st.context_legacy and !st.compacting) or (fx.last_window > 0 and st.context_window != fx.last_window)) {
             fx.snapTo(thread_key, st, c);
             return;
         }
 
         var triggered_this_frame = false;
         const compact_event_arrived = st.compact_count > fx.last_compact_count;
-        const compact_just_finished = fx.was_compacting and !st.compacting;
         const pct_dropped = (fx.last_pct - st.context_percent >= 1.5) and st.context_tokens < fx.last_tokens and fx.last_tokens > 0;
         const pct_rose = (st.context_percent > fx.last_pct + 0.05) or (st.context_tokens > fx.last_tokens and st.context_tokens - fx.last_tokens >= 250 and st.context_percent >= fx.last_pct);
 
@@ -627,7 +642,7 @@ pub const ContextFx = struct {
                 triggered_this_frame = true;
             }
             fx.anim_to_pct = st.context_percent;
-        } else if (compact_event_arrived or compact_just_finished or pct_dropped) {
+        } else if (compact_event_arrived or pct_dropped) {
             const from = if (fx.kind == .compacting_live)
                 @max(fx.anim_from_pct, @max(fx.display_pct, fx.last_pct))
             else
@@ -642,6 +657,10 @@ pub const ContextFx = struct {
             fx.duration = if (c.scheduler.reduce_motion) reduced_duration else compact_duration;
             fx.intensity = std.math.clamp(@max(@as(f32, 0.58), freed / 32.0), 0.58, 1.0);
             triggered_this_frame = true;
+        } else if (fx.kind == .compacting_live) {
+            // Cancellation and disconnects don't signal a successful compaction.
+            fx.snapTo(thread_key, st, c);
+            return;
         } else if (pct_rose) {
             if (fx.kind == .compacted and fx.elapsed < fx.duration * 0.65 and st.context_percent <= fx.anim_to_pct + 0.5) {
                 // Keep a just-landed compaction burst intact across a minor follow-up usage tick.
@@ -669,7 +688,6 @@ pub const ContextFx = struct {
         fx.last_pct = st.context_percent;
         fx.last_tokens = st.context_tokens;
         fx.last_compact_count = st.compact_count;
-        fx.was_compacting = st.compacting;
 
         switch (fx.kind) {
             .idle => {
@@ -679,7 +697,7 @@ pub const ContextFx = struct {
                 fx.display_pct = st.context_percent;
                 if (!c.paused() and !c.instant_transition and !c.scheduler.reduce_motion) {
                     if (!triggered_this_frame) fx.elapsed = @mod(fx.elapsed + @min(c.dt, 0.05), 60.0);
-                    c.animate();
+                    c.animateSubtle();
                 }
             },
             .rising, .compacted => {
@@ -718,7 +736,6 @@ pub const ContextFx = struct {
         fx.last_pct = st.context_percent;
         fx.last_tokens = st.context_tokens;
         fx.last_compact_count = st.compact_count;
-        fx.was_compacting = st.compacting;
         fx.display_pct = st.context_percent;
         fx.anim_from_pct = st.context_percent;
         fx.anim_to_pct = st.context_percent;
@@ -726,8 +743,8 @@ pub const ContextFx = struct {
         fx.elapsed = 0;
         fx.duration = 0;
         fx.intensity = 0;
-        fx.kind = if (st.compacting and !st.context_legacy) .compacting_live else .idle;
-        if (fx.kind == .compacting_live and !c.paused() and !c.instant_transition and !c.scheduler.reduce_motion) c.animate();
+        fx.kind = if (st.compacting) .compacting_live else .idle;
+        if (fx.kind == .compacting_live and !c.paused() and !c.instant_transition and !c.scheduler.reduce_motion) c.animateSubtle();
     }
 
     pub fn progress(fx: *const ContextFx) f32 {
@@ -930,6 +947,7 @@ fn displayPercent(a: A, st: SessionTelemetry, fx: *const ContextFx, precise: boo
 }
 
 fn usageTip(f: *b.Frame, st: SessionTelemetry) ![]const u8 {
+    if (st.compacting) return compactionLabel(f);
     const a = f.c.temp();
     const limit = try formatCompactContext(a, st.context_window);
     if (st.context_legacy) return std.fmt.allocPrint(a, "{s} · {s} {s}", .{ f.s.tr("Context pending next turn", "待下一轮更新上下文"), f.s.tr("Model limit", "模型窗口上限"), limit });
@@ -981,7 +999,7 @@ pub fn paintContextPill(f: *b.Frame, r: b.R, st: SessionTelemetry) !void {
     try ringAnimated(c, gauge, fx.display_pct, fx, .composer);
     const x = gauge.right() + 5.5;
     const txt_r = rect(x, r.y, @max(0, r.right() - x - 8), r.h);
-    const base_ink = if (fx.display_pct >= 60) contextColor(c.palette, fx.display_pct) else c.palette.text_muted;
+    const base_ink = if (fx.display_pct >= 60) contextColor(c.palette, fx.display_pct) else b.composer.toolbarInk(c.palette);
     const motion_on = !c.scheduler.reduce_motion and !c.instant_transition;
     const text_ink = switch (fx.kind) {
         .idle => base_ink,
@@ -1129,8 +1147,8 @@ fn contextContent(c: *b.C, panel: b.R) !void {
     const sub = rect(inner.x, bar.bottom() + 5, inner.w, 15);
     try c.label(sub, s.tr("Context", "当前上下文"), 10.5, p.text_subtle, false);
     try c.labelStyled(sub, s.tr("Auto-compact ≈ 88%", "自动压缩 ≈ 88%"), .{ .px = 10.5, .align_x = .right, .color = p.text_subtle });
-    const status = if (st.context_legacy) s.tr("Context pending next turn", "待下一轮更新上下文") else if (st.context_percent >= 80) s.tr("Context nearly full", "上下文接近上限，建议压缩或新开会话") else if (st.context_percent >= 60) s.tr("Context elevated", "上下文偏高，接近自动压缩阈值") else if (st.context_tokens > 0) s.tr("Context healthy", "上下文充裕") else s.tr("No messages in context yet", "暂无上下文消息");
-    try c.label(rect(inner.x, sub.bottom() + 5, inner.w, 17), status, 11, if (st.context_percent >= 60) ink else if (st.context_tokens > 0 or st.context_legacy) p.text_muted else p.text_subtle, false);
+    const status = if (st.compacting) compactionLabel(f) else if (st.context_legacy) s.tr("Context pending next turn", "待下一轮更新上下文") else if (st.context_percent >= 80) s.tr("Context nearly full", "上下文接近上限，建议压缩或新开会话") else if (st.context_percent >= 60) s.tr("Context elevated", "上下文偏高，接近自动压缩阈值") else if (st.context_tokens > 0) s.tr("Context healthy", "上下文充裕") else s.tr("No messages in context yet", "暂无上下文消息");
+    try c.label(rect(inner.x, sub.bottom() + 5, inner.w, 17), status, 11, if (st.compacting or st.context_percent >= 60) ink else if (st.context_tokens > 0 or st.context_legacy) p.text_muted else p.text_subtle, false);
 
     var row = rect(r.x, card.bottom() + 10, r.w, 20);
     // Interactive Model limit switcher (cycles common context window sizes wired to thread.config)
@@ -1232,13 +1250,7 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
     const press = try w.ButtonPress.begin(c, b.id("header.telemetry"), hit);
     defer press.apply(c, pill);
     press.trackPointer(c, pill);
-    const pill_ht = try c.tweenInteractive(b.id("header.telemetry.hover"), if (hit.hovered or s.stats_pop_open or (hit.focused and c.focus_visible)) 1.0 else 0.0, 0.13, .disclosureOpen);
-    if (pill_ht > 0.005) {
-        const bg = b.ui.glass.glassHoverBg(p);
-        const bd = if (hit.focused and c.focus_visible) p.focus else b.ui.glass.glassHoverBorder(p);
-        try c.border(pill, pill.h * 0.5, b.ui.theme.withAlpha(bg, bg[3] * pill_ht), b.ui.theme.withAlpha(bd, bd[3] * pill_ht), 1);
-    }
-    if (press.light.active() and b.ui.liquid.optics(c)) try b.ui.glass.paintPressLight(c, pill, pill.h * 0.5, press.light);
+    try b.ui.glass.paintHoverLiquidButton(c, pill, pill.h / 2, if (s.stats_pop_open) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, s.stats_pop_open, press.hover, press.lean(c, pill), press.amount, press.light);
     const mark = rect(pill.x + 7, pill.y + 5, 14, 14);
     const orb_rt = if (f.run) |run| b.fallback(run.Runtime, f.thread_model.runtime) else f.thread_model.runtime;
     if (st.running and b.isAnimatingRun(f, f.run)) try b.thinking_orb.paint(f, mark, orb_rt, true) else try c.icon(.activity, mark, p.icon_muted);
@@ -1255,17 +1267,6 @@ pub fn paintSessionPill(f: *b.Frame, header: b.R, edge: f32) !f32 {
 
 fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color) !void {
     const p = c.palette;
-    const t = b.ui.theme;
-    const white = t.hex(0xffffff);
-    const base = if (p.dark) (if (p.surface[3] >= 200.0 / 255.0) p.surface else t.mix(t.withAlpha(p.panel_opaque, 1), white, 0.06)) else if (p.surface_raised[3] >= 200.0 / 255.0) p.surface_raised else white;
-    const solid = p.glass_level <= 0.005;
-    const border = if (solid) p.border else if (p.dark) t.mix(p.border, t.withAlpha(white, 0.24), 0.34) else t.mix(p.border, t.withAlpha(white, 0.78), 0.38);
-    if (!solid and !p.dark) {
-        var q = c.pixels(r);
-        q[1] += c.scale;
-        try c.scene.shadow(q, 11 * c.scale, t.withAlpha(p.shadow, 0.14), 3 * c.scale, c.pixels(r), false);
-    }
-    try c.border(r, 11, t.withAlpha(base, t.glassTint(if (p.dark) 0.34 else 0.56, p.glass_level)), border, 1);
     var line = try c.text.layoutLines(c.temp(), value, .{ .px = 14.5 * c.scale, .weight = b.weight(660), .tnum = true }, @max(0, r.w - 16) * c.scale, .none, true);
     defer line.deinit();
     try line.emitGlyphs(c.scene, (r.x + r.w / 2) * c.scale - line.metrics.width / 2, (r.y + 9) * c.scale, ink);
@@ -1383,7 +1384,7 @@ const SessionPanel = struct {
             }), .{ .px = 11, .tnum = true, .align_x = .right, .color = p.text_subtle });
         }
         const divider = row.bottom() + 7;
-        try c.box(rect(r.x, divider, r.w, 1), 0, p.border_subtle);
+        try c.divider(rect(r.x, divider, r.w, 1));
         row.y = divider + 8;
         try c.labelWeight(row, s.tr("Current turn", "当前回合"), 12, .medium, p.text, false);
         for (view.rows) |detail| {
@@ -1719,6 +1720,17 @@ test "parseUsage decodes both snake_case and legacy camelCase daemon payloads" {
     try std.testing.expectEqual(@as(i64, 1500), camel.duration);
     try std.testing.expectApproxEqAbs(@as(f32, 14.0), camel.speed, 0.01);
     try std.testing.expectEqualStrings("fast", camel.tier);
+    const raw = (try parseUsage(a, "codex",
+        \\{"usage":{"inputTokens":2100,"cachedInputTokens":1650,"cacheWriteInputTokens":10,"outputTokens":36,"totalTokens":2136}}
+    )).?;
+    const normalized = (try parseUsage(a, "codex",
+        \\{"input_tokens":440,"cache_read_tokens":1650,"cache_write_tokens":10,"output_tokens":36,"total_tokens":2136,"cache_known":true}
+    )).?;
+    try std.testing.expectEqual(440, raw.input);
+    try std.testing.expectEqual(1650, raw.read);
+    try std.testing.expectEqual(10, raw.write);
+    try std.testing.expectEqual(normalized.input, raw.input);
+    try std.testing.expectEqual(normalized.total, raw.input + raw.read + raw.write + raw.output);
 }
 
 test "streaming thinking updates live output and tok/s after context-only or earlier-step usage" {
@@ -1874,8 +1886,17 @@ test "ContextFx animates context rises and compactions cleanly, ignores thread/w
     const st_compacting = SessionTelemetry{ .context_tokens = 86_000, .context_window = 100_000, .context_percent = 86.0, .compacting = true, .running = true, .has_data = true };
     try paintContextPill(&frame, rect(100, 100, w_rise, 28), st_compacting);
     try t.expectEqual(ContextFx.Kind.compacting_live, state.context_fx.kind);
-    try t.expect(tester.ctx.needsFrame());
+    try t.expect(tester.ctx.animationRate() > 0 and tester.ctx.animationRate() <= 30);
     _ = try tester.ctx.finishFrame(false);
+
+    tester.ctx.scheduler.reduce_motion = true;
+    now += 0.05;
+    try tester.ctx.beginFrame(600, 300, 1, now);
+    try paintContextPill(&frame, rect(100, 100, w_rise, 28), st_compacting);
+    try t.expectEqual(ContextFx.Kind.compacting_live, state.context_fx.kind);
+    try t.expectEqual(0, tester.ctx.animationRate());
+    _ = try tester.ctx.finishFrame(false);
+    tester.ctx.scheduler.reduce_motion = false;
 
     now += 0.02;
     try tester.ctx.beginFrame(600, 300, 1, now);

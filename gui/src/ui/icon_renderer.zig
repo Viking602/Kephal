@@ -28,6 +28,35 @@ fn pixels(rect: Rect, scale: f32) draw.Rect {
     return .{ rect.x * scale, rect.y * scale, rect.w * scale, rect.h * scale };
 }
 
+/// SVG rasterization is independent of the UI thread. The caller owns the
+/// pixels and keeps the slug alive until the atlas has consumed the result.
+pub const BrandBitmap = struct {
+    slug: []const u8,
+    px: u16,
+    dark: bool,
+    colored: bool,
+    data: []u8,
+
+    pub fn prepare(a: std.mem.Allocator, slug: []const u8, dip: f32, scale: f32, dark: bool) !BrandBitmap {
+        return rasterize(a, slug, try pixelSize(dip, scale), dark);
+    }
+
+    fn rasterize(a: std.mem.Allocator, slug: []const u8, px: u16, dark: bool) !BrandBitmap {
+        const source = try rich.ai_logo.resolveBrandSvg(a, slug, true);
+        defer source.deinit(a);
+        const current_color: rich.svg.Color = if (dark) white else .{ 0, 0, 0, 255 };
+        const data = if (source.colored)
+            try rich.svg.rasterizeRgba(a, source.svg, px, px, current_color, dark)
+        else
+            try rich.svg.rasterizeAlphaMask(a, source.svg, px, px);
+        return .{ .slug = slug, .px = px, .dark = dark, .colored = source.colored, .data = data };
+    }
+
+    pub fn deinit(bitmap: BrandBitmap, a: std.mem.Allocator) void {
+        a.free(bitmap.data);
+    }
+};
+
 pub const IconAtlas = struct {
     const Variant = enum { mask, light, dark };
     const Key = union(enum) {
@@ -152,30 +181,37 @@ pub const IconAtlas = struct {
         const kind = brand.preferred;
         if (kind == .missing) return null;
         const color_variant: Variant = if (dark) .dark else .light;
-        var key = Key{ .brand = .{ .id = brand.id, .px = px, .variant = if (kind == .color) color_variant else .mask } };
+        const key = Key{ .brand = .{ .id = brand.id, .px = px, .variant = if (kind == .color) color_variant else .mask } };
         if (kind != .unknown) {
             if (self.entries.get(key)) |uv| return .{ .uv = uv, .colored = kind == .color };
         }
 
         const a = self.engine.a;
-        const source = rich.ai_logo.resolveBrandSvg(a, slug, true) catch |err| {
+        const bitmap = BrandBitmap.rasterize(a, slug, px, dark) catch |err| {
             if (err != error.BrandNotFound) return err;
             brand.preferred = .missing;
             return null;
         };
-        defer source.deinit(a);
-        brand.preferred = if (source.colored) .color else .mask;
-        key.brand.variant = if (source.colored) color_variant else .mask;
+        defer bitmap.deinit(a);
+        return try self.insertBrand(brand, bitmap);
+    }
+
+    pub fn cacheBrand(self: *IconAtlas, bitmap: BrandBitmap) !void {
+        _ = try self.insertBrand(try self.internBrand(bitmap.slug), bitmap);
+    }
+
+    fn insertBrand(self: *IconAtlas, brand: *Brand, bitmap: BrandBitmap) !Image {
+        const variant: Variant = if (!bitmap.colored) .mask else if (bitmap.dark) .dark else .light;
+        const key = Key{ .brand = .{ .id = brand.id, .px = bitmap.px, .variant = variant } };
+        // A click can win the race with background preparation.
         const uv = self.entries.get(key) orelse blk: {
-            try self.entries.ensureUnusedCapacity(a, 1);
-            const current_color: rich.svg.Color = if (dark) white else .{ 0, 0, 0, 255 };
-            const data = if (source.colored) try rich.svg.rasterizeRgba(a, source.svg, px, px, current_color, dark) else try rich.svg.rasterizeAlphaMask(a, source.svg, px, px);
-            defer a.free(data);
-            const uv = if (source.colored) try self.engine.cacheColorIcon(px, data) else try self.engine.cacheMask(px, data);
+            try self.entries.ensureUnusedCapacity(self.engine.a, 1);
+            const uv = if (bitmap.colored) try self.engine.cacheColorIcon(bitmap.px, bitmap.data) else try self.engine.cacheMask(bitmap.px, bitmap.data);
             self.entries.putAssumeCapacity(key, uv);
             break :blk uv;
         };
-        return .{ .uv = uv, .colored = source.colored };
+        brand.preferred = if (bitmap.colored) .color else .mask;
+        return .{ .uv = uv, .colored = bitmap.colored };
     }
 
     pub fn drawBrandSlug(self: *IconAtlas, scene: *draw.Scene, slug: []const u8, rect: Rect, mono_ink: ?draw.Vec4, p: *const theme.Palette, scale: f32) !void {
@@ -311,4 +347,32 @@ fn monogram(name: []const u8, buf: *[8]u8) []const u8 {
         len += n;
     }
     return if (len == 0) "P" else buf[0..len];
+}
+
+test "prepared settings logos use the same atlas entries as on-demand draws" {
+    const t = std.testing;
+    var engine = try text.Engine.init(t.allocator);
+    defer engine.deinit();
+    var atlas = IconAtlas.init(&engine);
+    defer atlas.deinit();
+
+    const prepared = try BrandBitmap.prepare(t.allocator, "antigravity", 26 * 0.56, 2, false);
+    defer prepared.deinit(t.allocator);
+    try t.expectEqual(29, prepared.px);
+    try atlas.cacheBrand(prepared);
+    const version = engine.version;
+    const icon = (try atlas.brandImage("antigravity", 29, false)).?;
+    try t.expect(icon.colored);
+    try t.expectEqual(version, engine.version);
+
+    // The other appearance needs its own color entry. A late worker result
+    // must not allocate the same entry again or displace the light variant.
+    const dark = (try atlas.brandImage("antigravity", 29, true)).?;
+    try t.expect(!std.meta.eql(icon.uv, dark.uv));
+    const after_click = engine.version;
+    const late = try BrandBitmap.prepare(t.allocator, "antigravity", 26 * 0.56, 2, true);
+    defer late.deinit(t.allocator);
+    try atlas.cacheBrand(late);
+    try t.expectEqual(after_click, engine.version);
+    try t.expectEqual(icon.uv, (try atlas.brandImage("antigravity", 29, false)).?.uv);
 }

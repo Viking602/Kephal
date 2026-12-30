@@ -11,6 +11,7 @@ pub const model_name = app.model_name;
 pub const runtime_ops = @import("runtime_ops.zig");
 pub const model_studio = @import("model_studio.zig");
 pub const model_picker = @import("model_picker.zig");
+pub const fingerprint_modal = @import("fingerprint_modal.zig");
 pub const controls = @import("controls.zig");
 pub const Language = app.i18n.Language;
 pub const Theme = ui.theme.Preset;
@@ -319,6 +320,14 @@ pub const TailnetView = struct {
     }
 };
 
+pub const ProviderFingerprintRequest = struct {
+    provider: protocol.ProviderConfig,
+    model: Str,
+    effort: Str = "",
+    count: usize = 3,
+    strict: bool = false,
+    codex_oauth: bool = false,
+};
 pub const SettingsAction = union(enum) {
     close_settings,
     select_tab: SettingsTab,
@@ -386,6 +395,7 @@ pub const SettingsAction = union(enum) {
     project_clone_repo: ProjectCloneRepoParams,
     project_browse_parent: u64,
     project_update: protocol.ProjectUpdateParams,
+    set_agenticfs: struct { enabled: bool, revision: u64 },
     project_pin: Toggle,
     project_archive: Toggle,
     project_remove: Str,
@@ -447,6 +457,8 @@ pub const SettingsAction = union(enum) {
     provider_oauth_logout: Str,
     provider_test_connection: protocol.ProviderConfig,
     provider_fetch_models: protocol.ProviderConfig,
+    provider_fingerprint_start: ProviderFingerprintRequest,
+    provider_fingerprint_cancel: Str,
     provider_save: protocol.ProviderConfig,
     provider_delete: Str,
     select_model_default: ModelChoice,
@@ -476,12 +488,35 @@ pub const MarketItem = struct {
     update_available: bool = false,
     compat: ?protocol.PiCompatReport = null,
 };
+/// One entry per provider, independent of the selected card or wizard.
+pub const ProviderSync = struct {
+    pub const Map = std.StringArrayHashMapUnmanaged(ProviderSync);
+    pub const Phase = enum { idle, saving, reading, fetching, updating, ready, save_failed, fetch_failed, empty };
+
+    phase: Phase = .idle,
+    ticket: ?u64 = null,
+    added: bool = false,
+    /// Static preset entries distinguish wizard defaults from hand-added models.
+    wizard_defaults: ?[]const protocol.CustomModelEntry = null,
+    count: usize = 0,
+    completed_at: f64 = 0,
+
+    pub fn saving(self: ProviderSync) bool {
+        return self.phase == .saving or self.phase == .reading;
+    }
+
+    pub fn busy(self: ProviderSync) bool {
+        return self.saving() or self.phase == .fetching or self.phase == .updating;
+    }
+};
+
 pub const SettingsData = struct {
     // Projects are in most-recent-first order. Pinned entries retain that order.
     projects: []const protocol.Project = &.{},
     threads: []const protocol.Thread = &.{},
     runtimes: []const protocol.RuntimeInfo = &.{},
     settings: protocol.Settings = .{},
+    agenticfs: ?protocol.AgenticFSControl = null,
     data_dir: Str = "",
     connected: bool = false,
     active_project: Str = "",
@@ -530,6 +565,7 @@ pub const SettingsData = struct {
     auth_jobs: []const protocol.AuthJob = &.{},
     install_status: ?protocol.InstallStatusResponse = null,
     provider_oauth: []const protocol.ProviderOAuthStatus = &.{},
+    fingerprint: ?protocol.ProviderFingerprintStatus = null,
     magpie_status: Str = "",
     magpie_base_url: Str = "",
     fetched_models: []const protocol.CustomModelEntry = &.{},
@@ -550,9 +586,16 @@ pub const SettingsData = struct {
     system_reduce_transparency: bool = false,
     custom_wallpapers: []const CustomWallpaper = &.{},
     provider_status: Str = "",
+    provider_syncs: ?*const ProviderSync.Map = null,
     sandbox_status: Str = "",
     sandbox_test_result: ?protocol.SandboxTestResult = null,
     proxy_status: ?protocol.ProxyStatus = null,
+
+    pub fn providerSync(data: *const SettingsData, provider_id: Str) ProviderSync {
+        const syncs = data.provider_syncs orelse return .{};
+        return syncs.get(provider_id) orelse .{};
+    }
+
     /// Refresh borrowed store projections after a store update and before painting.
     pub fn fromStore(store: *const app.AppStore) SettingsData {
         const snap = if (store.snapshot) |parsed| parsed.value else protocol.Snapshot{};
@@ -564,6 +607,7 @@ pub const SettingsData = struct {
             .projects = snap.Projects orelse &.{},
             .threads = snap.Threads orelse &.{},
             .settings = if (store.settings) |v| v.value.settings else .{},
+            .agenticfs = if (store.settings) |v| v.value.agenticfs else null,
             .data_dir = if (store.settings) |v| v.value.data_dir else "",
             .proxy_status = if (store.settings) |v| v.value.proxy_status else null,
             .usage_stats = if (store.usage) |v| v.value else null,
@@ -586,6 +630,8 @@ pub const SettingsData = struct {
     }
 };
 pub const Scroll = struct { offset: f32 = 0, height: f32 = 0, grab: f32 = 0 };
+pub const workspace_tab = 5;
+pub const workspace_folder_tab = 6;
 pub const PaletteRow = struct { key: u64, y: f32 };
 pub const OverlayState = struct { open: bool = false, selected: usize = 0, first: usize = 0 };
 pub const Editor = core.editor_core.EditorCore;
@@ -622,6 +668,7 @@ pub const SettingsState = struct {
     allocator: std.mem.Allocator,
     open: bool = false,
     tab: SettingsTab = .appearance,
+    painted_tab: ?SettingsTab = null,
     prefs: app.prefs.Prefs = .{},
     data: SettingsData = .{},
     palette: OverlayState = .{},
@@ -638,6 +685,8 @@ pub const SettingsState = struct {
     ws_edit_id: ?[]u8 = null,
     ws_folders: std.ArrayList(OwnedWsFolder) = .empty,
     ws_scroll: Scroll = .{},
+    ws_quick_scroll: Scroll = .{},
+    ws_reveal: ?usize = null,
     picker_dir_scroll: Scroll = .{},
     picker_dir_index: isize = -1,
     picker_dir_initialized: bool = false,
@@ -659,6 +708,8 @@ pub const SettingsState = struct {
     capability_filter: usize = 0,
     provider_config_open: bool = true,
     provider_wizard_step: u8 = 0,
+    provider_wizard_defaults: []const protocol.CustomModelEntry = &.{},
+    reveal_added_provider: bool = false,
     provider_show_key: bool = false,
     provider_headers_open: bool = false,
     provider_header_rows: usize = 0,
@@ -690,6 +741,7 @@ pub const SettingsState = struct {
     new_provider: ?u32 = null,
     next_provider_number: u32 = 1,
     extension_tab: usize = 0,
+    ext_previews: [5]std.ArrayList(@import("extensions_tab.zig").DescriptionPreview) = @splat(.empty),
     ext_agent_filter: usize = 0,
     ext_origin_filter: usize = 0,
     market_category: usize = 0,
@@ -711,6 +763,9 @@ pub const SettingsState = struct {
     ext_hook_event: usize = 0,
     ext_host_open: bool = false,
     usage_filter: usize = 0,
+    usage_target: ?u64 = null,
+    usage_highlight: ?u64 = null,
+    usage_highlight_until: f64 = 0,
     trend_range: usize = 1,
     trend_tokens: bool = false,
     reset_scroll: Scroll = .{},
@@ -765,6 +820,14 @@ pub const SettingsState = struct {
     provider_confirm_delete_id_len: usize = 0,
     provider_confirm_delete_name: [128]u8 = @splat(0),
     provider_confirm_delete_name_len: usize = 0,
+    fingerprint_open: bool = false,
+    fingerprint_provider_id: [128]u8 = @splat(0),
+    fingerprint_provider_id_len: usize = 0,
+    fingerprint_model: [256]u8 = @splat(0),
+    fingerprint_model_len: usize = 0,
+    fingerprint_effort: [32]u8 = @splat(0),
+    fingerprint_effort_len: usize = 0,
+    fingerprint_codex_oauth: bool = false,
     menu: ?u64 = null,
     confirm_restart: bool = false,
     confirm_shutdown: bool = false,
@@ -804,6 +867,7 @@ pub const SettingsState = struct {
         s.provider_models_draft.deinit(s.allocator);
         if (s.provider_models_arena) |*arena| arena.deinit();
         s.wp_thumb_cache.deinit(s.allocator);
+        for (&s.ext_previews) |*previews| previews.deinit(s.allocator);
         s.archived_expanded.deinit(s.allocator);
         for (s.picker_dir_entries.items) |entry| s.allocator.free(entry.name);
         s.picker_dir_entries.deinit(s.allocator);
@@ -832,6 +896,27 @@ pub const SettingsState = struct {
     pub fn providerConfirmDeleteName(s: *const SettingsState) Str {
         return s.provider_confirm_delete_name[0..s.provider_confirm_delete_name_len];
     }
+    pub fn setFingerprintTarget(s: *SettingsState, provider_id: Str, model: Str, effort: Str, codex_oauth: bool) void {
+        const plen = @min(provider_id.len, s.fingerprint_provider_id.len);
+        @memcpy(s.fingerprint_provider_id[0..plen], provider_id[0..plen]);
+        s.fingerprint_provider_id_len = plen;
+        const mlen = @min(model.len, s.fingerprint_model.len);
+        @memcpy(s.fingerprint_model[0..mlen], model[0..mlen]);
+        s.fingerprint_model_len = mlen;
+        const elen = @min(effort.len, s.fingerprint_effort.len);
+        @memcpy(s.fingerprint_effort[0..elen], effort[0..elen]);
+        s.fingerprint_effort_len = elen;
+        s.fingerprint_codex_oauth = codex_oauth;
+    }
+    pub fn fingerprintProviderId(s: *const SettingsState) Str {
+        return s.fingerprint_provider_id[0..s.fingerprint_provider_id_len];
+    }
+    pub fn fingerprintModel(s: *const SettingsState) Str {
+        return s.fingerprint_model[0..s.fingerprint_model_len];
+    }
+    pub fn fingerprintEffort(s: *const SettingsState) Str {
+        return s.fingerprint_effort[0..s.fingerprint_effort_len];
+    }
 
     pub const OwnedWsFolder = struct { alias: []u8, path: []u8 };
 
@@ -846,39 +931,62 @@ pub const SettingsState = struct {
         }
         s.ws_folders.clearRetainingCapacity();
         s.ws_scroll = .{};
+        s.ws_quick_scroll = .{};
+        s.ws_reveal = null;
+    }
+
+    pub fn workspaceFolderIndex(s: *const SettingsState, path: Str) ?usize {
+        const windows = @import("builtin").os.tag == .windows;
+        const separators = if (windows) "/\\" else "/";
+        const target = std.mem.trimEnd(u8, path, separators);
+        for (s.ws_folders.items, 0..) |existing, i| {
+            const bound = std.mem.trimEnd(u8, existing.path, separators);
+            if (!windows) {
+                if (equal(bound, target)) return i;
+                continue;
+            }
+            if (bound.len != target.len) continue;
+            for (bound, target) |a, b| {
+                if (std.ascii.toLower(a) != std.ascii.toLower(b) and
+                    !(std.fs.path.isSep(a) and std.fs.path.isSep(b))) break;
+            } else return i;
+        }
+        return null;
     }
 
     pub fn addWorkspaceFolder(s: *SettingsState, alias: Str, path: Str) !void {
         const trimmed = std.mem.trim(u8, path, " \t\r\n");
         if (trimmed.len == 0) return;
-        for (s.ws_folders.items) |existing| {
-            if (std.ascii.eqlIgnoreCase(existing.path, trimmed)) return;
+        if (s.workspaceFolderIndex(trimmed)) |idx| {
+            s.ws_reveal = idx;
+            return;
         }
         const a_dup = try s.allocator.dupe(u8, std.mem.trim(u8, alias, " \t\r\n"));
         errdefer s.allocator.free(a_dup);
         const p_dup = try s.allocator.dupe(u8, trimmed);
         errdefer s.allocator.free(p_dup);
         try s.ws_folders.append(s.allocator, .{ .alias = a_dup, .path = p_dup });
+        s.ws_reveal = s.ws_folders.items.len - 1;
     }
 
     pub fn removeWorkspaceFolder(s: *SettingsState, idx: usize) void {
         if (idx >= s.ws_folders.items.len) return;
         const removed = s.ws_folders.orderedRemove(idx);
+        s.ws_reveal = null;
         s.allocator.free(removed.alias);
         s.allocator.free(removed.path);
     }
 
     pub fn showWorkspaceModal(s: *SettingsState, existing: ?protocol.Project) !void {
         try s.showProjectPicker();
-        s.clearWorkspaceDraft();
-        s.picker_tab = 5;
-        s.picker_focus_page = 5;
+        s.picker_tab = workspace_tab;
         if (existing) |proj| {
             s.ws_edit_id = try s.allocator.dupe(u8, proj.ID);
             try (try s.editor(id("picker.ws.name"), "", false)).setText(proj.Name);
             if (proj.Folders) |folders| {
                 for (folders) |fl| try s.addWorkspaceFolder(fl.Alias, fl.Path);
             }
+            s.ws_reveal = null;
         } else {
             try (try s.editor(id("picker.ws.name"), "", false)).setText("");
         }
@@ -940,7 +1048,7 @@ pub const SettingsState = struct {
         const dark = if (equal(mode, "system")) system_dark else equal(mode, "dark");
         var colors = ui.theme.palette(presets.presets[i], dark);
         if (s.prefs.GlassTransparency) |v| colors.glass_level = percent(v);
-        if (s.reduceTransparency()) colors.glass_level = 0;
+        if (s.reduceTransparency() or s.prefs.ReduceTransparency or ui.theme.system_high_contrast) colors.glass_level = 0;
         if (s.prefs.WallpaperBlur) |v| colors.wallpaper_blur = percent(v);
         if (s.prefs.WallpaperTextClarity) |v| colors.wallpaper_clarity = percent(v);
         return colors;
@@ -957,7 +1065,6 @@ pub const SettingsState = struct {
     pub fn show(s: *SettingsState, tab: SettingsTab) void {
         if (!s.open) {
             s.rail_filter_open = false;
-            s.system_reduce_transparency = w.systemReducesTransparency();
         }
         s.open = true;
         s.tab = tab;
@@ -974,6 +1081,7 @@ pub const SettingsState = struct {
         try s.resetOverlay(&s.palette, "palette.search");
     }
     pub fn showProjectPicker(s: *SettingsState) !void {
+        s.clearWorkspaceDraft();
         s.picker_tab = 0;
         s.picker_focus_page = null;
         s.picker_dir_scroll = .{};
@@ -983,6 +1091,17 @@ pub const SettingsState = struct {
         s.picker_dir_cache_valid = false;
         s.picker_dir_truncated = false;
         try s.resetOverlay(&s.picker, "picker.search");
+    }
+    pub fn backFromFolderPicker(s: *SettingsState) void {
+        s.picker_tab = if (s.picker_tab == workspace_folder_tab) workspace_tab else 0;
+        s.picker_dir_index = -1;
+        s.picker_dir_scroll = .{};
+    }
+    pub fn dismissProjectPicker(s: *SettingsState) void {
+        if (s.picker_tab == workspace_folder_tab) {
+            s.backFromFolderPicker();
+            s.picker.open = true;
+        } else s.picker.open = false;
     }
     fn resetOverlay(s: *SettingsState, overlay: *OverlayState, name: Str) !void {
         try (try s.editor(id(name), "", false)).setText("");
@@ -1025,10 +1144,13 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = @import("extensions_tab.zig");
+    _ = @import("overlays.zig");
     _ = @import("sandbox_projects.zig");
     _ = @import("project_git.zig");
     _ = @import("settings_modal.zig");
     _ = @import("appearance_previews.zig");
     _ = model_studio;
     _ = model_picker;
+    _ = fingerprint_modal;
 }

@@ -612,7 +612,7 @@ const Provider = struct {
     }
 };
 
-pub fn startNewProvider(f: *m.Frame) !void {
+fn startNewProvider(f: *m.Frame) !void {
     const s = f.s;
     const saved = s.data.settings.model_providers orelse &.{};
     while (true) {
@@ -623,6 +623,7 @@ pub fn startNewProvider(f: *m.Frame) !void {
             if (m.equal(cfg.id, candidate)) break;
         } else {
             s.new_provider = n;
+            s.provider_wizard_defaults = &.{};
             s.provider = providerId(candidate, false);
             s.menu = null;
             s.provider_config_open = true;
@@ -639,17 +640,46 @@ pub fn startNewProvider(f: *m.Frame) !void {
     f.c.requestFrame();
 }
 
-fn providerCard(p: *l.Pane, prov: Provider, current: u64, r: w.Rect) !bool {
-    return providerCardEx(p, prov, current, r, true);
+const ProviderRow = struct {
+    prov: Provider,
+    tile: w.Rect,
+    input: w.Interaction,
+
+    fn init(p: *l.Pane, prov: Provider, tile: w.Rect) !ProviderRow {
+        const input = if (tile.intersect(p.view).isEmpty()) w.Interaction{} else try p.f.c.control(prov.key, tile, true);
+        return .{ .prov = prov, .tile = tile, .input = input };
+    }
+};
+
+fn selectProvider(f: *m.Frame, prov: Provider) void {
+    const s = f.s;
+    const models = prov.config.models orelse &.{};
+    const expired = !prov.builtin and pcol.providerOAuthExpired(prov.config, s.data.provider_oauth);
+    f.c.instant_transition = true;
+    s.provider = prov.key;
+    s.model_scroll = .{};
+    if (f.c.smooth_scrolls.getPtr(id("model.stage"))) |scroll| scroll.reset(0);
+    s.capability_filter = 0;
+    s.provider_config_open = !prov.builtin and (expired or models.len <= 1 or prov.config.base_url.len == 0);
+    s.provider_wizard_step = 0;
+    s.provider_add_model_open = false;
+    s.provider_fetch_drawer_open = false;
+    s.provider_fetch_show_all = false;
+    s.provider_editing_model = null;
+    s.new_provider = null;
+    s.menu = null;
 }
-fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_active_bg: bool) !bool {
+
+fn paintProviderCard(p: *l.Pane, row: ProviderRow, current: u64, paint_active_bg: bool) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
     const pal = c.palette;
-    if (r.intersect(p.view).isEmpty()) return false;
-    const input = try c.control(prov.key, r, true);
-    const active = prov.key == current or input.clicked;
+    const r = row.tile;
+    if (r.intersect(p.view).isEmpty()) return;
+    const prov = row.prov;
+    const input = row.input;
+    const active = prov.key == current;
     const ht = try c.tweenInteractive(w.childId(prov.key, 777), if (!active and input.hovered) 1.0 else 0.0, 0.13, .disclosureOpen);
     if (active) {
         if (paint_active_bg) try ui.glass.paintLiquidActivePill(c, r, 9, 1);
@@ -748,24 +778,6 @@ fn providerCardEx(p: *l.Pane, prov: Provider, current: u64, r: w.Rect, paint_act
         .px = 11,
         .color = if (is_expired and !partial) pal.danger else pal.text_subtle,
     });
-
-    if (input.clicked) {
-        s.provider = prov.key;
-        s.model_scroll = .{};
-        s.capability_filter = 0;
-        // Open config editor automatically when provider has <= 1 model or missing base URL
-        // (keeps single-model/new providers immediately editable while showing full 2-col grid for populated providers)
-        s.provider_config_open = if (prov.builtin) false else (custom_models.len <= 1 or prov.config.base_url.len == 0);
-        s.provider_wizard_step = 0;
-        s.provider_add_model_open = false;
-        s.provider_fetch_drawer_open = false;
-        s.provider_fetch_show_all = false;
-        s.provider_editing_model = null;
-        s.new_provider = null;
-        s.menu = null;
-        c.requestFrame();
-    }
-    return input.clicked;
 }
 
 fn custom(cfg: pcol.ProviderConfig) Provider {
@@ -778,6 +790,8 @@ fn addProvider(f: *m.Frame, area: w.Rect) !void {
     const pal = c.palette;
     if (area.isEmpty() or area.intersect(c.layer.clip).isEmpty()) return;
     const input = try c.control(id("provider.add"), area, true);
+    const press = try w.ButtonPress.begin(c, id("provider.add"), input);
+    defer press.apply(c, area);
     const fill = if (input.pressed)
         pal.surface_pressed
     else if (input.hovered)
@@ -800,17 +814,16 @@ fn addProvider(f: *m.Frame, area: w.Rect) !void {
     const sx = area.x + @max(8, (area.w - total_w) / 2);
     try c.icon(.plus, rect(sx, area.y + (area.h - 13) / 2, 13, 13), ink);
     try c.labelWeight(rect(sx + 18, area.y, @min(tw + 2, area.right() - sx - 20), area.h), lbl, 12, .medium, ink, false);
-    if (input.clicked) try startNewProvider(f);
 }
 
-fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
+fn rail(p: *l.Pane, query: m.Str) !Provider {
     const f = p.f;
     const s = f.s;
     const c = f.c;
     const pal = c.palette;
     const saved = s.data.settings.model_providers orelse &.{};
     var current = s.provider orelse providerId("codex", true);
-    if (s.new_provider == null) {
+    {
         if (mergedOpenCodeGoConfig(&s.data)) |merged| {
             if (providerId(merged.id, false) == current) {
                 current = providerId("opencode", true);
@@ -829,10 +842,8 @@ fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
         }
     }
 
-    var selected: Provider = undefined;
-    var selected_set = false;
-    var selected_index: usize = 0;
-    var row_index: usize = 0;
+    var selected: ?Provider = null;
+    var rows: std.ArrayList(ProviderRow) = .empty;
 
     var order: [g.runtime_ids.len]usize = undefined;
     var order_len: usize = 0;
@@ -860,14 +871,6 @@ fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
         }
     }
 
-    const rail_first = c.scene.items.items.len;
-    const orig_current = current;
-    var active_rel: ?w.Rect = null;
-    const ScrubEntry = struct { prov: Provider, row_idx: usize };
-    var scrub_entries: std.ArrayList(ScrubEntry) = .empty;
-    var scrub_items: std.ArrayList(ui.liquid.ScrubItem) = .empty;
-    var active_scrub_idx: ?usize = null;
-
     // Section 1: Subscriptions & logins (logged-in / available runtimes ordered cleanly first)
     if (visible_builtins > 0 or query.len == 0) {
         const sec1 = p.spacedRow(20, 4).inset(.{ .left = 6, .right = 6 });
@@ -890,29 +893,8 @@ fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
         };
         const attached_hit = if (attached) |ac| (matches(ac.name, query) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
         const hit_query = matches(display, query) or matches(label, query) or matches(rid, query) or attached_hit;
-        if (hit_query) {
-            const row_r = p.spacedRow(46, 3);
-            const entry_idx = scrub_entries.items.len;
-            try scrub_entries.append(c.temp(), .{ .prov = prov, .row_idx = row_index });
-            try scrub_items.append(c.temp(), .{
-                .id = prov.key,
-                .key = prov.key,
-                .index = entry_idx,
-                .doc_y = row_r.y - p.start,
-                .h = row_r.h,
-            });
-            if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
-            if (prov.key == current) {
-                active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
-                active_scrub_idx = entry_idx;
-            }
-        }
-        if (!selected_set or prov.key == current) {
-            selected = prov;
-            selected_set = true;
-            selected_index = row_index;
-        }
-        row_index += 1;
+        if (hit_query) try rows.append(c.temp(), try ProviderRow.init(p, prov, p.spacedRow(46, 3)));
+        if (selected == null or prov.key == current) selected = prov;
     }
 
     // Section 2: Custom providers (N) with inline quick '+' icon button
@@ -929,78 +911,63 @@ fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
             s.local("Custom providers", "自定义供应商");
         try c.labelWeight(rect(sec2.x + 6, sec2.y, @max(10, sec2.w - 30), sec2.h), hdr, 11, .medium, pal.text_subtle, false);
         const add_btn = rect(sec2.right() - 22, sec2.y + 1, 20, 20);
-        const add_in = try c.control(id("provider.rail_quick_add"), add_btn, true);
-        if (add_in.hovered) try c.border(add_btn, 5, pal.accent_surface, alpha(pal.accent, 0.35), 1 / c.scale);
-        try c.icon(.plus, rect(add_btn.x + 4, add_btn.y + 4, 12, 12), if (add_in.hovered) pal.accent else pal.icon_muted);
-        if (add_in.clicked) try startNewProvider(f);
+        _ = try w.iconButton(c, id("provider.rail_quick_add"), add_btn, .plus, .{ .icon_size = 12 });
     }
 
     for (saved) |cfg| {
         if (isMergedIntoOpenCode(&s.data, cfg)) continue;
         const prov = custom(cfg);
         const hit_query = matches(cfg.name, query) or matches(cfg.id, query) or matches(cfg.base_url, query);
-        if (hit_query) {
-            const row_r = p.spacedRow(46, 3);
-            const entry_idx = scrub_entries.items.len;
-            try scrub_entries.append(c.temp(), .{ .prov = prov, .row_idx = row_index });
-            try scrub_items.append(c.temp(), .{
-                .id = prov.key,
-                .key = prov.key,
-                .index = entry_idx,
-                .doc_y = row_r.y - p.start,
-                .h = row_r.h,
-            });
-            if (try providerCardEx(p, prov, current, row_r, false)) current = prov.key;
-            if (prov.key == current) {
-                active_rel = rect(row_r.x - p.body.x, row_r.y - p.start, row_r.w, row_r.h);
-                active_scrub_idx = entry_idx;
-            }
-        }
-        if (current == prov.key) {
-            selected = prov;
-            selected_index = row_index;
-            s.new_provider = null;
-        }
-        row_index += 1;
+        if (hit_query) try rows.append(c.temp(), try ProviderRow.init(p, prov, p.spacedRow(46, 3)));
+        if (current == prov.key) selected = prov;
+    }
+
+    // Resolve clicks and drag releases before painting either the old or new
+    // selection. Both the rail and the detail pane use the same provider.
+    const scrub_items = try c.temp().alloc(ui.liquid.ScrubItem, rows.items.len);
+    var active_scrub_idx: ?usize = null;
+    var clicked: ?usize = null;
+    for (rows.items, scrub_items, 0..) |row, *item, i| {
+        item.* = .{ .id = row.prov.key, .key = row.prov.key, .index = i, .doc_y = row.tile.y - p.start, .h = row.tile.h };
+        if (row.prov.key == current) active_scrub_idx = i;
+        if (row.input.clicked) clicked = i;
     }
     const prov_scroll_y = p.view.y - p.start;
     const prov_max_scroll = @max(@as(f32, 0), (p.y - p.start) - p.view.h);
-    const prov_scrub = try ui.liquid.scrubList(c, id("provider.rail.scrub"), scrub_items.items, .{
+    const prov_scrub = try ui.liquid.scrubList(c, id("provider.rail.scrub"), scrub_items, .{
         .viewport = p.view,
         .scroll_y = prov_scroll_y,
         .max_scroll = prov_max_scroll,
         .active_index = active_scrub_idx,
+        .snap_on_release = true,
         .pad_x = 44,
         .pad_y = 40,
     });
     if (prov_scrub.auto_scroll_dy != 0) {
         p.scroll.offset = std.math.clamp(p.scroll.offset + prov_scrub.auto_scroll_dy, 0, prov_max_scroll);
     }
-    if (prov_scrub.commit_index) |ci| {
-        if (ci < scrub_entries.items.len) {
-            const picked = scrub_entries.items[ci];
-            current = picked.prov.key;
-            s.provider = current;
-            s.new_provider = null;
-            selected = picked.prov;
-            selected_index = picked.row_idx;
-            active_rel = rect(0, scrub_items.items[ci].doc_y, p.body.w, scrub_items.items[ci].h);
-        }
-    } else if (prov_scrub.consumed_click and current != orig_current) {
-        current = orig_current;
-        s.provider = orig_current;
-        for (scrub_entries.items, 0..) |entry, ei| {
-            if (entry.prov.key == orig_current) {
-                selected = entry.prov;
-                selected_index = entry.row_idx;
-                active_rel = rect(0, scrub_items.items[ei].doc_y, p.body.w, scrub_items.items[ei].h);
-                break;
+    const pick = if (prov_scrub.consumed_click) prov_scrub.commit_index else clicked;
+    if (pick) |i| {
+        const prov = rows.items[i].prov;
+        selectProvider(f, prov);
+        current = prov.key;
+        selected = prov;
+        active_scrub_idx = i;
+    }
+    const active_rel = if (active_scrub_idx) |i| rect(0, scrub_items[i].doc_y, p.body.w, scrub_items[i].h) else null;
+    if (s.reveal_added_provider) {
+        s.reveal_added_provider = false;
+        if (active_rel) |tile| {
+            if (tile.y < prov_scroll_y or tile.bottom() > prov_scroll_y + p.view.h) {
+                p.scroll.offset = std.math.clamp(tile.bottom() + 8 - p.view.h, 0, prov_max_scroll);
+                c.requestFrame();
             }
         }
     }
+    var lens_start: ?usize = null;
     const prov_has_bud = prov_scrub.bud_amount > 0.01 and prov_scrub.bud_index != null and !prov_scrub.dragging;
     if (prov_scrub.dragging) {
-        const drag_key: u64 = if (prov_scrub.preview_index) |pi| scrub_items.items[pi].key else current;
+        const drag_key: u64 = if (prov_scrub.preview_index) |pi| scrub_items[pi].key else current;
         const rel = rect(0, prov_scrub.drag_doc_y.?, p.body.w, @max(10, prov_scrub.drag_h));
         var pill_motion = try ui.liquid.travel(c, id("provider.rail.pill"), drag_key, rel, .{
             .horizontal = false,
@@ -1014,11 +981,8 @@ fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty()) {
-            const before_pill = c.scene.items.items.len;
             try pill_motion.paint(c, pill, 9, 1);
-            const slice = c.scene.items.items[rail_first..];
-            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
-            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
+            lens_start = c.scene.items.items.len;
         }
     } else if (active_rel) |rel| {
         var pill_motion = try ui.liquid.travel(c, id("provider.rail.pill"), current, rel, .{
@@ -1038,15 +1002,13 @@ fn rail(p: *l.Pane, query: m.Str) !struct { provider: Provider, index: usize } {
         pill.x += p.body.x;
         pill.y += p.start;
         if (!pill.intersect(p.view).isEmpty() or prov_has_bud) {
-            const before_pill = c.scene.items.items.len;
             try pill_motion.paint(c, pill, 9, 1);
-            const slice = c.scene.items.items[rail_first..];
-            std.mem.rotate(@TypeOf(slice[0]), slice, before_pill - rail_first);
-            _ = c.refraction.markInk(c.scene, c.scene.items.items.len);
+            lens_start = c.scene.items.items.len;
         }
     }
-    if (s.new_provider) |n| return .{ .provider = try wizardProvider(f, n), .index = row_index };
-    return .{ .provider = selected, .index = selected_index };
+    for (rows.items) |row| try paintProviderCard(p, row, current, false);
+    if (lens_start) |start| _ = c.refraction.markInk(c.scene, start);
+    return selected.?;
 }
 
 fn cloneCustomModelEntry(aa: std.mem.Allocator, entry: pcol.CustomModelEntry) !pcol.CustomModelEntry {
@@ -1254,8 +1216,10 @@ fn choosePreset(f: *m.Frame, key: u64, pre: PresetSpec) !void {
     s.provider_draft_agents_key = key;
     s.provider_models_key = 0;
     try syncModelsDraft(s, key, pre.models);
+    s.provider_wizard_defaults = pre.models;
     s.provider_wizard_step = 1;
     s.model_scroll.offset = 0;
+    s.pages[@backingInt(m.SettingsTab.model_providers)].offset = 0;
     f.c.requestFrame();
 }
 
@@ -1380,7 +1344,7 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
             const first = c.scene.items.items.len;
             const clip = c.scene.clips.items.len;
             const ht = try c.tweenInteractive(w.childId(pid, 777), if (hit.hovered and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const bg = ui.theme.mix(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), ht);
+            const bg = ui.theme.mixSurface(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), ht);
             const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(pill, pill_rad, bg, edge, 1 / c.scale);
             if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
@@ -1416,17 +1380,20 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
         const width = (row.w + gap) / @as(f32, @floatFromInt(cols)) - gap;
         const card = rect(row.x + @as(f32, @floatFromInt(col)) * (width + gap), row.y, width, row.h);
         if (card.intersect(p.view).isEmpty()) continue;
-        const hit = try c.control(w.childId(id("provider.preset"), i), card, true);
-        if (hit.hovered) {
+        const preset_key = w.childId(id("provider.preset"), i);
+        const hit = try c.control(preset_key, card, true);
+        const press = try w.ButtonPress.begin(c, preset_key, hit);
+        defer press.apply(c, card);
+        const hover = press.hover;
+        const rest_fill = if (pal.dark) alpha(white, 0.035) else alpha(white, 0.84);
+        const hover_fill = if (pal.dark) pal.surface_raised else alpha(white, 0.96);
+        const edge = if (hit.focused and c.focus_visible) pal.focus else ui.glass.glassCardBorder(pal);
+        if (hover > 0.01) {
             var sh = c.pixels(card);
             sh[1] += 2 * c.scale;
-            try c.scene.shadow(sh, 11 * c.scale, alpha(ui.theme.hex(0x121c2a), if (pal.dark) 0.28 else 0.06), 7 * c.scale, c.pixels(card), false);
-            const hover_fill = if (pal.dark) alpha(pal.surface_raised, 0.72) else alpha(white, 0.96);
-            try c.border(card, 11, hover_fill, alpha(pal.accent, 0.58), 1 / c.scale);
-        } else {
-            const rest_fill = if (pal.dark) alpha(white, 0.035) else alpha(white, 0.84);
-            try c.border(card, 11, rest_fill, if (hit.focused and c.focus_visible) pal.focus else ui.glass.glassCardBorder(pal), 1 / c.scale);
+            try c.scene.shadow(sh, 11 * c.scale, alpha(ui.theme.hex(0x121c2a), hover * (if (pal.dark) @as(f32, 0.28) else 0.06)), 7 * c.scale, c.pixels(card), false);
         }
+        try c.border(card, 11, mix(rest_fill, hover_fill, hover), mix(edge, alpha(pal.accent, 0.58), hover), 1 / c.scale);
 
         const pad_x: f32 = 14;
         const running = m.equal(pre.id, "magpie") and s.data.magpie_base_url.len != 0;
@@ -1443,7 +1410,7 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
             .color = pal.text_subtle,
         });
 
-        try c.box(rect(card.x + pad_x, card.y + 56, @max(0, card.w - 2 * pad_x), 1 / c.scale), 0, alpha(pal.border_subtle, 0.72));
+        try c.divider(rect(card.x + pad_x, card.y + 56, @max(0, card.w - 2 * pad_x), 1 / c.scale));
 
         const agents = protocolRuntimes(pre.api);
         const mark: f32 = 13;
@@ -1480,7 +1447,6 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
                 try c.labelWeight(rect(ax + 1, badge.y, overflow_w, badge.h), overflow_txt, 10, .medium, pal.text_subtle, false);
             }
         }
-        if (hit.clicked) try choosePreset(f, key, pre);
     }
     if (visible == 0) try c.label(p.spacedRow(36, 12), s.local("No matching providers", "没有匹配的供应商"), 12.5, pal.text_muted, true);
     p.pad(6);
@@ -1652,8 +1618,7 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
         try w.badge(c, rect(cx, mr.y + 3, 50, 22), if (entry.enabled) s.local("On", "开") else s.local("Off", "关"), if (entry.enabled) .success else .neutral);
         if (en_in.clicked) {
             entry.enabled = !entry.enabled;
-            cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
+            c.requestFrame();
         }
         cx += 54;
         const caps = [_]struct { lbl: m.Str, on: bool }{
@@ -1671,8 +1636,7 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
                     1 => entry.input_images = !entry.input_images,
                     else => entry.tool_calling = !(entry.tool_calling orelse false),
                 }
-                cfg.models = s.provider_models_draft.items;
-                try f.emit(.{ .provider_save = cfg.* });
+                c.requestFrame();
             }
             cx += cap_w + 4;
         }
@@ -1682,8 +1646,7 @@ fn customModelCrudSection(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig)
     }
     if (del_idx) |di| {
         _ = s.provider_models_draft.orderedRemove(di);
-        cfg.models = s.provider_models_draft.items;
-        try f.emit(.{ .provider_save = cfg.* });
+        c.requestFrame();
     }
     cfg.models = s.provider_models_draft.items;
 }
@@ -1799,6 +1762,11 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     const s = f.s;
     var cfg = prov.config;
     const key = prov.key;
+    const sync = s.data.providerSync(cfg.id);
+    const saving = prov.creating and sync.busy();
+    const interactive = c.layer.interactive;
+    if (saving) c.layer.interactive = false;
+    defer c.layer.interactive = interactive;
 
     try p.beginSection();
     // Generous internal card padding (beginSection provides 16px horizontal inset and 0 vertical inset).
@@ -1819,15 +1787,10 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
             const badge_lbl = if (done) label else try f.fmt("{d}. {s}", .{ i + 1, label });
             const width = @min((row.w - 40) / 3, (try textWidth(c, badge_lbl, 12, .medium)) + (if (done) @as(f32, 34) else 28));
             const tile = rect(x, row.y, width, 30);
+            const step_id = w.childId(w.childId(key, 30), i);
+            const base = if (c.palette.dark) alpha(white, 0.04) else alpha(c.palette.surface, 0.72);
             const ink = if (done) c.palette.success else if (active_step) c.palette.accent else c.palette.text_muted;
-            const fill = if (done)
-                c.palette.success_surface
-            else if (active_step)
-                c.palette.accent_surface
-            else if (c.palette.dark)
-                alpha(white, 0.04)
-            else
-                alpha(c.palette.surface, 0.72);
+            const fill = if (done) c.palette.success_surface else if (active_step) c.palette.accent_surface else base;
             const edge = if (done) alpha(c.palette.success, 0.34) else if (active_step) alpha(c.palette.accent, 0.42) else c.palette.border_subtle;
             try c.border(tile, 15, fill, edge, 1 / c.scale);
             if (done) {
@@ -1836,14 +1799,14 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
             } else {
                 try c.labelWeight(tile, badge_lbl, 12, if (active_step) .semibold else .medium, ink, true);
             }
-            if ((try c.control(w.childId(w.childId(key, 30), i), tile, true)).clicked) s.provider_wizard_step = @intCast(i);
+            _ = try c.control(step_id, tile, true);
             x = tile.right();
             if (i + 1 < steps.len) {
                 try c.icon(.chevron_right, rect(x + 4, row.y + 9, 12, 12), c.palette.text_subtle);
                 x += 20;
             }
         }
-        try c.box(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale), 0, c.palette.border_subtle);
+        try c.divider(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale));
         p.pad(18);
     }
 
@@ -1865,7 +1828,7 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
                 c.requestFrame();
             }
         }
-        try c.box(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale), 0, c.palette.border_subtle);
+        try c.divider(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale));
         p.pad(14);
     }
     cfg.enabled = s.provider_draft_enabled orelse cfg.enabled;
@@ -1884,11 +1847,6 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
     const proto_ed = try s.editor(w.childId(key, 7), normalizeDisplayApi(source.api), false);
     const url_ed = try s.editor(w.childId(key, 1), source.base_url, false);
     const current_proto_idx = l.selected(choices, normalizeDisplayApi(proto_ed.text()));
-
-    const step_tr: ?l.ViewTransition = if (prov.creating)
-        try l.ViewTransition.begin(c, w.childId(key, id("provider.wizard.step")), s.provider_wizard_step, p.view, 18, 0.22, 0.19)
-    else
-        null;
 
     if (!prov.creating or s.provider_wizard_step <= 1) {
         if (p.body.w >= 460) {
@@ -1947,6 +1905,14 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
         cfg.agents = try agentsFromMask(c, if (s.provider_draft_agents_key == key) s.provider_draft_agents else maskFromAgents(cfg.agents orelse &.{}, cfg.api));
     }
 
+    // Hidden form sections must still contribute to the final connection.
+    if (prov.creating and s.provider_wizard_step != 1) {
+        if (s.provider_header_synced == m.keyed(key, "hdr:0")) cfg.headers = try draftHeaders(s, c, key, null);
+        if (s.provider_draft_image_compat_key == key) if (s.provider_draft_image_compat) |mode| {
+            cfg.codex_tool_image_compat = mode.wire();
+        };
+    }
+
     // Custom Models CRUD on Wizard Step 2
     if (prov.creating and s.provider_wizard_step == 2) {
         try customModelCrudSection(p, prov, &cfg);
@@ -1964,11 +1930,11 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
         _ = p.spacedRow(footer_h, 0);
         const bar = rect(p.view.x, p.view.bottom() - footer_h, p.view.w, footer_h);
         try c.box(bar, 0, c.palette.surface);
-        try c.box(rect(bar.x, bar.y, bar.w, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(bar.x, bar.y, bar.w, 1));
         break :blk rect(p.body.x, bar.y + 11, p.body.w, 32);
     } else blk: {
         p.pad(8);
-        try c.box(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale), 0, c.palette.border_subtle);
+        try c.divider(rect(saved_body.x - 16, p.y, saved_body.w + 32, 1 / c.scale));
         p.pad(14);
         break :blk p.spacedRow(32, 0);
     };
@@ -1978,27 +1944,22 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
             if (s.provider_wizard_step > 0) {
                 const back_lbl = s.local("Back", "上一步");
                 const back_w = @max(@as(f32, 88), try l.buttonWidth(c, back_lbl, .arrow_left));
-                if (try l.glassButton(c, w.childId(key, 32), rect(left_x, action_r.y, back_w, 32), back_lbl, .arrow_left, true)) {
-                    s.provider_wizard_step -= 1;
-                    c.requestFrame();
-                }
+                _ = try l.glassButton(c, w.childId(key, 32), rect(left_x, action_r.y, back_w, 32), back_lbl, .arrow_left, true);
                 left_x += back_w + 10;
             }
             if (s.provider_wizard_step < 2) {
                 const next_lbl = s.local("Next", "下一步");
                 const next_w = @max(@as(f32, 92), try l.buttonWidth(c, next_lbl, .arrow_right));
-                if (try l.glassButton(c, w.childId(key, 33), rect(left_x, action_r.y, next_w, 32), next_lbl, .arrow_right, true)) {
-                    s.provider_wizard_step += 1;
-                    c.requestFrame();
-                }
+                _ = try l.glassButton(c, w.childId(key, 33), rect(left_x, action_r.y, next_w, 32), next_lbl, .arrow_right, true);
             }
-            const save_lbl = s.tr(.save);
+            const save_lbl = if (saving) s.local("Saving…", "保存中…") else if (sync.phase == .save_failed) s.local("Retry", "重试") else s.tr(.save);
             const save_w = @min(action_r.w, @max(@as(f32, 88), try l.buttonWidth(c, save_lbl, .save)));
-            if (try l.accentButton(c, w.childId(key, 5), rect(action_r.right() - save_w, action_r.y, save_w, 32), save_lbl, .save, true)) {
+            const save_rect = rect(action_r.right() - save_w, action_r.y, save_w, 32);
+            const save_tr = try l.ViewTransition.beginVertical(c, w.childId(key, id("provider.save.state")), @backingInt(sync.phase), save_rect, 6, 0.16, 0.14);
+            if (try l.accentButtonState(c, w.childId(key, 5), save_rect, save_lbl, .save, true, saving)) {
                 try f.emit(.{ .provider_save = cfg });
-                const will_merge_oc = opencodeInstalled(&s.data) and isOpenCodeGoConfig(cfg) and (mergedOpenCodeGoConfig(&s.data) == null or std.ascii.eqlIgnoreCase(mergedOpenCodeGoConfig(&s.data).?.id, cfg.id));
-                s.provider = if (will_merge_oc) providerId("opencode", true) else providerId(cfg.id, false);
             }
+            save_tr.finish(c);
         } else {
             const del_lbl = s.tr(.delete);
             const dw = @max(@as(f32, 84), try l.buttonWidth(c, del_lbl, .trash));
@@ -2009,20 +1970,12 @@ fn editor(p: *l.Pane, prov: Provider) !pcol.ProviderConfig {
         }
     }
     if (!pin_footer) p.pad(16);
-    if (step_tr) |tr| tr.finish(c);
     p.body = saved_body;
     try p.endSection();
     if (prov.creating and s.provider_wizard_step == 0) {
-        const cat_first = c.scene.items.items.len;
-        const cat_clips = c.scene.clips.items.len;
         p.pad(8);
         try presetCatalog(p, key);
         try p.endSection();
-        if (step_tr) |tr| {
-            if (tr.dx != 0 or tr.scale != 1 or tr.opacity != 1) {
-                c.scene.applyPoseAndOpacity(cat_first, cat_clips, tr.dx, 0, tr.scale, tr.scale, tr.pivot_x, tr.pivot_y, tr.opacity);
-            }
-        }
     }
     return cfg;
 }
@@ -2258,7 +2211,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
         if (ew > 36 and try l.glassButton(c, w.childId(key, 61), rect(x, bar.y, ew, button_h), en_lbl, null, s.provider_models_draft.items.len > 0)) {
             for (s.provider_models_draft.items) |*entry| entry.enabled = true;
             cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
+            if (wizard) c.requestFrame() else try f.emit(.{ .provider_save = cfg.* });
         }
         x += ew + 6;
         const dis_lbl = s.local("Disable all", "全部停用");
@@ -2266,7 +2219,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
         if (dw > 36 and try l.glassButton(c, w.childId(key, 62), rect(x, bar.y, dw, button_h), dis_lbl, null, s.provider_models_draft.items.len > 0)) {
             for (s.provider_models_draft.items) |*entry| entry.enabled = false;
             cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
+            if (wizard) c.requestFrame() else try f.emit(.{ .provider_save = cfg.* });
         }
         x += dw + 6;
         var unimported: usize = 0;
@@ -2322,7 +2275,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
                 try mname_ed.setText("");
                 s.provider_add_model_open = false;
                 cfg.models = s.provider_models_draft.items;
-                try f.emit(.{ .provider_save = cfg.* });
+                if (wizard) c.requestFrame() else try f.emit(.{ .provider_save = cfg.* });
             }
         }
         if (!wizard) try p.endSection();
@@ -2340,7 +2293,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
             s.provider_fetch_drawer_open = false;
             s.provider_fetch_show_all = false;
             cfg.models = s.provider_models_draft.items;
-            try f.emit(.{ .provider_save = cfg.* });
+            if (wizard) c.requestFrame() else try f.emit(.{ .provider_save = cfg.* });
         }
         const imp_lbl = s.local("Import", "导入");
         const imp_w = try l.buttonWidth(c, imp_lbl, .plus);
@@ -2354,7 +2307,7 @@ fn paintCustomModelToolbar(p: *l.Pane, prov: Provider, cfg: *pcol.ProviderConfig
             if (try l.glassButton(c, w.childId(w.childId(key, 76), fi), rect(fr.right() - imp_w, fr.y, imp_w, 26), imp_lbl, .plus, !hasDraftModel(s, fm.id))) {
                 try importFetchedModel(s, fm);
                 cfg.models = s.provider_models_draft.items;
-                try f.emit(.{ .provider_save = cfg.* });
+                if (wizard) c.requestFrame() else try f.emit(.{ .provider_save = cfg.* });
             }
         }
         if (fetched.len > fetched_preview) {
@@ -2402,7 +2355,7 @@ fn paintCapToggleTile(c: *w.UiContext, key: u64, r: w.Rect, icon_id: w.IconId, t
         if (ht > 0.005) try c.border(r, 6, alpha(white, (if (pal.dark) @as(f32, 0.08) else 0.25) * ht), alpha(pal.border_strong, pal.border_strong[3] * ht), 1 / c.scale);
     } else {
         const rest_bg = if (pal.dark) alpha(white, 0.03) else alpha(pal.surface, 0.45);
-        const bg = ui.theme.mix(rest_bg, ui.glass.glassHoverBg(pal), ht);
+        const bg = ui.theme.mixSurface(rest_bg, ui.glass.glassHoverBg(pal), ht);
         const bd = ui.theme.mix(pal.border_subtle, pal.border, ht);
         try c.border(r, 6, bg, bd, 1 / c.scale);
         const isz: f32 = 12.5;
@@ -2432,6 +2385,9 @@ const ModelCardSlot = struct {
     del_in: w.Interaction = .{},
     en_r: w.Rect = .{},
     en_in: w.Interaction = .{},
+    fp_r: w.Rect = .{},
+    fp_in: w.Interaction = .{},
+    can_fingerprint: bool = false,
     star_r: w.Rect = .{},
     star_in: w.Interaction = .{},
     effort_r: w.Rect = .{},
@@ -2440,13 +2396,16 @@ const ModelCardSlot = struct {
     hovered: bool = false,
 };
 
-fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Rect, rel_r: w.Rect) !ModelCardSlot {
+fn prepareModelCard(p: *l.Pane, prov: Provider, target: m.Str, item: CardModelItem, card_r: w.Rect, rel_r: w.Rect) !ModelCardSlot {
     const f = p.f;
     const c = f.c;
     const s = f.s;
     const model = item.model;
     const mid = item.mid;
     const editable = item.from_custom and item.model_index != null;
+    const card_prov: Provider = if (item.from_custom) (prov.customProvider() orelse prov) else prov;
+    const is_codex_builtin = !item.from_custom and prov.builtin and m.equal(prov.config.id, "codex") and (if (prov.runtime) |rt| (if (rt.Account) |acc| acc.logged_in else false) else false);
+    const can_fingerprint = (editable and !pcol.isJevApi(card_prov.config.api) and !model.is_group) or is_codex_builtin;
     const can_select = item.available and model.enabled;
     const in_view = !card_r.intersect(p.view).isEmpty();
     var slot = ModelCardSlot{
@@ -2456,6 +2415,7 @@ fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Re
         .in_view = in_view,
         .can_select = can_select,
         .editable = editable,
+        .can_fingerprint = can_fingerprint,
     };
     if (!in_view) return slot;
 
@@ -2476,6 +2436,12 @@ fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Re
         ctrl_right = slot.en_r.x - 4;
     }
 
+    if (can_fingerprint) {
+        slot.fp_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
+        slot.fp_in = try c.control(w.childId(mid, 6), slot.fp_r, true);
+        ctrl_right = slot.fp_r.x - 4;
+    }
+
     // Favorite star button (always registered at childId(mid, 0) for toggle_favorite_model!)
     slot.star_r = rect(ctrl_right - 20, card_r.y + 11, 20, 20);
     slot.star_in = try c.control(w.childId(mid, 0), slot.star_r, true);
@@ -2490,7 +2456,7 @@ fn prepareModelCard(p: *l.Pane, target: m.Str, item: CardModelItem, card_r: w.Re
         slot.effort_txt = effort_txt;
     }
 
-    slot.hovered = slot.card_in.hovered or slot.star_in.hovered or slot.effort_in.hovered or slot.en_in.hovered or slot.del_in.hovered;
+    slot.hovered = slot.card_in.hovered or slot.star_in.hovered or slot.fp_in.hovered or slot.effort_in.hovered or slot.en_in.hovered or slot.del_in.hovered;
     return slot;
 }
 
@@ -2505,7 +2471,7 @@ fn paintModelCardSurface(p: *l.Pane, item: CardModelItem, slot: *const ModelCard
     const card_ht = try c.tweenInteractive(w.childId(mid, 777), if (slot.hovered and !is_selected_card and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
 
     if (!model.enabled) {
-        const muted_bg = if (pal.dark) alpha(pal.surface, 0.45) else alpha(pal.surface, 0.60);
+        const muted_bg = ui.theme.surfaceFor(pal, .inset);
         try c.border(card_r, 12, muted_bg, pal.border_subtle, 1 / c.scale);
         if (card_ht > 0.005) try l.hoverGlassAlpha(c, card_r, 12, card_ht * 0.75);
         return;
@@ -2572,8 +2538,8 @@ fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: 
 
     // Top-right badges & controls
     if (slot.editable) {
-        if (slot.del_in.hovered or slot.del_in.pressed) try c.box(slot.del_r, 6, pal.danger_surface);
-        try c.icon(.trash, rect(slot.del_r.x + 3.75, slot.del_r.y + 3.75, 12.5, 12.5), if (slot.del_in.hovered) pal.danger else alpha(pal.icon_muted, if (slot.hovered) 0.85 else 0.50));
+        if (slot.del_in.hovered or slot.del_in.pressed or (slot.del_in.focused and c.focus_visible)) try ui.glass.paintLiquidButton(c, slot.del_r, slot.del_r.h / 2, .danger, slot.del_in.hovered, slot.del_in.pressed, slot.del_in.focused, false, 0, 0, .{});
+        try c.icon(.trash, rect(slot.del_r.x + 3.75, slot.del_r.y + 3.75, 12.5, 12.5), if (slot.del_in.hovered or slot.del_in.focused) ui.glass.buttonInk(pal, .danger, false) else alpha(pal.icon_muted, if (slot.hovered) 0.85 else 0.50));
         if (slot.del_in.hovered) {
             const hover_age = c.now - c.hover_since;
             if (hover_age >= 0.4) try w.tooltip(c, slot.del_r, s.local("Delete model", "删除模型")) else c.scheduleWake(0.4 - hover_age);
@@ -2596,8 +2562,36 @@ fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: 
         }
     }
 
+    if (slot.can_fingerprint) {
+        const show_fp = slot.hovered or slot.fp_in.hovered or slot.fp_in.focused;
+        if (show_fp) {
+            _ = try l.hoverGlassTween(c, w.childId(mid, 779), slot.fp_r, 6, slot.fp_in.hovered or slot.fp_in.pressed);
+            try c.icon(
+                .radar,
+                rect(slot.fp_r.x + 3.5, slot.fp_r.y + 3.5, 13, 13),
+                if (slot.fp_in.hovered or slot.fp_in.focused) pal.accent else alpha(pal.icon_muted, 0.72),
+            );
+        }
+        if (slot.fp_in.hovered) {
+            const hover_age = c.now - c.hover_since;
+            if (hover_age >= 0.4) try w.tooltip(c, slot.fp_r, s.local("Model fingerprint detection", "模型指纹检测")) else c.scheduleWake(0.4 - hover_age);
+        }
+        if (slot.fp_in.clicked) {
+            const is_codex = !item.from_custom and prov.builtin and m.equal(prov.config.id, "codex");
+            const pid = if (is_codex) "codex_oauth" else card_prov.config.id;
+            s.setFingerprintTarget(pid, model.key, item.effort, is_codex);
+            s.fingerprint_open = true;
+            try f.emit(.{ .provider_fingerprint_start = .{
+                .provider = if (is_codex) .{ .id = "codex_oauth" } else card_prov.config,
+                .model = model.key,
+                .effort = item.effort,
+                .codex_oauth = is_codex,
+            } });
+        }
+    }
+
     const show_star = item.fav or slot.hovered or slot.star_in.hovered or slot.star_in.focused;
-    var top_right_x = if (show_star or slot.editable) slot.star_r.x - 4 else inner_right;
+    var top_right_x = if (show_star or slot.editable or slot.can_fingerprint) slot.star_r.x - 4 else inner_right;
     if (show_star) {
         _ = try l.hoverGlassTween(c, w.childId(mid, 778), slot.star_r, 6, slot.star_in.hovered or slot.star_in.pressed);
         try c.icon(
@@ -2697,7 +2691,7 @@ fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: 
             std.math.clamp(ef_press.amount, 0, 1),
             ef_press.light,
         );
-        const ef_ink = if (slot.effort_in.hovered or menu_open) pal.accent else pal.text;
+        const ef_ink = ui.glass.buttonInk(pal, .subtle, false);
         try c.labelWeight(rect(slot.effort_r.x + 8, slot.effort_r.y, @max(0, slot.effort_r.w - 22), slot.effort_r.h), slot.effort_txt, 11, .medium, ef_ink, true);
         try c.icon(.chevron_down, rect(slot.effort_r.right() - 14.5, slot.effort_r.y + (slot.effort_r.h - 9.5) * 0.5, 9.5, 9.5), alpha(ef_ink, 0.72));
         ef_press.apply(c, slot.effort_r);
@@ -2705,7 +2699,7 @@ fn paintModelCardContent(p: *l.Pane, prov: Provider, item: CardModelItem, slot: 
 
     // 5. Bottom Footer Row (separated by 1px subtle hairline at y + 78)
     const div_y = card_r.y + 78;
-    try c.box(rect(inner_x, div_y, inner_right - inner_x, 1 / c.scale), 0, pal.border_subtle);
+    try c.divider(rect(inner_x, div_y, inner_right - inner_x, 1 / c.scale));
 
     const foot_y = card_r.y + 83;
 
@@ -2880,17 +2874,16 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         if (face < 1) c.scene.applyPoseAndOpacity(first, clip, 0, 0, 1, 1, 0, 0, face);
     }
     if (cap_rest_k > 0.01 and !cap_lens.bounds.intersect(p.view).isEmpty()) {
-        try ui.glass.paintLiquidActivePill(c, cap_lens.bounds, cap_rad, cap_rest_k);
-        try c.border(cap_lens.bounds, cap_rad, @splat(0), alpha(pal.accent, (if (pal.dark) @as(f32, 0.28) else 0.20) * cap_rest_k), 1 / c.scale);
+        try cap_lens.paintRest(c, cap_lens.bounds, cap_rad, 1);
     }
     for (filters, chip_tiles, chip_inputs, 0..) |flt, chip, input, i| {
         if (chip.intersect(p.view).isEmpty()) continue;
         const active = active_cap == i;
-        if (input.focused and c.focus_visible) try c.border(chip, cap_rad, @splat(0), pal.focus, 1 / c.scale);
+        if (input.focused and c.focus_visible) try ui.glass.buttonFocus(c, chip, cap_rad);
         const ink = if (active or input.hovered) pal.text else pal.text_muted;
         const weight = if (active) w.numericWeight(600) else w.numericWeight(540);
         if (flt.icon) |ic| {
-            try c.icon(ic, rect(chip.x + 8, chip.y + (chip.h - 12) / 2, 12, 12), if (active) pal.accent else ink);
+            try c.icon(ic, rect(chip.x + 8, chip.y + (chip.h - 12) / 2, 12, 12), ink);
             try c.labelWeight(rect(chip.x + 24, chip.y, @max(0, chip.w - 30), chip.h), flt.label, 11.5, weight, ink, false);
         } else {
             try c.labelWeight(chip, flt.label, 11.5, weight, ink, true);
@@ -3048,8 +3041,6 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     }
 
     // 3. 2-Column Model Cards Grid with 2D Traveling & Press-and-Drag Liquid Glass Selection Lens
-    const grid_rise = try l.PageSlide.beginRise(c, id("models.grid.filter.rise"), s.capability_filter, 10, 0.22);
-    defer grid_rise.finish(c);
     const cols: usize = if (p.body.w >= 460) 2 else 1;
     const col_gap: f32 = 10;
     const card_h: f32 = 108;
@@ -3080,7 +3071,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
                 grid_doc_bottom = @max(grid_doc_bottom, rel_r.bottom());
             }
             const card_target = if (item.from_custom) custom_target else builtin_target;
-            slots[mi] = try prepareModelCard(p, card_target, item, card_r, rel_r);
+            slots[mi] = try prepareModelCard(p, prov, card_target, item, card_r, rel_r);
             if (item.selected and item.model.enabled and selected_idx == null) selected_idx = mi;
             if (slots[mi].can_select and slots[mi].card_in.pressed) pressed_idx = mi;
         }
@@ -3088,6 +3079,9 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
 
     // Coordinate 2D click, hold-to-bud (100ms), and press-and-drag Liquid Glass lens scrubbing across the grid.
     const grid_lens_id = w.childId(id("models.grid.lens"), prov.key);
+    // Both pointers are used together. Inserting pending state must not
+    // reallocate the table that owns the pointer capture.
+    try c.state.ensureUnusedCapacity(c.a, 2);
     const capture = try c.memory(w.childId(grid_lens_id, 0x11f7));
     const pending_mem = try c.memory(w.childId(grid_lens_id, 0x5e10));
     const live_selected_mid: u64 = if (selected_idx) |si| visible.items[si].mid else 0;
@@ -3375,7 +3369,14 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
                 }
             }
         } else {
-            try p.note(s.tr(.no_models));
+            const loading = if (custom_prov) |cp| s.data.providerSync(cp.config.id).busy() else false;
+            if (loading) {
+                const row = p.spacedRow(36, 6);
+                const label = s.local("Fetching latest models…", "正在拉取最新模型…");
+                const x = row.x + @max(0, (row.w - try textWidth(c, label, 12, .medium) - 22) * 0.5);
+                try l.loadingIcon(c, .loader_circle, rect(x, row.y + 11, 14, 14), pal.text_muted);
+                try c.labelWeight(rect(x + 22, row.y, @max(0, row.right() - x - 22), row.h), label, 12, .medium, pal.text_muted, false);
+            } else try p.note(s.tr(.no_models));
         }
         try p.endSection();
     } else if (primary_target.len == 0 and custom_target.len == 0 and !pcol.isJevApi(prov.config.api)) {
@@ -3398,6 +3399,31 @@ const HeroActions = struct {
     test_clicked: bool = false,
     fetch_clicked: bool = false,
 };
+
+pub fn selectedProvider(data: *const m.SettingsData, selected: ?u64) ?pcol.ProviderConfig {
+    const key = selected orelse return null;
+    if (key == providerId("opencode", true)) return mergedOpenCodeGoConfig(data);
+    for (data.settings.model_providers orelse &.{}) |cfg| if (providerId(cfg.id, false) == key) return cfg;
+    return null;
+}
+
+/// The subtitle doubles as sync feedback, keeping the hero and grid in place.
+fn syncSubtitle(f: *m.Frame, sync: m.ProviderSync) !?m.Str {
+    const s = f.s;
+    return switch (sync.phase) {
+        .fetching => if (sync.added) s.local("Saved · Fetching models…", "已保存 · 正在拉取最新模型…") else s.local("Fetching models…", "正在拉取最新模型…"),
+        .reading, .updating => s.local("Updating models…", "正在更新模型列表…"),
+        .ready => blk: {
+            const remaining = sync.completed_at + 2.6 - f.c.now;
+            if (remaining <= 0) break :blk null;
+            f.c.scheduleRefresh(remaining);
+            break :blk if (s.language() == .en) try f.fmt("Synced {d} models", .{sync.count}) else try f.fmt("已同步 {d} 个模型", .{sync.count});
+        },
+        .empty => s.local("No models returned", "供应商未返回模型"),
+        .fetch_failed => s.local("Model sync failed", "模型同步失败"),
+        else => null,
+    };
+}
 
 fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     const f = p.f;
@@ -3426,6 +3452,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         prov.config.enabled;
 
     const show_custom_actions = custom_prov != null;
+    const sync = if (custom_prov) |cp| s.data.providerSync(cp.config.id) else m.ProviderSync{};
     const stack_actions = show_custom_actions and p.body.w < 540;
     const card_h: f32 = if (stack_actions) 98 else 64;
     const card = p.spacedRow(card_h, 12);
@@ -3449,7 +3476,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
     var actions_left = card.right() - 14;
     if (custom_prov) |cp| {
         const test_lbl = s.local("Test", "测试");
-        const fetch_lbl = s.local("Fetch", "拉取");
+        const fetch_lbl = if (sync.phase == .fetch_failed or sync.phase == .empty) s.local("Retry", "重试") else s.local("Fetch", "拉取");
         const cfg_lbl = if (s.provider_config_open) s.local("Hide", "收起") else s.local("Configure", "配置");
         const tw = try l.buttonWidth(c, test_lbl, .wifi);
         const fw = try l.buttonWidth(c, fetch_lbl, .refresh);
@@ -3460,7 +3487,7 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
         const test_r = rect(fetch_r.x - 6 - tw, ay, tw, 26);
 
         if (try l.glassButton(c, w.childId(cp.key, 3), test_r, test_lbl, .wifi, true)) out.test_clicked = true;
-        if (try l.glassButton(c, w.childId(cp.key, 4), fetch_r, fetch_lbl, .refresh, true)) out.fetch_clicked = true;
+        if (try l.glassButtonState(c, w.childId(cp.key, 4), fetch_r, fetch_lbl, .refresh, true, sync.busy())) out.fetch_clicked = true;
         if (try l.glassButton(c, w.childId(cp.key, 12), cfg_r, cfg_lbl, .sliders, !cp.creating)) {
             s.provider_config_open = !s.provider_config_open;
             c.requestFrame();
@@ -3570,6 +3597,17 @@ fn paintProviderHero(p: *l.Pane, prov: Provider) !HeroActions {
             break :blk m.fallback(prov.config.base_url, protocolShortLabel(s, prov.config.api));
         }
     };
+    const feedback = try syncSubtitle(f, sync);
+    const line = rect(text_x, card.y + 35, avail_w, 16);
+    const transition = try l.ViewTransition.beginVertical(c, w.childId(prov.key, id("provider.sync.status")), if (feedback != null) @backingInt(sync.phase) else 0, line, 6, 0.18, 0.15);
+    defer transition.finish(c);
+    if (feedback) |label| {
+        const ink = if (sync.busy()) pal.text_muted else if (sync.phase == .ready) pal.success else pal.warning;
+        const glyph = rect(line.x, line.y + 2, 12, 12);
+        try c.icon(if (sync.busy()) .download else if (sync.phase == .ready) .check_circle else .alert_triangle, glyph, ink);
+        try c.labelWeight(line.inset(.{ .left = 17 }), label, 11.5, .medium, ink, false);
+        return out;
+    }
     const show_copy_url = !prov.builtin and prov.config.base_url.len > 0 and avail_w > 60;
     try c.labelStyled(rect(text_x, card.y + 35, if (show_copy_url) avail_w - 22 else avail_w, 16), sub, .{
         .px = 11.5,
@@ -3762,14 +3800,11 @@ pub fn paintJevIntegrationSection(p: *l.Pane, key_prefix: m.Str, show_config_cta
     try p.endSection();
 }
 
-fn stage(p: *l.Pane, prov: Provider, prov_index: usize, fill_height: bool) !void {
+fn stage(p: *l.Pane, prov: Provider, fill_height: bool) !void {
     const f = p.f;
     const c = f.c;
     const s = f.s;
 
-    // 1. Floating Provider Hero Header Card — pure vertical glide matching vertical provider sidebar order
-    const slide = try l.PageSlide.beginVerticalKeyed(c, id("provider.detail.slide"), prov.key, prov_index, 18, 0.25);
-    defer slide.finish(c);
     const hero_act = try paintProviderHero(p, prov);
 
     // 2. Custom Provider Config / 3-Step Add Wizard Card (when open or creating; also supports OpenCode Go merged into OpenCode 2)
@@ -3792,7 +3827,15 @@ fn stage(p: *l.Pane, prov: Provider, prov_index: usize, fill_height: bool) !void
 
     // 3. Model List Header, Capability Filter Chips & 2-Column Model Cards Grid
     if (!prov.creating) {
-        try catalog(p, prov, &cfg, fill_height);
+        const sync = if (custom_prov) |cp| s.data.providerSync(cp.config.id) else m.ProviderSync{};
+        const reveal = try l.ViewTransition.beginVertical(c, w.childId(prov.key, id("provider.catalog.reveal")), @intFromBool(sync.busy()), p.view, 12, 0.16, 0.23);
+        {
+            const interactive = c.layer.interactive;
+            if (sync.busy()) c.layer.interactive = false;
+            defer c.layer.interactive = interactive;
+            try catalog(p, prov, &cfg, fill_height);
+        }
+        reveal.finish(c);
         if (custom_prov) |cp| {
             if (!s.provider_config_open and s.provider_header_synced == m.keyed(cp.key, try f.fmt("hdr:{d}", .{if (cp.config.headers) |h| h.map.count() else 0}))) cfg.headers = try draftHeaders(s, c, cp.key, cp.config.headers);
             try providerFooter(p, cp, cfg);
@@ -3864,44 +3907,93 @@ fn compactProviders(p: *l.Pane) !void {
         try p.note(s.local("No matching providers", "没有匹配的供应商"));
         return;
     }
-    var current = cards.items[0];
-    var current_idx: usize = 0;
-    for (cards.items, 0..) |prov, i| {
-        if (prov.key == s.provider) {
-            current = prov;
-            current_idx = i;
-            break;
-        }
-    }
+    const rows = try c.temp().alloc(ProviderRow, cards.items.len);
     const cols = @min(2, cards.items.len);
-    var row: w.Rect = undefined;
-    for (cards.items, 0..) |prov, i| {
-        if (i % cols == 0) row = p.spacedRow(58, 8);
-        const tile = l.column(row, i % cols, cols, 8);
-        if (!tile.intersect(p.view).isEmpty()) try l.glassCard(c, tile);
-        if (try providerCard(p, prov, current.key, tile)) {
-            current = prov;
-            current_idx = i;
-        }
+    var band: w.Rect = undefined;
+    var current = cards.items[0];
+    for (cards.items, rows, 0..) |prov, *row, i| {
+        if (i % cols == 0) band = p.spacedRow(58, 8);
+        row.* = try ProviderRow.init(p, prov, l.column(band, i % cols, cols, 8));
+        if (row.input.clicked) selectProvider(f, prov);
+        if (prov.key == s.provider) current = prov;
+    }
+    for (rows) |row| {
+        if (row.tile.intersect(p.view).isEmpty()) continue;
+        try l.glassCard(c, row.tile);
+        try paintProviderCard(p, row, current.key, true);
     }
     p.y += 6;
-    try stage(p, current, current_idx, false);
+    try stage(p, current, false);
+}
+
+/// Apply routed navigation once, before the shared Settings header is painted.
+pub fn navigate(f: *m.Frame, target: u64) !bool {
+    const s = f.s;
+    const n = s.new_provider orelse {
+        if (target != id("provider.header.add") and target != id("provider.add") and target != id("provider.rail_quick_add")) return false;
+        try startNewProvider(f);
+        return true;
+    };
+    if (target == id("provider.wizard.close")) {
+        s.new_provider = null;
+        s.provider = null;
+        s.provider_config_open = false;
+        return true;
+    }
+    const key = providerId(try f.fmt("custom-{d}", .{n}), false);
+    for (0..3) |i| {
+        if (target == w.childId(w.childId(key, 30), i)) {
+            s.provider_wizard_step = @intCast(i);
+            return true;
+        }
+    }
+    if (target == w.childId(key, 32) and s.provider_wizard_step > 0) {
+        s.provider_wizard_step -= 1;
+        return true;
+    }
+    if (target == w.childId(key, 33) and s.provider_wizard_step < 2) {
+        s.provider_wizard_step += 1;
+        return true;
+    }
+    if (s.provider_wizard_step == 0) {
+        for (provider_presets, 0..) |base, i| {
+            if (target != w.childId(id("provider.preset"), i)) continue;
+            const filter = try f.c.memory(w.childId(key, id("preset.category")));
+            const category: PresetCategory = @fromBackingInt(@intCast(filter.index));
+            try choosePreset(f, key, filteredPreset(base, category) orelse return false);
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn finishSavedProvider(f: *m.Frame) !bool {
+    const s = f.s;
+    if (s.new_provider) |n| {
+        const draft = try wizardProvider(f, n);
+        for (s.data.settings.model_providers orelse &.{}) |saved| if (m.equal(saved.id, draft.config.id)) {
+            s.new_provider = null;
+            s.provider_config_open = false;
+            s.provider_agent_filter = 0;
+            s.reveal_added_provider = true;
+            s.capability_filter = 0;
+            s.provider_add_model_open = false;
+            s.provider_fetch_drawer_open = false;
+            s.model_scroll = .{};
+            s.pages[@backingInt(m.SettingsTab.model_providers)].offset = 0;
+            try (try s.editor(id("provider.search"), "", false)).setText("");
+            try (try s.editor(id("model.search"), "", false)).setText("");
+            s.provider = if (isMergedIntoOpenCode(&s.data, saved)) providerId("opencode", true) else providerId(saved.id, false);
+            return true;
+        };
+    }
+    return false;
 }
 
 pub fn paint(p: *l.Pane) !void {
     const f = p.f;
     const s = f.s;
     const c = f.c;
-    if (s.new_provider) |n| {
-        const draft = try wizardProvider(f, n);
-        for (s.data.settings.model_providers orelse &.{}) |saved| if (m.equal(saved.id, draft.config.id)) {
-            s.new_provider = null;
-            s.provider = if (isMergedIntoOpenCode(&s.data, saved)) providerId("opencode", true) else providerId(saved.id, false);
-            break;
-        };
-    }
-    const mode_tr = try l.ViewTransition.beginVertical(c, id("provider.mode.transition"), @intFromBool(s.new_provider != null), p.view, 16, 0.24, 0.20);
-    defer mode_tr.finish(c);
     if (s.new_provider) |number| {
         _ = try editor(p, try wizardProvider(f, number));
         return;
@@ -3917,8 +4009,8 @@ pub fn paint(p: *l.Pane) !void {
     if (search_changed) s.provider_scroll.offset = 0;
 
     // Subtle hairline separators inside the left provider card
-    try c.box(rect(left.x + 1, rail_inner.y + 34, left.w - 2, 1 / c.scale), 0, c.palette.border_subtle);
-    try c.box(rect(left.x + 1, rail_inner.bottom() - 36, left.w - 2, 1 / c.scale), 0, c.palette.border_subtle);
+    try c.divider(rect(left.x + 1, rail_inner.y + 34, left.w - 2, 1 / c.scale));
+    try c.divider(rect(left.x + 1, rail_inner.bottom() - 36, left.w - 2, 1 / c.scale));
 
     // Pinned bottom full-width bordered "+ Add provider" button (bottom == rail_inner.bottom() - 1 == stage.bottom() - 1)
     try addProvider(f, rect(rail_inner.x, rail_inner.bottom() - 31, rail_inner.w, 30));
@@ -3938,7 +4030,7 @@ pub fn paint(p: *l.Pane) !void {
         const inner = rect(left.right() + 14, left.y, p.body.right() - left.right() - 14, height - 8);
         var body = try l.Pane.begin(f, inner, inner.w, id("model.stage"), &s.model_scroll);
         defer body.restore();
-        try stage(&body, picked.provider, picked.index, true);
+        try stage(&body, picked, true);
         try body.finish();
         p.y = left.bottom();
     }
@@ -4503,7 +4595,7 @@ test "Jev protocol integrates into Model Studio with strict opt-in gating and pr
     try t.expect(host.last_jev.?.bot_approval_enabled);
 }
 
-test "switching to Add Provider and wizard steps animates smoothly and settles to 0 FPS" {
+test "Add Provider and wizard steps show the selected form without a page transition" {
     const t = std.testing;
     const tester = try ui.tester.Tester.init(t.allocator, 1280, 860, true);
     defer tester.deinit();
@@ -4530,42 +4622,123 @@ test "switching to Add Provider and wizard steps animates smoothly and settles t
     var host = Host{ .s = &state };
     tester.setView(Host.paint, &host);
 
-    // Warm up at rest in provider list mode (index = 0).
     try tester.frame();
-    try tester.frame();
-    const mode_key = id("provider.mode.transition");
-    try t.expectEqual(@as(usize, 0), tester.ctx.state.getPtr(mode_key).?.index);
-    try t.expectApproxEqAbs(@as(f64, 1.0), tester.ctx.state.getPtr(mode_key).?.tween.?.value, 0.001);
-
-    // Click "+ 添加供应商" -> transitions smoothly from 0 -> 1 with active tween.
     const add_btn = Host.region(tester.ctx, id("provider.header.add")) orelse return error.MissingHeaderAddButton;
     try tester.click(add_btn.x + add_btn.w / 2, add_btn.y + add_btn.h / 2);
     try tester.advance(16);
     try t.expect(state.new_provider != null);
-    try t.expectEqual(@as(usize, 1), tester.ctx.state.getPtr(mode_key).?.index);
-    try t.expect(tester.ctx.state.getPtr(mode_key).?.tween.?.value < 1.0);
-    try t.expect(tester.ctx.state.getPtr(mode_key).?.tween.?.active);
-
-    // After 300ms elapsed, mode transition settles cleanly to 1.0 (0 FPS at rest).
-    try tester.advance(300);
-    try t.expectApproxEqAbs(@as(f64, 1.0), tester.ctx.state.getPtr(mode_key).?.tween.?.value, 0.001);
-    try t.expect(!tester.ctx.state.getPtr(mode_key).?.tween.?.active);
-
-    // Clicking a preset advances wizard step 0 -> 1 with active step transition animation.
+    try t.expectEqual(0, state.provider_wizard_step);
+    try t.expect(Host.region(tester.ctx, id("provider.wizard.close")) != null);
+    try t.expectEqual(0, tester.ctx.animationRate());
     const key = providerId("custom-1", false);
-    const step_key = w.childId(key, id("provider.wizard.step"));
     const card0 = Host.region(tester.ctx, w.childId(id("provider.preset"), 0)) orelse return error.MissingPresetCard;
     try tester.click(card0.x + card0.w / 2, card0.y + card0.h / 2);
     try tester.frame();
     try t.expectEqual(@as(u8, 1), state.provider_wizard_step);
-    try tester.advance(16);
-    try t.expectEqual(@as(usize, 1), tester.ctx.state.getPtr(step_key).?.index);
-    try t.expect(tester.ctx.state.getPtr(step_key).?.tween.?.active);
-    try tester.advance(300);
-    try t.expect(!tester.ctx.state.getPtr(step_key).?.tween.?.active);
+    try t.expect(Host.region(tester.ctx, w.childId(key, 2)) != null);
+    try t.expect(Host.region(tester.ctx, w.childId(id("provider.preset"), 0)) == null);
+    try t.expectEqual(0, tester.ctx.animationRate());
 }
 
-test "vertical provider sidebar switches along vertical display order with zero horizontal drift" {
+test "provider wizard stages model edits and animates save, discovery, retry, and completion" {
+    const t = std.testing;
+    const tester = try ui.tester.Tester.init(t.allocator, 1280, 900, false);
+    defer tester.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    state.open = true;
+    state.tab = .model_providers;
+    state.prefs.Language = "zh-Hans";
+    state.new_provider = 1;
+    var jobs: m.ProviderSync.Map = .empty;
+    defer jobs.deinit(t.allocator);
+    state.data.provider_syncs = &jobs;
+
+    const Host = struct {
+        s: *m.SettingsState,
+        saves: usize = 0,
+        retries: usize = 0,
+        fn paint(c: *w.UiContext, r: w.Rect) !void {
+            const h: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            for (try m.paintSettingsModal(c, r, h.s)) |act| switch (act) {
+                .provider_save => |cfg| {
+                    h.saves += 1;
+                    try std.testing.expectEqualStrings("openai", cfg.id);
+                    try std.testing.expectEqualStrings("test", cfg.headers.?.map.get("X-Client").?);
+                    try std.testing.expect(!cfg.models.?[0].enabled);
+                },
+                .provider_fetch_models => h.retries += 1,
+                else => {},
+            };
+        }
+        fn click(test_view: *ui.tester.Tester, key: u64) !void {
+            for (test_view.ctx.layout.regions.items) |rg| {
+                if (rg.id != key) continue;
+                const hit = rg.rect.intersect(rg.clip);
+                if (hit.isEmpty()) continue;
+                try test_view.click(hit.x + hit.w / 2, hit.y + hit.h / 2);
+                try test_view.advance(16);
+                return;
+            }
+            return error.MissingProviderControl;
+        }
+    };
+    var host = Host{ .s = &state };
+    tester.setView(Host.paint, &host);
+    const key = providerId("custom-1", false);
+    const saved = providerId("openai", false);
+    var frame = m.Frame{ .s = &state, .c = tester.ctx };
+    try choosePreset(&frame, key, provider_presets[0]);
+    try tester.frame();
+    try tester.advance(320);
+    state.provider_header_rows = 1;
+    try (try state.editor(w.childId(w.childId(key, 42), 0), "", false)).setText("X-Client");
+    try (try state.editor(w.childId(w.childId(key, 43), 0), "", false)).setText("test");
+    state.provider_wizard_step = 2;
+    try tester.frame();
+    try tester.advance(320);
+    try Host.click(tester, w.childId(w.childId(w.childId(key, 80), 0), 0));
+    try t.expectEqual(0, host.saves);
+    try Host.click(tester, w.childId(key, 5));
+    try t.expectEqual(1, host.saves);
+    try jobs.put(t.allocator, "openai", .{ .phase = .saving, .added = true });
+    const job = jobs.getPtr("openai").?;
+    try tester.advance(16);
+    try t.expect(tester.ctx.state.getPtr(w.childId(key, id("provider.save.state"))).?.tween.?.active);
+    try tester.advance(320);
+    try t.expectError(error.MissingProviderControl, Host.click(tester, w.childId(key, 5)));
+
+    job.phase = .fetching;
+    state.data.settings.model_providers = &.{.{ .id = "openai", .api = "openai-responses", .enabled = true, .base_url = "http://localhost" }};
+    try tester.advance(16);
+    try tester.advance(320);
+    try t.expect(state.new_provider == null and state.provider == saved and !state.provider_config_open);
+    try t.expectError(error.MissingProviderControl, Host.click(tester, w.childId(saved, 4)));
+    job.phase = .fetch_failed;
+    try tester.advance(16);
+    try t.expect(tester.ctx.state.getPtr(w.childId(saved, id("provider.sync.status"))).?.tween.?.active);
+    try tester.advance(320);
+    try Host.click(tester, w.childId(saved, 4));
+    try t.expectEqual(1, host.retries);
+    job.phase = .updating;
+    try tester.advance(16);
+    try tester.advance(300);
+    job.* = .{ .phase = .ready, .count = 1, .completed_at = tester.ctx.now };
+    state.data.settings.model_providers = &.{.{ .id = "openai", .api = "openai-responses", .enabled = true, .models = &.{.{ .id = "latest", .enabled = true }} }};
+    try tester.advance(16);
+    const reveal = w.childId(saved, id("provider.catalog.reveal"));
+    try t.expect(tester.ctx.state.getPtr(reveal).?.tween.?.active);
+    try tester.advance(320);
+    try t.expect(!tester.ctx.state.getPtr(reveal).?.tween.?.active);
+    try t.expectEqualStrings("latest", state.provider_models_draft.items[0].id);
+    tester.ctx.scheduler.reduce_motion = true;
+    job.phase = .fetching;
+    try tester.advance(16);
+    try t.expect(!tester.ctx.state.getPtr(reveal).?.tween.?.active);
+    try t.expectEqual(1, host.saves);
+}
+
+test "provider sidebar and details commit rapid switches in the same frame" {
     const t = std.testing;
     const tester = try ui.tester.Tester.init(t.allocator, 1180, 760, false);
     defer tester.deinit();
@@ -4601,29 +4774,15 @@ test "vertical provider sidebar switches along vertical display order with zero 
     try tester.frame();
     try tester.frame();
 
-    const slide_key = id("provider.detail.slide");
-    const agy_key = providerId("agy", true);
-    const claude_key = providerId("claude", true);
-    const agy_r = Host.region(tester.ctx, agy_key) orelse return error.MissingAgyRow;
-    try tester.click(agy_r.x + agy_r.w / 2, agy_r.y + agy_r.h / 2);
-    try tester.advance(16);
-    const mem_down = tester.ctx.state.getPtr(slide_key) orelse return error.MissingSlideMem;
-    try t.expectEqual(@as(f32, 1.0), mem_down.scalar);
-    try t.expect(mem_down.tween.?.active);
-
-    const claude_r = Host.region(tester.ctx, claude_key) orelse return error.MissingClaudeRow;
-    try tester.click(claude_r.x + claude_r.w / 2, claude_r.y + claude_r.h / 2);
-    try tester.advance(16);
-    try t.expectEqual(@as(f32, 1.0), tester.ctx.state.getPtr(slide_key).?.scalar);
-
-    // Clicking back UP to AGY must reverse vertically (`scalar == -1`), independent of hash values.
-    try tester.click(agy_r.x + agy_r.w / 2, agy_r.y + agy_r.h / 2);
-    try tester.advance(16);
-    try t.expectEqual(@as(f32, -1.0), tester.ctx.state.getPtr(slide_key).?.scalar);
-
-    // Settle cleanly to 0 FPS.
-    for (0..35) |_| try tester.advance(16);
-    try t.expect(!tester.ctx.state.getPtr(slide_key).?.tween.?.active);
+    for ([_]m.Str{ "agy", "claude", "agy" }) |rid| {
+        const key = providerId(rid, true);
+        const row = Host.region(tester.ctx, key) orelse return error.MissingProviderRow;
+        try tester.click(row.x + row.w / 2, row.y + row.h / 2);
+        try tester.advance(8);
+        try t.expectEqual(key, state.provider.?);
+        try t.expect(!ui.liquid.inFlight(tester.ctx, id("provider.rail.pill")));
+        try t.expectEqual(0, tester.ctx.animationRate());
+    }
 }
 
 test "model studio grid selection glides with 2D Liquid Glass lens, supports drag-to-select, isolates child controls, and settles to 0 FPS" {

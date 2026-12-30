@@ -46,7 +46,7 @@ try {
     # scripts/build-gui-windows.ps1 reads KEPHAL_VERSION and passes it as -Dversion.
     $env:KEPHAL_VERSION = $Version
 
-    # 1. Build pure-Zig Vulkan GUI + runtime DLLs
+    # 1. Build pure-Zig Direct3D 11 GUI + runtime DLLs
     $guiArgs = @{ FreeTypePrefix = $FreeTypePrefix; OutputDirectory = $stage; GuiOnly = $true }
     if ($HarfBuzzPrefix) { $guiArgs.HarfBuzzPrefix = $HarfBuzzPrefix }
     if ($Dev) { $guiArgs.Dev = $true }
@@ -102,7 +102,8 @@ try {
             $null = New-Item -ItemType Directory -Force $cefCache
             if (-not (Test-Path -LiteralPath $download)) {
                 Write-Host "Downloading Spotify CEF $cefVersion ($cefPlatform)..."
-                curl.exe -fL --retry 3 -o "$download.part" ('https://cef-builds.spotifycdn.com/' + [uri]::EscapeDataString($archiveName))
+                $curl = if ($crossWindows) { 'curl' } else { 'curl.exe' }
+                & $curl -fL --retry 3 -o "$download.part" ('https://cef-builds.spotifycdn.com/' + [uri]::EscapeDataString($archiveName))
                 if ($LASTEXITCODE -ne 0) { throw "Failed to download $archiveName" }
                 Move-Item -Force "$download.part" $download
             }
@@ -114,7 +115,8 @@ try {
             $unpack = Join-Path $cefCache "unpack-$PID"
             $null = New-Item -ItemType Directory -Force $unpack
             try {
-                & "$env:SystemRoot\System32\tar.exe" -xf $download -C $unpack
+                $tar = if ($crossWindows) { 'tar' } else { "$env:SystemRoot\System32\tar.exe" }
+                & $tar -xf $download -C $unpack
                 if ($LASTEXITCODE -ne 0) { throw "Failed to unpack $archiveName" }
                 $root = Join-Path $unpack ($archiveName -replace '\.tar\.bz2$', '')
                 Remove-Item -Recurse -Force -LiteralPath $cefSrcDir -ErrorAction SilentlyContinue
@@ -185,14 +187,18 @@ try {
     $guiPrefix = Join-Path $packageRoot 'setup-gui'
     $cliPrefix = Join-Path $packageRoot 'setup-cli'
     $stubGui = Join-Path $guiPrefix 'bin\kephal-installer.exe'
-    $packerCli = Join-Path $cliPrefix 'bin\kephal-installer.exe'
+    # The packer writes the same portable archive on either host. Only the
+    # Windows GUI stub becomes part of the distributable executable.
+    $packerName = if ($crossWindows) { 'kephal-installer' } else { 'kephal-installer.exe' }
+    $packerCli = Join-Path $cliPrefix "bin/$packerName"
     Push-Location (Join-Path $source 'installer')
     try {
-        $installerArgs = @('build', '-Doptimize=ReleaseFast', '-Dtarget=x86_64-windows-gnu', "-Dversion=$Version")
+        $installerArgs = @('build', '-Doptimize=ReleaseFast', "-Dversion=$Version")
         if ($Dev) { $installerArgs += '-Ddev=true' }
-        & $zig @installerArgs -Dwindows-gui=true --prefix $guiPrefix
+        & $zig @installerArgs -Dtarget=x86_64-windows-gnu -Dwindows-gui=true --prefix $guiPrefix
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer GUI stub build failed' }
 
+        if (-not $crossWindows) { $installerArgs += '-Dtarget=x86_64-windows-gnu' }
         & $zig @installerArgs -Dwindows-gui=false --prefix $cliPrefix
         if ($LASTEXITCODE -ne 0) { throw 'kephal-installer packer build failed' }
     } finally { Pop-Location }

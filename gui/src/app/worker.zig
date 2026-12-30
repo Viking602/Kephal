@@ -85,10 +85,35 @@ pub fn decodeRawSegments(a: Allocator, bytes: []const u8) !SnapshotV2Delta {
     return out;
 }
 
+pub const PreviewPage = struct {
+    pub const limit = 48;
+    const budget = 1 << 20;
+    timeline: std.json.Parsed(?[]const p.Entry),
+    has_older: bool,
+
+    pub fn decode(a: Allocator, bytes: []const u8) !PreviewPage {
+        if (bytes.len > budget) return error.PreviewTooLarge;
+        // A compact struct root can store strings in the Parsed header.
+        // An optional root guarantees an independently movable timeline arena.
+        const parsed = try shared.timeline_json.parse(?p.History, a, bytes, p.parse_options);
+        errdefer parsed.deinit();
+        const page = parsed.value orelse return error.NoPreview;
+        const rows = page.Entries orelse return error.NoPreview;
+        if (rows.len == 0) return error.NoPreview;
+        if (rows.len > limit or parsed.arena.queryCapacity() > budget) return error.PreviewTooLarge;
+        return .{ .timeline = .{ .arena = parsed.arena, .value = rows }, .has_older = page.HasOlder };
+    }
+
+    pub fn deinit(page: PreviewPage) void {
+        page.timeline.deinit();
+    }
+};
+
 pub const Decoded = union(enum) {
     none,
     snapshot: std.json.Parsed(p.Snapshot),
     snapshot_v2: SnapshotV2Delta,
+    preview: PreviewPage,
     thread_markers: std.json.Parsed(p.ThreadMarkers),
     connect_info: std.json.Parsed(p.ConnectInfo),
     settings: std.json.Parsed(p.SettingsState),
@@ -118,6 +143,7 @@ pub const Completion = struct {
     timeout_ms: u32 = 0,
     streaming: bool = false,
     selection_read: bool = false,
+    preview: bool = false,
     history_floor: i64 = 0,
     history_detail: bool = false,
     /// Periodic recovery signal. A successful ping here requests a snapshot
@@ -168,10 +194,17 @@ const Queue = struct {
     }
 
     fn removeQueuedMethod(q: *Queue, method: []const u8) ?*Completion {
+        return q.removeQueued(.{ .method = method });
+    }
+
+    fn removeQueued(q: *Queue, target: union(enum) { method: []const u8, ticket: u64 }) ?*Completion {
         var prev: ?*Completion = null;
         var it = q.head;
         while (it) |node| : (it = node.next) {
-            if (std.mem.eql(u8, node.method, method)) {
+            if (switch (target) {
+                .method => |method| std.mem.eql(u8, node.method, method),
+                .ticket => |ticket| node.ticket == ticket,
+            }) {
                 if (prev) |pnode| pnode.next = node.next else q.head = node.next;
                 if (q.tail == node) q.tail = prev;
                 node.next = null;
@@ -548,6 +581,17 @@ test "workspace git reads stay off fg and coalesce redundant queued refreshes" {
     try std.testing.expect(q.head == null and q.len == 0);
 }
 
+// Only the lane that used the previous handle may rearm it, after its
+// blocking IPC call has returned. Allocation failure falls back to shutdown.
+fn armRead(slot: *?rpc.Stop) ?*rpc.Stop {
+    if (slot.*) |*flag| {
+        if (!flag.isSet()) return flag;
+        flag.deinit();
+    }
+    slot.* = rpc.Stop.init() catch null;
+    return if (slot.*) |*flag| flag else null;
+}
+
 /// A long remote read must be interruptible when the selection changes.
 /// The worker mutex guards the queue and stop handle. Only this lane's
 /// worker replaces its handle, after the previous IPC call has returned.
@@ -555,15 +599,11 @@ const RemoteRead = struct {
     pending: Queue = .{},
     thread: ?std.Thread = null,
     busy: bool = false,
+    active_ticket: u64 = 0,
     cancel: ?rpc.Stop = null,
 
     fn begin(r: *RemoteRead) ?*const rpc.Stop {
-        if (r.cancel) |*flag| {
-            if (!flag.isSet()) return flag;
-            flag.deinit();
-        }
-        r.cancel = rpc.Stop.init() catch null;
-        return if (r.cancel) |*flag| flag else null;
+        return armRead(&r.cancel);
     }
 
     fn interrupt(r: *RemoteRead, io: std.Io) void {
@@ -578,6 +618,58 @@ const RemoteRead = struct {
         if (r.cancel) |*flag| flag.deinit();
     }
 };
+
+// Share a FIFO across a bounded set of lazy readers. A silent host must
+// not block a second device, and folding one row only cancels its read.
+const CatalogReads = struct {
+    pending: Queue = .{},
+    readers: [3]RemoteRead = @splat(.{}),
+
+    fn spare(pool: *CatalogReads) ?*RemoteRead {
+        var waiting = pool.pending.len;
+        for (&pool.readers) |*r| {
+            if (r.thread == null) return r;
+            if (!r.busy) {
+                if (waiting == 0) return null;
+                waiting -= 1;
+            }
+        }
+        return null;
+    }
+
+    fn cancel(pool: *CatalogReads, io: std.Io, ticket: u64) void {
+        if (ticket == 0) return;
+        if (pool.pending.removeQueued(.{ .ticket = ticket })) |old| return old.deinit();
+        for (&pool.readers) |*r| {
+            if (r.active_ticket == ticket) return r.interrupt(io);
+        }
+    }
+};
+
+test "catalog workers cancel only the folded device, queued or in flight" {
+    const t = std.testing;
+    var pool: CatalogReads = .{};
+    defer for (&pool.readers) |*r| r.join();
+    const first = pool.readers[0].begin() orelse return error.NoHandle;
+    const second = pool.readers[1].begin() orelse return error.NoHandle;
+    for (pool.readers[0..2], 1..) |*r, id| {
+        r.busy = true;
+        r.active_ticket = id;
+    }
+    for (3..6) |id| {
+        const job = try t.allocator.create(Completion);
+        job.* = .{ .allocator = t.allocator, .ticket = id };
+        pool.pending.push(job);
+    }
+    defer while (pool.pending.pop()) |job| job.deinit();
+    pool.cancel(t.io, 4);
+    pool.cancel(t.io, 1);
+    try t.expect(first.isSet() and !second.isSet());
+    try t.expectEqual(2, pool.pending.len);
+    try t.expectEqual(3, pool.pending.head.?.ticket);
+    try t.expect(pool.pending.head.?.next == pool.pending.tail);
+    try t.expectEqual(5, pool.pending.tail.?.ticket);
+}
 
 test "switching a remote conversation interrupts the active read and starts the next one with a fresh handle" {
     const t = std.testing;
@@ -599,6 +691,41 @@ test "switching a remote conversation interrupts the active read and starts the 
     try t.expect(!next.isSet());
 }
 
+test "switching local selection interrupts only its active reads and drops queued markers" {
+    const t = std.testing;
+    var w = AsyncWorker{
+        .allocator = t.allocator,
+        .client = .{ .io = t.io, .data_dir = "" },
+        .stopping = try rpc.Stop.init(),
+        .rpc_thread = undefined,
+        .query_thread = null,
+        .bg_thread = null,
+        .input_thread = null,
+        .event_thread = null,
+        .wake_fn = null,
+        .wake_context = null,
+    };
+    defer w.stopping.deinit();
+    var snapshot: ?rpc.Stop = null;
+    defer if (snapshot) |*flag| flag.deinit();
+    var history: ?rpc.Stop = null;
+    defer if (history) |*flag| flag.deinit();
+    w.selection_stops.set(.snapshot, armRead(&snapshot) orelse return error.NoHandle);
+    w.selection_stops.set(.history, armRead(&history) orelse return error.NoHandle);
+    w.history_ticket.store(77, .release);
+    _ = try w.submit("run.send", "id", "{}", 1000);
+    defer while (w.pending.pop()) |node| node.deinit();
+    _ = try w.submitSelection(.@"thread.markers", "{}");
+    w.cancelSelection();
+    try t.expect(snapshot.?.isSet() and history.?.isSet());
+    try t.expect(!w.stopping.isSet());
+    try t.expectEqual(0, w.history_ticket.load(.acquire));
+    try t.expectEqual(1, w.pending.len);
+    try t.expectEqualStrings("run.send", w.pending.head.?.method);
+    const next = armRead(&snapshot) orelse return error.NoHandle;
+    try t.expect(!next.isSet());
+}
+
 pub const AsyncWorker = struct {
     allocator: Allocator,
     client: rpc.Client,
@@ -617,11 +744,14 @@ pub const AsyncWorker = struct {
     tailnet_pending: Queue = .{},
     tailnet_watch: RemoteRead = .{},
     tailnet_page: RemoteRead = .{},
-    tailnet_catalog: RemoteRead = .{},
+    tailnet_catalog: CatalogReads = .{},
     tailnet_local_pending: Queue = .{},
     input_pending: Queue = .{},
     ready: Queue = .{},
     stopping: rpc.Stop,
+    // Borrowed from runLane only while a selection read is in flight.
+    // The query and RPC-only lanes also serve unrelated requests.
+    selection_stops: std.EnumArray(Lane, ?*rpc.Stop) = .initFill(null),
     notify_on_poll: std.atomic.Value(bool) = .init(false),
     next_ticket: u64 = 1,
     rpc_busy: bool = false,
@@ -722,8 +852,8 @@ pub const AsyncWorker = struct {
         self.stopping.set(io);
         self.tailnet_watch.interrupt(io);
         self.tailnet_page.interrupt(io);
-        self.tailnet_catalog.interrupt(io);
-        self.cancelHistory();
+        for (&self.tailnet_catalog.readers) |*r| r.interrupt(io);
+        self.interruptSelectionLocked();
         self.cv.broadcast(io);
     }
 
@@ -740,7 +870,8 @@ pub const AsyncWorker = struct {
         if (self.tailnet_thread) |thread| thread.join();
         self.tailnet_watch.join();
         self.tailnet_page.join();
-        self.tailnet_catalog.join();
+        for (&self.tailnet_catalog.readers) |*r| r.join();
+        while (self.tailnet_catalog.pending.pop()) |node| node.deinit();
         if (self.tailnet_local_thread) |thread| thread.join();
         if (self.input_thread) |thread| thread.join();
         if (self.event_thread) |thread| thread.join();
@@ -778,6 +909,20 @@ pub const AsyncWorker = struct {
             .@"thread.markers" => 5000,
         }, .selection);
     }
+    /// Use the compact WAL reader on the query lane. A speculative read must
+    /// never queue ahead of a click on the snapshot lane or load the prefix.
+    pub fn previewTimeline(self: *AsyncWorker, thread: []const u8) !u64 {
+        const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
+            .ThreadID = thread,
+            .Before = std.math.maxInt(i64),
+            .Limit = PreviewPage.limit,
+            .Compact = true,
+            .Summaries = true,
+        }, .{ .emit_null_optional_fields = false });
+        defer self.allocator.free(params);
+        return self.enqueue("history", "", params, 3000, .preview);
+    }
+
     pub fn loadHistory(self: *AsyncWorker, thread: []const u8, before: i64) !u64 {
         const params = try std.json.Stringify.valueAlloc(self.allocator, p.HistoryParams{
             .ThreadID = thread,
@@ -812,6 +957,35 @@ pub const AsyncWorker = struct {
         self.tailnet_page.interrupt(io);
     }
 
+    pub fn cancelTailnetCatalog(self: *AsyncWorker, ticket: u64) void {
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.tailnet_catalog.cancel(io, ticket);
+    }
+
+    fn interruptSelectionLocked(self: *AsyncWorker) void {
+        for (self.selection_stops.values) |active| {
+            if (active) |flag| flag.set(self.client.io);
+        }
+        self.cancelHistory();
+    }
+
+    pub fn cancelSelection(self: *AsyncWorker) void {
+        const io = self.client.io;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.interruptSelectionLocked();
+        // A new selection need not request every domain (e.g. a new chat
+        // has no markers). Drop obsolete reads even in those lanes.
+        const snapshots = if (self.snapshot_thread != null) &self.snapshot_pending else &self.pending;
+        const markers = if (self.query_thread != null) &self.query_pending else &self.pending;
+        if (snapshots.removeSelectionRead("snapshot")) |job| job.deinit();
+        if (markers.removeSelectionRead("thread.markers")) |job| job.deinit();
+        if (self.history_pending.removeSelectionRead("history")) |job| job.deinit();
+        if (self.detail_pending.removeSelectionRead("history")) |job| job.deinit();
+    }
+
     pub fn cancelHistory(self: *AsyncWorker) void {
         self.history_ticket.store(0, .release);
         self.cancelDetail();
@@ -825,6 +999,7 @@ pub const AsyncWorker = struct {
         normal,
         stream,
         selection,
+        preview,
         whole: i64,
         detail: i64,
     };
@@ -833,7 +1008,7 @@ pub const AsyncWorker = struct {
         const streaming = mode == .stream;
         const a = self.allocator;
         const node = try a.create(Completion);
-        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection };
+        node.* = .{ .allocator = a, .timeout_ms = timeout_ms, .streaming = streaming, .selection_read = mode == .selection, .preview = mode == .preview };
         errdefer node.deinit();
         node.method = try a.dupe(u8, method);
         node.command_id = try a.dupe(u8, command_id);
@@ -895,19 +1070,20 @@ pub const AsyncWorker = struct {
                     self.pending.push(node);
                 }
             },
-            .tailnet_watch, .tailnet_page, .tailnet_catalog => {
+            .tailnet_catalog => {
+                const pool = &self.tailnet_catalog;
+                if (pool.spare()) |read| {
+                    read.thread = try std.Thread.spawn(shared.worker_thread, runLane, .{ self, route, read });
+                }
+                pool.pending.push(node);
+            },
+            .tailnet_watch, .tailnet_page => {
                 if (self.bg_thread == null) {
                     self.pending.push(node);
                 } else {
-                    const read = switch (route) {
-                        .tailnet_watch => &self.tailnet_watch,
-                        .tailnet_catalog => &self.tailnet_catalog,
-                        else => &self.tailnet_page,
-                    };
+                    const read = if (route == .tailnet_watch) &self.tailnet_watch else &self.tailnet_page;
                     if (read.thread == null) read.thread = try std.Thread.spawn(shared.worker_thread, rpcLoop, .{ self, route });
-                    // Device catalogs coexist. Switching a chat cannot cancel
-                    // an unrelated device or delay sends behind an offline host.
-                    if (route != .tailnet_catalog) read.interrupt(io);
+                    read.interrupt(io);
                     read.pending.push(node);
                 }
             },
@@ -1113,7 +1289,17 @@ pub const AsyncWorker = struct {
     }
 
     fn rpcLoop(self: *AsyncWorker, lane: Lane) void {
+        self.runLane(lane, switch (lane) {
+            .tailnet_watch => &self.tailnet_watch,
+            .tailnet_page => &self.tailnet_page,
+            else => null,
+        });
+    }
+
+    fn runLane(self: *AsyncWorker, lane: Lane, read: ?*RemoteRead) void {
         const io = self.client.io;
+        var local_stop: ?rpc.Stop = null;
+        defer if (local_stop) |*flag| flag.deinit();
         var conn = v2_conn.PersistentConn.init(self.allocator, io, self.client.data_dir, self.client.stop);
         defer conn.deinit();
         const queue = switch (lane) {
@@ -1127,8 +1313,7 @@ pub const AsyncWorker = struct {
             .title => unreachable, // Per-conversation workers use titleLoop.
             .github => &self.github_pending,
             .tailnet => &self.tailnet_pending,
-            .tailnet_watch => &self.tailnet_watch.pending,
-            .tailnet_page => &self.tailnet_page.pending,
+            .tailnet_watch, .tailnet_page => &read.?.pending,
             .tailnet_catalog => &self.tailnet_catalog.pending,
             .tailnet_local => &self.tailnet_local_pending,
             .input => &self.input_pending,
@@ -1144,9 +1329,7 @@ pub const AsyncWorker = struct {
             .title => unreachable,
             .github => &self.github_busy,
             .tailnet => &self.tailnet_busy,
-            .tailnet_watch => &self.tailnet_watch.busy,
-            .tailnet_page => &self.tailnet_page.busy,
-            .tailnet_catalog => &self.tailnet_catalog.busy,
+            .tailnet_watch, .tailnet_page, .tailnet_catalog => &read.?.busy,
             .tailnet_local => &self.tailnet_local_busy,
             .input => &self.input_busy,
         };
@@ -1156,17 +1339,22 @@ pub const AsyncWorker = struct {
                 self.cv.waitUncancelable(io, &self.mutex);
             const node = if (self.stopping.isSet()) null else queue.pop();
             busy.* = node != null;
-            if (node != null) switch (lane) {
-                .tailnet_watch => conn.stop = self.tailnet_watch.begin() orelse self.client.stop,
-                .tailnet_page => conn.stop = self.tailnet_page.begin() orelse self.client.stop,
-                .tailnet_catalog => conn.stop = self.tailnet_catalog.begin() orelse self.client.stop,
-                else => {},
-            };
+            const selection = if (node != null and node.?.selection_read) armRead(&local_stop) else null;
+            if (read) |r| {
+                if (node) |job| {
+                    r.active_ticket = job.ticket;
+                    conn.stop = r.begin() orelse self.client.stop;
+                }
+            } else {
+                self.selection_stops.set(lane, selection);
+                conn.stop = selection orelse self.client.stop;
+            }
             self.mutex.unlock(io);
             const job = node orelse return;
             defer {
                 self.mutex.lockUncancelable(io);
                 busy.* = false;
+                if (read) |r| r.active_ticket = 0 else self.selection_stops.set(lane, null);
                 self.cv.broadcast(io);
                 self.mutex.unlock(io);
             }
@@ -1179,9 +1367,15 @@ pub const AsyncWorker = struct {
                 self.client.request(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms, self, deliverStream)
             else
                 conn.call(self.allocator, job.method, job.command_id, job.params_json, job.timeout_ms);
-            if (!job.streaming) {
+            if (!job.streaming and (selection == null or !selection.?.isSet())) {
                 if (call_res) |res| {
-                    job.decoded = preDecode(self.allocator, job.method, res);
+                    if (job.preview) {
+                        if (res.codec == .json and res.response.value.@"error" == null) {
+                            if (PreviewPage.decode(self.allocator, res.response.value.result.bytes)) |page|
+                                job.decoded = .{ .preview = page }
+                            else |_| {}
+                        }
+                    } else job.decoded = preDecode(self.allocator, job.method, res);
                 } else |_| {}
             }
             job.outcome = .{ .rpc = call_res };

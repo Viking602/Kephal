@@ -107,6 +107,10 @@ if [[ "$DEV_MODE" -eq 1 ]]; then
   BIN_NAME="kephal-dev"
 else
   PKG_NAME="kephal"
+  # A commit ID is not ordered relative to stable pacman versions.
+  if [[ "${KEPHAL_RELEASE_TAG:-}" == nightly-* ]]; then
+    PKG_NAME="kephal-nightly"
+  fi
   BIN_NAME="kephal"
 fi
 
@@ -179,6 +183,10 @@ pkgdesc='Multi-agent desktop workspace for Codex, Claude Code, AGY, Pi, DimAgent
 arch=('${ARCH_TARGET}')
 url='https://github.com/Viking602/Kephal'
 license=('LicenseRef-MITNC-1.0')
+if [[ '${PKG_NAME}' == 'kephal-nightly' ]]; then
+  provides=('kephal')
+  conflicts=('kephal')
+fi
 depends=(
   'curl'
   'freetype2'

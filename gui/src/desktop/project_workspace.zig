@@ -122,21 +122,25 @@ pub const Drafts = struct {
         project: []const u8,
         thread: []const u8,
         dir: ?[]const u8,
+        workspace_id: []const u8 = "",
         files: Files,
 
         fn deinit(doc: *Document) void {
             if (doc.dir) |dir| doc.files.allocator.free(dir);
+            doc.files.allocator.free(doc.workspace_id);
             doc.files.deinit();
         }
 
         fn exchange(doc: *Document, files: *Files) void {
-            inline for (.{ "editor", "path", "digest", "baseline", "language", "markdown_preview", "file_list_visible", "save_ticket" }) |field| {
+            inline for (.{ "editor", "path", "digest", "workspace_revision", "baseline", "language", "markdown_preview", "file_list_visible", "save_ticket" }) |field| {
                 std.mem.swap(@FieldType(Files, field), &@field(doc.files, field), &@field(files, field));
             }
         }
 
         fn matches(doc: *const Document, d: *const D) bool {
             if (!std.mem.eql(u8, doc.project, d.store.active_project)) return false;
+            const id = @import("agenticfs.zig").view(d, d.store.active_thread).id;
+            if (id.len > 0 or doc.workspace_id.len > 0) return std.mem.eql(u8, doc.workspace_id, id);
             if (doc.dir) |dir| {
                 const next_dir = d.store.workspacePath(d.store.active_project, d.store.active_thread) orelse return false;
                 return root.app.store.sameWorkspacePath(dir, next_dir);
@@ -149,16 +153,23 @@ pub const Drafts = struct {
     documents: std.ArrayList(Document) = .empty,
 
     pub fn parkDocument(self: *Drafts, d: *D) !void {
+        const id = @import("agenticfs.zig").view(d, d.store.active_thread).id;
+        return self.parkIn(d, id, d.store.workspacePath(d.store.active_project, d.store.active_thread));
+    }
+
+    pub fn parkIn(self: *Drafts, d: *D, id: []const u8, dir: ?[]const u8) !void {
         const files = &d.pane.files;
         if (files.path.len == 0 or (!files.dirty() and files.save_ticket == null)) return;
         try self.documents.ensureUnusedCapacity(d.a, 1);
-        const dir = d.store.workspacePath(d.store.active_project, d.store.active_thread);
+        const owned_id = try d.a.dupe(u8, id);
+        errdefer d.a.free(owned_id);
         const owned_dir = if (dir) |path| try d.a.dupe(u8, path) else null;
         errdefer if (owned_dir) |path| d.a.free(path);
         var doc = Document{
             .project = d.prefs.value.Project,
             .thread = d.prefs.value.Thread,
             .dir = owned_dir,
+            .workspace_id = owned_id,
             .files = try Files.init(d.a),
         };
         doc.exchange(files);

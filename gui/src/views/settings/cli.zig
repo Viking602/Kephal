@@ -43,16 +43,11 @@ pub fn actions(f: *m.Frame, r: w.Rect) !void {
         .{ rect(l.column(r, 0, 2, 8).x, y, l.column(r, 0, 2, 8).w, 28), rect(l.column(r, 1, 2, 8).x, y, l.column(r, 1, 2, 8).w, 28) };
     const app_r = rects[0];
     const ref_r = rects[1];
-    const app_clicked = if (s.terminal_appearance_open)
+    // The sheet resolves this navigation button before laying out the header.
+    _ = if (s.terminal_appearance_open)
         try l.accentButton(c, m.id("cli.appearance"), app_r, app_lbl, .arrow_left, true)
     else
         try l.glassButton(c, m.id("cli.appearance"), app_r, app_lbl, .sliders, true);
-    if (app_clicked) {
-        s.terminal_appearance_open = !s.terminal_appearance_open;
-        s.pages[@backingInt(m.SettingsTab.cli_terminal)].offset = 0;
-        s.menu = null;
-        c.requestFrame();
-    }
     if (try l.glassButton(c, m.id("cli.refresh"), ref_r, ref_lbl, .refresh, true)) {
         s.pending_host = null;
         s.pending_shell = null;
@@ -190,8 +185,6 @@ pub fn paint(p: *l.Pane) !void {
     var cfg = try configWithDrafts(f);
     cfg.host = selection(hosts, m.fallback(cfg.host, "builtin"), &s.pending_host);
     cfg.shell = selection(shells, m.fallback(cfg.shell, "auto"), &s.pending_shell);
-    const sub_slide = try l.PageSlide.begin(f.c, m.id("cli.subpage.slide"), @intFromBool(s.terminal_appearance_open), 16, 0.22);
-    defer sub_slide.finish(f.c);
     if (s.terminal_appearance_open) return terminal.paint(p);
     try p.section(s.local("Managed terminal program", "托管启动终端程序"));
     p.pad(12);
@@ -258,7 +251,7 @@ pub fn paint(p: *l.Pane) !void {
             c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56 * face);
         } else {
             const ht = try c.tweenInteractive(w.childId(m.keyed(m.id("cli.host"), opt.id), 777), if (input.hovered and !is_sel and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
+            const bg = ui.theme.mixSurface(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
             const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(r, 12, bg, edge, 1 / c.scale);
             if (face < 1) c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, face);
@@ -266,7 +259,6 @@ pub fn paint(p: *l.Pane) !void {
     }
     if (host_en_len > 0 and host_rest_k > 0.01 and !host_lens.bounds.intersect(p.view).isEmpty()) {
         try host_lens.paintRest(c, host_lens.bounds, 12, 1);
-        try c.border(host_lens.bounds, 12, ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.10) else 0.06) * host_rest_k), ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.32) * host_rest_k), 1 / c.scale);
     }
     for (hosts, host_rects, host_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;
@@ -345,7 +337,7 @@ pub fn paint(p: *l.Pane) !void {
             c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, 0.56 * face);
         } else {
             const ht = try c.tweenInteractive(w.childId(m.keyed(m.id("cli.shell"), opt.id), 777), if (input.hovered and !is_sel and c.pressed == null) 1.0 else 0.0, 0.13, .disclosureOpen);
-            const bg = ui.theme.mix(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
+            const bg = ui.theme.mixSurface(l.glassTint(pal, 0.34, 0.28), ui.glass.glassHoverBg(pal), ht);
             const edge = ui.theme.mix(pal.border, ui.glass.glassHoverBorder(pal), ht);
             try c.border(r, 8, bg, edge, 1 / c.scale);
             if (face < 1) c.scene.applyPoseAndOpacity(bg_first, bg_clips, 0, 0, 1, 1, 0, 0, face);
@@ -353,7 +345,6 @@ pub fn paint(p: *l.Pane) !void {
     }
     if (shell_en_len > 0 and shell_rest_k > 0.01 and !shell_lens.bounds.intersect(p.view).isEmpty()) {
         try shell_lens.paintRest(c, shell_lens.bounds, 8, 1);
-        try c.border(shell_lens.bounds, 8, ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.10) else 0.06) * shell_rest_k), ui.theme.withAlpha(pal.accent, (if (pal.dark) @as(f32, 0.42) else 0.32) * shell_rest_k), 1 / c.scale);
     }
     for (shells, shell_rects, shell_inputs, 0..) |opt, r, input, i| {
         if (r.intersect(p.view).isEmpty()) continue;

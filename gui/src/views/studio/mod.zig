@@ -8,6 +8,10 @@ pub const dag_attention = @import("dag_attention.zig");
 pub const kanban_board = @import("kanban_board.zig");
 pub const hud_dashboard = @import("hud_dashboard.zig");
 
+test {
+    _ = dag_canvas;
+}
+
 pub fn tr(lang: Language, en: []const u8, zh: []const u8) []const u8 {
     return if (lang == .zh_CN) zh else en;
 }
@@ -120,6 +124,12 @@ pub const StudioState = struct {
 };
 
 pub fn paint(c: *g.C, bounds: g.Rect, s: *StudioState) !void {
+    try c.box(bounds, 0, c.palette.canvas);
+    try paintOnGlass(c, bounds, s);
+}
+
+/// The desktop has already drawn and clipped the stage at window coordinates.
+pub fn paintOnGlass(c: *g.C, bounds: g.Rect, s: *StudioState) !void {
     const prev_mode = s.painted_mode;
     const mode_changed = s.motion_context != c or prev_mode != s.mode;
     if (mode_changed) s.deactivate();
@@ -129,7 +139,6 @@ pub fn paint(c: *g.C, bounds: g.Rect, s: *StudioState) !void {
     s.pulsing = false;
     const clip = try g.Clip.begin(c, bounds, null);
     defer clip.end(c);
-    try c.box(bounds, 0, c.palette.canvas);
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
     switch (s.mode) {

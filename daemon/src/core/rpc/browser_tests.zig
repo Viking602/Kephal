@@ -445,6 +445,74 @@ test "downloads: a new download is saved to the downloads folder and cancel chan
     try std.testing.expectError(error.UnknownDownloadAction, h.call("browser.download_action", "{\"id\":\"7\",\"action\":\"explode\"}"));
 }
 
+test "browser.visible opens a new agent tab before navigation and waits for its actual frame" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const dir = try tmpDataDir(a);
+    defer removeDataDir(a, dir);
+    var h = try Harness.init(a, dir);
+    var fe: ?*FakeEngine = null;
+    defer {
+        h.deinit();
+        if (fe) |f| f.stop();
+    }
+    fe = try FakeEngine.start(a, &h.subs.browser);
+    const f = fe.?;
+    const Caller = struct {
+        h: *Harness,
+        params: []const u8,
+        result: ?[]u8 = null,
+        fn call(self: *@This()) void {
+            self.result = self.h.call("browser.call_tool", self.params) catch null;
+        }
+    };
+    const watch = "{\"tab_ids\":[],\"watch_thread_id\":\"one\"}";
+    try h.expectCall("browser.visible", watch, &.{"true"});
+    try h.expectCall("browser.call_tool",
+        \\{"ThreadID":"two","name":"browser_open","args":{"url":"https://other.example/"}}
+    , &.{"\"tab_id\":1"});
+    try f.expectLine(&.{ "\"type\":\"open_tab\"", "\"tab_id\":1", "https://other.example/" });
+    var first = Caller{ .h = &h, .params =
+        \\{"ThreadID":"one","name":"browser_open","args":{"url":"https://one.example/"}}
+    };
+    defer if (first.result) |body| a.free(body);
+    {
+        const worker = try std.Thread.spawn(.{}, Caller.call, .{&first});
+        defer worker.join();
+        try f.expectLine(&.{ "\"type\":\"open_tab\"", "\"tab_id\":2", "\"url\":\"about:blank\"" });
+        try h.waitReply("browser.state", "{}", "\"reveal\":{\"id\":1,\"tab_id\":2}", false);
+        try h.waitReply("events", "{}", "browser.reveal", false);
+        try h.expectCall("browser.visible", "{\"tab_ids\":[1],\"watch_thread_id\":\"one\",\"reveal_id\":1}", &.{"true"});
+        try h.expectCall("browser.visible", "{\"tab_ids\":[2],\"watch_thread_id\":\"one\",\"reveal_id\":9}", &.{"true"});
+        try h.expectCall("browser.status", "{}", &.{"\"reveal\":{\"id\":1,\"tab_id\":2}"});
+        try t.expectEqual(0, f.countLines(&.{"https://one.example/"}));
+        try h.expectCall("browser.visible", "{\"tab_ids\":[2],\"watch_thread_id\":\"one\",\"reveal_id\":1}", &.{"true"});
+    }
+    try t.expect(std.mem.indexOf(u8, first.result.?, "\"tab_id\":2") != null);
+    try f.expectLine(&.{ "\"type\":\"navigate\"", "\"tab_id\":2", "https://one.example/" });
+    try t.expectEqual(1, f.countLines(&.{"https://one.example/"}));
+    try h.waitReply("browser.status", "{}", "\"reveal\"", true);
+    try h.expectCall("browser.call_tool",
+        \\{"ThreadID":"one","name":"browser_navigate","args":{"tab_id":2,"url":"https://one.example/second"}}
+    , &.{"\"ok\":true"});
+    try f.expectLine(&.{ "\"type\":\"navigate\"", "\"tab_id\":2", "/second" });
+    // A closed page must not dispatch the pending operation on any tab.
+    try h.expectCall("browser.visible", watch, &.{"true"});
+    var next = Caller{ .h = &h, .params =
+        \\{"ThreadID":"one","name":"browser_navigate","args":{"tab_id":2,"url":"https://one.example/cancelled"}}
+    };
+    defer if (next.result) |body| a.free(body);
+    {
+        const worker = try std.Thread.spawn(.{}, Caller.call, .{&next});
+        defer worker.join();
+        try h.waitReply("browser.state", "{}", "\"reveal\":{\"id\":2,\"tab_id\":2}", false);
+        try h.expectCall("browser.close", "{\"tab_id\":2}", &.{"\"tab_id\":1"});
+    }
+    try t.expect(std.mem.indexOf(u8, next.result.?, "TAB_NOT_FOUND") != null);
+    try t.expectEqual(0, f.countLines(&.{"/cancelled"}));
+}
+
 test "browser.visible sends only the visible tabs to the engine and hides the others (Go SetVisibleTabs)" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

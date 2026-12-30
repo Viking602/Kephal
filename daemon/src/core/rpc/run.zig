@@ -13,8 +13,10 @@ pub const methods = [_]rpc.Method{
 /// Params: ThreadID, Text (the command). Result: the run, "running" or
 /// "queued" when the session is busy.
 fn runCheck(ctx: *const rpc.Ctx) ![]u8 {
-    const P = struct { ThreadID: []const u8 = "", Text: []const u8 = "" };
+    const P = struct { ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "", Text: []const u8 = "" };
     const p = try ctx.parse(P);
     defer p.deinit();
-    return task_life.runCheckLocked(ctx.daemon, ctx.a, std.mem.trim(u8, p.value.ThreadID, " \t\r\n"), p.value.Text);
+    const thread = std.mem.trim(u8, p.value.ThreadID, " \t\r\n");
+    if (!ctx.daemon.pty.bindings.current(thread, p.value.WorkspaceToken)) return error.StaleWorkspaceBinding;
+    return task_life.runCheckLocked(ctx.daemon, ctx.a, thread, p.value.Text);
 }

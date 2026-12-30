@@ -39,6 +39,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
 
     const tests = b.addTest(.{ .root_module = mod });
+    b.step("check", "Compile installer tests for the selected target").dependOn(&tests.step);
     const run = b.addRunArtifact(tests);
     // Windows integration tests observe live file locks and optional release artifacts.
     if (os_tag == .windows) run.has_side_effects = true;

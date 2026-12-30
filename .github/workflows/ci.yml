@@ -24,6 +24,12 @@ jobs:
     name: Detect Changed Modules
     runs-on: ubuntu-latest
     outputs:
+      macos_required: ${{ steps.mac.outputs.macos_required }}
+      namespace_eligible: >-
+        ${{ github.repository_id == '1464764238' && github.actor_id == '27732503' &&
+          github.triggering_actor == 'Viking602' &&
+          github.ref == 'refs/heads/main' && !inputs.run_macos_memory_benchmark &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
       core: ${{ steps.filter.outputs.core }}
       gui: ${{ steps.filter.outputs.gui }}
       protocol: ${{ steps.filter.outputs.protocol }}
@@ -81,10 +87,10 @@ jobs:
           NIX="false"
           # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
           # With pipefail that turns a successful match into a skipped job.
-          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
           if grep -Eq '^(protocol/|shared/|zig-tailnet/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
@@ -101,15 +107,17 @@ jobs:
             echo "nix=${NIX}"
           } >> "$GITHUB_OUTPUT"
 
+      # Release handles the single Mac job for PRs.
+      - name: Check for macOS changes
+        if: github.event_name != 'pull_request'
+        id: mac
+        run: python3 .github/scripts/macos_changes.py
+
   core-zig-test:
-    name: Pure-Zig Daemon, Browser Engine & Shared Tests (${{ matrix.os }})
+    name: Pure-Zig Daemon, Browser Engine & Shared Tests (Linux)
     needs: changes
     if: needs.changes.outputs.core == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -141,29 +149,18 @@ jobs:
 
       - name: Test daemon
         working-directory: daemon
-        timeout-minutes: ${{ runner.os == 'macOS' && 6 || 20 }}
+        timeout-minutes: 20
         shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == "macOS" ]]; then
-            zig build test -Dlive-tests=true --summary all
-          else
-            zig build test --test-timeout 120s --summary all
-          fi
+        run: zig build test --test-timeout 120s --summary all
 
   gui-check:
-    name: Zig GUI Unit Checks (${{ matrix.os }})
+    name: Zig GUI Unit Checks (Linux)
     needs: changes
     if: needs.changes.outputs.gui == 'true'
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          fetch-depth: ${{ matrix.os == 'macos-latest' && inputs.run_macos_memory_benchmark && '0' || '1' }}
 
       - name: Set up Zig 0.17.1
         uses: mlugg/setup-zig@v2
@@ -171,7 +168,6 @@ jobs:
           version: 0.17.1
 
       - name: Syntax check Zig sources (Linux)
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -183,7 +179,6 @@ jobs:
 
       # Fast, deterministic CPU-only GUI unit test modules (full release GUI binaries are built in release.yml).
       - name: GUI unit tests (core / rich / app)
-        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -192,24 +187,7 @@ jobs:
           cd gui
           zig build test-core test-rich test-app --test-timeout 120s --summary all
 
-      - name: GUI unit tests (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $env:KEPHAL_GHOSTTY_VT_LIB = (& pwsh -File scripts/fetch-ghostty-vt.ps1 -Platform 'windows-amd64' | Select-Object -Last 1).Trim()
-          # CPU-only unit tests do not link FreeType or HarfBuzz; skip the Windows GUI build's dynamic-import check.
-          $env:ZUI_FREETYPE = 'unused'
-          Push-Location gui
-          try {
-            zig build test-core test-rich test-app --test-timeout 120s --summary all
-            if ($LASTEXITCODE -ne 0) { throw "Windows GUI unit tests failed" }
-          } finally {
-            Pop-Location
-          }
-
       - name: Check Linux packaging scripts
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
@@ -222,8 +200,73 @@ jobs:
           bash -n scripts/fetch-ghostty-vt.sh
           desktop-file-validate packaging/linux/kephal.desktop
 
+  windows-check:
+    name: Windows x64 tests (Linux and Wine)
+    needs: changes
+    if: needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Set up Wine
+        run: bash .github/scripts/prepare-wine.sh
+
+      - name: Cross-compile and run Windows tests
+        timeout-minutes: 25
+        env:
+          TEST_CORE: ${{ needs.changes.outputs.core }}
+          TEST_GUI: ${{ needs.changes.outputs.gui }}
+        run: xvfb-run -a bash .github/scripts/test-windows.sh
+
+  macos-queue:
+    needs: changes
+    if: >-
+      github.run_attempt == 1 && needs.changes.outputs.namespace_eligible == 'true' &&
+      needs.changes.outputs.macos_required == 'true' &&
+      (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
+    permissions:
+      actions: read
+    uses: ./.github/workflows/macos-queue.yml
+
+  # On PRs, release.yml runs both suites on the runner that builds the ARM64 DMG.
+  macos-check:
+    name: macOS ARM64 tests
+    needs: changes
+    if: >-
+      github.event_name != 'pull_request' && needs.changes.outputs.macos_required == 'true' &&
+      (needs.changes.outputs.core == 'true' || needs.changes.outputs.gui == 'true')
+    # A job retry reuses the original metadata. Only the allocation retry bot
+    # may switch the owner's job to Namespace. Manual reruns stay hosted.
+    runs-on: >-
+      ${{ needs.changes.outputs.namespace_eligible == 'true' &&
+          github.run_attempt == 2 && github.triggering_actor == 'github-actions[bot]' &&
+          'namespace-profile-vk-mac' || 'macos-15' }}
+    concurrency: macos-hosted-${{ github.run_id }}-${{ github.run_attempt }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.run_macos_memory_benchmark && '0' || '1' }}
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Test macOS modules
+        timeout-minutes: 15
+        env:
+          TEST_CORE: ${{ needs.changes.outputs.core }}
+          TEST_GUI: ${{ needs.changes.outputs.gui }}
+        run: bash .github/scripts/test-macos.sh
+
       - name: Compare macOS workbench memory (manual benchmark)
-        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.run_macos_memory_benchmark
+        if: github.event_name == 'workflow_dispatch' && inputs.run_macos_memory_benchmark
         timeout-minutes: 60
         shell: bash
         run: |
@@ -401,6 +444,8 @@ jobs:
 
               const transfer = try protocol.parse(struct {
                   status: protocol.BrowserStatusParams,
+                  reveal: protocol.BrowserReveal,
+                  visible: protocol.BrowserVisibleParams,
                   handoff: protocol.BrowserHandoff,
                   return_control: protocol.BrowserReturnControl,
                   agent_control: protocol.BrowserAgentControl,
@@ -409,6 +454,9 @@ jobs:
               }, a, @embedFile("browser_handoff"));
               defer transfer.deinit();
               try std.testing.expect(transfer.value.status.handoff_only);
+              try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.visible.watch_thread_id.?);
+              try std.testing.expectEqual(transfer.value.reveal.id, transfer.value.visible.reveal_id);
+              try std.testing.expectEqual(transfer.value.reveal.tab_id, transfer.value.visible.tab_ids.?[0]);
               try std.testing.expectEqualStrings(transfer.value.status.thread_id, transfer.value.return_control.thread_id);
               try std.testing.expectEqualStrings(transfer.value.handoff.id, transfer.value.return_control.handoff_id);
               try std.testing.expectEqual(7, transfer.value.handoff.tab_id);

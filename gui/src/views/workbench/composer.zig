@@ -268,6 +268,7 @@ pub const State = struct {
     orch_open: bool = false,
     orch_rect: b.R = .{},
     worktree_open: bool = false,
+    worktree_page: usize = 0,
     worktree_rect: b.R = .{},
     att_visual_h: f32 = 0,
     chip_config_index: ?usize = null,
@@ -869,6 +870,11 @@ pub fn bounds(f: *b.Frame, pane: b.R) b.R {
     return restBounds(f, pane);
 }
 
+// The workspace row occupies the former 8 DIP gap and 24 DIP strip inside
+// the same lens. Keep the writing area and the top of the dock stationary.
+const workspace_footer_h: f32 = 32;
+const dock_margin: f32 = 10;
+
 pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     const s = &f.s.compose;
     const d = s.draft();
@@ -895,29 +901,29 @@ pub fn restBounds(f: *b.Frame, pane: b.R) b.R {
     const ann_h = b.chat_annotations.stripHeight(&f.s.timeline.annotations);
     const structured_h: f32 = if (d.delegations.items.len > 0 or d.skills.items.len > 0) 28 else 0;
     const handoff_h: f32 = if (crossAgentNotice(f) != null) 28 else 0;
-    // Reserve 42px below the card: 8px gap + 24px workspace/branch strip + 10px margin.
-    const below_reserve: f32 = @min(42, @max(28, pane.h * 0.14));
+    const footer_h = workspaceFooterHeight(f);
+    const reserve = std.math.clamp(pane.h * 0.14, 28, workspace_footer_h + dock_margin);
+    const margin = @max(0, reserve - footer_h);
     const extra_h = file_h + ann_h + structured_h + handoff_h;
-    const max_h = @max(1, pane.h - below_reserve);
+    const max_h = @max(1, pane.h - margin - footer_h);
     // Use the same limit for the measured height and the editor's internal
     // scroll. A large font may fill the dock with fewer than eight lines.
     const metrics = w.measureEditor(f.c, &d.editor, .{ .font = .{ .px = f.s.chat_font_size }, .inline_tokens = sessionRefTokens }, @max(1, width - side_pad * 2 - 16));
     const limit = @min(max_h, if (new_session) pane.h * 0.42 else pane.h * 0.55);
     s.editor_max_lines = @intFromFloat(std.math.clamp(@floor((limit - extra_h - 80) / metrics.line_height), 1, 8));
-    const height = @min(max_h, @max(118, @ceil(metrics.height(1, s.editor_max_lines)) + 80) + extra_h);
+    const height = @min(max_h, @max(118, @ceil(metrics.height(1, s.editor_max_lines)) + 80) + extra_h) + footer_h;
 
     if (new_session) {
         const hero_top = newSessionHeroTopHeight(f);
-        // Below card in New Session Canvas: 8px gap + 24px workspace strip + 18px gap + 84px starter cards.
-        const below_cards: f32 = if (hasInstallCard(f)) 42 else 134;
+        const below_cards: f32 = if (hasInstallCard(f)) dock_margin else 18 + 84;
         const total_stack = hero_top + height + below_cards;
         const stack_y = pane.y + @max(12, (pane.h - total_stack) * 0.44);
-        const max_y = @max(pane.y + 12, pane.bottom() - height - below_reserve);
+        const max_y = @max(pane.y + 12, pane.bottom() - height - margin);
         const dock_y = std.math.clamp(stack_y + hero_top, pane.y + 12, max_y);
         return rect(pane.x + (pane.w - width) / 2, dock_y, width, height);
     }
 
-    return rect(pane.x + (pane.w - width) / 2, pane.bottom() - height - below_reserve, width, height);
+    return rect(pane.x + (pane.w - width) / 2, pane.bottom() - height - margin, width, height);
 }
 
 /// Animate the composer dock smoothly between bottom-docked conversation mode and
@@ -1086,6 +1092,115 @@ test "Bot sends always address the conversation, including while busy" {
         try t.expectEqualStrings("只看测试", msg.text);
     }
     _ = try c.finishFrame(false);
+}
+
+test "agenticFS existing conversations retain the selector at minimum size and when disabled" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var local = try b.Store.init(t.allocator, "local");
+    defer local.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    try c.beginFrame(740, 560, 1, 1);
+    var f = b.Frame{ .c = c, .s = &state, .store = &local, .snap = .{}, .thread = .{ .ID = "view" } };
+    state.workspace_mode = "isolated";
+    try t.expect(!showWorkspaceStrip(&f));
+    local.settings = try b.p.parse(b.p.SettingsState, t.allocator,
+        \\{"agenticfs":{"enabled":true,"revision":1}}
+    );
+    f.project.ID = "first";
+    try t.expect(showWorkspaceStrip(&f));
+    f.project.ID = "second";
+    try t.expect(showWorkspaceStrip(&f));
+    try t.expectEqualStrings("local", activeWorkspaceMode(&f));
+    f.thread.WorkspaceMode = "agenticfs";
+    f.thread.WorkspaceToken = "lease";
+    f.thread.WorkspaceName = "A";
+    f.thread.WorkspaceState = "snapshot";
+    f.thread.WorkspaceID = "A";
+    f.thread.WorkspaceRevision = 5;
+    state.workspace_status = .{ .workspace_token = "lease", .latest_preview = .{
+        .source_id = "A",
+        .source_validation = "passed",
+        .clean = true,
+        .candidate_validation = "failed",
+        .revision = 5,
+    } };
+    const subtitle = try previewSubtitle(&f);
+    for ([_][]const u8{ state.tr("passed", "通过"), state.tr("clean", "无冲突"), state.tr("failed", "失败") }) |label|
+        try t.expect(std.mem.indexOf(u8, subtitle, label) != null);
+    state.workspace_status.latest_preview.?.candidate_validation = "passed";
+    state.workspace_status.latest_preview.?.validation_blocked = true;
+    try t.expectEqualStrings(state.tr("A previous check still blocks this merge", "仍有未通过的验证，暂不能合并"), try previewSubtitle(&f));
+    f.thread.WorkspaceRevision += 1;
+    try t.expectEqualStrings(state.tr("Workspace changed. Preview again.", "工作区已变化，请重新预览"), try previewSubtitle(&f));
+    local.settings.?.value.agenticfs = .{ .enabled = false, .revision = 2 };
+    try t.expect(!agenticEnabled(&f));
+    try t.expect(showWorkspaceStrip(&f));
+    try t.expectEqualStrings("agenticfs", activeWorkspaceMode(&f));
+    try state.compose.bind(&f);
+    const r = restBounds(&f, rect(0, 0, 652, 480));
+    try paint(&f, r);
+    const selector = state.compose.worktree_rect;
+    try t.expect(selector.w > 40 and selector.y > state.compose.editor_rect.bottom());
+    try t.expect(selector.bottom() < r.bottom());
+    try t.expectEqual(@as(f32, 470), r.bottom());
+    _ = try c.finishFrame(false);
+}
+
+test "workspace controls share the composer lens without shifting the editor or toolbar" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var local = try b.Store.init(t.allocator, "local");
+    defer local.deinit();
+    local.settings = try b.p.parse(b.p.SettingsState, t.allocator,
+        \\{"agenticfs":{"enabled":false,"revision":1}}
+    );
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    var f = b.Frame{ .c = c, .s = &state, .store = &local, .snap = .{}, .project = .{ .ID = "p", .Branch = "main" }, .thread = .{ .ID = "view" } };
+    const pane = rect(0, 0, 652, 480);
+    state.content_rect = pane;
+    c.scheduler.reduce_motion = true;
+    c.palette.glass_level = 1;
+    var editor: b.R = undefined;
+    var toolbar: b.R = undefined;
+    var body: b.R = undefined;
+    for ([_]bool{ false, true, false }, 0..) |enabled, i| {
+        try c.beginFrame(740, 560, 1, @as(f64, @floatFromInt(i + 1)));
+        local.settings.?.value.agenticfs.?.enabled = enabled;
+        try state.compose.bind(&f);
+        const dock = restBounds(&f, pane);
+        state.compose.dock_rect = dock;
+        try paint(&f, dock);
+        if (i == 0) {
+            body = dock;
+            editor = state.compose.editor_rect;
+            toolbar = state.compose.perm_rect;
+        }
+        try t.expectEqual(body.y, dock.y);
+        try t.expectEqual(editor, state.compose.editor_rect);
+        try t.expectEqual(toolbar, state.compose.perm_rect);
+        if (enabled) {
+            try t.expectEqual(body.bottom() + 32, dock.bottom());
+            const selector = state.compose.worktree_rect;
+            try t.expect(selector.y > toolbar.bottom() and selector.bottom() < dock.bottom());
+            try t.expectEqual(@as(f32, 28), selector.h);
+            var lenses: usize = 0;
+            for (c.scene.items.items) |item| {
+                if (item.effect != 1 or item.blur <= 0 or item.i.rect[1] + item.i.rect[3] <= selector.y) continue;
+                try t.expectEqual(c.pixels(dock), item.i.rect);
+                try t.expect(item.i.color[3] < 1);
+                lenses += 1;
+            }
+            try t.expectEqual(@as(usize, 1), lenses);
+        } else {
+            try t.expect(state.compose.worktree_rect.isEmpty());
+        }
+        _ = try c.finishFrame(false);
+    }
 }
 
 test "remote session uses ordinary composer Enter, steer, stop and permission actions with scoped drafts" {
@@ -1476,7 +1591,7 @@ pub fn pasteMessage(c: *b.C, text: []const u8) ![]const u8 {
     return text;
 }
 
-fn textArea(f: *b.Frame, r: b.R) !void {
+fn textArea(f: *b.Frame, r: b.R, toolbar_top: f32) !void {
     const c = f.c;
     const s = &f.s.compose;
     const routed = c.events.items;
@@ -1487,7 +1602,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
     for (routed) |*ev| {
         if (ev.target == dock_id and ev.input == .context) {
             const pt = ev.input.context;
-            if (pt.y < s.dock_rect.bottom() - 42) ev.target = editor_id;
+            if (pt.y < toolbar_top) ev.target = editor_id;
         }
     }
     const plain = f.s.bot_active or f.s.machines.host != null;
@@ -1495,6 +1610,7 @@ fn textArea(f: *b.Frame, r: b.R) !void {
         .font = .{ .px = f.s.chat_font_size },
         .borderless = true,
         .placeholder = composerPlaceholder(f),
+        .placeholder_color = c.palette.text_muted,
         .read_only = if (f.s.machines.host) |host| !host.control or f.thread.Archived else false,
         .auto_grow_lines = s.editor_max_lines,
         .before_paste = if (plain) null else pasteComposerAttachment,
@@ -1648,9 +1764,9 @@ fn paintStructuredChips(f: *b.Frame, r: b.R) !void {
         const rm_hit = try c.control(b.keyId(key, "x"), rm_r, true);
         const hit = try c.control(key, rect(chip.x, chip.y, @max(0, chip.w - 19), chip.h), true);
         const active = s.chip_config_open and s.chip_config_index == i;
-        try c.border(chip, 11, if (active or hit.hovered) c.palette.accent_surface else c.palette.surface_raised, if (active) c.palette.accent else c.palette.border_subtle, 1);
+        try b.ui.glass.paintLiquidButton(c, chip, 11, if (active) .accent_subtle else .glass, hit.hovered, hit.pressed, hit.focused or rm_hit.focused, false, 0, 0, .{});
         try c.runtimeBrand(m.agent, rect(chip.x + 6, chip.y + 4, 14, 14), null);
-        try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .medium, c.palette.accent, false);
+        try c.labelWeight(rect(chip.x + 23, chip.y, @max(0, chip.w - 43), chip.h), lbl, 11.5, .medium, b.ui.glass.buttonInk(c.palette, .glass, false), false);
         try c.icon(.x, rm_r.inset(.all(3)), if (rm_hit.hovered) c.palette.danger else c.palette.text_muted);
         if (rm_hit.clicked) remove_agent = i;
         if (hit.clicked) {
@@ -1751,8 +1867,8 @@ fn chipConfigContent(c: *b.C, r: b.R) !void {
             const er = rect(ex, y, ew, 22);
             const active = b.same(m.effort, ef);
             const hit = try c.control(w.childId(b.id("chip.cfg.effort"), ei), er, true);
-            try c.border(er, 11, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-            try c.labelWeight(er, lbl, 11, .medium, if (active) p.accent else p.text, true);
+            try b.ui.glass.paintLiquidButton(c, er, 11, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+            try c.labelWeight(er, lbl, 11, if (active) .semibold else .medium, b.ui.glass.buttonInk(p, .subtle, false), true);
             if (hit.clicked) {
                 try m.setEffort(d.editor.allocator, ef);
                 c.requestFrame();
@@ -1902,8 +2018,8 @@ fn orchPopoverContent(c: *b.C, r: b.R) !void {
                 const er = rect(selector.x + b.num(i) * ew, y, ew - 2, 20);
                 const active = b.same(level.*, ef);
                 const hit = try c.control(w.childId(w.childId(b.id("orch.effort"), ri), i), er, true);
-                try c.border(er, 10, if (active) p.accent_surface else if (hit.hovered) p.surface_hover else p.surface, if (active) p.accent else p.border_subtle, 1);
-                try c.labelWeight(er, label, 10.5, .medium, if (active) p.accent else p.text_muted, true);
+                try b.ui.glass.paintLiquidButton(c, er, 10, if (active) .accent_subtle else .subtle, hit.hovered, hit.pressed, hit.focused, false, 0, 0, .{});
+                try c.labelWeight(er, label, 10.5, if (active) .semibold else .medium, b.ui.glass.buttonInk(p, .subtle, false), true);
                 if (hit.clicked) {
                     level.* = ef;
                     changed = true;
@@ -2052,7 +2168,7 @@ fn paintRichMenu(
     const p = c.palette;
     var hover_target: ?b.R = null;
     if (open.*) for (items, 0..) |_, i| {
-        if (c.hovered == w.childId(menu_id, i)) {
+        if (i != selected and c.hovered == w.childId(menu_id, i)) {
             hover_target = rect(6, 6 + row_h * b.num(i), pop.w - 12, row_h);
             break;
         }
@@ -2089,15 +2205,7 @@ fn paintRichMenu(
                 const row_clip = c.scene.clips.items.len;
                 const is_sel = i == selected;
                 const accent = item.tint orelse p.accent;
-                if (is_sel) {
-                    const sel_bg = if (item.tint) |t|
-                        b.ui.theme.withAlpha(t, if (p.dark) 0.14 else 0.09)
-                    else if (p.dark)
-                        b.ui.theme.rgba(255, 255, 255, 0.08)
-                    else
-                        b.ui.theme.rgba(0, 0, 0, 0.055);
-                    try c.box(row_r, 16, sel_bg);
-                }
+                if (is_sel) try b.ui.glass.paintGlassRowHighlight(c, row_r, 16, 1, 1);
                 if (hit.focused and c.focus_visible) try c.border(row_r, 16, @splat(0), p.focus, 1);
                 const icon_ink = if (item.tint) |t| t else if (is_sel) p.accent else p.text;
                 const title_ink = if (item.tint) |t| t else p.text;
@@ -2207,6 +2315,10 @@ const ActionStrip = struct {
         return Pose.between(self.from, self.to, @floatCast(tw.value));
     }
 };
+
+pub fn toolbarInk(p: b.ui.theme.Palette) w.Color {
+    return b.ui.theme.fade(b.ui.glass.buttonInk(p, .subtle, false), 0.82);
+}
 
 // Use the same capsule for hit testing, shadows, hover, focus and clipping.
 // Only the width of a labelled action varies.
@@ -2322,6 +2434,77 @@ test "playing a draft video preserves the attachment and its remove button never
     }
 }
 
+test "composer edge and secondary text remain visible on plain canvases in every theme" {
+    const t = std.testing;
+    const theme = b.ui.theme;
+    const prior = theme.system_high_contrast;
+    defer theme.system_high_contrast = prior;
+    theme.system_high_contrast = false;
+    const View = struct {
+        fn draw(c: *b.C, area: b.R) !void {
+            try c.box(area, 0, c.palette.canvas);
+            try b.ui.glass.paintFloatingSurface(c, rect(16, 16, 288, 118), 14, false, .composer);
+        }
+        fn center(pixels: []const u8, y: usize) w.Color {
+            const i = (y * 320 + 160) * 4;
+            return theme.rgb(pixels[i + 2], pixels[i + 1], pixels[i]);
+        }
+    };
+    const tester = try b.ui.tester.Tester.init(t.allocator, 320, 150, true);
+    defer tester.deinit();
+    tester.setView(View.draw, null);
+    for (std.enums.values(theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            const p = theme.palette(preset, dark);
+            tester.ctx.palette = p;
+            try tester.advance(16);
+            const pixels = try tester.readbackBGRA(t.allocator);
+            defer t.allocator.free(pixels);
+            const face = View.center(pixels, 75);
+            try t.expect(theme.contrastRatio(p.text_muted, face) >= 4.5);
+            try t.expect(theme.contrastRatio(toolbarInk(p), face) >= 7);
+            // The upper edge gets the least separation from the downward shadow.
+            if (!dark) try t.expect(theme.contrastRatio(View.center(pixels, 15), View.center(pixels, 17)) >= 1.08);
+        }
+    }
+}
+
+test "composer effort gauge and quick config use identical gradients across themes" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(t.allocator);
+    defer work.deinit();
+    var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+    const row = models.Row{ .choice = .{ .runtime = "codex", .model = "gpt" }, .label = "GPT", .levels = &.{ "low", "max", "ultra" } };
+    c.scheduler.reduce_motion = true;
+    for (std.enums.values(b.ui.theme.Preset)) |preset| {
+        for ([_]bool{ false, true }) |dark| {
+            c.palette = b.ui.theme.palette(preset, dark);
+            for (row.levels, 0..) |level, index| {
+                try c.beginFrame(320, 140, 1, 1);
+                _ = try b.ui.effort_slider.flowCapsuleSlider(c, 42, rect(10, 10, 260, 60), .{
+                    .runtime = row.choice.runtime,
+                    .levels = row.levels,
+                    .current_index = index,
+                });
+                const split = c.scene.items.items.len;
+                _ = try paintUnifiedCapsule(&f, Toolbar.button(10, 80, 220), 130, 89, row.choice, row, row.label, true, false, level, level, "");
+                const popup = for (c.scene.items.items[0..split]) |item| {
+                    if (item.stops_len == 3 and item.i.rect[3] == 20) break item.stops_start;
+                } else return error.MissingSliderFill;
+                const gauge = for (c.scene.items.items[split..]) |item| {
+                    if (item.stops_len == 3 and item.i.rect[3] == 4.5) break item.stops_start;
+                } else return error.MissingGaugeFill;
+                const stops = c.scene.stops.items;
+                try t.expectEqualSlices(b.ui.scene.Stop, stops[popup..][0..3], stops[gauge..][0..3]);
+            }
+        }
+    }
+}
+
 test "composer toolbar keeps complete menu targets and centered icons at narrow widths" {
     const t = std.testing;
     for ([_]f32{ 0, 71, 104 }) |tier| {
@@ -2372,6 +2555,7 @@ fn paintUnifiedCapsule(
     const s = &f.s.compose;
     const p = c.palette;
     const has_right = has_effort or has_orch;
+    const persistent = has_effort and b.same(effort_level, "persistent");
     const r_left = rect(capsule.x, capsule.y, left_w, capsule.h);
     const r_right = if (has_right) rect(r_left.right() + 1, capsule.y, right_w, capsule.h) else b.R{};
     s.model_rect = r_left;
@@ -2398,6 +2582,7 @@ fn paintUnifiedCapsule(
     const q = c.pixels(capsule);
     const rad = Toolbar.radius * c.scale;
     const capsule_open = s.picker_open or s.effort_open or s.orch_open;
+    const capsule_ink = b.ui.glass.buttonInk(p, .subtle, false);
     try b.ui.glass.paintSoftCapsule(
         c,
         capsule,
@@ -2413,13 +2598,16 @@ fn paintUnifiedCapsule(
     );
 
     // Subtle zone hover highlight clipped inside the capsule pill.
-    const hover_wash = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.09) else b.ui.theme.rgba(255, 255, 255, 0.36);
+    const hover_wash = p.surface_hover;
+    // A second white wash on the active dark capsule obscures the colored level label.
+    const colored_level = persistent or (has_effort and right_w != Toolbar.height and current != null);
+    const option_wash = if (p.dark and colored_level) b.ui.theme.rgba(0, 0, 0, 0.50) else hover_wash;
     const left_wash = try c.tweenInteractive(b.id("composer.model.wash"), if (left_hit.hovered or s.picker_open) 1 else 0, 0.12, .easeOutCubic);
     const right_wash = try c.tweenInteractive(b.id("composer.option.wash"), if (has_right and (right_hit.hovered or s.effort_open or s.orch_open)) 1 else 0, 0.12, .easeOutCubic);
     if (left_wash > 0.001 or right_wash > 0.001) {
         try c.scene.pushClip(q, rad);
-        if (left_wash > 0.001) try c.box(r_left, 0, b.ui.theme.withAlpha(hover_wash, hover_wash[3] * left_wash));
-        if (has_right and right_wash > 0.001) try c.box(r_right, 0, b.ui.theme.withAlpha(hover_wash, hover_wash[3] * right_wash));
+        if (left_wash > 0.001) try c.box(r_left, 0, b.ui.theme.fade(hover_wash, left_wash));
+        if (has_right and right_wash > 0.001) try c.box(r_right, 0, b.ui.theme.fade(option_wash, right_wash));
         try c.scene.popClip();
     }
 
@@ -2429,7 +2617,7 @@ fn paintUnifiedCapsule(
         try c.border(capsule, Toolbar.radius, b.ui.theme.withAlpha(p.danger, if (p.dark) 0.10 else 0.06), rim, 1);
     }
     if ((left_hit.focused or right_hit.focused) and c.focus_visible) {
-        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), p.focus, 1.5);
+        try c.border(if (left_hit.focused) r_left else r_right, Toolbar.radius, @splat(0), capsule_ink, if (b.ui.theme.system_high_contrast) 2 else 1.5);
     }
 
     // 2. Left zone: 18x18 circular icon badge + 13.5px brand logo + 11.5px semibold model name + rotating 10px chevron.
@@ -2468,18 +2656,21 @@ fn paintUnifiedCapsule(
     if (!compact_left) {
         const text_x = r_left.x + 29;
         const chev_x = r_left.right() - 16;
-        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else p.text, false);
+        try c.labelWeight(rect(text_x, r_left.y, @max(0, chev_x - text_x - 3), r_left.h), model_label, 11.5, .medium, if (expired) p.danger else capsule_ink, false);
         const model_chev = try c.tweenInteractive(b.id("composer.model.chev"), if (s.picker_open) 1 else 0, 0.16, .easeOut);
-        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else p.icon_muted);
+        try b.live_shimmer.paintDownChevron(c, Toolbar.glyph(r_left, chev_x, 10), model_chev, if (expired) p.danger else toolbarInk(p));
     }
 
     // 3. Center 1x14 vertical hairline + Right zone (Effort gauge + label, or AGY Orchestrator).
     if (has_right) {
-        const sep_col = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.14) else b.ui.theme.rgba(22, 26, 34, 0.12);
-        try c.box(rect(r_left.right(), capsule.y + (capsule.h - 14) / 2, 1, 14), 0, sep_col);
+        try c.divider(rect(r_left.right(), capsule.y + (capsule.h - 14) / 2, 1, 14));
 
         if (right_w == Toolbar.height) {
-            try c.runtimeBrand(selected.runtime, Toolbar.centered(r_right, Toolbar.icon_size), null);
+            if (persistent) {
+                try c.labelWeight(r_right, "∞", 18, .medium, b.ui.effort_slider.persistentInk(p), true);
+            } else {
+                try c.runtimeBrand(selected.runtime, Toolbar.centered(r_right, Toolbar.icon_size), null);
+            }
             if (right_hit.hovered) try tooltipDelayed(c, r_right, if (has_effort) effort_label else orch_label, 0.35);
             return .{ .model_clicked = left_hit.clicked, .effort_clicked = has_effort and right_hit.clicked, .orch_clicked = has_orch and right_hit.clicked };
         }
@@ -2487,38 +2678,20 @@ fn paintUnifiedCapsule(
         try c.runtimeBrand(selected.runtime, Toolbar.glyph(r_right, zx, 12), null);
         zx += 16;
 
-        if (has_effort and (current == null or b.same(effort_level, "persistent"))) {
-            try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, p.accent, true);
+        if (persistent) {
+            const ink = b.ui.effort_slider.persistentInk(p);
+            try c.labelWeight(rect(zx - 2, r_right.y, 18, r_right.h), "∞", 14, .medium, ink, true);
             zx += 19;
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, p.accent, false);
-        } else if (has_effort) {
+            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, ink, false);
+        } else if (has_effort and current != null) {
             const gauge = try effortGaugeRatio(f, current.?, effort_level);
-            const anim_ratio = try c.springWith(b.id("composer.effort.gauge"), 0.26, 0.0, 0.002, gauge.ratio);
             const track = rect(zx, r_right.y + (r_right.h - 4.5) * 0.5, 14, 4.5);
-            const track_col = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.14) else b.ui.theme.rgba(22, 26, 34, 0.12);
-            try c.box(track, 2.25, track_col);
-            const fill_w = std.math.clamp(14 * anim_ratio, 3.5, 14);
-            const fill_r = rect(track.x, track.y, fill_w, track.h);
-            const fq = c.pixels(fill_r);
-            const fr = 2.25 * c.scale;
-            if (gauge.ultra) {
-                try c.scene.shadow(fq, fr, b.ui.theme.withAlpha(p.ultra_grad[1], 0.50), 2.5 * c.scale, .{ 0, 0, 0, 0 }, false);
-                try c.scene.linearOklab(fq, fr, .{ fq[0], fq[1], fq[0] + fq[2], fq[1] }, &.{
-                    .{ .at = 0, .color = p.ultra_grad[0] },
-                    .{ .at = 0.5, .color = p.ultra_grad[1] },
-                    .{ .at = 1, .color = p.ultra_grad[2] },
-                });
-            } else {
-                try c.scene.linearOklab(fq, fr, .{ fq[0], fq[1], fq[0] + fq[2], fq[1] }, &.{
-                    .{ .at = 0, .color = p.send_grad[0] },
-                    .{ .at = 1, .color = p.send_grad[1] },
-                });
-            }
+            try b.ui.effort_slider.paintFlowGauge(c, b.id("composer.effort.gauge"), track, gauge.ratio, gauge.ultra);
             zx += 19;
-            const eff_ink = if (gauge.ultra) p.accent2 else p.text_muted;
+            const eff_ink = b.ui.effort_slider.flowLevelInk(p, gauge.ultra);
             try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), effort_label, 11, .medium, eff_ink, false);
-        } else if (has_orch) {
-            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), orch_label, 11, .medium, p.accent, false);
+        } else {
+            try c.labelWeight(rect(zx, r_right.y, @max(0, r_right.right() - zx - 8), r_right.h), if (has_effort) effort_label else orch_label, 11, .medium, capsule_ink, false);
         }
     }
 
@@ -2529,40 +2702,218 @@ fn paintUnifiedCapsule(
     };
 }
 
-fn paintWorkspaceBranchStrip(f: *b.Frame, strip: b.R) !void {
+fn workspaceState(f: *b.Frame, state: []const u8) []const u8 {
+    if (b.same(state, "snapshot")) return f.s.tr("Snapshot", "快照");
+    if (b.same(state, "active")) return f.s.tr("Active", "使用中");
+    if (b.same(state, "retained")) return f.s.tr("Directory retained", "已保留目录");
+    if (b.same(state, "suspended")) return f.s.tr("Suspended", "已挂起");
+    return f.s.tr("Unavailable", "暂时不可用");
+}
+
+fn validationState(f: *b.Frame, state: []const u8) []const u8 {
+    if (b.same(state, "passed")) return f.s.tr("passed", "通过");
+    if (b.same(state, "failed")) return f.s.tr("failed", "失败");
+    if (b.same(state, "stale")) return f.s.tr("stale", "已过期");
+    if (b.same(state, "running")) return f.s.tr("running", "验证中");
+    return f.s.tr("pending", "待验证");
+}
+
+fn previewSubtitle(f: *b.Frame) ![]const u8 {
+    const status = f.s.workspace_status;
+    const none = f.s.tr("Inspect changes without writing to the target", "仅预览变更，保留目标原样");
+    const prev = status.latest_preview orelse return none;
+    if (!b.same(status.workspace_token, f.thread.WorkspaceToken) or !b.same(prev.source_id, f.thread.WorkspaceID)) return none;
+    if (prev.applied) return f.s.tr("Previous merge applied", "上次合并已写回");
+    if (prev.stale or prev.revision != f.thread.WorkspaceRevision)
+        return f.s.tr("Workspace changed. Preview again.", "工作区已变化，请重新预览");
+    if (prev.validation_blocked and !b.same(prev.source_validation, "failed") and !b.same(prev.candidate_validation, "failed"))
+        return f.s.tr("A previous check still blocks this merge", "仍有未通过的验证，暂不能合并");
+    return std.fmt.allocPrint(f.c.temp(), "{s} {s} · {s} · {s} {s}", .{
+        f.s.tr("Last source", "上次源验证"),
+        validationState(f, prev.source_validation),
+        if (prev.clean) f.s.tr("clean", "无冲突") else f.s.tr("conflicts", "有冲突"),
+        f.s.tr("result", "结果"),
+        validationState(f, prev.candidate_validation),
+    });
+}
+
+fn agenticEnabled(f: *const b.Frame) bool {
+    const settings = f.store.settings orelse return false;
+    const control = settings.value.agenticfs orelse return false;
+    return control.enabled;
+}
+
+fn workspaceSession(f: *const b.Frame) bool {
+    return f.s.machines.host == null and f.thread.ID.len > 0 and
+        (agenticEnabled(f) or f.thread.WorkspaceToken.len > 0);
+}
+
+fn showWorkspaceStrip(f: *const b.Frame) bool {
+    return isNewSessionCanvas(f) or workspaceSession(f);
+}
+
+fn workspaceFooterHeight(f: *const b.Frame) f32 {
+    return if (showWorkspaceStrip(f)) workspace_footer_h else 0;
+}
+
+fn activeWorkspaceMode(f: *const b.Frame) []const u8 {
+    if (f.thread.ID.len == 0) return f.s.workspace_mode;
+    if (f.thread.WorkspaceMode.len > 0) return f.thread.WorkspaceMode;
+    return if (f.thread.Worktree.len > 0 and !b.app.store.sameWorkspacePath(f.thread.Worktree, f.project.Path)) "worktree" else "local";
+}
+
+fn workspaceMenu(f: *b.Frame) !void {
+    const c = f.c;
+    const s = &f.s.compose;
+    const arena = c.temp();
+    const active = activeWorkspaceMode(f);
+    const managed = b.same(active, "agenticfs");
+    const enabled = agenticEnabled(f);
+    const session = workspaceSession(f);
+    const status = f.s.workspace_status;
+    const entries = status.workspaces orelse &.{};
+    var items: [11]RichMenuItem = undefined;
+    var actions: [items.len]?b.WorkbenchAction = @splat(null);
+    var count: usize = 2;
+    var selected: usize = if (managed) items.len else if (b.same(active, "worktree") or b.same(active, "isolated")) 1 else 0;
+    items[0] = .{
+        .icon = .folder,
+        .title = f.s.tr("Current checkout", "项目主目录"),
+        .subtitle = f.s.tr("Work directly in this project folder", "直接在当前项目目录中编辑文件"),
+    };
+    actions[0] = if (session) .{ .workspace_action = .{ .kind = .select, .id = "local" } } else .{ .set_workspace_mode = "local" };
+    items[1] = .{
+        .icon = .git_fork,
+        .title = if (session) f.s.tr("New Git worktree", "新建 Git 工作树") else f.s.tr("Isolated worktree", "独立工作树"),
+        .subtitle = f.s.tr("Run in an isolated Git worktree branch", "在独立的 Git 工作树分支中执行"),
+    };
+    actions[1] = if (session) .{ .workspace_action = .{ .kind = .worktree } } else .{ .set_workspace_mode = "worktree" };
+    if (enabled) {
+        if (!session and b.same(active, "isolated")) selected = count;
+        items[count] = .{
+            .icon = .layers,
+            .title = if (session) f.s.tr("New AgenticFS workspace", "新建 AgenticFS 工作区") else "AgenticFS",
+            .subtitle = f.s.tr("Fork a snapshot and check out on demand", "从快照分叉，按需生成工作目录"),
+        };
+        actions[count] = if (session) .{ .workspace_action = .{ .kind = .create } } else .{ .set_workspace_mode = "isolated" };
+        count += 1;
+    }
+    if (session and managed) {
+        var child = false;
+        var target = f.s.tr("Project folder", "项目主目录");
+        for (entries) |entry| {
+            if (!b.same(entry.id, f.thread.WorkspaceID) or entry.parent_id.len == 0) continue;
+            child = true;
+            target = entry.parent_id;
+            for (entries) |parent| if (b.same(parent.id, entry.parent_id)) {
+                target = parent.name;
+                break;
+            };
+        }
+        const latest_main = child and status.latest_preview != null and b.same(status.latest_preview.?.destination, "main");
+        const validation = if (latest_main) f.s.tr("Preview changes to the parent workspace", "预览合回父工作区的改动") else try previewSubtitle(f);
+        items[count] = .{ .icon = .git_branch, .title = try std.fmt.allocPrint(arena, "{s} → {s}", .{ f.s.tr("Preview merge", "预览合并"), target }), .subtitle = validation };
+        actions[count] = .{ .workspace_action = .{ .kind = .preview } };
+        count += 1;
+        if (child) {
+            items[count] = .{
+                .icon = .folder,
+                .title = f.s.tr("Preview merge → Project folder", "预览合并 → 项目主目录"),
+                .subtitle = if (latest_main) try previewSubtitle(f) else f.s.tr("Only changes made in this child workspace", "仅包含当前子工作区的改动"),
+            };
+            actions[count] = .{ .workspace_action = .{ .kind = .preview_main } };
+            count += 1;
+        }
+        if (f.thread.Worktree.len == 0) {
+            items[count] = .{ .icon = .folder, .title = f.s.tr("Prepare working directory", "生成工作目录"), .subtitle = workspaceState(f, f.thread.WorkspaceState) };
+            actions[count] = .{ .workspace_action = .{ .kind = .activate } };
+            count += 1;
+        }
+    }
+    const page_size = 4;
+    if (session and entries.len > 0) {
+        const pages = (entries.len + page_size - 1) / page_size;
+        s.worktree_page = @min(s.worktree_page, pages - 1);
+        const start = s.worktree_page * page_size;
+        for (entries[start..@min(start + page_size, entries.len)]) |entry| {
+            const current = b.same(entry.id, f.thread.WorkspaceID);
+            if (current) selected = count;
+            items[count] = .{
+                .icon = .layers,
+                .title = entry.name,
+                .subtitle = try std.fmt.allocPrint(arena, "{s} · {s} · {s}", .{
+                    workspaceState(f, entry.state), entry.id[0..@min(entry.id.len, 8)],
+                    if (current) f.s.tr("Selected", "当前工作区") else f.s.tr("Switch", "切换"),
+                }),
+            };
+            actions[count] = .{ .workspace_action = .{ .kind = .select, .id = entry.id } };
+            count += 1;
+        }
+        if (pages > 1) {
+            items[count] = .{ .icon = .layers, .title = f.s.tr("More workspaces", "更多工作区"), .subtitle = try std.fmt.allocPrint(arena, "{d} / {d}", .{ s.worktree_page + 1, pages }) };
+            count += 1;
+        }
+    }
+    if (try paintRichMenu(c, b.id("composer.worktree.menu"), s.worktree_rect, if (session) 340 else 276, items[0..count], selected, &s.worktree_open)) |chosen| {
+        if (actions[chosen]) |action| {
+            if (action == .set_workspace_mode) f.s.workspace_mode = action.set_workspace_mode;
+            try f.emit(action);
+        } else {
+            s.worktree_page = (s.worktree_page + 1) % ((entries.len + page_size - 1) / page_size);
+            s.worktree_open = true;
+        }
+        c.requestFrame();
+    }
+}
+
+fn paintWorkspaceBranchStrip(f: *b.Frame, footer: b.R) !void {
     const c = f.c;
     const s = &f.s.compose;
     const p = c.palette;
-    const active_mode = b.fallback(f.thread.WorkspaceMode, f.s.workspace_mode);
+    try c.divider(rect(footer.x + 15, footer.y, @max(0, footer.w - 30), 1 / c.scale));
+    const strip = footer.inset(.{ .left = 11, .right = 17, .top = 2, .bottom = 2 });
+    const cy = strip.y + strip.h * 0.5;
+    const ink = b.ui.glass.buttonInk(p, .subtle, false);
+    const active_mode = activeWorkspaceMode(f);
     const remote = f.s.machines.host != null;
-    const is_wt = !remote and b.same(active_mode, "worktree");
-    const mode_lbl = if (f.s.machines.host) |host| b.fallback(host.name, host.device_id) else if (is_wt) f.s.tr("Isolated worktree", "独立工作树") else f.s.tr("Current checkout", "当前工作副本");
-    const wt_w = @min(strip.w * 0.64, 42 + try b.textWidth(c, mode_lbl, 12, .medium));
-    const wt_r = rect(strip.x, strip.y, wt_w, 24);
+    const is_afs = !remote and (b.same(active_mode, "agenticfs") or (b.same(active_mode, "isolated") and agenticEnabled(f)));
+    const is_wt = !remote and (b.same(active_mode, "worktree") or b.same(active_mode, "isolated") or is_afs);
+    const mode_lbl = if (f.s.machines.host) |host| b.fallback(host.name, host.device_id) else if (is_afs) b.fallback(f.thread.WorkspaceName, "AgenticFS") else if (is_wt) f.s.tr("Isolated worktree", "独立工作树") else f.s.tr("Current checkout", "当前工作副本");
+    const wt_w = @min(strip.w * 0.64, 42 + try b.textWidth(c, mode_lbl, 12, b.weight(550)));
+    const wt_r = rect(strip.x, strip.y, wt_w, strip.h);
     s.worktree_rect = wt_r;
 
     const wt_hit = try c.control(b.id("composer.worktree"), wt_r, !remote);
     if (wt_hit.hovered or s.worktree_open) try c.box(wt_r, 7, b.ui.glass.glassHoverBg(p));
     if (wt_hit.focused and c.focus_visible) try c.border(wt_r, 7, @splat(0), p.focus, 1);
-    const wt_ink = if (is_wt) p.accent else if (wt_hit.hovered) p.text else p.text_muted;
-    try c.icon(if (remote) .monitor else if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, wt_r.y + 5.75, 12.5, 12.5), wt_ink);
-    try c.labelWeight(rect(wt_r.x + 23, wt_r.y, @max(0, wt_r.w - 40), wt_r.h), mode_lbl, 12, .medium, wt_ink, false);
+    try c.icon(if (remote) .monitor else if (is_afs) .layers else if (is_wt) .git_fork else .folder, rect(wt_r.x + 6, cy - 6.5, 13, 13), ink);
+    try c.labelWeight(rect(wt_r.x + 23, wt_r.y, @max(0, wt_r.w - 40), wt_r.h), mode_lbl, 12, b.weight(550), ink, false);
     const wt_chev = try c.tween(b.id("composer.worktree.chev"), if (s.worktree_open) 1 else 0, 0.16, .easeOut);
-    if (!remote) try b.live_shimmer.paintDownChevron(c, rect(wt_r.right() - 16, wt_r.y + 6.25, 11.5, 11.5), wt_chev, wt_ink);
+    if (!remote) try b.live_shimmer.paintDownChevron(c, rect(wt_r.right() - 16, cy - 5.75, 11.5, 11.5), wt_chev, ink);
     if (wt_hit.clicked) {
         const next_open = !s.worktree_open;
         closeAllMenus(s);
         s.worktree_open = next_open;
+        if (next_open and workspaceSession(f)) {
+            s.worktree_page = 0;
+            try f.emit(.{ .workspace_action = .{ .kind = .status } });
+        }
     }
 
-    const branch = f.branchHead().name;
+    const has_state = is_afs and f.thread.WorkspaceState.len > 0;
+    const branch = if (has_state) blk: {
+        const status = f.s.workspace_status;
+        const state = workspaceState(f, f.thread.WorkspaceState);
+        if (status.workspace_token.len == 0 or !b.same(status.workspace_token, f.thread.WorkspaceToken)) break :blk state;
+        break :blk try std.fmt.allocPrint(c.temp(), "{s} · {s} {d} MiB", .{ state, f.s.tr("idle cache", "可回收缓存"), status.cache.idle_bytes >> 20 });
+    } else f.branchHead().name;
     if (branch.len > 0) {
-        const met = try c.text.measure(branch, .{ .px = 11.5 * c.scale, .mono = true }, @max(40, strip.w * 0.36) * c.scale);
-        const bw = @min(@max(0, strip.right() - wt_r.right() - 12), 20 + @ceil(met.width / c.scale));
+        const met = try c.text.measure(branch, .{ .px = 12 * c.scale, .mono = !has_state, .weight = .medium }, 0);
+        const bw = @min(strip.w * 0.36, @max(0, strip.right() - wt_r.right() - 12), 20 + @ceil(met.width / c.scale));
         if (bw >= 30) {
             const bx = strip.right() - bw;
-            try c.icon(.git_branch, rect(bx, strip.y + 5.75, 12.5, 12.5), p.text_subtle);
-            try c.labelStyled(rect(bx + 17, strip.y, bw - 17, 24), branch, .{ .px = 11.5, .mono = true, .color = p.text_muted });
+            try c.icon(if (has_state) .layers else .git_branch, rect(bx, cy - 6.5, 13, 13), ink);
+            try c.labelStyled(rect(bx + 17, strip.y, bw - 17, strip.h), branch, .{ .px = 12, .mono = !has_state, .weight = .medium, .color = ink });
         }
     }
 }
@@ -2577,12 +2928,11 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     const r = rect(dock.x, dock.bottom() - h, dock.w, h);
     const focused = c.layout.focused == b.id("composer.editor");
     try c.region(b.id("composer.dock"), r, false, .default);
-    try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .liquid);
+    try b.ui.glass.paintFloatingSurface(c, r, 25, focused, .composer);
     state.editor_rect = rect(r.x + 44, r.y + 7, r.w - 88, r.h - 14);
-    try textArea(f, state.editor_rect);
+    try textArea(f, state.editor_rect, dock.bottom() - 42);
     const ready = std.mem.trim(u8, editor.text(), " \n\r\t").len > 0;
     const plus = Toolbar.button(r.x + 10, r.bottom() - 10 - Toolbar.height, Toolbar.height);
-    try c.box(plus, Toolbar.radius, c.palette.surface_hover);
     if ((try w.iconButton(c, b.id("bot.assign"), plus, .plus, .{
         .pill = true,
         .tooltip = f.s.tr("Delegate a task", "派发任务"),
@@ -2590,13 +2940,23 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     })).clicked) try f.emit(.{ .bot_panel = .dispatch });
     const stop = f.run != null and !ready;
     const send = Toolbar.button(r.right() - 10 - Toolbar.height, plus.y, Toolbar.height);
-    const hit = try c.control(b.id("send"), send, !f.s.bots.pending and (ready or stop));
+    const cancelling = stop and b.same(f.run.?.State, "cancelling");
+    const enabled = !f.s.bots.pending and (ready or stop) and !cancelling;
+    const hit = try c.control(b.id("send"), send, enabled);
     const press = try w.ButtonPress.begin(c, b.id("send"), hit);
-    const tint = b.bot.color(c, f.s.bots, bot.id);
-    try c.box(send, Toolbar.radius, if (hit.pressed) b.ui.theme.mix(tint, b.ui.theme.hex(0), 0.15) else if (ready or stop) tint else b.ui.theme.withAlpha(tint, 0.72));
-    const white = b.ui.theme.hex(0xffffff);
-    if (stop) try c.box(Toolbar.centered(send, Toolbar.stop_size), 2, white) else try c.icon(.arrow_up, Toolbar.centered(send, Toolbar.icon_size), white);
-    if (hit.focused and c.focus_visible) try c.border(send, Toolbar.radius, @splat(0), c.palette.focus, 1.5);
+    if (enabled) press.trackPointer(c, send);
+    if (stop) {
+        try b.ui.glass.paintLiquidButtonEx(c, send, Toolbar.radius, .stop, hit.hovered, hit.pressed, hit.focused, !enabled, press.hover, press.lean(c, send), std.math.clamp(press.amount, 0, 1), press.light);
+        const stop_ink = b.ui.glass.buttonInk(c.palette, .stop, !enabled and !cancelling);
+        if (cancelling) {
+            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(send, 14), stop_ink, f.store.connected);
+        } else {
+            try c.box(Toolbar.centered(send, Toolbar.stop_size), 2, stop_ink);
+        }
+    } else {
+        const arrow_ink = try b.ui.glass.paintPrimaryTransition(c, send, hit, if (enabled) 1 else 0, press);
+        try c.icon(.arrow_up, Toolbar.centered(send, Toolbar.icon_size), arrow_ink);
+    }
     press.apply(c, send);
     if (hit.clicked) {
         if (stop) try f.emit(.{ .cancel_run = .{ .RunID = f.run.?.ID } }) else try submitMode(f, false);
@@ -2604,22 +2964,24 @@ fn botComposer(f: *b.Frame, dock: b.R) !void {
     if (hit.hovered) try tooltipDelayed(c, send, if (stop) f.s.tr("Stop", "停止") else f.s.tr("Send", "发送"), 0.35);
 }
 
-pub fn paint(f: *b.Frame, r: b.R) !void {
-    if (f.s.bot_active) return botComposer(f, r);
+pub fn paint(f: *b.Frame, dock: b.R) !void {
+    if (f.s.bot_active) return botComposer(f, dock);
     const c = f.c;
     const s = &f.s.compose;
     const d = s.draft();
     const p = c.palette;
+    const footer_h = workspaceFooterHeight(f);
+    const r = dock.inset(.{ .bottom = footer_h });
 
     const side_pad: f32 = if (r.w < 680) 11 else 15;
     const focused = c.layout.focused == b.id("composer.editor");
     const marquee_active = focused and !f.s.dragging_files;
 
-    try c.region(b.id("composer.dock"), r, false, .default);
+    try c.region(b.id("composer.dock"), dock, false, .default);
 
     // Subtle colored elevation glow behind focused composer card (MyGo v0.2.0).
     if (s.marquee.focus_alpha > 0.01 and !f.s.dragging_files) {
-        const q = c.pixels(r);
+        const q = c.pixels(dock);
         const glow_col = switch (p.preset) {
             .spring_missive => if (p.dark)
                 b.ui.theme.withAlpha(p.accent_fill, 0.12 * s.marquee.focus_alpha)
@@ -2632,8 +2994,8 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         try c.scene.shadow(.{ q[0], q[1] + 10 * c.scale, q[2], q[3] }, 14 * c.scale, glow_col, 15 * c.scale, q, false);
     }
 
-    try b.ui.glass.paintFloatingSurface(c, r, 14, focused, .liquid);
-    try marquee.paint(f, r, 14, &s.marquee, marquee_active, false);
+    try b.ui.glass.paintFloatingSurface(c, dock, 14, focused, .composer);
+    try marquee.paint(f, dock, 14, &s.marquee, marquee_active, false);
 
     var top = r.y + 13;
 
@@ -2675,7 +3037,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     s.editor_rect = rect(r.x + side_pad, editor_top, r.w - side_pad * 2, @max(22, toolbar_y - 8 - editor_top));
     // Render editor before live attachments so newly-added attachment hit targets remain clickable on frame 0
     // while the attachment strip glides smoothly from 0 -> 62px.
-    try textArea(f, s.editor_rect);
+    try textArea(f, s.editor_rect, toolbar_y);
 
     if (has_files) {
         var removal: ?usize = null;
@@ -2736,7 +3098,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         }
     }
 
-    if (c.events.items.len != 0 and bounds(f, f.s.content_rect).h != r.h) c.requestFrame();
+    if (c.events.items.len != 0 and bounds(f, f.s.content_rect).h != dock.h) c.requestFrame();
 
     // 4. Bottom toolbar
     //    LEFT:  [Attach paperclip] [Speed tier pill] [Permission mode pill]
@@ -2766,32 +3128,11 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     if (send_r.w >= 1) {
         const send_hit = if (send_r.w >= 20 and (f.run == null or ready)) try c.control(b.id("send"), send_r, ready) else w.Interaction{};
         const press = try w.ButtonPress.begin(c, b.id("send"), send_hit);
-        const disabled_bg = if (p.dark) b.ui.theme.rgba(255, 255, 255, 0.08) else b.ui.theme.rgba(35, 41, 53, 0.08);
         const charge = std.math.clamp(pose.ready / send_alpha, 0, 1);
-        if (charge < 1) try c.box(send_r, (send_r.w / 2), b.ui.theme.withAlpha(disabled_bg, disabled_bg[3] * (1 - charge)));
-        if (charge > 0) {
-            const face = c.scene.items.items.len;
-            const clip = c.scene.clips.items.len;
-            if (ready) press.trackPointer(c, send_r);
-            try b.ui.glass.paintLiquidButtonEx(
-                c,
-                send_r,
-                send_r.w * 0.5,
-                .accent,
-                send_hit.hovered,
-                send_hit.pressed,
-                send_hit.focused,
-                false,
-                press.hover,
-                press.lean(c, send_r),
-                std.math.clamp(press.amount, 0, 1),
-                press.light,
-            );
-            if (charge < 1) c.scene.applyPoseAndOpacity(face, clip, 0, 0, 1, 1, 0, 0, charge);
-        }
+        if (ready) press.trackPointer(c, send_r);
+        const arrow_ink = try b.ui.glass.paintPrimaryTransition(c, send_r, send_hit, charge, press);
         const arrow = Toolbar.centered(send_r, (Toolbar.icon_size - 2 * (1 - charge)) * send_alpha);
-        if (send_r.w >= 8) try c.icon(.arrow_up, arrow, b.ui.theme.mix(p.text_subtle, b.ui.theme.hex(0xffffff), charge));
-        if (send_hit.focused and c.focus_visible) try c.border(send_r, (send_r.w / 2), @splat(0), p.focus, 1.5);
+        if (send_r.w >= 8) try c.icon(.arrow_up, arrow, arrow_ink);
         press.apply(c, send_r);
         if (send_hit.hovered and ready) {
             const rt = activeRunRuntime(f);
@@ -2813,29 +3154,25 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const stop_hit = if (f.run != null and stop_r.w >= 20) try c.control(b.id("stop"), stop_r, !cancelling) else w.Interaction{};
         const press = try w.ButtonPress.begin(c, b.id("stop"), stop_hit);
         if (!cancelling) press.trackPointer(c, stop_r);
-        const stop_bg = b.ui.theme.withAlpha(p.danger, if (stop_hit.pressed) 0.24 else if (stop_hit.hovered) 0.18 else 0.11);
-        const stop_rim = b.ui.theme.withAlpha(p.danger, if (stop_hit.hovered) 0.46 else 0.30);
-        try c.border(stop_r, stop_r.w * 0.5, stop_bg, stop_rim, 1);
-        try b.ui.glass.paintHoverLiquidButton(
+        try b.ui.glass.paintLiquidButtonEx(
             c,
             stop_r,
             stop_r.w * 0.5,
-            .subtle,
+            .stop,
             stop_hit.hovered,
             stop_hit.pressed,
             stop_hit.focused,
             cancelling,
-            false,
             press.hover,
             press.lean(c, stop_r),
             std.math.clamp(press.amount, 0, 1),
             press.light,
         );
-        if (stop_hit.focused and c.focus_visible) try c.border(stop_r, (stop_r.w / 2), @splat(0), p.focus, 1.5);
+        const stop_ink = b.ui.glass.buttonInk(p, .stop, false);
         if (cancelling and stop_r.w >= 20) {
-            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(stop_r, 14), p.danger, f.store.connected);
+            try b.live_shimmer.paintSpinningLoader(f, Toolbar.centered(stop_r, 14), stop_ink, f.store.connected);
         } else if (stop_r.w >= 8) {
-            try c.box(Toolbar.centered(stop_r, Toolbar.stop_size * pose.stop), 2 * pose.stop, p.danger);
+            try c.box(Toolbar.centered(stop_r, Toolbar.stop_size * pose.stop), 2 * pose.stop, stop_ink);
         }
         press.apply(c, stop_r);
         if (stop_hit.hovered) try tooltipDelayed(c, stop_r, if (cancelling) f.s.tr("Stopping…", "正在停止…") else f.s.tr("Stop run (Esc)", "停止运行 (Esc)"), 0.35);
@@ -2882,10 +3219,10 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             const tw = @min(avail_tw, steer_tw);
             const content_w = if (label_alpha > 0) size + steer_gap + tw else size;
             const start_x = if (label_alpha > 0) inner.x + @max(0, (inner.w - content_w) * 0.5) else steer_r.x + (visible_w - size) * 0.5;
-            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, start_x, size), if (sh.hovered and !disabled) p.accent else p.icon_muted);
+            const steer_ink = b.ui.glass.buttonInk(p, .glass, disabled);
+            try c.icon(.corner_down_right, Toolbar.glyph(steer_r, start_x, size), steer_ink);
             if (label_alpha > 0) {
-                const ink = if (sh.hovered) p.text else theme.mix(p.text, p.text_muted, 0.20);
-                try c.labelWeight(rect(start_x + size + steer_gap, steer_r.y, @min(avail_tw, tw + 1), steer_r.h), steer_lbl, 12, b.weight(540), theme.withAlpha(ink, ink[3] * label_alpha), false);
+                try c.labelWeight(rect(start_x + size + steer_gap, steer_r.y, @min(avail_tw, tw + 1), steer_r.h), steer_lbl, 12, b.weight(540), theme.fade(steer_ink, label_alpha), false);
             }
         }
         const opacity = @min(1, pose.steer * 2);
@@ -2989,7 +3326,8 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const att_hit = try c.control(b.id("composer.attach"), attach_r, !on_host);
     const attach_press = try w.ButtonPress.begin(c, b.id("composer.attach"), att_hit);
     try Toolbar.surface(c, attach_r, att_hit, attach_press);
-    try c.icon(.paperclip, Toolbar.centered(attach_r, Toolbar.icon_size), if (att_hit.hovered) p.text else p.icon_muted);
+    const ink = toolbarInk(p);
+    try c.icon(.paperclip, Toolbar.centered(attach_r, Toolbar.icon_size), if (att_hit.hovered) p.text else ink);
     attach_press.apply(c, attach_r);
     if (att_hit.hovered) try tooltipDelayed(c, attach_r, f.s.tr("Attach files", "添加附件（支持多选）"), 0.5);
     if (att_hit.clicked) try f.emit(.pick_attachments);
@@ -3002,12 +3340,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         const t_hit = try c.control(b.id("composer.tier"), tr_r, has_tiers);
         const tier_press = try w.ButtonPress.begin(c, b.id("composer.tier"), .{ .hovered = t_hit.hovered or s.tier_open, .pressed = t_hit.pressed, .clicked = t_hit.clicked });
         if (has_tiers) try Toolbar.surface(c, tr_r, t_hit, tier_press);
-        const base_ink = switch (kind) {
-            .ultra => b.ui.theme.hex(if (p.dark) 0xb5a7e8 else 0x6d28d9),
-            .fast => p.accent,
-            .standard => if (t_hit.hovered and has_tiers) p.text else p.text_muted,
-        };
-        const t_ink = if (has_tiers) base_ink else b.ui.theme.withAlpha(p.text_muted, 0.48);
+        const t_ink = if (!has_tiers or t_hit.hovered or s.tier_open) b.ui.glass.buttonInk(p, .subtle, !has_tiers) else ink;
         const t_icon: w.IconId = switch (kind) {
             .ultra => .rocket,
             .fast => .zap,
@@ -3032,7 +3365,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
     const p_hit = try c.control(b.id("composer.perm"), pr, !on_host);
     const perm_press = try w.ButtonPress.begin(c, b.id("composer.perm"), .{ .hovered = p_hit.hovered or s.perm_open, .pressed = p_hit.pressed, .clicked = p_hit.clicked });
     try Toolbar.surface(c, pr, p_hit, perm_press);
-    const p_ink = if (p_hit.hovered) p.text else if (b.same(pm.id, "full-access")) p.text_muted else p.accent;
+    const p_ink = if (p_hit.hovered or s.perm_open) b.ui.glass.buttonInk(p, .subtle, false) else ink;
     try Toolbar.menu(c, pr, pm.icon, perm_lbl, p_ink, b.id("composer.perm.chev"), s.perm_open);
     perm_press.apply(c, pr);
     if (p_hit.hovered and !s.perm_open and sizes.perm == Toolbar.height) try tooltipDelayed(c, pr, perm_lbl, 0.35);
@@ -3042,21 +3375,17 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
         s.perm_open = next_open;
     }
 
-    // 5. Below-card Workspace Mode & Git Branch Strip (New Session Canvas only, matching Go chat.go:259).
-    if (isNewSessionCanvas(f)) {
-        const strip_first_item = c.scene.items.items.len;
-        const strip_first_clip = c.scene.clips.items.len;
-        try paintWorkspaceBranchStrip(f, rect(r.x + 4, r.bottom() + 8, @max(0, r.w - 8), 24));
-        if (s.dock_transition) |tr| if (tr.to_new_session and !tr.project_only) {
-            const age = c.now - tr.start;
-            const su: f32 = @floatCast(b.core.motion.Easing.sample(.easeOutCubic, std.math.clamp((age - 0.035) / 0.225, 0.0, 1.0)));
-            c.scene.applyPoseAndOpacity(strip_first_item, strip_first_clip, 0, (1 - su) * 6.0 * c.scale, 1, 1, 0, 0, su);
-        };
+    // The footer follows the dock's pose, including its hit targets.
+    if (footer_h > 0) {
+        try paintWorkspaceBranchStrip(f, rect(dock.x, r.bottom(), dock.w, footer_h));
+    } else {
+        s.worktree_rect = .{};
+        s.worktree_open = false;
     }
 
     // 6. Compact inline file drag-drop banner + 1.5px accent rim (preserves draft visibility).
     if (f.s.dragging_files) {
-        try c.border(r, 14, b.ui.theme.withAlpha(p.accent, 0.06), p.accent, 1.5);
+        try c.border(dock, 14, b.ui.theme.withAlpha(p.accent, 0.06), p.accent, 1.5);
         const ban = rect(r.x + side_pad, r.y + 8, @max(0, r.w - side_pad * 2), 26);
         try c.border(ban, 8, b.ui.theme.withAlpha(p.accent_surface, 0.94), b.ui.theme.withAlpha(p.accent, 0.45), 1);
         try c.icon(.upload, rect(ban.x + 10, ban.y + 6, 14, 14), p.accent);
@@ -3111,28 +3440,7 @@ pub fn paint(f: *b.Frame, r: b.R) !void {
             c.requestFrame();
         }
     }
-    if (s.worktree_open or w.popoverMounted(c, b.id("composer.worktree.menu"))) {
-        const active_mode = b.fallback(f.thread.WorkspaceMode, f.s.workspace_mode);
-        const sel_idx: usize = if (b.same(active_mode, "worktree")) 1 else 0;
-        const wt_items = [_]RichMenuItem{
-            .{
-                .icon = .folder,
-                .title = f.s.tr("Current checkout", "当前工作副本"),
-                .subtitle = f.s.tr("Work directly in this project folder", "直接在当前项目目录中编辑文件"),
-            },
-            .{
-                .icon = .git_fork,
-                .title = f.s.tr("Isolated worktree", "独立工作树"),
-                .subtitle = f.s.tr("Run in an isolated git worktree branch", "在独立的 Git 工作树分支中隔离执行"),
-            },
-        };
-        if (try paintRichMenu(c, b.id("composer.worktree.menu"), s.worktree_rect, 276, &wt_items, sel_idx, &s.worktree_open)) |chosen_idx| {
-            const chosen: []const u8 = if (chosen_idx == 1) "worktree" else "local";
-            f.s.workspace_mode = chosen;
-            try f.emit(.{ .set_workspace_mode = chosen });
-            c.requestFrame();
-        }
-    }
+    if (footer_h > 0 and (s.worktree_open or w.popoverMounted(c, b.id("composer.worktree.menu")))) try workspaceMenu(f);
     if (s.effort_open and has_effort) {
         const eff_catalog = if (full_catalog) catalog else try models.Catalog.init(f, selected, true);
         try picker.quickConfigPopover(f, eff_catalog, current.?, s.effort_rect);

@@ -194,6 +194,9 @@ pub fn prepareThreadWorkspaceAlloc(
     effective_ws_mode: []const u8,
     thread_id: []const u8,
 ) !PreparedWorkspace {
+    // Logical workspaces must be resolved by the project selector first.
+    if (std.ascii.eqlIgnoreCase(effective_ws_mode, "agenticfs") or std.ascii.eqlIgnoreCase(effective_ws_mode, "isolated"))
+        return error.WorkspaceNeedsActivation;
     const has_git_baseline = base_commit.len > 0;
     const use_worktree = has_git_baseline and std.ascii.eqlIgnoreCase(effective_ws_mode, "worktree");
     if (!use_worktree) {

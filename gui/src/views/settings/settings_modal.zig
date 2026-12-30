@@ -1,5 +1,4 @@
 const std = @import("std");
-const core = @import("core");
 const ui = @import("ui");
 const w = ui.widgets;
 const m = @import("mod.zig");
@@ -35,25 +34,6 @@ const subtitles = [14][2]m.Str{
 };
 pub fn tabId(tab: m.SettingsTab) u64 {
     return w.childId(m.id("settings.tab"), @backingInt(tab));
-}
-
-fn tabNavOrder(tab: m.SettingsTab) usize {
-    return switch (tab) {
-        .appearance => 0,
-        .projects => 1,
-        .archived => 2,
-        .shortcuts => 3,
-        .agents => 4,
-        .model_providers => 5,
-        .cli_terminal => 6,
-        .sandbox => 7,
-        .extensions => 8,
-        .automation => 9,
-        .relay => 10,
-        .usage => 11,
-        .data_storage => 12,
-        .about => 13,
-    };
 }
 
 pub const settingsScrimColor = ui.glass.modalScrim;
@@ -94,6 +74,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
     const host_colors = c.palette;
     const host_zh = c.is_zh;
     c.palette = s.appearancePalette(host_colors.dark);
+    if (c.wallpaper_visible) ui.wallpaper.adaptInk(&c.palette);
     c.is_zh = s.language() != .en;
     defer {
         c.palette = host_colors;
@@ -138,6 +119,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         s.confirm_delete = null;
         s.project_confirm_delete = null;
         s.clearProviderConfirmDelete();
+        s.fingerprint_open = false;
         try frame.emit(.close_settings);
     }
     const shutdown_r = layout.centered(viewport, @min(420, viewport.w - 24), 162);
@@ -177,6 +159,7 @@ pub fn paintSettingsModal(c: *w.UiContext, viewport: w.Rect, s: *m.SettingsState
         .content = providerDeleteDialog,
     });
     if (provider_res.dismissed or !provider_delete_open) s.clearProviderConfirmDelete();
+    try m.fingerprint_modal.paintModal(c, viewport, s);
     return frame.actions.items;
 }
 fn paintConfirmHeader(c: *w.UiContext, inner: w.Rect, icon: w.IconId, badge_col: w.Color, title: m.Str) !void {
@@ -297,6 +280,11 @@ fn providerDeleteDialog(c: *w.UiContext, r: w.Rect) !void {
 fn body(c: *w.UiContext, r: w.Rect) !void {
     const f = m.Frame.get(c);
     const s = f.s;
+    // Scope a page change to the sheet body. Other overlays and subsequent
+    // interactions (including disclosures on the new page) keep their motion.
+    const instant = c.instant_transition;
+    defer c.instant_transition = instant;
+    if (s.painted_tab != s.tab) c.instant_transition = true;
     const compact = c.viewport.w < 840;
     const inner = r.inset(.all(1 / c.scale));
     try c.scene.pushClip(c.pixels(inner), (sheet_radius - 1) * c.scale);
@@ -310,19 +298,20 @@ fn body(c: *w.UiContext, r: w.Rect) !void {
     try c.kephalMark(brand);
     try c.labelWeight(header.inset(.{ .left = 52, .right = if (compact) 48 else 8 }), s.tr(.settings), 14.5, w.numericWeight(650), c.palette.text, false);
     if (compact) {
+        // Resolve the selection before painting page-specific header actions.
+        try compactTabs(f, rect(r.x, header.bottom(), r.w, 34));
         try closeButton(f, header);
         if (s.tab == .agents) {
             const rescan_lbl = s.local("Refresh status", "刷新状态");
             const rescan_w = try layout.buttonWidth(c, rescan_lbl, .refresh);
             if (try layout.glassButtonState(c, m.id("runtime.refresh"), rect(header.right() - 48 - rescan_w, header.y + 8, rescan_w, 28), rescan_lbl, .refresh, s.data.connected, s.runtime_refresh_ticket != null)) try f.emit(.refresh_runtimes);
         }
-        try c.box(rect(r.x, header.bottom() - 1, r.w, 1), 0, c.palette.border_subtle);
-        try compactTabs(f, rect(r.x, header.bottom(), r.w, 34));
-        try c.box(rect(r.x, header.bottom() + 33, r.w, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(r.x, header.bottom() - 1, r.w, 1));
+        try c.divider(rect(r.x, header.bottom() + 33, r.w, 1));
         try settingsContent(f, r.inset(.{ .top = 78 }));
     } else {
         try navRail(f, rect(r.x, header.bottom(), rail_w, r.h - header.h), false);
-        try c.box(rect(r.x + rail_w - 1, r.y, 1, r.h), 0, c.palette.sidebar_border);
+        try c.divider(rect(r.x + rail_w - 1, r.y, 1, r.h));
         const content = r.inset(.{ .left = rail_w });
         const strip = rect(content.x, content.y, content.w, 40);
         try breadcrumb(f, strip);
@@ -335,7 +324,7 @@ fn selectTab(f: *m.Frame, tab: m.SettingsTab) !void {
     const s = f.s;
     if (s.tab == tab) return;
     s.tab = tab;
-    s.pages[@backingInt(tab)].offset = 0;
+    f.c.instant_transition = true;
     s.menu = null;
     s.font_picker_open = null;
     s.project_scope_open = false;
@@ -365,13 +354,6 @@ fn compactTabs(f: *m.Frame, r: w.Rect) !void {
         x = tile.right() + 14;
     };
     const max_offset = @max(0, x - r.w);
-    const active = tiles[@backingInt(s.tab)];
-    if (!state.flag or state.index != @backingInt(s.tab)) {
-        state.scroll_x = std.math.clamp(state.scroll_x, active.right() + 14 - r.w, active.x - 14);
-        state.scroll_x = std.math.clamp(state.scroll_x, 0, max_offset);
-        state.flag = true;
-        state.index = @backingInt(s.tab);
-    }
     const sres = try c.smoothScroll(key, &state.scroll_x, max_offset, .{ .hit_rect = r });
     const offset = sres.snapped;
     const clip = c.layer.clip;
@@ -402,16 +384,35 @@ fn compactTabs(f: *m.Frame, r: w.Rect) !void {
         if (tab == s.tab) active_ti = ti;
         ti += 1;
     };
+    const first_hit = c.layer.regions.items.len;
     const choice = try ui.liquid.choose(c, m.id("settings.compact.strip"), tab_tiles[0..ti], active_ti, .{
         .bar = true,
+        .snap_on_change = true,
         .ids = tab_ids[0..ti],
         .hits = tab_hits[0..ti],
     });
     if (choice.activated and choice.changed) try selectTab(f, tab_list[choice.index]);
     var lens = choice.lens;
     lens.track_bounds = null;
+    // A keyboard jump or click on a clipped tab can move the strip. Publish
+    // the final label, selection and hit rectangles in the same frame.
+    const strip = try c.memory(key);
+    if (!strip.flag or strip.index != @backingInt(s.tab)) {
+        strip.flag = true;
+        strip.index = @backingInt(s.tab);
+        const active = tiles[strip.index];
+        const visible = std.math.clamp(strip.scroll_x, active.right() + 14 - r.w, active.x - 14);
+        strip.scroll_x = std.math.clamp(visible, 0, max_offset);
+        if (c.smooth_scrolls.getPtr(key)) |scroll| scroll.reset(strip.scroll_x);
+        const dx = offset - @round(strip.scroll_x * c.scale) / c.scale;
+        lens.bounds.x += dx;
+        for (tab_tiles[0..ti], c.layer.regions.items[first_hit..]) |*tile, *region| {
+            tile.x += dx;
+            region.hit.rect = tile.*;
+        }
+    }
     try lens.paintRest(c, lens.bounds, pill_h / 2, 1);
-    const hov_bg = ui.theme.withAlpha(c.palette.text, if (c.palette.dark) 0.06 else 0.045);
+    const hov_bg = c.palette.surface_hover;
     for (tab_list[0..ti], tab_tiles[0..ti], tab_hits[0..ti], 0..) |tab, tile, hit, i| {
         if (tile.intersect(r).isEmpty()) continue;
         const sel = i == choice.index;
@@ -558,6 +559,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
             .scroll_y = nav_scroll_y,
             .max_scroll = nav_max_scroll,
             .active_index = @backingInt(s.tab),
+            .snap_on_release = true,
             .pad_x = 40,
             .pad_y = 40,
         });
@@ -620,6 +622,10 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
                 pill_lens_start = c.scene.items.items.len;
             }
         }
+        // A press in the content pane ends any remaining rail hover fade.
+        const instant = c.instant_transition;
+        defer c.instant_transition = instant;
+        if (c.pressed != null and !r.contains(c.pointer)) c.instant_transition = true;
         for (rows[0..count]) |entry| {
             const row = entry.r;
             const active = s.tab == entry.tab;
@@ -661,7 +667,7 @@ fn navRail(f: *m.Frame, r: w.Rect, compact: bool) !void {
 
 fn railFooter(f: *m.Frame, r: w.Rect) !void {
     const c = f.c;
-    try c.box(rect(r.x, r.y, r.w, 1 / c.scale), 0, c.palette.border_subtle);
+    try c.divider(rect(r.x, r.y, r.w, 1 / c.scale));
     const back_lbl = f.s.local("Back", "返回");
     const back_m = try c.text.measure(back_lbl, .{ .px = 12.5 * c.scale, .weight = .medium }, 0);
     const back_w = @min(@max(56, r.w - 58), @ceil(back_m.width / c.scale) + 14.5 + 5.5 + 20);
@@ -691,39 +697,7 @@ fn breadcrumb(f: *m.Frame, strip: w.Rect) !void {
     const chevron = rect(root.right() + 6, strip.y + (strip.h - 11.5) / 2, 11.5, 11.5);
     try c.icon(.chevron_right, chevron, ui.theme.withAlpha(c.palette.text_subtle, 0.7));
     const x = chevron.right() + 6;
-    const cur_order = tabNavOrder(f.s.tab);
-    const bc_mem = try c.memory(m.id("settings.breadcrumb.reveal"));
-    var bc_starting = false;
-    if (!bc_mem.flag) {
-        bc_mem.flag = true;
-        bc_mem.index = cur_order;
-        bc_mem.scalar = 0;
-        bc_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-    } else if (bc_mem.index != cur_order) {
-        const prev_order = bc_mem.index;
-        bc_mem.index = cur_order;
-        bc_starting = true;
-        if (c.scheduler.reduce_motion or c.instant_transition) {
-            bc_mem.scalar = 0;
-            bc_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-        } else {
-            bc_mem.scalar = if (cur_order < prev_order) -1 else 1;
-            bc_mem.tween = core.motion.Tween.init(0, 1, 0.20, .disclosureOpen);
-        }
-    }
-    const bc_tw = &bc_mem.tween.?;
-    const bc_dt: f64 = if (bc_starting) @min(c.dt, 1.0 / 60.0) else c.dt;
-    if (c.scheduler.reduce_motion or c.instant_transition) bc_tw.snap() else if (!c.paused() and bc_tw.step(bc_dt)) c.animate();
-    const bc_p: f32 = @floatCast(bc_tw.value);
-    const bc_first = c.scene.items.items.len;
-    const bc_clips = c.scene.clips.items.len;
     try c.labelWeight(rect(x, trail.y, trail.right() - x, trail.h), f.s.tab.label(f.s.language()), 12, w.numericWeight(580), c.palette.text_muted, false);
-    if (bc_p < 0.999) {
-        const sc: f32 = 0.94 + 0.06 * bc_p;
-        const dy = (1 - bc_p) * 2.5 * bc_mem.scalar * c.scale;
-        const op = std.math.clamp(bc_p / 0.60, 0, 1);
-        c.scene.applyPoseAndOpacity(bc_first, bc_clips, 0, dy, sc, sc, x * c.scale, (trail.y + trail.h * 0.5) * c.scale, op);
-    }
 }
 
 fn closeButton(f: *m.Frame, strip: w.Rect) !void {
@@ -758,6 +732,30 @@ fn archivedSummary(f: *m.Frame) !?m.Str {
     return try f.fmt("{d} 个项目 · {d} 个会话", .{ repos, archived });
 }
 
+// Buttons that replace their own header or form must resolve against the
+// last presented hit tree before the new page measures its scroll position.
+fn navigateSubpage(f: *m.Frame) !bool {
+    const s = f.s;
+    if (s.tab != .cli_terminal and s.tab != .model_providers) return false;
+    if (s.tab == .model_providers and try m.model_studio.finishSavedProvider(f)) return true;
+    if (!f.c.layer.interactive or s.painted_tab != s.tab) return false;
+    for (f.c.events.items) |ev| {
+        const target = ev.target orelse continue;
+        switch (ev.input) {
+            .up => if (!ev.clicked) continue,
+            .key => |k| if (k.code != .enter and k.code != .space) continue,
+            else => continue,
+        }
+        if (s.tab == .cli_terminal and target == m.id("cli.appearance")) {
+            s.terminal_appearance_open = !s.terminal_appearance_open;
+            s.menu = null;
+            return true;
+        }
+        if (s.tab == .model_providers and try m.model_studio.navigate(f, target)) return true;
+    }
+    return false;
+}
+
 fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
     const s = f.s;
     const c = f.c;
@@ -768,43 +766,18 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
     const compact = c.viewport.w < 840;
     const width = if (compact) @max(0, view.w - 32) else columnWidth(s.tab, view.w);
     const index = @backingInt(s.tab);
-    const reveal_mem = try c.memory(m.id("settings.page.reveal"));
-    const cur_order = tabNavOrder(s.tab);
-    const rm = c.scheduler.reduce_motion;
-    var reveal_starting = false;
-    if (!reveal_mem.flag) {
-        reveal_mem.flag = true;
-        reveal_mem.index = cur_order;
-        reveal_mem.scalar = 0;
-        reveal_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-    } else if (reveal_mem.index != cur_order) {
+    const page_key = w.childId(m.id("settings.page"), index);
+    if (try navigateSubpage(f) or (s.painted_tab != null and s.painted_tab != s.tab)) {
+        c.instant_transition = true;
         s.pages[index].offset = 0;
-        const prev_order = reveal_mem.index;
-        reveal_mem.index = cur_order;
-        reveal_starting = true;
-        if (rm or c.instant_transition) {
-            reveal_mem.scalar = 0;
-            reveal_mem.tween = core.motion.Tween.init(1, 1, 0, .disclosureOpen);
-        } else {
-            reveal_mem.scalar = if (cur_order < prev_order) -1 else 1;
-            reveal_mem.tween = core.motion.Tween.init(0, 1, 0.26, .disclosureOpen);
-        }
+        if (c.smooth_scrolls.getPtr(page_key)) |scroll| scroll.reset(0);
     }
-    const reveal_tw = &reveal_mem.tween.?;
-    const reveal_dt: f64 = if (reveal_starting) @min(c.dt, 1.0 / 60.0) else c.dt;
-    if (rm or c.instant_transition) reveal_tw.snap() else if (!c.paused() and reveal_tw.step(reveal_dt)) c.animate();
-    const reveal_p: f32 = @floatCast(reveal_tw.value);
-    const reveal_dir = reveal_mem.scalar;
-
+    s.painted_tab = s.tab;
     if (s.tab == .projects) projects.syncSelection(f);
-    var pane = try layout.Pane.begin(f, view, width, w.childId(m.id("settings.page"), index), &s.pages[index]);
+    var pane = try layout.Pane.begin(f, view, width, page_key, &s.pages[index]);
     defer pane.restore();
-    const first_item = c.scene.items.items.len;
-    const first_clip = c.scene.clips.items.len;
-    // The page clip stays fixed as the header slides in or a pressed button
-    // stretches upward. Reserve the travel before laying out the first row.
-    const page_glide: f32 = 10;
-    pane.y += page_glide + 2;
+    // Leave room for a pressed header button to stretch inside the clip.
+    pane.y += 12;
     const header_button: ?struct { key: u64, label: m.Str, icon: w.IconId = .refresh, action: m.SettingsAction } = switch (s.tab) {
         .agents => if (compact) null else .{ .key = m.id("runtime.refresh"), .label = s.local("Refresh status", "刷新状态"), .action = .refresh_runtimes },
         .extensions => .{ .key = m.id("extensions.header.refresh"), .label = s.local("Refresh", "刷新"), .action = .extension_reload },
@@ -877,16 +850,8 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
                 },
                 .cli_terminal => try advanced.terminalActions(f, actions),
                 .model_providers => {
-                    const hdr_tr = try layout.ViewTransition.beginVertical(c, m.id("provider.header.actions.transition"), @intFromBool(s.new_provider != null), actions, 8, 0.22, 0.18);
-                    defer hdr_tr.finish(c);
                     if (s.new_provider != null) {
-                        if (try layout.settingsGlassButton(c, m.id("provider.wizard.close"), actions, s.local("Close", "关闭"), .x, true)) {
-                            s.new_provider = null;
-                            s.provider = null;
-                            s.provider_config_open = false;
-                            s.pages[@backingInt(m.SettingsTab.model_providers)].offset = 0;
-                            c.requestFrame();
-                        }
+                        _ = try layout.settingsGlassButton(c, m.id("provider.wizard.close"), actions, s.local("Close", "关闭"), .x, true);
                     } else {
                         const add_lbl = s.local("Add provider", "添加供应商");
                         const ref_lbl = s.local("Refresh models", "刷新模型");
@@ -894,12 +859,11 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
                         const ref_w = try layout.buttonWidth(c, ref_lbl, .refresh);
                         const add_r = rect(actions.right() - add_w, actions.y, add_w, 28);
                         const ref_r = rect(add_r.x - ref_w - 8, actions.y, ref_w, 28);
-                        if (ref_r.x >= actions.x and try layout.glassButton(c, m.id("provider.header.refresh"), ref_r, ref_lbl, .refresh, true)) {
+                        const syncing = if (m.model_studio.selectedProvider(&s.data, s.provider)) |cfg| s.data.providerSync(cfg.id).busy() else false;
+                        if (ref_r.x >= actions.x and try layout.glassButtonState(c, m.id("provider.header.refresh"), ref_r, ref_lbl, .refresh, true, syncing)) {
                             try f.emit(.refresh_models);
                         }
-                        if (try layout.accentButton(c, m.id("provider.header.add"), add_r, add_lbl, .plus, true)) {
-                            try advanced.startNewProvider(f);
-                        }
+                        _ = try layout.accentButton(c, m.id("provider.header.add"), add_r, add_lbl, .plus, true);
                     }
                 },
                 else => unreachable,
@@ -913,18 +877,6 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
     }
     try pane.endSection();
     if (s.tab != .model_providers or s.new_provider != null or pane.body.w < 620) pane.y += if (s.tab == .model_providers and s.new_provider != null) @as(f32, 28) else 16;
-    if (reveal_p < 0.999) {
-        // Spatial optical depth focus + subtle directional cue + early-finish crystal opacity.
-        // Pivot sits at 42% viewport height so inward scale pulls the header slightly down on
-        // reverse navigation, keeping header controls strictly inside the page's top clip.
-        const sc: f32 = 0.976 + 0.024 * reveal_p;
-        const travel: f32 = 5.0;
-        const delta = if (reveal_dir == 0) @as(f32, 0) else (1 - reveal_p) * travel * reveal_dir * c.scale;
-        const op = if (reveal_dir == 0) reveal_p else std.math.clamp(reveal_p / 0.60, 0.0, 1.0);
-        const px = (view.x + view.w * (if (compact) 0.5 + 0.12 * reveal_dir else 0.5)) * c.scale;
-        const py = (view.y + view.h * 0.42) * c.scale;
-        c.scene.applyPoseAndOpacity(first_item, first_clip, if (compact) delta else 0, if (compact) 0 else delta, sc, sc, px, py, op);
-    }
     try pane.finish();
 }
 pub fn matches(text: m.Str, query: m.Str) bool {
@@ -951,7 +903,7 @@ test "refresh status stays inside the clip on reverse navigation and an upward p
 
         fn expectVisible(tester: *Tester, r: w.Rect) !void {
             // The hit rectangle stays still. Check the transformed face against
-            // its actual paint clip, including the page transition.
+            // its actual paint clip during an upward pull.
             const scene = tester.ctx.scene;
             const q = tester.ctx.pixels(r);
             for (scene.items.items) |item| {
@@ -1069,7 +1021,64 @@ test "restart confirmation opens as a glass modal over settings and Escape close
     try t.expect(!host.state.confirm_restart);
 }
 
-test "settings tab reveal, breadcrumb, and disclosures cap first-frame dt after long idle and settle to 0 FPS" {
+test "settings clicks land the selection, header and content together in both layouts" {
+    const t = std.testing;
+    const Host = struct {
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const state: *m.SettingsState = @ptrCast(@alignCast(c.user_data.?));
+            _ = try paintSettingsModal(c, view, state);
+        }
+        fn region(c: *w.UiContext, key: u64) ?w.Rect {
+            for (c.layout.regions.items) |item| {
+                if (item.id == key) return item.rect.intersect(item.clip);
+            }
+            return null;
+        }
+    };
+    for ([_]u32{ 740, 1280 }) |width| {
+        const tester = try ui.tester.Tester.init(t.allocator, width, 840, false);
+        defer tester.deinit();
+        const c = tester.ctx;
+        var state = m.SettingsState.init(t.allocator);
+        defer state.deinit();
+        state.data.connected = true;
+        state.show(.appearance);
+        tester.setView(Host.draw, &state);
+        try tester.frame();
+        for ([_]m.SettingsTab{ .agents, .projects, .agents }, 0..) |tab, i| {
+            const tile = Host.region(c, tabId(tab)) orelse return error.MissingTab;
+            const x = tile.x + tile.w / 2;
+            const y = tile.y + tile.h / 2;
+            try tester.mouseDown(x, y);
+            if (i == 0) {
+                try tester.advance(16);
+                try tester.advance(140);
+                try tester.advance(32);
+                try t.expectEqual(m.SettingsTab.appearance, state.tab);
+            }
+            try tester.mouseUp(x, y);
+            try tester.advance(8);
+            try t.expectEqual(tab, state.tab);
+            try t.expectEqual(tab == .agents, Host.region(c, m.id("runtime.refresh")) != null);
+            try t.expect(Host.region(c, w.childId(m.id("settings.page"), @backingInt(tab))) != null);
+            try t.expectEqual(0, c.animationRate());
+            try t.expect(!c.instant_transition);
+        }
+        if (width < 840) {
+            try tester.keyDown(.end, .{});
+            try tester.advance(8);
+            try t.expectEqual(m.SettingsTab.about, state.tab);
+            const last = Host.region(c, tabId(.about)) orelse return error.MissingTab;
+            try t.expect(!last.isEmpty());
+            try t.expectEqual(tabId(.about), tester.hitIdAt(last.x + last.w / 2, last.y + last.h / 2).?);
+            try t.expectEqual(0, c.animationRate());
+            try tester.advance(16);
+            try t.expectEqual(last, Host.region(c, tabId(.about)).?);
+        }
+    }
+}
+
+test "settings navigation snaps after idle and does not disable subsequent disclosures" {
     const t = std.testing;
     const Host = struct {
         state: m.SettingsState,
@@ -1098,19 +1107,14 @@ test "settings tab reveal, breadcrumb, and disclosures cap first-frame dt after 
     for (0..40) |_| try tester.advance(16);
     try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
 
-    // After a 5-second idle gap, switch tabs -> reveal and breadcrumb must NOT skip Frame 0.
-    host.state.tab = .automation;
+    // Direct navigation also covers shortcuts and links into Settings.
+    host.state.pages[@backingInt(m.SettingsTab.automation)].offset = 80;
+    host.state.show(.automation);
     try tester.advance(5000);
-    const page_tw = tester.ctx.state.getPtr(m.id("settings.page.reveal")).?.tween.?;
-    const bc_tw = tester.ctx.state.getPtr(m.id("settings.breadcrumb.reveal")).?.tween.?;
-    try t.expect(page_tw.active and page_tw.value < 0.60);
-    try t.expect(bc_tw.active and bc_tw.value < 0.65);
-    try t.expect(tester.ctx.animationRate() > 0);
-
-    // Settle back to 0 FPS.
-    for (0..30) |_| try tester.advance(16);
-    try t.expect(!tester.ctx.state.getPtr(m.id("settings.page.reveal")).?.tween.?.active);
-    try t.expect(!tester.ctx.state.getPtr(m.id("settings.breadcrumb.reveal")).?.tween.?.active);
+    try t.expectEqual(0, host.state.pages[@backingInt(m.SettingsTab.automation)].offset);
+    try t.expect(!tester.ctx.instant_transition);
+    try t.expectEqual(0, tester.ctx.animationRate());
+    try t.expect(!ui.liquid.inFlight(tester.ctx, m.id("settings.rail.pill")));
 
     // Toggle Automation "Technical details" disclosure after another long idle gap.
     const det_r = Host.region(tester.ctx, m.id("cua.details.toggle")) orelse return error.MissingDetailsToggle;
@@ -1214,10 +1218,58 @@ test "settings left rail supports vertical press-and-drag Liquid Glass lens scru
     try tester.advance(32);
     try t.expectEqual(m.SettingsTab.appearance, host.state.tab);
 
-    // Release over Agents -> commits tab switch once and settles back to 0 FPS.
+    // Releasing commits once and puts the selection at rest immediately.
     try tester.mouseUp(ag_r.x + ag_r.w / 2, ag_r.y + ag_r.h / 2);
     try tester.advance(16);
     try t.expectEqual(m.SettingsTab.agents, host.state.tab);
-    for (0..80) |_| try tester.advance(16);
+    try t.expect(!ui.liquid.inFlight(tester.ctx, m.id("settings.rail.pill")));
     try t.expectEqual(@as(u32, 0), tester.ctx.animationRate());
+}
+
+test "agenticFS switch is global, clickable with no project and absent for a legacy daemon" {
+    const t = std.testing;
+    const Host = struct {
+        state: m.SettingsState,
+        clicks: usize = 0,
+        fn draw(c: *w.UiContext, view: w.Rect) !void {
+            const self: *@This() = @ptrCast(@alignCast(c.user_data.?));
+            for (try paintSettingsModal(c, view, &self.state)) |action| switch (action) {
+                .set_agenticfs => |change| {
+                    const previous = self.state.data.agenticfs.?;
+                    try t.expectEqual(previous.revision, change.revision);
+                    try t.expect(previous.enabled != change.enabled);
+                    self.clicks += 1;
+                    self.state.data.agenticfs = .{ .enabled = change.enabled, .revision = previous.revision + 1 };
+                },
+                .project_update => return error.UnexpectedProjectMutation,
+                else => {},
+            };
+        }
+        fn region(c: *w.UiContext) ?w.Rect {
+            for (c.layout.regions.items) |reg| if (reg.id == m.id("storage.agenticfs")) return reg.rect;
+            return null;
+        }
+    };
+    for ([_][2]u32{ .{ 740, 560 }, .{ 1180, 820 } }) |size| {
+        const tester = try ui.tester.Tester.init(t.allocator, size[0], size[1], false);
+        defer tester.deinit();
+        tester.ctx.scheduler.reduce_motion = true;
+        var host = Host{ .state = m.SettingsState.init(t.allocator) };
+        defer host.state.deinit();
+        host.state.data.connected = true;
+        host.state.show(.data_storage);
+        tester.setView(Host.draw, &host);
+        try tester.frame();
+        try t.expect(Host.region(tester.ctx) == null);
+        host.state.data.agenticfs = .{};
+        for ([_]bool{ true, false }) |enabled| {
+            try tester.frame();
+            const r = Host.region(tester.ctx) orelse return error.MissingAgenticFSSwitch;
+            try t.expect(r.x >= 0 and r.y >= 0 and r.right() <= @as(f32, @floatFromInt(size[0])) and r.bottom() <= @as(f32, @floatFromInt(size[1])));
+            try tester.click(r.x + r.w / 2, r.y + r.h / 2);
+            try tester.frame();
+            try t.expectEqual(enabled, host.state.data.agenticfs.?.enabled);
+        }
+        try t.expectEqual(2, host.clicks);
+    }
 }

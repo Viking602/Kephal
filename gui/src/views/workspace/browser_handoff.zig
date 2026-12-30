@@ -278,7 +278,7 @@ pub const State = struct {
             self.grab = null;
             self.pinned = false;
             self.sent_until = 0;
-            self.solid = theme.system_high_contrast or w.systemReducesTransparency() or c.palette.glass_level <= 0.005;
+            self.solid = theme.system_high_contrast or c.palette.glass_level <= 0.005;
             if (!returned) self.phase_at = c.now;
         }
         const elapsed: f32 = @floatCast(@max(0, c.now - self.since));

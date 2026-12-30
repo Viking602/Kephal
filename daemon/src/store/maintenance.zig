@@ -928,8 +928,13 @@ fn archiveThread(a: Allocator, pass: Pass, version: i64, thread_id: []const u8, 
         const dir_path = try std.fmt.allocPrint(a, "{s}/archives", .{st.dir});
         defer a.free(dir_path);
         try std.Io.Dir.cwd().createDirPath(io, dir_path);
+        const file = try std.Io.Dir.cwd().createFile(io, tmp, .{});
         staged = true;
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = karc });
+        defer file.close(io);
+        try file.writeStreamingAll(io, karc);
+        // Flush the archive before taking the actor lock or deleting hot
+        // rows. A delayed disk write failure must leave the database intact.
+        try file.sync(io);
     }
 
     if (!pass.lockCurrent(version)) return false;
@@ -1017,6 +1022,35 @@ test "maintenance prunes events and commands beyond the retain window" {
     try std.testing.expectEqual(retain_events, try countRows(&st, "SELECT COUNT(*) FROM events"));
     try std.testing.expectEqual(@as(i64, 1), try countRows(&st, "SELECT COUNT(*) FROM commands WHERE id='c2003'"));
     try std.testing.expectEqual(@as(i64, 0), try countRows(&st, "SELECT COUNT(*) FROM commands WHERE id='c3'"));
+}
+
+test "failed archive staging keeps the hot timeline and a subsequent pass can recover" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    var st = try Store.open(a, dir);
+    defer st.close();
+    try seed(&st);
+    const pass: Pass = .{ .st = &st };
+    const now = "2026-12-13T00:00:00Z";
+    const stage = "archives/.karc-t-old.tmp";
+    try tmp.dir.createDirPath(t.io, stage);
+    if (archiveThread(a, pass, pass.version(), "t-old", now)) |_| return error.ExpectedStagingError else |_| {}
+    try t.expectEqual(2, try countRows(&st, "SELECT COUNT(*) FROM timeline WHERE thread_id='t-old'"));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(t.io, "archives/t-old.karc", .{}));
+    try tmp.dir.deleteDir(t.io, stage);
+    try t.expect(try archiveThread(a, pass, pass.version(), "t-old", now));
+    try t.expectEqual(0, try countRows(&st, "SELECT COUNT(*) FROM timeline WHERE thread_id='t-old'"));
+    var lines: std.ArrayList(Line) = .empty;
+    defer freeLines(a, &lines);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(a);
+    try loadArchiveLines(a, &st, "t-old", &lines, &seen);
+    try t.expectEqual(2, lines.items.len);
+    try t.expect(seen.contains("e1") and seen.contains("e2"));
 }
 
 test "maintenance rejects stale chunks and staged archives after a foreground write" {

@@ -1185,7 +1185,7 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
     const bar_r = rect(r.x, r.y, r.w, 38);
     try c.box(bar_r, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
-    try c.box(rect(bar_r.x, bar_r.bottom() - 1, bar_r.w, 1), 0, ui.theme.withAlpha(ui.glass.liquidGlassBorder(p), 0.6));
+    try c.divider(rect(bar_r.x, bar_r.bottom() - 1, bar_r.w, 1));
 
     const branches = s.log.branches orelse &.{};
     const head = protocol.GitHead.resolve(s.log.current_branch, s.log.detached, s.log.head_hash, branches);
@@ -1269,7 +1269,7 @@ fn syncButtons(c: *C, r: Rect, s: *State, sink: Sink) !void {
     right_x = ref_btn.x - 6;
 
     // Hairline separator between sync icons and refresh/inspector icons
-    try c.box(rect(right_x, btn_y + 5, 1, 16), 0, p.border_subtle);
+    try c.divider(rect(right_x, btn_y + 5, 1, 16));
     right_x -= 6;
 
     // Push (↑), Pull (↓), Fetch (↻) compact icon buttons preserving ids.push / ids.pull / ids.fetch
@@ -1469,7 +1469,7 @@ fn paintPendingGitOpModal(c: *C, s: *State, sink: Sink) !void {
 
 fn paintBranchSidebar(c: *C, r: Rect, s: *State, sink: Sink) !void {
     const p = c.palette;
-    try c.box(r, 0, ui.theme.withAlpha(p.surface, if (p.dark) 0.25 else 0.30));
+    try c.box(r, 0, ui.theme.surfaceFor(p, .inset));
     const list_r = rect(r.x + 6, r.y + 6, @max(0, r.w - 12), @max(0, r.h - 12));
     const branches = s.log.branches orelse &.{};
     const head = protocol.GitHead.resolve(s.log.current_branch, s.log.detached, s.log.head_hash, branches);
@@ -1613,7 +1613,7 @@ fn statusColor(p: ui.theme.Palette, status: str) Color {
 
 fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protocol.GitCommitInfo, sink: Sink) !void {
     const p = c.palette;
-    try c.box(panel, 0, ui.theme.withAlpha(p.surface, if (p.dark) 0.22 else 0.28));
+    try c.box(panel, 0, ui.theme.surfaceFor(p, .inset));
 
     // Inline diff view mode: shown when user clicked a file OR when test injected a commit patch without commit_detail.
     if (s.diff_open or (s.preview_ready and s.commit_detail == null)) {
@@ -1654,7 +1654,7 @@ fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protoc
                     c.requestFrame();
                 }
             }
-            try c.box(rect(panel.x, panel.y + 35, panel.w, 1), 0, p.border_subtle);
+            try c.divider(rect(panel.x, panel.y + 35, panel.w, 1));
             try diff.paintDiff(c, rect(panel.x, panel.y + 36, panel.w, @max(0, panel.h - 36)), &s.preview, s.preview_file, false, ids.preview, s.language);
         } else {
             if (s.commit_detail != null) {
@@ -1912,7 +1912,7 @@ fn paintCommitDetailsPane(c: *C, panel: Rect, s: *State, commits: []const protoc
         y += 32;
     }
 
-    try c.box(rect(panel.x, y, panel.w, 1), 0, p.border_subtle);
+    try c.divider(rect(panel.x, y, panel.w, 1));
     y += 8;
 
     // 6. Changed files summary + scrollable file list
@@ -2159,7 +2159,7 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     // Sticky column header row (提交 | 时间 | 哈希)
     const hdr_h: f32 = 26;
     const hdr_r = rect(body.x, body.y, body.w, hdr_h);
-    try c.box(rect(hdr_r.x, hdr_r.bottom() - 1, hdr_r.w, 1), 0, c.palette.border_subtle);
+    try c.divider(rect(hdr_r.x, hdr_r.bottom() - 1, hdr_r.w, 1));
     try c.labelWeight(rect(hdr_r.x + 12, hdr_r.y, 80, hdr_h), tr(s.language, "Commit", "提交"), 11, .medium, c.palette.text_subtle, false);
     if (body.w >= 260) {
         try c.labelStyled(rect(hdr_r.right() - 72, hdr_r.y, 62, hdr_h), tr(s.language, "Hash", "哈希"), .{ .px = 11, .weight = .medium, .align_x = .right, .color = c.palette.text_subtle });
@@ -2239,7 +2239,7 @@ pub fn paintLog(c: *C, r: Rect, s: *State, sink: Sink) !void {
     if (s.log.has_more and height >= load_more_h) {
         const bar_r = rect(body.x, body.y + hdr_h + list_h, body.w, load_more_h);
         try c.box(bar_r, 0, ui.theme.withAlpha(c.palette.toolbar, ui.theme.glassTint(0.28, c.palette.glass_level)));
-        try c.box(rect(bar_r.x, bar_r.y, bar_r.w, 1), 0, c.palette.border_subtle);
+        try c.divider(rect(bar_r.x, bar_r.y, bar_r.w, 1));
 
         const more_lbl = tr(s.language, "Load more commits", "加载更多提交");
         const more_m = try c.text.measure(more_lbl, .{ .px = 11.5 * c.scale, .weight = .medium }, 0);
@@ -2473,7 +2473,7 @@ fn hubRow(c: *C, index: usize, r: Rect) !void {
         try std.fmt.allocPrint(c.temp(), "#{d}  {s}  {s}", .{ item.number, item.author, item.updated_at });
     try c.labelStyled(rect(meta_x, row3_y, @max(0, meta_right - meta_x), 18), meta, .{ .px = 11.5, .color = p.text_muted, .ellipsis = true });
     meta_x = meta_x; // keep clean
-    try c.box(rect(r.x + 10, r.bottom() - 1, @max(0, r.w - 20), 1), 0, ui.theme.withAlpha(p.border_subtle, 0.55));
+    try c.divider(rect(r.x + 10, r.bottom() - 1, @max(0, r.w - 20), 1));
 }
 
 pub fn checkStatus(ch: protocol.GitHubCheck) Status {
@@ -2542,7 +2542,7 @@ fn paintCreatePRForm(c: *C, r: Rect, s: *State, sink: Sink) !void {
 
 fn discussionLabel(c: *C, area: Rect, y: f32, name: str, count: ?usize) !f32 {
     if (y + 45 >= area.y and y <= area.bottom()) {
-        try c.box(rect(area.x, y + 5, area.w, 1), 0, c.palette.border);
+        try c.divider(rect(area.x, y + 5, area.w, 1));
         const label = if (count) |n| try std.fmt.allocPrint(c.temp(), "{s}  ·  {d}", .{ name, n }) else name;
         try c.labelWeight(rect(area.x, y + 13, area.w, 24), label, 13, .semibold, c.palette.text, false);
     }
@@ -3047,7 +3047,7 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
         try std.fmt.allocPrint(c.temp(), "{s}  {s}", .{ tr(lang, "Files", "文件"), files }),
     };
     var x = area.x;
-    try c.box(rect(x, area.bottom() - 1, area.w, 1), 0, p.border);
+    try c.divider(rect(x, area.bottom() - 1, area.w, 1));
     var tiles: [3]w.Rect = undefined;
     var hits: [3]w.Interaction = @splat(.{});
     for (&tiles, 0..) |*tile, i| {
@@ -3075,7 +3075,7 @@ fn detailTabs(c: *C, area: Rect, s: *State, pr: protocol.GitHubPRDetail, availab
     }
     try choice.paintTrack(c, tab_track, tab_track.h / 2);
     try choice.lens.paint(c, choice.lens.bounds, choice.lens.bounds.h / 2, 1);
-    const hov_bg = ui.theme.withAlpha(p.text, if (p.dark) 0.06 else 0.045);
+    const hov_bg = p.surface_hover;
     for (labels, tiles, hits, 0..) |text, tab, hit, i| {
         if (i >= enabled) _ = try c.control(w.childId(ids.pr_detail_tabs, i), tab, false);
         const active = choice.index == i;
@@ -3131,7 +3131,7 @@ fn detailComposer(c: *C, r: Rect, s: *State, key: ItemKey, item: Item, pr: ?prot
     const open = item.status == .open or item.status == .draft;
     const can_review = pr != null and open;
     const edit = try s.draft(key);
-    try c.box(rect(r.x, r.y, r.w, 1), 0, c.palette.border);
+    try c.divider(rect(r.x, r.y, r.w, 1));
     const stacked = can_review and r.w < 560;
     const bw: f32 = if (can_review) @min(92, (r.w - 12) / 3) else @min(88, r.w * 0.29);
     const controls_w = if (can_review) bw * 3 + 12 else bw;
@@ -3228,7 +3228,7 @@ fn drawer(c: *C, r: Rect, s: *State, key: ItemKey, row: Item, sink: Sink) !void 
         try detailTabs(c, rect(inner.x, y, inner.w, 36), s, detail, full);
         y += 36;
     } else {
-        try c.box(rect(inner.x, y + 4, inner.w, 1), 0, c.palette.border);
+        try c.divider(rect(inner.x, y + 4, inner.w, 1));
         y += 5;
     }
     const compose = key.kind != .checks and (pr == null or s.pr_detail_tab == .conversation);

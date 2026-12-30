@@ -168,6 +168,7 @@ pub const ScrollBlit = struct {
 const ScrollBands = struct {
     const count = 64;
     const Keys = [count + 1]u64; // Both ends of the viewport can cut through a band.
+    const Ink = [count + 1]Box;
     keys: Keys = @splat(0),
     height: i32,
     phase: i32,
@@ -195,7 +196,7 @@ const ScrollBands = struct {
         return @round(v * 256) / 256;
     }
 
-    fn include(b: *ScrollBands, s: *const Scene, r: *R, sigs: Scene.AtlasSigs, y: i32, view: Box, item: Item) void {
+    fn include(b: *ScrollBands, s: *const Scene, r: *R, sigs: Scene.AtlasSigs, y: i32, view: Box, item: Item, ink: ?*Ink) void {
         const area = item.area.intersect(b.extent(view));
         if (area.empty()) return;
         var visible = area;
@@ -233,7 +234,16 @@ const ScrollBands = struct {
         }
         const start: usize = @intCast(@divFloor(visible.top - view.top + b.phase, b.height));
         const end: usize = @intCast(@divFloor(visible.bottom - 1 - view.top + b.phase, b.height) + 1);
-        for (b.keys[start..end]) |*k| k.* = hash(k.*, key);
+        for (b.keys[start..end], start..) |*k, i| {
+            k.* = hash(k.*, key);
+            if (ink) |boxes| {
+                const top = view.top + @as(i32, @intCast(i)) * b.height - b.phase;
+                var part = visible.intersect(view);
+                part.top = @max(part.top, top);
+                part.bottom = @min(part.bottom, top + b.height);
+                if (!part.empty()) boxes[i] = if (boxes[i].empty()) part else combine(boxes[i], part);
+            }
+        }
     }
 
     fn changes(b: *const ScrollBands, old: *const ScrollBands, a: A, damage: *std.ArrayList(Box), view: Box) !void {
@@ -569,12 +579,14 @@ pub const Scene = struct {
             }
         }
     }
-    pub fn pushClip(s: *Scene, q: Rect, radius: f32) !void {
-        const parent = s.active_clip;
+    fn addClip(s: *Scene, a: A, parent: usize, q: Rect, radius: f32) !usize {
         const clip_key = hash(hash(if (parent == none) 0 else s.clips.items[parent].key, q), radius);
         const parent_bounds = if (parent == none) Box.full(s.width, s.height) else s.clips.items[parent].bounds;
-        try s.clips.append(s.a, .{ .rect = q, .radius = radius, .parent = parent, .key = clip_key, .bounds = parent_bounds.intersect(bounds(q, 0)) });
-        s.active_clip = s.clips.items.len - 1;
+        try s.clips.append(a, .{ .rect = q, .radius = radius, .parent = parent, .key = clip_key, .bounds = parent_bounds.intersect(bounds(q, 0)) });
+        return s.clips.items.len - 1;
+    }
+    pub fn pushClip(s: *Scene, q: Rect, radius: f32) !void {
+        s.active_clip = try s.addClip(s.a, s.active_clip, q, radius);
     }
     pub fn popClip(s: *Scene) !void {
         if (s.active_clip == none) return error.ClipUnderflow;
@@ -1813,6 +1825,7 @@ pub const Scene = struct {
     }
 
     fn renderCached(s: *Scene, a: A, r: *R, c: *Cache, present: bool) !Mode {
+        const native_tree = (comptime @hasDecl(R, "isNativeLayerTree")) and r.isNativeLayerTree();
         var activity: ActivityMove = .{};
         defer activity.restore(s.items.items);
         var control_move: ActivityMove = .{};
@@ -1864,6 +1877,7 @@ pub const Scene = struct {
             rounded_shell: usize,
         };
         var bands: ?ScrollBands = null;
+        var band_ink: ?*ScrollBands.Ink = null;
         const collapse_blit: ?BlitPrep = blk: {
             const sb = s.scroll_blit orelse break :blk null;
             const sbase = s.scroll_base orelse break :blk null;
@@ -1871,7 +1885,7 @@ pub const Scene = struct {
             // while keeping the scrolling chat collapsed into its ring-buffered scroll layer.
             if (s.moving_column != null and !(sb.recompose_window and sb.first == sbase)) break :blk null;
             if (sb.first < sbase or sb.end <= sb.first or sb.end > s.items.items.len) break :blk null;
-            if (s.items.items[s.items.items.len - 1].overlay_start != null) break :blk null;
+            if (gpu.tracks_drawables and s.items.items[s.items.items.len - 1].overlay_start != null) break :blk null;
             const sb_clip = if (sb.clip != none and sb.clip < s.clips.items.len) sb.clip else none;
             const view = sb.rect.intersect(s.clipBounds(sb_clip)).intersect(Box.full(s.width, s.height));
             if (view.empty()) break :blk null;
@@ -1934,7 +1948,13 @@ pub const Scene = struct {
             } else false;
             if (sb.live or prefetch) {
                 bands = ScrollBands.init(view, if (prefetch) sb.ringY(view) else sb.scroll_y_px, if (prefetch) sb.row_clip else none);
-                for (s.items.items[sb.first..sb.end]) |it| bands.?.include(s, r, sigs, sb.scroll_y_px, view, it);
+                // On a retained framebuffer an animated glyph should only
+                // damage its bands. The layer compositor tracks its own tiles.
+                if (!gpu.tracks_drawables and sb.live) {
+                    band_ink = try a.create(ScrollBands.Ink);
+                    @memset(band_ink.?, std.mem.zeroes(Box));
+                }
+                for (s.items.items[sb.first..sb.end]) |it| bands.?.include(s, r, sigs, sb.scroll_y_px, view, it, band_ink);
             }
             const clear_edges = opaque_clip or s.layeredClipSafe(sb_clip, view, &coverage, s.items.items[sb.first..sb.end]);
             const shell = if (comptime @hasDecl(R, "canShareScrollBase")) blk2: {
@@ -1957,7 +1977,8 @@ pub const Scene = struct {
                 .rounded_shell = shell,
             };
         };
-        const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) + cb.coverage.count else s.items.items.len;
+        const stamp_cap = if (collapse_blit) |cb| s.items.items.len - (cb.end - cb.first) +
+            (if (band_ink != null) @as(usize, @intCast(bands.?.len)) else cb.coverage.count) else s.items.items.len;
         const stamps_buf = try a.alloc(Stamp, stamp_cap);
         const stamp_items = try a.alloc(usize, stamp_cap);
         const chunk_shift = 6;
@@ -1978,13 +1999,15 @@ pub const Scene = struct {
                 if (j == cb.first) {
                     const scroll_stamp_key = hash(hash(hash(cb.layer_key, cb.scroll_y_px), cb.view), cb.clip_key);
                     full = hash(full, scroll_stamp_key);
-                    for (cb.coverage.boxes[0..cb.coverage.count]) |region| {
-                        stamps_buf[stamp_len] = .{ .key = scroll_stamp_key, .area = region };
+                    const coverage = if (band_ink) |ink| ink[0..@intCast(bands.?.len)] else cb.coverage.boxes[0..cb.coverage.count];
+                    const band_base = hash(hash(hash(cb.base_layer_key, cb.scroll_y_px), cb.view), cb.clip_key);
+                    for (coverage, 0..) |region, bi| {
+                        if (region.empty()) continue;
+                        const stamp_key = if (band_ink != null) hash(band_base, bands.?.keys[bi]) else scroll_stamp_key;
+                        stamps_buf[stamp_len] = .{ .key = stamp_key, .area = region };
                         stamp_items[stamp_len] = none;
-                        if (!region.empty()) {
-                            const cb_slot = &chunk_bounds[stamp_len >> chunk_shift];
-                            cb_slot.* = if (cb_slot.empty()) region else combine(cb_slot.*, region);
-                        }
+                        const cb_slot = &chunk_bounds[stamp_len >> chunk_shift];
+                        cb_slot.* = if (cb_slot.empty()) region else combine(cb_slot.*, region);
                         stamp_len += 1;
                     }
                     j = cb.end - 1;
@@ -2051,6 +2074,10 @@ pub const Scene = struct {
                         if (prior.area.intersect(sample).empty()) continue;
                         if (src_idx == none) {
                             uniform = false;
+                            if (band_ink != null) {
+                                deps = hash(deps, prior.key);
+                                continue;
+                            }
                             if (bands) |*b| {
                                 const cb = collapse_blit.?;
                                 const hit = prior.area.intersect(sample).intersect(cb.view);
@@ -2120,9 +2147,16 @@ pub const Scene = struct {
                 // Separate the cached sample identity from the visible pose.
                 k = if (anchored) hash(deps, k) else deps;
                 regions = hash(regions orelse base, deps);
-                // Keep every animated menu element above the retained base.
-                split = if (anchored and overlay_start == j) j else j + 1;
-                if (split == j) prefix_content = full;
+                // Native lenses sample the layers below them directly. Keep the
+                // whole overlay above the workbench so a moving selection lens
+                // cannot pull the rail and its changing labels into the base.
+                if (native_tree and overlay_start != null) {
+                    split = overlay_start.?;
+                    prefix_content = layer_underlay;
+                } else {
+                    split = if (anchored and overlay_start == j) j else j + 1;
+                    if (split == j) prefix_content = full;
+                }
                 overlay_underlay = if (overlay_start != null) layer_underlay else null;
             }
             full = hash(full, k);
@@ -2169,7 +2203,10 @@ pub const Scene = struct {
         const retained_base = retained and c.base == base and r.valid_surface;
         // Reuse the existing backdrop image. The same change tracking that
         // repairs overlays also handles a moving sidebar, wallpaper or resize.
-        const scrolling = scroll_content != null and overlay_underlay == null;
+        // Retained framebuffers can draw menus after the same scrolling
+        // foreground. Keep the chat ring and its stationary base on both
+        // sides of a popup transition.
+        const scrolling = scroll_content != null and (overlay_underlay == null or !gpu.tracks_drawables);
         const orig_scroll_base = s.scroll_base;
         const orig_items_len = s.items.items.len;
         const columns = if (scrolling and s.moving_column != null and collapse_blit == null) try s.partitionColumns(a, r, stamps) else null;
@@ -2206,14 +2243,23 @@ pub const Scene = struct {
         // While a tooltip is on top, its frozen prefix includes the panel
         // underneath. On dismissal remove those pixels before lifting the
         // panel back onto its own layer, even when the effect count drops.
-        const repair_overlay = gpu.tracks_drawables and (anchored_overlay or ca_overlay_active) and
-            effects <= c.glass_count + 1;
+        // Other overlays on a retained framebuffer can repair their changed
+        // prefix from the stamp diff, including additional tooltip layers.
+        const repair_overlay = if (gpu.tracks_drawables)
+            (anchored_overlay or ca_overlay_active) and effects <= c.glass_count + 1
+        else
+            overlay_underlay != null;
         const new_overlay = overlay_underlay != null and (c.overlay_underlay == null or effects > c.glass_count);
         // A disjoint animation can redraw directly into the retained surface
         // using the glass samples even after trimIdle freed the stale snapshot.
         // Frozen prefixes, scrolling and overlays still need that snapshot.
         const same_prefix = c.prefix_content == prefix_content;
         const needs_backdrop = gpu.tracks_drawables or same_prefix or scrolling or overlay_underlay != null or !samples_match;
+        // A standalone popup over a plain surface (or after idle trimming)
+        // can replay its padded sample directly into the retained surface.
+        // There is no saved prefix to repair and no reason to seed a new one.
+        if (!gpu.tracks_drawables and retained_base and !scrolling and overlay_underlay != null and
+            (c.prefix == null or !r.hasBackdropImage())) regions = null;
         const capture = regions != null and (!retained_base or c.prefix == null or (new_overlay and !repair_overlay) or
             (needs_backdrop and !r.hasBackdropImage()));
         const frozen = regions != null and !capture and same_prefix and (r.valid_backdrop or samples_match or scrolling);
@@ -2227,10 +2273,10 @@ pub const Scene = struct {
             c.lens_input.?.stamp_index < c.previous.items.len and c.lens_input.?.key == lens_input.?.key;
         // Keep the snapshot current during an overlay transition or when the
         // chrome changes during a scroll. Only repair the changed rectangles.
-        const update_prefix = !capture and !frozen and (scrolling or repair_overlay or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
+        const update_prefix = regions != null and !capture and !frozen and (scrolling or repair_overlay or (overlay_underlay != null and c.overlay_underlay == overlay_underlay));
         const mode: Mode = if (regions != null)
             (if (!capture and (samples_match or (frozen and !scrolling))) Mode.hit else .miss)
-        else if (retained_base and c.prefix == null) .partial else .whole;
+        else if (retained_base and (c.prefix == null or !gpu.tracks_drawables)) .partial else .whole;
         const prefix_stamps = columns orelse stamps[0..split];
         // A menu can be presented directly even if the saved background
         // outside it is stale. takeStaleAreas repairs the complete damage
@@ -2712,7 +2758,6 @@ pub const Scene = struct {
         }
 
         if (!layered_submitted) {
-            const native_tree = (comptime @hasDecl(R, "isNativeLayerTree")) and r.isNativeLayerTree();
             const reset_prefix = (comptime @hasDecl(R, "needsPrefixReset")) and r.needsPrefixReset();
             const full_prefix_repair = native_tree or reset_prefix;
             if (comptime @hasDecl(R, "isLayeredActive")) {
@@ -2773,7 +2818,9 @@ pub const Scene = struct {
                     if (update_prefix or full_prefix_repair) c.stale_prefix.clearRetainingCapacity();
                 }
                 if (!native_tree and prepared_scroll == null) prepared_scroll = try s.prepareScrollBlit(a, r, c, split, item_shift, bands);
-                const post_items = if (prepared_scroll) |*ps| try ps.flatten(a) else s.items.items[split..];
+                const original_clips = s.clips;
+                defer s.clips = original_clips;
+                const post_items = if (prepared_scroll) |*ps| try ps.flatten(s, a) else s.items.items[split..];
                 const ct0: i64 = if (c.tick_fn) |tf| tf() else 0;
                 const post = try s.compile(r, a, post_items, true, if (full_prefix_repair or (direct and rebuild_drawable)) null else damage.items);
                 const st0: i64 = if (c.tick_fn) |tf| blk: {
@@ -2873,11 +2920,12 @@ pub const Scene = struct {
         try local.clips.appendSlice(a, source.clips);
         stripScrollAncestorClips(local, source.clips, source.row_clip);
         local.translateInt(source.dx, source.dy);
-        return local.compileInternal(r, a, rows, false, damage, null, source);
+        return local.compileInternal(r, a, rows, false, damage, .{ .scroll_items = source });
     }
 
     const PreparedScroll = struct {
         before: []const Item,
+        rows: []const Item,
         after: []const Item,
         quads: []const Item,
         view: Box,
@@ -2886,10 +2934,62 @@ pub const Scene = struct {
         uniform: bool,
         dirty_pixels: bool,
 
-        // Native layers consume the foreground directly. Only a flat draw
-        // list needs the ring quads inserted between the two borrowed spans.
-        fn flatten(ps: *const PreparedScroll, a: A) ![]const Item {
+        fn appendBand(s: *Scene, a: A, out: *std.ArrayList(Item), items: []const Item, band: Box) !void {
+            if (band.empty()) return;
+            var clip: usize = none;
+            for (items) |*it| {
+                const visible = it.area.intersect(s.clipBounds(it.clip));
+                const part = visible.intersect(band);
+                if (part.empty()) continue;
+                var copy = it.*;
+                if (!std.meta.eql(part, visible)) {
+                    if (clip == none or s.clips.items[clip].parent != it.clip) {
+                        clip = try s.addClip(a, it.clip, .{ number(band.left), number(band.top), number(band.right - band.left), number(band.bottom - band.top) }, 0);
+                    }
+                    copy.clip = clip;
+                }
+                try out.append(a, copy);
+            }
+        }
+
+        // Flattening translucent rows into BGRA8 introduces a rounding step
+        // before glass filters and blends its edge. Keep the original draws
+        // in the sampled bands, including the blur halo. The rest of the
+        // viewport still uses the ring, with no copy or reseed at a seam.
+        fn flatten(ps: *const PreparedScroll, s: *Scene, a: A) ![]const Item {
             if (ps.before.len == 0 and ps.after.len == 0) return ps.quads;
+            var samples: std.ArrayList(Box) = .empty;
+            if (!ps.uniform) for (ps.after) |*it| {
+                if (it.effect != 1 or it.sample_color != null) continue;
+                const bk = backdrop(sampleRect(it), s.clipBounds(it.clip), it.blur);
+                var sample = gpu.SampleRegion.compute(&bk, null).input.intersect(ps.view);
+                if (sample.empty()) continue;
+                sample.left = ps.view.left;
+                sample.right = ps.view.right;
+                try addArea(a, &samples, sample);
+            };
+            if (samples.items.len != 0) {
+                // The frame borrows the recorded scene's clip storage.
+                s.clips = try s.clips.clone(a);
+                std.mem.sort(Box, samples.items, {}, struct {
+                    fn above(_: void, x: Box, y: Box) bool {
+                        return x.top < y.top;
+                    }
+                }.above);
+                var list: std.ArrayList(Item) = .empty;
+                try list.appendSlice(a, ps.before);
+                var remaining = ps.view;
+                for (samples.items) |sample| {
+                    var cached = remaining;
+                    cached.bottom = sample.top;
+                    try appendBand(s, a, &list, ps.quads, cached);
+                    try appendBand(s, a, &list, ps.rows, sample.intersect(remaining));
+                    remaining.top = @max(remaining.top, sample.bottom);
+                }
+                try appendBand(s, a, &list, ps.quads, remaining);
+                try list.appendSlice(a, ps.after);
+                return list.items;
+            }
             const out = try a.alloc(Item, ps.before.len + ps.quads.len + ps.after.len);
             @memcpy(out[0..ps.before.len], ps.before);
             @memcpy(out[ps.before.len..][0..ps.quads.len], ps.quads);
@@ -3590,7 +3690,7 @@ pub const Scene = struct {
         try local.clips.appendSlice(a, s.clips.items);
         try local.items.appendSlice(a, sub_items);
         local.translateInt(-rect_box.left, -rect_box.top);
-        return local.compileInternal(r, a, local.items.items, true, null, screen_bk, null);
+        return local.compileInternal(r, a, local.items.items, true, null, .{ .screen_backdrop = screen_bk });
     }
 
     /// Maintain a single-texture ring-buffered offscreen scroll layer (`scroll_handles[0]`)
@@ -3781,6 +3881,7 @@ pub const Scene = struct {
         }
         return .{
             .before = s.items.items[split..blit_first],
+            .rows = rows,
             .after = s.items.items[blit_end..],
             .quads = quads,
             .view = view,
@@ -4068,10 +4169,17 @@ pub const Scene = struct {
     }
 
     fn compile(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box) !gpu.DrawList {
-        return s.compileInternal(r, a, items, cached, damage, null, null);
+        const native_layers = if (comptime @hasDecl(R, "isNativeLayerTree")) cached and r.isNativeLayerTree() else false;
+        return s.compileInternal(r, a, items, cached, damage, .{ .native_layers = native_layers });
     }
 
-    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, screen_backdrop: ?ScreenBackdrop, scroll_items: ?ScrollItems) !gpu.DrawList {
+    fn compileInternal(s: *Scene, r: *R, a: A, items: []const Item, cached: bool, damage: ?[]const Box, options: struct {
+        screen_backdrop: ?ScreenBackdrop = null,
+        scroll_items: ?ScrollItems = null,
+        native_layers: bool = false,
+    }) !gpu.DrawList {
+        const scroll_items = options.scroll_items;
+        const screen_backdrop = options.screen_backdrop;
         // A capture between frames can reuse a scratch canvas ID. Only reuse
         // its mask inside this compilation, while the recorded contents are known.
         for (s.clips.items) |*clip| clip.mask = 0;
@@ -4140,27 +4248,52 @@ pub const Scene = struct {
             b.flags = it.flags;
             b.image = it.image;
             b.effect_id = it.effect;
-            // Lower pure 2D translation on compiled GPU instances (Settings tab reveal,
-            // stage slide, chat reveal, sheet enter) so GPU shaders skip the 4-loop 16x
-            // supersampled localCoverage path and use fast_ui / fast_grad / transparentCenter,
-            // while preserving transform0/transform1 on recorded Scene.items.
+            // Fold translation and uniform reveal scale into the compiled
+            // instance. Keep recorded poses intact for damage and animation.
+            // This reuses the ordinary paint pipelines on the very first
+            // session switch instead of compiling local-coverage shaders.
             // Only lower thin fills translated by a UI pose. Explicit local
             // geometry (class 1), e.g. diagram strokes, needs supersampling
             // even when a particular segment happens to be horizontal.
             const simple_fill = it.classes != 1 and i.params[0] == 0 and i.params[1] == 0 and i.border[3] == 0 and
                 (i.params[2] == 0 or i.params[2] == 4);
             const simple_glyph = it.classes != 1 and (i.params[0] == 2 or i.params[0] == 3);
+            const scale = i.transform0[0];
+            const kind = i.params[0];
+            // Core Animation can scale the layer itself. Keep its local geometry
+            // stable so glyph runs, shadow paths and card bounds stay reusable.
+            const scalable = !options.native_layers and it.classes != 1 and ((kind == 0 and i.params[1] != 1) or
+                kind == 1 or kind == 2 or kind == 3 or kind == 4);
             if (b.effect_id == 0 and i.transform0[3] != 0 and
-                i.transform0[0] == 1 and i.transform0[1] == 0 and
-                i.transform1[0] == 0 and i.transform1[1] == 1 and
+                (scale == 1 or (scale > 0 and scalable)) and i.transform1[1] == scale and
+                i.transform0[1] == 0 and i.transform1[0] == 0 and
                 i.transform2[0] == 0 and i.transform2[1] == 0 and i.transform2[2] == 0 and
-                (simple_fill or simple_glyph or (i.rect[2] >= 2 and i.rect[3] >= 2)))
+                (simple_fill or simple_glyph or (i.rect[2] * scale >= 2 and i.rect[3] * scale >= 2)))
             {
                 const tx = i.transform0[2];
                 const ty = i.transform1[2];
+                if (scale != 1) {
+                    for (&i.rect) |*v| v.* *= scale;
+                    // Glyph radii/inner carry gamma coefficients and flags.
+                    // UVs are texture coordinates except on borders and shadows.
+                    if (!simple_glyph) {
+                        for (&i.radii) |*v| v.* *= scale;
+                    }
+                    if (kind == 0 or kind == 1) {
+                        for (&i.inner) |*v| v.* *= scale;
+                        for (&i.uv) |*v| v.* *= scale;
+                        if (kind == 1) {
+                            i.params[2] *= scale;
+                        } else if (i.params[2] != 0) {
+                            // Linear endpoints, radial center/radius, or
+                            // conic center. Keep the conic angle in radians.
+                            const n: usize = if (i.params[2] == 6) 2 else if (i.params[2] == 8) 3 else 4;
+                            for (i.grad[0..n]) |*v| v.* *= scale;
+                        }
+                    }
+                }
                 i.rect[0] += tx;
                 i.rect[1] += ty;
-                const kind = i.params[0];
                 if (kind == 1) {
                     i.uv[0] += tx;
                     i.uv[1] += ty;
@@ -5186,6 +5319,56 @@ test "translated hairlines move their fill and gradient together while strokes k
     try std.testing.expect(s.items.items[1].i.transform0[3] != 0);
 }
 
+test "page reveal folds scale for raster targets and preserves native layer geometry" {
+    const t = std.testing;
+    const r = try R.open(null, 256, 128, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var s = Scene.init(t.allocator, 256, 128, @splat(0));
+    defer s.deinit();
+    const q = Rect{ 8, 12, 120, 40 };
+    try s.shadow(q, 8, @splat(0.5), 4, q, false);
+    try s.linearOklab(q, 8, .{ 8, 12, 128, 52 }, &.{
+        .{ .at = 0, .color = .{ 1, 0, 0, 1 } },
+        .{ .at = 1, .color = .{ 0, 0, 1, 1 } },
+    });
+    try s.glyph(.{ 16, 16, 12, 16 }, .{ 4, 8, 12, 16 }, @splat(1), false);
+    const glyph = s.items.items[2].i;
+    s.applyPoseAndOpacity(0, 0, 2, 3, 0.875, 0.875, 16, 24, 0.75);
+    const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
+    try t.expectEqual(3, list.instance_count);
+    const inst: [*]align(1) const gpu.Instance = @ptrCast(list.instances.?);
+    for (inst[0..3]) |item| {
+        try t.expectEqual(0, item.transform0[3]);
+        try t.expectEqual(0.75, item.params[3]);
+    }
+    try t.expectEqual(Rect{ 11, 16.5, 105, 35 }, inst[0].rect);
+    try t.expectEqual(inst[0].rect, inst[0].uv);
+    try t.expectEqual(3.5, inst[0].params[2]);
+    try t.expectEqual(7, inst[1].radii[0]);
+    try t.expectEqual(Vec4{ 11, 16.5, 116, 51.5 }, inst[1].grad);
+    try t.expectEqual(Rect{ 18, 20, 10.5, 14 }, inst[2].rect);
+    try t.expectEqual(glyph.uv, inst[2].uv);
+    try t.expectEqual(glyph.radii, inst[2].radii);
+    try t.expectEqual(glyph.inner, inst[2].inner);
+    try t.expectEqual(0.875, s.items.items[2].i.transform0[0]);
+
+    const native = try s.compileInternal(r, arena.allocator(), s.items.items, true, null, .{ .native_layers = true });
+    try t.expectEqual(3, native.instance_count);
+    const layers: [*]align(1) const gpu.Instance = @ptrCast(native.instances.?);
+    for (layers[0..3], s.items.items) |layer, source| {
+        try t.expectEqual(source.i.rect, layer.rect);
+        try t.expectEqual(source.i.radii, layer.radii);
+        try t.expectEqual(Vec4{ 0.875, 0, 4, 1 }, layer.transform0);
+        try t.expectEqual(Vec4{ 0, 0.875, 6, 3 }, layer.transform1);
+        try t.expectEqual(0.75, layer.params[3]);
+    }
+    try t.expectEqual(q, layers[0].uv);
+    try t.expectEqual(4, layers[0].params[2]);
+    try t.expectEqual(Vec4{ 8, 12, 128, 52 }, layers[1].grad);
+}
+
 test "fractional translation preserves rounded clips, shadows, dashed outlines and opacity" {
     const a = std.testing.allocator;
     const r = try R.open(null, 320, 240, 1);
@@ -5278,6 +5461,64 @@ test "rounded scroll masks reuse exact pixel phases and respect viewport and anc
         try expectWholePixels(&s, r, reference);
     }
     try std.testing.expect(phases[0] != 0 and phases[1] != 0);
+}
+
+test "opening and dismissing a menu keeps the retained canvas and live list outside its footprint" {
+    if (comptime gpu.tracks_drawables) return;
+    const t = std.testing;
+    const a = t.allocator;
+    const screen = Box.full(720, 480);
+    const r = try R.open(null, 720, 480, 1);
+    defer r.close();
+    const reference = try R.open(null, 720, 480, 1);
+    defer reference.close();
+    const glass = theme.regularGlass(theme.palette(.spring_missive, false), 120, 1, .{ 0.7, 0.8, 0.9, 0.3 }, 0.44, @splat(0));
+    for ([_]bool{ false, true }) |scrolling| {
+        var cache = Cache{ .allocator = a };
+        defer cache.deinit();
+        for (0..7) |frame| {
+            var s = Scene.init(a, 720, 480, .{ 0.91, 0.95, 0.95, 1 });
+            defer s.deinit();
+            try s.box(.{ 8, 10, 56, 440 }, 6, .{ 0.2, 0.3, 0.4, 0.7 });
+            if (scrolling) s.scroll_base = s.items.items.len;
+            for (0..12) |row| {
+                const w: f32 = if (row == 5 and frame >= 3) 280 else 440;
+                try s.box(.{ 128, 32 + number(row) * 36, w, 12 }, 0, .{ 0.1, 0.4, 0.8, 1 });
+            }
+            if (scrolling) s.scroll_blit = .{
+                .first = s.scroll_base.?,
+                .end = s.items.items.len,
+                .rect = .{ .left = 100, .top = 20, .right = 600, .bottom = 460 },
+                .content_key = 42,
+                .scroll_y_px = 0,
+                .live = true,
+                .recompose_window = true,
+            };
+            if (frame >= 2 and frame <= 5) {
+                var overlay = Scene.init(a, 720, 480, s.clear);
+                defer overlay.deinit();
+                try overlay.menuGlass(.{ 330, 162, 160, 120 }, 14, glass, 6);
+                try overlay.box(.{ 344, 182, 125, 18 }, 4, .{ 0.7, 0.2, 0.3, 1 });
+                try s.appendScene(&overlay);
+                if (frame == 4) {
+                    var tip = Scene.init(a, 720, 480, s.clear);
+                    defer tip.deinit();
+                    try tip.menuGlass(.{ 410, 176, 168, 62 }, 10, glass, 5);
+                    try s.appendScene(&tip);
+                }
+            }
+            const mode = try s.render(r, &cache, false);
+            if (frame >= 2) {
+                try t.expect(mode != .whole and mode != .unchanged);
+                try t.expect(cache.last_damage_rects > 0);
+                if (scrolling) try t.expect(cache.scroll_blit_valid);
+                var pixels: i64 = 0;
+                for (r.damage.items) |box| pixels += box.pixels();
+                try t.expect(pixels > 0 and pixels < @divTrunc(screen.pixels(), 3));
+            }
+            try expectWholePixels(&s, r, reference);
+        }
+    }
 }
 
 test "a moving menu blurs its underlay once, refreshing only when pixels behind it change" {
@@ -5915,7 +6156,7 @@ test "prefetch ignores the outer rounded shell but keeps the row clip" {
         const top = 103 - number(y);
         try s.pushClip(.{ 40, top - 12, if (j == 2) 30 else 120, 44 }, 5);
         try s.box(.{ 60, top, 40, 16 }, 4, .{ 1, 0.4, 0.2, 1 });
-        bands.include(&s, r, s.computeAtlasSigs(), y, view, s.items.items[0]);
+        bands.include(&s, r, s.computeAtlasSigs(), y, view, s.items.items[0], null);
         keys[j] = bands.keys[0];
     }
     try std.testing.expect(keys[0] != 0 and keys[0] == keys[1] and keys[1] != keys[2]);
@@ -6163,6 +6404,9 @@ test "live streaming scroll-blit skips distant top header blur on stationary bot
         // Frames 2..4 only mutated row 8 near y=220 with dy=0: top header glass (y=10..46) must reuse cached blur!
         if (frame >= 2 and frame <= 4) {
             try std.testing.expectEqual(@as(u32, 0), r.stats.blur_passes);
+            if (!gpu.tracks_drawables) {
+                for (r.damage.items) |box| try std.testing.expect(box.right <= 72 or box.top > 160);
+            }
         }
         // Frame 5 scrolled by 8px: top header glass must refresh and match whole render!
         if (frame == 5) {
@@ -6288,6 +6532,48 @@ test "stationary glass overlay over a small live indicator uses partial blur and
         try expectWholePixels(&s, r, reference);
     }
     try std.testing.expect(partial_hits >= 3);
+}
+
+test "overlapping glass samples partition the ring without double drawing or losing the cached middle" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = Scene.init(a, 400, 640, @splat(0));
+    const full = Box.full(400, 640);
+    try s.pushClip(.{ 0, 0, 400, 640 }, 0);
+    try s.box(.{ 0, 0, 400, 640 }, 0, .{ 1, 1, 1, 0.7 });
+    try s.popClip();
+    var quad = s.items.items[0];
+    quad.image = 99;
+    const glass = theme.settingsGlass(theme.palette(.spring_missive, false), 42, 1);
+    for ([_]f32{ 550, 10, 578 }) |y| try s.backdropGlassLens(.{ 0, y, 400, 42 }, 12, glass);
+    const ps = Scene.PreparedScroll{
+        .before = &.{},
+        .rows = s.items.items[0..1],
+        .after = s.items.items[1..],
+        .quads = &.{quad},
+        .view = full,
+        .ring_y = 0,
+        .ring_h = 640,
+        .uniform = false,
+        .dirty_pixels = true,
+    };
+    var frame = s;
+    const flat = try ps.flatten(&frame, a);
+    try t.expectEqual(1, s.clips.items.len);
+    for (0..640) |y| {
+        var hits: usize = 0;
+        for (flat) |it| {
+            if (it.effect != 0) continue;
+            const area = it.area.intersect(frame.clipBounds(it.clip));
+            if (y < area.top or y >= area.bottom) continue;
+            hits += 1;
+            if (y == 320) try t.expectEqual(99, it.image);
+            if (y == 20 or y == 580) try t.expectEqual(0, it.image);
+        }
+        try t.expectEqual(1, hits);
+    }
 }
 
 test "transparent premultiplied scroll-blit works over radial gradient glass backdrops within 1 LSB" {

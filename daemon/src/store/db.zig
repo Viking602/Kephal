@@ -969,6 +969,21 @@ pub const Store = struct {
         self.cache.tasks.invalidate(self.allocator);
     }
 
+    /// Publish binding metadata and its path in the same projection update.
+    /// agenticFS remains authoritative after a crash between the two stores.
+    pub fn updateWorkspaceThread(self: *Store, id: []const u8, path: []const u8, raw: []const u8) !void {
+        const sql = "UPDATE threads SET data=?1,summary_json=?1,worktree=?2 WHERE id=?3";
+        var stmt: ?*sqlite.Stmt = null;
+        if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) != sqlite.OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.sqlite3_finalize(stmt.?);
+        try sqlite.bindBlob(stmt.?, 1, raw);
+        try sqlite.bindText(stmt.?, 2, path);
+        try sqlite.bindText(stmt.?, 3, id);
+        if (sqlite.sqlite3_step(stmt.?) != sqlite.DONE) return error.SqliteStepFailed;
+        if (sqlite.sqlite3_changes(self.db) != 1) return error.NotFound;
+        self.cache.threads.invalidate(self.allocator);
+    }
+
     pub fn updateThreadJson(self: *Store, id: []const u8, json_data: []const u8) !void {
         const sql = "UPDATE threads SET data=?1, summary_json=?2, last_active_at=COALESCE(NULLIF(json_extract(CAST(?1 AS TEXT),'$.LastActiveAt'),''), last_active_at) WHERE id=?3";
         var stmt: ?*sqlite.Stmt = null;
@@ -2397,13 +2412,18 @@ pub const Store = struct {
         var pid = project_id;
 
         if (thread_id.len > 0) {
-            const sql = "SELECT COALESCE(worktree,''), COALESCE(project_id,'') FROM threads WHERE id=? LIMIT 1";
+            const sql = "SELECT COALESCE(worktree,''), COALESCE(project_id,''), json_extract(CAST(data AS TEXT),'$.WorkspaceMode'), json_extract(CAST(data AS TEXT),'$.WorkspaceInode') FROM threads WHERE id=? LIMIT 1";
             var stmt: ?*sqlite.Stmt = null;
             if (sqlite.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null) == sqlite.OK) {
                 defer _ = sqlite.sqlite3_finalize(stmt.?);
                 try sqlite.bindText(stmt.?, 1, thread_id);
                 if (sqlite.sqlite3_step(stmt.?) == sqlite.ROW) {
                     const wt = sqlite.columnSlice(stmt.?, 0);
+                    if (std.mem.eql(u8, sqlite.columnSlice(stmt.?, 2), "agenticfs")) {
+                        if (wt.len == 0) return error.WorkspaceNeedsActivation;
+                        const inode = @import("../agenticfs/path.zig").inode(wt) catch return error.WorkspaceIdentityChanged;
+                        if (inode != @as(u64, @bitCast(sqlite.sqlite3_column_int64(stmt.?, 3)))) return error.WorkspaceIdentityChanged;
+                    }
                     if (wt.len > 0) return try self.allocator.dupe(u8, wt);
                     const tpid = sqlite.columnSlice(stmt.?, 1);
                     if (pid.len == 0 and tpid.len > 0) {

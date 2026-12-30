@@ -74,6 +74,7 @@ pub const BrowserTabRecord = struct {
     revealed_at: Str = "",
 };
 pub const BrowserState = struct {
+    reveal: ?@import("shared").protocol.BrowserReveal = null,
     engine: struct {
         status: Str = "",
         socket_path: Str = "",

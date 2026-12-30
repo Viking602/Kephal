@@ -3,6 +3,7 @@
 const std = @import("std");
 const shared = @import("shared");
 const rpc = @import("registry.zig");
+const agentic = @import("../agentic.zig");
 const fork = @import("../../store/fork.zig");
 const executor = @import("../../runtime/executor.zig");
 const workspace = @import("../../workspace/workspace.zig");
@@ -25,7 +26,7 @@ const dropped_fields = [_][]const u8{
 /// loaded. Otherwise EntryID selects a history message and Before excludes it on edit.
 /// Result: the new Thread. The parent thread and its timeline do not change.
 fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
-    const P = struct { ThreadID: []const u8 = "", EntryID: []const u8 = "", Latest: bool = false, Before: bool = false, Title: []const u8 = "" };
+    const P = struct { ThreadID: []const u8 = "", WorkspaceToken: []const u8 = "", EntryID: []const u8 = "", Latest: bool = false, Before: bool = false, Title: []const u8 = "" };
     const p = try ctx.parse(P);
     defer p.deinit();
     if (p.value.ThreadID.len == 0 or p.value.Title.len > 240) return error.InvalidParams;
@@ -45,7 +46,7 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
     const arena = parsed.arena.allocator();
     var obj = &parsed.value.object;
     const project_id = try arena.dupe(u8, str(obj.*, "ProjectID"));
-    const worktree = try arena.dupe(u8, str(obj.*, "Worktree"));
+    var worktree: []const u8 = try arena.dupe(u8, str(obj.*, "Worktree"));
     if (project_id.len == 0) return error.InvalidState;
 
     var tid_buf: [24]u8 = undefined;
@@ -63,6 +64,30 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
     if (try store.getThreadJsonAlloc(tid)) |existing| {
         a.free(existing);
         return error.InvalidState;
+    }
+
+    // A history fork has its own runtime and PTY identity. A managed source
+    // gets a new immutable root before the timeline transaction starts.
+    const token = str(obj.*, "WorkspaceToken");
+    if (!std.mem.eql(u8, token, p.value.WorkspaceToken) or !d.pty.bindings.current(p.value.ThreadID, token))
+        return error.StaleWorkspaceBinding;
+    var branch: ?agentic.Allocation = null;
+    defer if (branch) |created| created.ws.deinit(a);
+    if (std.mem.eql(u8, str(obj.*, "WorkspaceMode"), "agenticfs")) {
+        const project = try store.getProjectJsonAlloc(project_id) orelse return error.NotFound;
+        defer a.free(project);
+        const pr = try std.json.parseFromSliceLeaky(std.json.Value, arena, project, .{});
+        branch = try agentic.prepareLocked(d, a, arena, pr.object, tid, p.value.ThreadID, "isolated", "", token);
+        if (!d.pty.bindings.current(p.value.ThreadID, token)) return error.StaleWorkspaceBinding;
+        if (try store.getThreadJsonAlloc(tid)) |existing| {
+            a.free(existing);
+            return error.InvalidState;
+        }
+        try agentic.writeProjection(arena, obj, branch.?.view.?);
+        worktree = branch.?.view.?.Worktree;
+    } else if (token.len != 0) {
+        for ([_][]const u8{ "WorkspaceID", "WorkspaceName", "WorkspaceToken", "WorkspaceState", "WorkspaceRoot", "WorkspaceRevision", "WorkspaceInode", "TerminalID", "LeaseEpoch", "BindingSeq", "BuildCache" }) |key|
+            _ = obj.swapRemove(key);
     }
 
     const iso_now = executor.formatIsoNowAlloc(a) catch try a.dupe(u8, "");
@@ -95,6 +120,7 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
     try store.upsertThread(tid, project_id, worktree, seq, "warm", iso_now, t_json, t_json);
     try sqlite.exec(store.db, "COMMIT");
 
+    if (branch) |created| try created.publishLocked(d, tid);
     d.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
     d.broadcastDelta(seq, .{ .threads = true }, tid, .thread_upsert, t_json);
     return t_json;

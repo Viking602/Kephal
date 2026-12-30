@@ -1329,7 +1329,15 @@ fn fastGlyph(t: Target, i: *const Instance, mask: TextureView, hit: Box, g: Glyp
     const q = i.rect;
     const uv = i.uv;
     for (q) |v| if (v != @floor(v)) return false;
-    if (q[2] != (uv[2] - uv[0]) * num(mask.w) or q[3] != (uv[3] - uv[1]) * num(mask.h)) return false;
+    // On a non-power-of-two atlas, subtracting normalized UVs can turn an
+    // integral span into e.g. 1.99997 texels. Round-trip both endpoints
+    // through the same division as the draw list to verify exact 1:1 sampling.
+    const w = num(mask.w);
+    const h = num(mask.h);
+    const x0 = @round(uv[0] * w);
+    const y0 = @round(uv[1] * h);
+    if (x0 / w != uv[0] or y0 / h != uv[1] or
+        (x0 + q[2]) / w != uv[2] or (y0 + q[3]) / h != uv[3]) return false;
     if (i.transform1[3] < 0.5) {
         const cl = i.clip;
         if (num(hit.left) < cl[0] + 0.5 or num(hit.top) < cl[1] + 0.5 or
@@ -1341,9 +1349,9 @@ fn fastGlyph(t: Target, i: *const Instance, mask: TextureView, hit: Box, g: Glyp
             if (!x_in and !y_in) return false;
         }
     }
-    const left = uv[0] * num(mask.w) + num(hit.left) - q[0];
-    const top = uv[1] * num(mask.h) + num(hit.top) - q[1];
-    if (left < 0 or top < 0 or left != @floor(left) or top != @floor(top) or left + num(hit.right - hit.left) > num(mask.w) or top + num(hit.bottom - hit.top) > num(mask.h)) return false;
+    const left = x0 + num(hit.left) - q[0];
+    const top = y0 + num(hit.top) - q[1];
+    if (left < 0 or top < 0 or left != @floor(left) or top != @floor(top) or left + num(hit.right - hit.left) > w or top + num(hit.bottom - hit.top) > h) return false;
     table.fill(g);
     const sx: usize = @intFromFloat(left);
     var sy: usize = @intFromFloat(top);
@@ -3676,6 +3684,35 @@ pub fn fastSolidTile(list: *const List, tile_box: Box) ?Pixel {
         }
     }
     return pixel(col * splat(255));
+}
+
+test "fastGlyph recognizes texel-aligned glyphs after the atlas grows to 3072 rows" {
+    const t = std.testing;
+    var bytes: [4 * 3072]u8 = @splat(0);
+    bytes[1024 * 4 + 1] = 255;
+    bytes[1025 * 4 + 2] = 128;
+    const mask = TextureView{ .data = &bytes, .w = 4, .h = 3072, .stride = 4, .format = .r8 };
+    var buf: [4]Pixel = @splat(.{ 0, 0, 0, 0 });
+    const target = Target{ .im = .{ .base = &buf, .stride = 2, .w = 2, .h = 2 } };
+    var glyph = std.mem.zeroes(Instance);
+    glyph.rect = .{ 0, 0, 2, 2 };
+    glyph.uv = .{ 0.25, 1024.0 / 3072.0, 0.75, 1026.0 / 3072.0 };
+    glyph.color = @splat(1);
+    glyph.params = .{ 2, 0, 0, 1 };
+    glyph.transform1[3] = 3;
+    const ink = GlyphInk.init(&glyph);
+    var table = GlyphTable{};
+    try t.expect(fastGlyph(target, &glyph, mask, Box.full(2, 2), ink, &table, .over));
+    try t.expectEqual(@as(u8, 255), buf[0][3]);
+    try t.expectEqual(@as(u8, 0), buf[1][3]);
+    try t.expectEqual(@as(u8, 128), buf[3][3]);
+
+    // Scaled and subpixel samples still require filtering.
+    glyph.uv[3] = 1027.0 / 3072.0;
+    try t.expect(!fastGlyph(target, &glyph, mask, Box.full(2, 2), ink, &table, .over));
+    glyph.uv[1] = 1024.25 / 3072.0;
+    glyph.uv[3] = 1026.25 / 3072.0;
+    try t.expect(!fastGlyph(target, &glyph, mask, Box.full(2, 2), ink, &table, .over));
 }
 
 test "ca_raster renders solid, radial, conic, dashed, shadow, clip, and glass primitives" {

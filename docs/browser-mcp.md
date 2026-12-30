@@ -4,6 +4,10 @@ Kephal's Zig daemon drives the bundled CEF engine over Chromium's DevTools Proto
 
 ## Open a page and read it
 
+In the foreground desktop chat, `browser_open` reveals a new tab in the right sidebar before loading the destination. Use `browser_navigate` to stay on the same tab. When you operate a different tab the sidebar follows it. Reading status or taking a snapshot leaves the selection in place. Other conversations and headless jobs can keep running in the background.
+
+If the desktop cannot show a requested tab, the tool returns `BROWSER_NOT_VISIBLE`. Check `browser_status` for existing tabs and ownership before continuing. An interrupted open can leave a blank tab. Reuse it with `browser_navigate` when appropriate. Never replay a batch because one step could not be shown.
+
 Start with `list_tools` for the compact index and workflow. Request only the schemas you need, for example `{"names":["browser_snapshot","browser_fill","browser_click"]}`. Pass one of the examples below to `call_tool`. Substitute a real URL, the returned tab ID and the actual refs.
 
 ```json

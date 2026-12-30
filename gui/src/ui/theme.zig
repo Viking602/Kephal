@@ -24,6 +24,15 @@ pub fn mix(a: Color, b: Color, t: f32) Color {
     for (&c, a, b) |*v, x, y| v.* = quantize(std.math.lerp(x, y, std.math.clamp(t, 0, 1)));
     return c;
 }
+/// Interpolate translucent layers in premultiplied space. A bright panel
+/// transitioning to a faint dark wash must not flash gray halfway through.
+pub fn mixSurface(a: Color, b: Color, t: f32) Color {
+    if (t <= 0) return a;
+    if (t >= 1) return b;
+    const opacity = std.math.lerp(a[3], b[3], t);
+    if (opacity == 0) return @splat(0);
+    return withAlpha(mix(a, b, t * b[3] / opacity), opacity);
+}
 pub fn premul(c: Color) Color {
     return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
 }
@@ -71,13 +80,15 @@ pub const Palette = struct {
     sidebar: Color,
     sidebar_border: Color,
     sidebar_control: Color,
-    sidebar_row_hover: Color,
-    sidebar_row_selected: Color,
+    sidebar_row_hover: Color = undefined,
+    sidebar_row_selected: Color = undefined,
     surface: Color,
     surface_raised: Color,
     panel_opaque: Color,
-    surface_hover: Color,
-    surface_pressed: Color,
+    surface_hover: Color = undefined,
+    surface_selected: Color = undefined,
+    surface_pressed: Color = undefined,
+    selection_edge: Color = undefined,
     border: Color,
     border_subtle: Color,
     border_strong: Color,
@@ -111,6 +122,9 @@ pub const Palette = struct {
     ultra_grad: [3]Color,
     focus_grad: [3]Color,
     send_grad: [2]Color,
+    /// The theme swatch and small session indicators share this solid ink.
+    /// Running text can use a darker shade for legibility on light glass.
+    marker: Color = undefined,
     run_accent: Color,
     ok_text: Color,
     diff_add: Color,
@@ -148,13 +162,75 @@ pub const Palette = struct {
 // Accessed only by the UI thread. Settings and workbench resolve palettes independently.
 pub threadlocal var system_high_contrast: bool = false;
 
+/// A translucent tint keeps section rules visible on glass and opaque panels.
+pub fn dividerColor(p: Palette) Color {
+    if (system_high_contrast) return withAlpha(p.text, 0.48);
+    if (p.dark) return rgba(255, 255, 255, 0.15);
+    return switch (p.preset) {
+        .graphite => rgba(22, 26, 34, 0.15),
+        .spring_missive => rgba(42, 46, 54, 0.16),
+        .nebula => rgba(34, 26, 82, 0.15),
+        .velvet_eclipse => rgba(62, 37, 77, 0.16),
+        .glacier_violet => rgba(42, 67, 110, 0.16),
+        .wonder_horizon => rgba(79, 54, 92, 0.16),
+        .aurora_slate => rgba(28, 58, 78, 0.16),
+    };
+}
+
+/// A reading well is backed by a known pigment. Surface tokens can be
+/// translucent white washes (or an opaque graphite) and must keep their alpha.
+pub const SurfaceRole = enum { column, rail, inset, keycap, section };
+pub fn surfaceFor(p: Palette, role: SurfaceRole) Color {
+    if (system_high_contrast) return p.panel_opaque;
+    return switch (role) {
+        .column, .rail => if (p.dark)
+            withAlpha(p.panel_opaque, 0.74)
+        else
+            withAlpha(p.surface, if (role == .column) 0.62 else 0.55),
+        .inset => if (p.dark) p.surface else withAlpha(p.surface, 0.50),
+        .keycap => if (p.dark) p.surface else withAlpha(p.surface, 0.72),
+        .section => withAlpha(p.text, if (p.dark) 0.024 else 0.017),
+    };
+}
+
+/// A parent transition attenuates the source, including its existing alpha.
+pub fn fade(c: Color, opacity: f32) Color {
+    return withAlpha(c, c[3] * std.math.clamp(opacity, 0, 1));
+}
+
 pub fn settingsSheetBase(p: Palette) Color {
     return if (p.dark) p.panel_opaque else if (p.preset == .graphite) hex(0xf8f9fb) else p.canvas;
 }
 
+/// Bound the light end of a white-label gradient even when it sits over
+/// white. A weighted RGB norm is a cheap conservative estimate for sRGB.
+pub fn whiteLabelFill(base: Color, opacity: f32) Color {
+    const rms = @sqrt(0.2126 * base[0] * base[0] + 0.7152 * base[1] * base[1] + 0.0722 * base[2] * base[2]);
+    const ceiling = 1 - 0.588 / @max(0.60, opacity);
+    if (rms <= ceiling) return base;
+    return mix(hex(0), base, ceiling / rms);
+}
+
 pub fn palette(preset: Preset, dark: bool) Palette {
     var p = (if (dark) dark_palettes else light_palettes)[@backingInt(preset)];
+    // Row feedback stays neutral on every preset. Accent is reserved for
+    // indicators and focus. Text-range selection has its own color below.
+    const neutral = if (dark) hex(0xffffff) else hex(0x191a1e);
+    const gain: f32 = if (system_high_contrast) 1.5 else 1;
+    p.surface_hover = withAlpha(neutral, gain * (if (dark) @as(f32, 0.085) else 0.06));
+    p.surface_selected = withAlpha(neutral, gain * (if (dark) @as(f32, 0.125) else 0.10));
+    p.surface_pressed = withAlpha(neutral, gain * (if (dark) @as(f32, 0.17) else 0.145));
+    p.selection_edge = withAlpha(neutral, if (system_high_contrast) 0.68 else 0.18);
+    p.sidebar_row_hover = p.surface_hover;
+    p.sidebar_row_selected = p.surface_selected;
     const t: f32 = if (dark) 0.14 else 0.10;
+    p.marker = switch (preset) {
+        .nebula => if (dark) p.run_accent else hex(0x8B5CF6),
+        // Velvet's dark primary is also the amber waiting indicator.
+        .velvet_eclipse => if (dark) p.run_accent else p.primary,
+        else => p.primary,
+    };
+    if (p.primary_fg[0] > 0.95) p.primary_fill = whiteLabelFill(p.primary_fill, 1);
     p.accent_surface = mix(p.canvas, p.accent_fill, t);
     p.success_surface = mix(p.canvas, p.success, t);
     p.warning_surface = mix(p.canvas, p.warning_fill, t);
@@ -182,6 +258,7 @@ pub fn palette(preset: Preset, dark: bool) Palette {
         .aurora_slate => if (dark) rgba(43, 139, 132, 0.34) else rgba(43, 139, 132, 0.22),
     };
     if (system_high_contrast) {
+        p.marker = mix(p.marker, p.text, 0.25);
         p.border = mix(p.border, p.text, 0.40);
         p.border_subtle = mix(p.border_subtle, p.text, 0.30);
         p.text_muted = mix(p.text_muted, p.text, 0.35);
@@ -202,13 +279,9 @@ const dark_palettes = [7]Palette{
         .sidebar = rgba(17, 22, 37, 0.88),
         .sidebar_border = rgba(255, 255, 255, 0.075),
         .sidebar_control = rgba(255, 255, 255, 0.055),
-        .sidebar_row_hover = rgba(255, 255, 255, 0.065),
-        .sidebar_row_selected = rgba(36, 143, 131, 0.12),
         .surface = rgba(255, 255, 255, 0.05),
         .surface_raised = rgba(255, 255, 255, 0.08),
         .panel_opaque = hex(0x181E32),
-        .surface_hover = rgba(255, 255, 255, 0.095),
-        .surface_pressed = rgba(255, 255, 255, 0.14),
         .border = rgba(255, 255, 255, 0.09),
         .border_subtle = rgba(255, 255, 255, 0.055),
         .border_strong = rgba(203, 178, 125, 0.18),
@@ -260,13 +333,9 @@ const dark_palettes = [7]Palette{
         .sidebar = rgba(255, 255, 255, 0.055),
         .sidebar_border = rgba(255, 255, 255, 0.10),
         .sidebar_control = rgba(255, 255, 255, 0.06),
-        .sidebar_row_hover = rgba(255, 255, 255, 0.10),
-        .sidebar_row_selected = rgba(255, 255, 255, 0.09),
         .surface = rgba(255, 255, 255, 0.06),
         .surface_raised = rgba(255, 255, 255, 0.09),
         .panel_opaque = rgb(20, 16, 44),
-        .surface_hover = rgba(255, 255, 255, 0.10),
-        .surface_pressed = rgba(255, 255, 255, 0.14),
         .border = rgba(255, 255, 255, 0.10),
         .border_subtle = rgba(255, 255, 255, 0.07),
         .border_strong = rgba(255, 255, 255, 0.18),
@@ -300,13 +369,13 @@ const dark_palettes = [7]Palette{
         .ultra_grad = .{ hex(0x8B5CF6), hex(0xF472B6), hex(0xFBBF24) },
         .focus_grad = .{ hex(0x8B5CF6), hex(0x22D3EE), hex(0xF472B6) },
         .send_grad = .{ hex(0x8B5CF6), hex(0x22D3EE) },
-        .run_accent = hex(0x60A5FA),
+        .run_accent = hex(0xA78BFA),
         .ok_text = hex(0x34D399),
         .diff_add = hex(0x34D399),
         .diff_del = hex(0xFB7185),
         .fail_accent = hex(0xF87171),
         .wait_accent = hex(0xFBBF24),
-        .highlight_bg = rgba(96, 165, 250, 0.16),
+        .highlight_bg = rgba(167, 139, 250, 0.16),
     },
     .{
         .preset = .graphite,
@@ -318,13 +387,9 @@ const dark_palettes = [7]Palette{
         .sidebar = hex(0x17191F),
         .sidebar_border = rgba(255, 255, 255, 0.11),
         .sidebar_control = rgba(255, 255, 255, 0.065),
-        .sidebar_row_hover = rgba(255, 255, 255, 0.06),
-        .sidebar_row_selected = hex(0x282B33),
         .surface = hex(0x24272F),
         .surface_raised = hex(0x2C2F38),
         .panel_opaque = hex(0x22252C),
-        .surface_hover = hex(0x30343E),
-        .surface_pressed = hex(0x353944),
         .border = rgba(255, 255, 255, 0.105),
         .border_subtle = rgba(255, 255, 255, 0.062),
         .border_strong = rgba(255, 255, 255, 0.19),
@@ -376,13 +441,9 @@ const dark_palettes = [7]Palette{
         .sidebar = rgba(15, 10, 17, 0.88),
         .sidebar_border = rgba(255, 242, 232, 0.08),
         .sidebar_control = rgba(255, 242, 232, 0.055),
-        .sidebar_row_hover = rgba(255, 242, 232, 0.07),
-        .sidebar_row_selected = rgba(154, 46, 75, 0.18),
         .surface = rgba(255, 244, 236, 0.055),
         .surface_raised = rgba(255, 244, 236, 0.09),
         .panel_opaque = hex(0x160E18),
-        .surface_hover = rgba(255, 244, 236, 0.095),
-        .surface_pressed = rgba(255, 244, 236, 0.14),
         .border = rgba(255, 242, 232, 0.095),
         .border_subtle = rgba(255, 242, 232, 0.055),
         .border_strong = rgba(207, 160, 106, 0.24),
@@ -416,13 +477,13 @@ const dark_palettes = [7]Palette{
         .ultra_grad = .{ hex(0xCFA06A), hex(0x9A2E4B), hex(0x6D4585) },
         .focus_grad = .{ hex(0xCFA06A), hex(0x9A2E4B), hex(0x5B3870) },
         .send_grad = .{ hex(0xB87E45), hex(0x9A2E4B) },
-        .run_accent = hex(0xCFA06A),
+        .run_accent = hex(0xE5ADCD),
         .ok_text = hex(0x5BC49B),
         .diff_add = hex(0x5BC49B),
         .diff_del = hex(0xEA6D8B),
         .fail_accent = hex(0xEA6D8B),
         .wait_accent = hex(0xE0B27C),
-        .highlight_bg = rgba(207, 160, 106, 0.14),
+        .highlight_bg = rgba(229, 173, 205, 0.14),
     },
     .{
         .preset = .glacier_violet,
@@ -434,13 +495,9 @@ const dark_palettes = [7]Palette{
         .sidebar = rgba(11, 14, 26, 0.88),
         .sidebar_border = rgba(221, 228, 244, 0.085),
         .sidebar_control = rgba(221, 228, 244, 0.055),
-        .sidebar_row_hover = rgba(221, 228, 244, 0.075),
-        .sidebar_row_selected = rgba(124, 110, 184, 0.18),
         .surface = rgba(221, 228, 244, 0.055),
         .surface_raised = rgba(221, 228, 244, 0.09),
         .panel_opaque = hex(0x121628),
-        .surface_hover = rgba(221, 228, 244, 0.10),
-        .surface_pressed = rgba(221, 228, 244, 0.145),
         .border = rgba(221, 228, 244, 0.10),
         .border_subtle = rgba(221, 228, 244, 0.058),
         .border_strong = rgba(124, 110, 184, 0.28),
@@ -492,13 +549,9 @@ const dark_palettes = [7]Palette{
         .sidebar = rgba(16, 9, 24, 0.88),
         .sidebar_border = rgba(236, 218, 224, 0.085),
         .sidebar_control = rgba(236, 218, 224, 0.055),
-        .sidebar_row_hover = rgba(236, 218, 224, 0.075),
-        .sidebar_row_selected = rgba(198, 74, 158, 0.18),
         .surface = rgba(236, 218, 224, 0.055),
         .surface_raised = rgba(236, 218, 224, 0.09),
         .panel_opaque = hex(0x180F22),
-        .surface_hover = rgba(236, 218, 224, 0.10),
-        .surface_pressed = rgba(236, 218, 224, 0.145),
         .border = rgba(236, 218, 224, 0.10),
         .border_subtle = rgba(236, 218, 224, 0.058),
         .border_strong = rgba(198, 74, 158, 0.28),
@@ -550,13 +603,9 @@ const dark_palettes = [7]Palette{
         .sidebar = rgba(9, 15, 22, 0.88),
         .sidebar_border = rgba(187, 233, 244, 0.085),
         .sidebar_control = rgba(187, 233, 244, 0.055),
-        .sidebar_row_hover = rgba(187, 233, 244, 0.075),
-        .sidebar_row_selected = rgba(43, 139, 132, 0.20),
         .surface = rgba(187, 233, 244, 0.055),
         .surface_raised = rgba(187, 233, 244, 0.09),
         .panel_opaque = hex(0x0E1721),
-        .surface_hover = rgba(187, 233, 244, 0.10),
-        .surface_pressed = rgba(187, 233, 244, 0.145),
         .border = rgba(187, 233, 244, 0.10),
         .border_subtle = rgba(187, 233, 244, 0.058),
         .border_strong = rgba(43, 139, 132, 0.30),
@@ -610,13 +659,9 @@ const light_palettes = [7]Palette{
         .sidebar = hex(0xF3F1EA),
         .sidebar_border = rgba(214, 208, 194, 0.64),
         .sidebar_control = rgba(252, 251, 247, 0.88),
-        .sidebar_row_hover = rgba(255, 255, 255, 0.68),
-        .sidebar_row_selected = hex(0xFFFFFF),
         .surface = hex(0xF7F5EE),
         .surface_raised = hex(0xFFFFFF),
         .panel_opaque = hex(0xFAF8F2),
-        .surface_hover = hex(0xEDE9DE),
-        .surface_pressed = hex(0xE4DFD2),
         .border = hex(0xDFDAD0),
         .border_subtle = hex(0xECE8DE),
         .border_strong = hex(0xC9C2B3),
@@ -668,13 +713,9 @@ const light_palettes = [7]Palette{
         .sidebar = rgba(255, 255, 255, 0.66),
         .sidebar_border = rgba(34, 26, 82, 0.10),
         .sidebar_control = rgba(34, 26, 82, 0.04),
-        .sidebar_row_hover = rgba(34, 26, 82, 0.06),
-        .sidebar_row_selected = rgba(255, 255, 255, 0.90),
         .surface = rgba(255, 255, 255, 0.72),
         .surface_raised = rgba(255, 255, 255, 0.90),
         .panel_opaque = hex(0xF3F2F8),
-        .surface_hover = rgba(34, 26, 82, 0.06),
-        .surface_pressed = rgba(34, 26, 82, 0.10),
         .border = rgba(34, 26, 82, 0.10),
         .border_subtle = rgba(34, 26, 82, 0.06),
         .border_strong = rgba(34, 26, 82, 0.16),
@@ -708,13 +749,13 @@ const light_palettes = [7]Palette{
         .ultra_grad = .{ hex(0x7C3AED), hex(0xDB2777), hex(0xF59E0B) },
         .focus_grad = .{ hex(0x7C3AED), hex(0x0891B2), hex(0xDB2777) },
         .send_grad = .{ hex(0x7C3AED), hex(0x0891B2) },
-        .run_accent = hex(0x2563EB),
+        .run_accent = hex(0x6D28D9),
         .ok_text = hex(0x047857),
         .diff_add = hex(0x047857),
         .diff_del = hex(0xBE123C),
         .fail_accent = hex(0xBE123C),
         .wait_accent = hex(0x9A4A06),
-        .highlight_bg = rgba(37, 99, 235, 0.10),
+        .highlight_bg = rgba(109, 40, 217, 0.10),
     },
     .{
         .preset = .graphite,
@@ -726,13 +767,9 @@ const light_palettes = [7]Palette{
         .sidebar = hex(0xF0F2F5),
         .sidebar_border = rgba(255, 255, 255, 0.78),
         .sidebar_control = rgba(255, 255, 255, 0.68),
-        .sidebar_row_hover = rgba(255, 255, 255, 0.64),
-        .sidebar_row_selected = hex(0xFFFFFF),
         .surface = hex(0xEEF0F4),
         .surface_raised = hex(0xFFFFFF),
         .panel_opaque = hex(0xF5F6F9),
-        .surface_hover = hex(0xE6E9EF),
-        .surface_pressed = hex(0xDCE0E8),
         .border = rgba(22, 26, 34, 0.095),
         .border_subtle = rgba(22, 26, 34, 0.055),
         .border_strong = rgba(22, 26, 34, 0.165),
@@ -784,13 +821,9 @@ const light_palettes = [7]Palette{
         .sidebar = rgba(250, 243, 242, 0.76),
         .sidebar_border = rgba(62, 37, 77, 0.10),
         .sidebar_control = rgba(62, 37, 77, 0.045),
-        .sidebar_row_hover = rgba(62, 37, 77, 0.06),
-        .sidebar_row_selected = rgba(255, 252, 250, 0.92),
         .surface = rgba(255, 252, 250, 0.76),
         .surface_raised = rgba(255, 255, 255, 0.94),
         .panel_opaque = hex(0xF8F2EF),
-        .surface_hover = rgba(62, 37, 77, 0.065),
-        .surface_pressed = rgba(62, 37, 77, 0.105),
         .border = rgba(62, 37, 77, 0.12),
         .border_subtle = rgba(62, 37, 77, 0.065),
         .border_strong = rgba(154, 46, 75, 0.24),
@@ -842,13 +875,9 @@ const light_palettes = [7]Palette{
         .sidebar = rgba(242, 245, 253, 0.76),
         .sidebar_border = rgba(42, 67, 110, 0.10),
         .sidebar_control = rgba(42, 67, 110, 0.045),
-        .sidebar_row_hover = rgba(42, 67, 110, 0.065),
-        .sidebar_row_selected = rgba(255, 255, 255, 0.92),
         .surface = rgba(255, 255, 255, 0.76),
         .surface_raised = rgba(255, 255, 255, 0.94),
         .panel_opaque = hex(0xF0F3FA),
-        .surface_hover = rgba(42, 67, 110, 0.065),
-        .surface_pressed = rgba(42, 67, 110, 0.105),
         .border = rgba(42, 67, 110, 0.12),
         .border_subtle = rgba(42, 67, 110, 0.065),
         .border_strong = rgba(124, 110, 184, 0.26),
@@ -900,13 +929,9 @@ const light_palettes = [7]Palette{
         .sidebar = rgba(249, 242, 246, 0.76),
         .sidebar_border = rgba(79, 106, 126, 0.10),
         .sidebar_control = rgba(79, 106, 126, 0.045),
-        .sidebar_row_hover = rgba(79, 106, 126, 0.065),
-        .sidebar_row_selected = rgba(255, 252, 254, 0.92),
         .surface = rgba(255, 252, 254, 0.76),
         .surface_raised = rgba(255, 255, 255, 0.94),
         .panel_opaque = hex(0xF7EFF4),
-        .surface_hover = rgba(79, 106, 126, 0.065),
-        .surface_pressed = rgba(79, 106, 126, 0.105),
         .border = rgba(79, 106, 126, 0.12),
         .border_subtle = rgba(79, 106, 126, 0.065),
         .border_strong = rgba(198, 74, 158, 0.24),
@@ -958,13 +983,9 @@ const light_palettes = [7]Palette{
         .sidebar = rgba(239, 247, 250, 0.76),
         .sidebar_border = rgba(36, 61, 120, 0.10),
         .sidebar_control = rgba(36, 61, 120, 0.045),
-        .sidebar_row_hover = rgba(36, 61, 120, 0.065),
-        .sidebar_row_selected = rgba(255, 255, 255, 0.92),
         .surface = rgba(255, 255, 255, 0.78),
         .surface_raised = rgba(255, 255, 255, 0.94),
         .panel_opaque = hex(0xEEF5F8),
-        .surface_hover = rgba(36, 61, 120, 0.065),
-        .surface_pressed = rgba(36, 61, 120, 0.105),
         .border = rgba(36, 61, 120, 0.12),
         .border_subtle = rgba(36, 61, 120, 0.065),
         .border_strong = rgba(43, 139, 132, 0.26),
@@ -1192,6 +1213,30 @@ test "all fourteen complete palettes, alpha, contrast, calibrated glass and wave
     try std.testing.expect(themeWaveEase(0.5) > 0.85 and themeWaveEase(1) == 1);
 }
 
+test "theme markers stand out against their halo and the selected swatch tick" {
+    const t = std.testing;
+    const prior = system_high_contrast;
+    defer system_high_contrast = prior;
+    system_high_contrast = false;
+    try t.expectEqual(hex(0x8B5CF6), palette(.nebula, false).marker);
+    try t.expectEqual(hex(0xA78BFA), palette(.nebula, true).marker);
+    for ([_]bool{ false, true }) |high| {
+        system_high_contrast = high;
+        for (std.enums.values(Preset)) |preset| {
+            for ([_]bool{ false, true }) |dark| {
+                const p = palette(preset, dark);
+                try t.expectEqual(1, p.marker[3]);
+                try t.expect(!std.meta.eql(p.marker, p.wait_accent));
+                try t.expect(!std.meta.eql(p.marker, p.danger));
+                const tick = if (dark) p.canvas else hex(0xffffff);
+                try t.expect(contrastRatio(tick, p.marker) >= 4);
+                const halo = mix(p.panel_opaque, p.marker, 0.18);
+                try t.expect(contrastRatio(halo, p.marker) >= 3);
+            }
+        }
+    }
+}
+
 test "system high contrast and the light Graphite sheet use MyGo palette tokens" {
     const prior = system_high_contrast;
     defer system_high_contrast = prior;
@@ -1260,5 +1305,17 @@ test "frosted glass leaves highlight headroom and keeps saturated colors in gamu
                 try t.expect(white >= 0.96 and white <= 0.98);
             }
         }
+    }
+}
+
+test "reading wells preserve dark pigment across all themes" {
+    for (std.enums.values(Preset)) |preset| {
+        const p = palette(preset, true);
+        for (std.enums.values(SurfaceRole)) |role| {
+            const fill = surfaceFor(p, role);
+            const bg = mix(p.panel_opaque, fill, fill[3]);
+            try std.testing.expect(contrastRatio(p.text_subtle, bg) >= 4.5);
+        }
+        try std.testing.expect(fade(p.surface, 0.5)[3] <= p.surface[3]);
     }
 }

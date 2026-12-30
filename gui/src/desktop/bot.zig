@@ -1150,7 +1150,7 @@ test "Chat and Bot headers render translucent Liquid Glass with divider over scr
                 \\ {"Seq":1,"ID":"e1","Kind":"input","Text":"修复 Bot 滚动和 Windows GPU 获取"},
                 \\ {"Seq":2,"ID":"e2","Kind":"assistant","Text":"已定位并修复问题：\n\n1. 为 `scroll_blit` 补齐外层圆角裁剪，消除水平条纹\n2. 接入 Windows DXGI + WDDM `D3DKMTQueryStatistics`\n3. 补充端到端 D3D11 像素级与性能回归测试\n\n```zig\nconst lens = theme.regularGlass(p, short, scale, fill, 0.48, clear);\n```\n\n- 保持静息 0 FPS\n- 保持四分之一分辨率下采样模糊\n- 避免重复嵌套模糊造成 GPU 升高\n- 所有 7 套主题明暗双模式均保持高可读性\n- 校验全部 PE/DLL 依赖加载正常"},
                 \\ {"Seq":3,"ID":"e3","Kind":"input","Text":"再确认一下顶部玻璃效果"},
-                \\ {"Seq":4,"ID":"e4","Kind":"assistant","Text":"好的，已将常规对话与 Bot 对话顶栏统一接入透明液态玻璃与 1px 底部分割线：\n\n- 滚动时消息柔和潜入顶部液态玻璃之后\n- 底部分割线与 7px 滚动唇阴影提供清晰层次\n- 顶部玻璃固定使用 down=4 四分之一分辨率缓存"}
+                \\ {"Seq":4,"ID":"e4","Kind":"assistant","Text":"好的，已将常规对话与 Bot 对话顶栏统一接入透明液态玻璃与 1px 底部分割线：\n\n- 滚动时消息柔和潜入顶部液态玻璃之后\n- 底部分割线保持稳定，滚动时不添加投影\n- 顶部玻璃随设备缩放调整采样分辨率"}
                 \\],"CutoffSeq":1}
             ;
             try d.store.applySnapshot(try p.parse(p.Snapshot, d.a, snap_json), "th1");

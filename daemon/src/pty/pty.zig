@@ -370,6 +370,9 @@ test "sendInputAlloc encodes text, paste and named keys like Go" {
 pub const PtySession = struct {
     allocator: Allocator,
     id: []u8,
+    // Managed terminal IDs change across workspace switches. The owner
+    // follows the primary pane and is only accessed under PtyManager.mu.
+    thread_owner: ?[64]u8 = null,
     cwd: []u8,
     title: []u8,
     master_fd: if (is_windows) ?*anyopaque else std.c.fd_t,
@@ -2260,6 +2263,10 @@ pub const PtyManager = struct {
     data_dir: []const u8 = "",
     mu: std.Io.Mutex = .init,
     sessions: std.StringHashMapUnmanaged(*PtySession) = .empty,
+    bindings: @import("bindings.zig") = .{},
+    // Short-lived exclusions for directory replacement or sealing. Protected
+    // by the very same mutex as spawn/reopen/split, including CLI keepers.
+    reserved_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
     /// Split panes of session terminals, by ThreadID. The entry exists after
     /// the first pane RPC. The primary pane is also in `sessions`.
     thread_groups: std.StringHashMapUnmanaged(*PaneGroup) = .empty,
@@ -2613,6 +2620,9 @@ pub const PtyManager = struct {
         var it3 = self.sessions.valueIterator();
         while (it3.next()) |s| s.*.release();
         self.sessions.deinit(self.allocator);
+        self.bindings.deinit(self.allocator);
+        for (self.reserved_dirs.items) |dir| self.allocator.free(dir);
+        self.reserved_dirs.deinit(self.allocator);
 
         for (self.cli_tabs.items) |tab| tab.deinit(self.allocator, true);
         self.cli_tabs.deinit(self.allocator);
@@ -2694,6 +2704,7 @@ pub const PtyManager = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
+        try self.requireDirectoryLocked(cwd);
         if (self.sessions.get(id)) |existing| return existing;
         const sess = try PtySession.spawnEx(self.allocator, id, .{
             .shell_path = shell,
@@ -2719,10 +2730,31 @@ pub const PtyManager = struct {
     }
 
     pub fn closeSession(self: *PtyManager, id: []const u8) bool {
+        return self.closeOne(id, null);
+    }
+
+    /// Thread deletion also retires inactive workspaces and their split panes.
+    pub fn closeThreadTerminals(self: *PtyManager, thread_id: []const u8) void {
+        self.bindings.forget(thread_id);
+        _ = self.closeSession(thread_id);
+        const owner = @import("../agenticfs/path.zig").hash(thread_id);
+        while (self.closeOne("", owner)) {}
+    }
+
+    fn closeOne(self: *PtyManager, id: []const u8, owner: ?[64]u8) bool {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
-        const removed = self.sessions.fetchRemove(id);
-        const group = self.thread_groups.fetchRemove(id);
+        const key = if (owner) |wanted| blk: {
+            var it = self.sessions.valueIterator();
+            while (it.next()) |item| {
+                const actual = item.*.thread_owner orelse continue;
+                if (std.mem.eql(u8, &actual, &wanted)) break :blk item.*.id;
+            }
+            self.mu.unlock(io);
+            return false;
+        } else id;
+        const removed = self.sessions.fetchRemove(key);
+        const group = self.thread_groups.fetchRemove(key);
         self.mu.unlock(io);
         // terminal.stop stops all panes (docs/terminal-panes.md rule 10).
         if (group) |kv| kv.value.destroy(self.allocator, false);
@@ -2730,6 +2762,80 @@ pub const PtyManager = struct {
             kv.value.stop(false);
             kv.value.release();
             return true;
+        }
+        return false;
+    }
+
+    /// Include inactive split panes and CLI keeper tabs when deciding whether
+    /// a workspace can be sealed. A hidden terminal can still own a writer.
+    pub const Reservation = struct {
+        manager: *PtyManager,
+        path: []const u8,
+        pub fn release(r: Reservation) void {
+            if (r.path.len == 0) return;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const manager = r.manager;
+            manager.mu.lockUncancelable(io);
+            defer manager.mu.unlock(io);
+            for (manager.reserved_dirs.items, 0..) |item, i| {
+                if (item.ptr != r.path.ptr) continue;
+                manager.allocator.free(manager.reserved_dirs.swapRemove(i));
+                return;
+            }
+        }
+    };
+
+    pub fn reserveDirectory(self: *PtyManager, root: []const u8) !Reservation {
+        if (root.len == 0) return .{ .manager = self, .path = "" };
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        try self.requireDirectoryLocked(root);
+        for (self.reserved_dirs.items) |dir| {
+            if (@import("../agenticfs/path.zig").usesDirectory(root, dir)) return error.WorkspaceBusy;
+        }
+        if (self.usesWorkspaceLocked(root)) return error.WorkspaceBusy;
+        const path = try self.allocator.dupe(u8, root);
+        errdefer self.allocator.free(path);
+        try self.reserved_dirs.append(self.allocator, path);
+        return .{ .manager = self, .path = path };
+    }
+
+    pub fn requireDirectory(self: *PtyManager, path: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        try self.requireDirectoryLocked(path);
+    }
+
+    fn requireDirectoryLocked(self: *PtyManager, path: []const u8) !void {
+        for (self.reserved_dirs.items) |dir| {
+            if (@import("../agenticfs/path.zig").usesDirectory(dir, path)) return error.WorkspaceBusy;
+        }
+    }
+
+    pub fn usesWorkspace(self: *PtyManager, root: []const u8) bool {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.usesWorkspaceLocked(root);
+    }
+
+    fn usesWorkspaceLocked(self: *PtyManager, root: []const u8) bool {
+        const within = @import("../agenticfs/path.zig").usesDirectory;
+        var sessions = self.sessions.valueIterator();
+        while (sessions.next()) |s| if (within(root, s.*.cwd) and !s.*.exited.load(.acquire)) return true;
+        var groups = self.thread_groups.valueIterator();
+        while (groups.next()) |g| {
+            if (!within(root, g.*.cwd)) continue;
+            for (g.*.panes[0..g.*.len]) |pane| if (!pane.sess.exited.load(.acquire)) return true;
+        }
+        for (self.cli_tabs.items) |tab| {
+            if (!within(root, tab.cwd)) continue;
+            if (tab.session) |s| if (!s.exited.load(.acquire)) return true;
+            if (tab.panes) |g| {
+                for (g.panes[0..g.len]) |pane| if (!pane.sess.exited.load(.acquire)) return true;
+            }
         }
         return false;
     }
@@ -2753,13 +2859,19 @@ pub const PtyManager = struct {
 
     // ── Workspace / Drawer Thread Terminal API (`terminal.*`) ───────────────
 
-    pub fn attachThreadTerminal(self: *PtyManager, thread_id: []const u8, cwd: []const u8, cols: u16, rows: u16, reopen: bool) !void {
+    /// Route by terminal identity but keep DAG attribution tied to the conversation.
+    /// KEPHAL_PANE_ID is a display origin and never authorizes terminal I/O.
+    pub fn attachThreadTerminal(self: *PtyManager, thread_id: []const u8, caller_thread: []const u8, cwd: []const u8, cols: u16, rows: u16, reopen: bool) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
 
+        const resolved_cwd = if (cwd.len > 0) cwd else homeDir();
+        try self.requireDirectoryLocked(resolved_cwd);
         if (self.sessions.get(thread_id)) |existing| {
             if (!existing.exited.load(.acquire) and !existing.closed.load(.acquire)) {
+                // A live shell cannot be moved by passing a different cwd to attach.
+                if (!std.mem.eql(u8, existing.cwd, resolved_cwd)) return error.TerminalWorkspaceChanged;
                 if (cols > 0 and rows > 0) existing.resize(cols, rows) catch {};
                 return;
             }
@@ -2775,7 +2887,7 @@ pub const PtyManager = struct {
         defer sh.deinit(self.allocator);
         const sess = try PtySession.spawnEx(self.allocator, thread_id, .{
             .shell_path = sh.path,
-            .cwd = cwd,
+            .cwd = resolved_cwd,
             .agent_kind = "shell",
             .custom_args = sh.custom_args,
             .title = sh.label,
@@ -2784,9 +2896,10 @@ pub const PtyManager = struct {
             .login_shell = true,
             .on_exit = onThreadSessionExit,
             .on_exit_ctx = self,
-            .pane_key = thread_id,
+            .pane_key = caller_thread,
             .owner_live_threads = &self.live_threads,
         });
+        sess.thread_owner = @import("../agenticfs/path.zig").hash(caller_thread);
         errdefer {
             sess.stop(true);
             sess.release();
@@ -2819,6 +2932,7 @@ pub const PtyManager = struct {
     // A reopen or an attach without a live session starts a new CLI process too.
     fn spawnCliPtyLocked(self: *PtyManager, block_id: []const u8, options: SpawnOptions) !*PtySession {
         const a = self.allocator;
+        try self.requireDirectoryLocked(options.cwd);
         var opts = options;
         opts.data_dir = self.data_dir;
         if (!std.ascii.eqlIgnoreCase(opts.agent_kind, "codex")) return PtySession.spawnEx(a, block_id, opts);
@@ -3124,6 +3238,7 @@ pub const PtyManager = struct {
                 const old = entry.value_ptr.*;
                 if (old == want) return;
                 want.retain();
+                want.thread_owner = old.thread_owner;
                 entry.key_ptr.* = want.id;
                 entry.value_ptr.* = want;
                 old.release();
@@ -3159,11 +3274,12 @@ pub const PtyManager = struct {
 
     /// Splits a pane (0 = active). The new pane runs the user's shell in the
     /// terminal cwd, starts with the size of the split pane and becomes active.
-    pub fn splitPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, pane: u32, vertical: bool) ![]u8 {
+    pub fn splitPane(self: *PtyManager, a: Allocator, kind: TerminalKind, key: []const u8, caller_thread: []const u8, pane: u32, vertical: bool) ![]u8 {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
         const g = try self.ensureGroupLocked(kind, key);
+        try self.requireDirectoryLocked(g.cwd);
         const target_id = try g.checkSplit(pane);
         const target = g.get(target_id) orelse return error.PaneNotFound;
         target.mu.lockUncancelable(io);
@@ -3188,7 +3304,7 @@ pub const PtyManager = struct {
                 .cli => onCliSessionExit,
             },
             .on_exit_ctx = self,
-            .pane_key = g.key,
+            .pane_key = if (kind == .thread) caller_thread else g.key,
             .pane_scope = switch (kind) {
                 .thread => "thread",
                 .cli => "cli",
@@ -3623,10 +3739,15 @@ test "RingBuffer wrap-around, live cross-platform PTY echo roundtrip, and no-pro
     try expectSoleOwner(io, tab_sess, true);
 
     // Verify global (no-project / no-thread) session terminal attach in home directory.
-    try mgr.attachThreadTerminal("__global__", "", 80, 24, true);
+    try mgr.attachThreadTerminal("__global__", "__global__", "", 80, 24, true);
     const global_sess = mgr.retainThreadSession("__global__").?;
     defer global_sess.release();
     try std.testing.expect(global_sess.cwd.len > 0);
+    try mgr.attachThreadTerminal("__global__", "__global__", "", 90, 26, true);
+    const reattached = mgr.retainThreadSession("__global__").?;
+    try std.testing.expect(reattached == global_sess);
+    reattached.release();
+    try std.testing.expectError(error.TerminalWorkspaceChanged, mgr.attachThreadTerminal("__global__", "__global__", "/other", 90, 26, true));
     try std.testing.expect(mgr.closeSession("__global__"));
     try expectSoleOwner(io, global_sess, true);
 }

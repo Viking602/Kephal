@@ -2,6 +2,9 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
+    // The GUI, daemon and browser engine all resolve this package for their target.
+    if (target.result.os.tag == .macos and target.result.cpu.arch != .aarch64)
+        std.process.fatal("Kephal for macOS requires ARM64 (Apple Silicon)", .{});
     const optimize = b.standardOptimizeOption(.{});
 
     const shared_mod = b.addModule("shared", .{
