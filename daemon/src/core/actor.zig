@@ -1136,34 +1136,6 @@ pub const Daemon = struct {
         if (atts.len > 0) a.free(atts);
     }
 
-    fn dupeOwnedAttachmentsAlloc(a: Allocator, atts: []const rt_core.OwnedAttachment) ![]rt_core.OwnedAttachment {
-        if (atts.len == 0) return &.{};
-        var out = try a.alloc(rt_core.OwnedAttachment, atts.len);
-        var filled: usize = 0;
-        errdefer {
-            for (out[0..filled]) |*att| att.deinit(a);
-            a.free(out);
-        }
-        for (atts, 0..) |att, i| {
-            const id = try a.dupe(u8, att.id);
-            errdefer a.free(id);
-            const name = try a.dupe(u8, att.name);
-            errdefer a.free(name);
-            const path = try a.dupe(u8, att.path);
-            errdefer a.free(path);
-            const mime = try a.dupe(u8, att.mime_type);
-            out[i] = .{
-                .id = id,
-                .name = name,
-                .path = path,
-                .mime_type = mime,
-                .size_bytes = att.size_bytes,
-            };
-            filled = i + 1;
-        }
-        return out;
-    }
-
     fn appendAskReply(a: Allocator, rb: *shared.json_raw.RawBuilder, first: *bool, reply: ?shared.protocol.QuestionReply) !void {
         const value = reply orelse return;
         const raw = try std.json.Stringify.valueAlloc(a, value, .{});
@@ -1414,6 +1386,47 @@ pub const Daemon = struct {
 
         const effective_rt = if (rt.len > 0) rt else "codex";
 
+        // Prepare everything owned by the worker before publishing a
+        // running turn. A failed copy cannot leave a workerless lease.
+        const worker_spec = if (spawn_worker) blk: {
+            const prefixed = if (prov_id.len == 0 and proj_id.len > 0)
+                try self.buildWorkspacePromptPrefixAlloc(a, proj_id, text)
+            else
+                null;
+            defer if (prefixed) |value| a.free(value);
+            const prompt = prefixed orelse text;
+            // Project settings can be keyed by a different path than the
+            // active worktree. Preserve both for the worker's skill scan.
+            const project_path = if (proj_id.len > 0 and (logical or worktree_str.len > 0))
+                try self.store.resolveWorkspaceDirAlloc(proj_id, "")
+            else
+                null;
+            defer if (project_path) |value| a.free(value);
+            break :blk try executor.LiveTurnSpec.create(a, .{
+                .thread_id = thread_id,
+                .run_id = run_id,
+                .writer_id = &writer_hex,
+                .epoch = epoch,
+                .runtime = effective_rt,
+                .model = model,
+                .effort = effort,
+                .permission_mode = perm,
+                .service_tier = tier,
+                .role = jsonGetStr(t_obj, "Role"),
+                .provider_id = prov_id,
+                .cwd = cwd_opt orelse "",
+                .project_path = project_path orelse "",
+                .workspace_token = workspace_token,
+                .prompt = prompt,
+                .user_offset = prompt.len - text.len,
+                .attachments = attachments,
+                .created_at = created,
+                .started_at = iso_now,
+                .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
+            });
+        } else null;
+        errdefer if (worker_spec) |spec| spec.destroy(a);
+
         // Reserve per-thread single-writer lease BEFORE persisting/spawning.
         {
             const lease_key = try a.dupe(u8, thread_id);
@@ -1496,57 +1509,13 @@ pub const Daemon = struct {
         self.event_cv.broadcast(std.Io.Threaded.global_single_threaded.io());
         self.broadcastDelta(ev_seq, .{ .runs = true, .threads = true, .timeline = true }, thread_id, .run_upsert, run_json);
 
-        if (spawn_worker) {
-            // If this thread belongs to a multi-folder Workspace and this is the initial turn,
-            // prepend a concise folder map so every runtime knows all bound subfolders immediately.
-            var prompt_text: []u8 = undefined;
-            if (prov_id.len == 0) {
-                const pid_for_ws = jsonGetStr(t_obj, "ProjectID");
-                if (pid_for_ws.len > 0) {
-                    if (try self.buildWorkspacePromptPrefixAlloc(a, pid_for_ws, text)) |prefixed| {
-                        prompt_text = prefixed;
-                    } else {
-                        prompt_text = try a.dupe(u8, text);
-                    }
-                } else {
-                    prompt_text = try a.dupe(u8, text);
-                }
-            } else {
-                prompt_text = try a.dupe(u8, text);
-            }
-            const spec = try a.create(executor.LiveTurnSpec);
-            errdefer {
-                a.free(prompt_text);
-                a.destroy(spec);
-            }
-            spec.* = .{
-                .thread_id = try a.dupe(u8, thread_id),
-                .run_id = try a.dupe(u8, run_id),
-                .writer_id = try a.dupe(u8, &writer_hex),
-                .epoch = epoch,
-                .runtime = try a.dupe(u8, if (rt.len > 0) rt else "codex"),
-                .model = try a.dupe(u8, model),
-                .effort = try a.dupe(u8, effort),
-                .permission_mode = try a.dupe(u8, perm),
-                .service_tier = try a.dupe(u8, tier),
-                .role = try a.dupe(u8, jsonGetStr(t_obj, "Role")),
-                .provider_id = try a.dupe(u8, prov_id),
-                .cwd = try a.dupe(u8, cwd_opt orelse ""),
-                .workspace_token = try a.dupe(u8, workspace_token),
-                .prompt = prompt_text,
-                .user_offset = prompt_text.len - text.len,
-                .attachments = try dupeOwnedAttachmentsAlloc(a, attachments),
-                .created_at = try a.dupe(u8, created),
-                .started_at = try a.dupe(u8, iso_now),
-                .branch = jsonGetStr(t_obj, "ForkedFrom").len > 0,
-            };
+        if (worker_spec) |spec| {
             _ = self.active_runs.fetchAdd(1, .acq_rel);
             if (std.Thread.spawn(shared.worker_thread, runWorkerEntry, .{ self, spec })) |worker_thr| {
                 worker_thr.detach();
             } else |_| {
                 _ = self.active_runs.fetchSub(1, .acq_rel);
-                spec.deinit(a);
-                a.destroy(spec);
+                spec.destroy(a);
                 _ = self.releaseThreadLeaseLocked(thread_id, run_id, epoch);
                 // Mark failed, append a visible timeline error, and broadcast RunFinished so
                 // neither the thread lease nor clients stay stuck on worker thread spawn failure.

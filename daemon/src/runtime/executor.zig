@@ -77,6 +77,7 @@ pub const LiveTurnSpec = struct {
     role: []u8 = &.{},
     provider_id: []u8,
     cwd: []u8,
+    project_path: []u8 = &.{},
     workspace_token: []u8 = &.{},
     build_cache: []u8 = &.{},
     prompt: []u8,
@@ -98,6 +99,70 @@ pub const LiveTurnSpec = struct {
     /// OS sandbox of the agent CLI for this turn (set by runLiveTurnThread, not owned).
     sandbox: ?*agent_sandbox.Sandbox = null,
 
+    pub const Input = struct {
+        thread_id: []const u8,
+        run_id: []const u8,
+        writer_id: []const u8,
+        epoch: u64,
+        runtime: []const u8,
+        model: []const u8 = "",
+        effort: []const u8 = "",
+        permission_mode: []const u8 = "",
+        service_tier: []const u8 = "",
+        role: []const u8 = "",
+        provider_id: []const u8 = "",
+        cwd: []const u8 = "",
+        project_path: []const u8 = "",
+        workspace_token: []const u8 = "",
+        prompt: []const u8,
+        user_offset: usize = 0,
+        attachments: []const core.OwnedAttachment = &.{},
+        created_at: []const u8,
+        started_at: []const u8,
+        branch: bool = false,
+    };
+
+    /// Copy the complete turn before publishing its writer lease. The actor
+    /// can release every borrowed input as soon as this call returns.
+    pub fn create(a: Allocator, in: Input) !*LiveTurnSpec {
+        const spec = try a.create(LiveTurnSpec);
+        errdefer a.destroy(spec);
+        spec.* = std.mem.zeroInit(LiveTurnSpec, .{
+            .epoch = in.epoch,
+            .user_offset = in.user_offset,
+            .branch = in.branch,
+        });
+        errdefer spec.deinit(a);
+        inline for (@typeInfo(Input).@"struct".field_names, @typeInfo(Input).@"struct".field_types) |name, T| {
+            if (T == []const u8) @field(spec, name) = try a.dupe(u8, @field(in, name));
+        }
+        if (in.attachments.len > 0) {
+            const owned = try a.alloc(core.OwnedAttachment, in.attachments.len);
+            var filled: usize = 0;
+            errdefer {
+                for (owned[0..filled]) |*att| att.deinit(a);
+                a.free(owned);
+            }
+            for (in.attachments, owned) |att, *dst| {
+                dst.* = try core.OwnedAttachment.dupeFromProtocol(a, .{
+                    .id = att.id,
+                    .name = att.name,
+                    .path = att.path,
+                    .mimeType = att.mime_type,
+                    .sizeBytes = att.size_bytes,
+                });
+                filled += 1;
+            }
+            spec.attachments = owned;
+        }
+        return spec;
+    }
+
+    pub fn destroy(self: *LiveTurnSpec, a: Allocator) void {
+        self.deinit(a);
+        a.destroy(self);
+    }
+
     pub fn deinit(self: *LiveTurnSpec, a: Allocator) void {
         a.free(self.thread_id);
         a.free(self.run_id);
@@ -110,6 +175,7 @@ pub const LiveTurnSpec = struct {
         if (self.role.len > 0) a.free(self.role);
         a.free(self.provider_id);
         a.free(self.cwd);
+        a.free(self.project_path);
         a.free(self.workspace_token);
         a.free(self.build_cache);
         a.free(self.prompt);
@@ -119,6 +185,36 @@ pub const LiveTurnSpec = struct {
         a.free(self.started_at);
     }
 };
+
+test "turn creation owns its input and rolls back each partial allocation" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var path = "file.txt".*;
+            var id = "test".*;
+            const att: core.OwnedAttachment = .{ .id = &id, .name = &path, .path = &path, .mime_type = &id, .size_bytes = 9 };
+            const spec = try LiveTurnSpec.create(a, .{
+                .thread_id = &id,
+                .run_id = "run",
+                .writer_id = "writer",
+                .epoch = 3,
+                .runtime = "codex",
+                .cwd = "tree",
+                .project_path = "project",
+                .prompt = "ask",
+                .attachments = &.{ att, att },
+                .created_at = "start",
+                .started_at = "start",
+            });
+            defer spec.destroy(a);
+            path[0] = 'X';
+            id[0] = 'X';
+            try std.testing.expectEqualStrings("test", spec.thread_id);
+            try std.testing.expectEqualStrings("project", spec.project_path);
+            try std.testing.expectEqualStrings("file.txt", spec.attachments[1].path);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
 
 pub fn formatIsoNowAlloc(a: Allocator) ![]u8 {
     var buf: [32]u8 = undefined;
@@ -5401,8 +5497,7 @@ pub fn runLiveTurnThread(daemon: *Daemon, spec: *LiveTurnSpec) void {
 fn runLiveTurnWithWatchdog(daemon: *Daemon, spec: *LiveTurnSpec, watchdog_config: ?turn_watchdog.WatchdogConfig) void {
     const a = daemon.allocator;
     defer {
-        spec.deinit(a);
-        a.destroy(spec);
+        spec.destroy(a);
         _ = daemon.active_runs.fetchSub(1, .acq_rel);
     }
 
