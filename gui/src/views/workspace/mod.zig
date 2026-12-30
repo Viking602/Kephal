@@ -556,7 +556,7 @@ fn paintLauncher(c: *w.UiContext, r: w.Rect, s: *WorkspaceState) !void {
     const highlight = try c.slidingHighlight(w.childId(launcher_menu_id, 99), hover_rect, c.focus_visible);
     if (highlight.alpha > 0) {
         const hl_r = w.rect(x + highlight.r.x, y + highlight.r.y, highlight.r.w, highlight.r.h);
-        try ui.glass.paintGlassRowHighlight(c, hl_r, 11, 0, highlight.alpha);
+        try ui.glass.paintGlassRowHighlight(c, hl_r, 8, 0, highlight.alpha);
     }
     for (entries, 0..) |entry, i| {
         const row = w.rect(x, y, width, 54);
@@ -1054,8 +1054,8 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
     try c.box(hdr, 0, ui.theme.withAlpha(p.toolbar, ui.theme.glassTint(0.44, p.glass_level)));
     try c.divider(w.rect(hdr.x, hdr.bottom() - 1, hdr.w, 1));
     const title = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ tr(lang, "Handoffs", "移交"), state.tasks.len });
-    try c.labelWeight(w.rect(hdr.x + 12, hdr.y, hdr.w - 138, hdr.h), title, 12, w.numericWeight(560), p.text_muted, false);
-    const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 118, hdr.y + 6, 108, 26), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });
+    try c.labelStyled(w.rect(hdr.x + 12, hdr.y, hdr.w - 138, hdr.h), title, .{ .px = 12, .weight = w.numericWeight(560), .color = p.text_muted, .tnum = true, .ellipsis = true });
+    const action = try w.button(c, w.childId(tabs_id, 44), w.rect(hdr.right() - 118, hdr.y + 5, 108, 28), .{ .label = tr(lang, "Delegate task", "委派任务"), .variant = .secondary, .disabled = state.delegate_task == null });
     if (action.clicked) if (state.delegate_task) |delegate| delegate(state.sink.context);
 
     const body = w.rect(r.x, hdr.bottom(), r.w, @max(0, r.bottom() - hdr.bottom()));
@@ -1107,20 +1107,20 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
         info_layout.line_height = 17.0 * c.scale;
         const info_lines = @min(@max(1, info_layout.lines.items.len), 4);
         const info_h: f32 = ui.scene.number(info_lines) * 17.0 + 4;
-        const card_h: f32 = 114 + info_h + findings_h;
+        const card_h: f32 = 116 + info_h + findings_h;
         const card = w.rect(inner.x, y, inner.w, card_h);
         if (!card.intersect(body).isEmpty()) {
             const st_idx = protocol.taskPipelineStage(task.State);
             const is_blocked = std.ascii.eqlIgnoreCase(task.State, "blocked") or std.ascii.eqlIgnoreCase(task.State, "reconcile");
             const is_done = std.ascii.eqlIgnoreCase(task.State, "accepted") or std.ascii.eqlIgnoreCase(task.State, "ready");
             const border_col = if (is_done) ui.theme.withAlpha(p.success, 0.45) else if (is_blocked) ui.theme.withAlpha(p.warning, 0.45) else ui.glass.glassCardBorder(p);
-            try c.border(card, 11, ui.glass.glassCardFill(p), border_col, 1);
+            try c.border(card, 12, ui.glass.glassCardFill(p), border_col, 1);
 
             // Title row + Attempt + State pill
             const tile_tone: w.Tone = if (is_done) .success else if (is_blocked) .warning else .accent;
             const tile_ink = if (is_done) p.success else if (is_blocked) p.warning else p.accent;
             const tile_bg = if (is_done) p.success_surface else if (is_blocked) p.warning_surface else p.accent_surface;
-            try c.border(w.rect(card.x + 10, card.y + 10, 24, 24), 7, tile_bg, ui.theme.withAlpha(tile_ink, 0.30), 1);
+            try c.border(w.rect(card.x + 10, card.y + 10, 24, 24), 6, tile_bg, ui.theme.withAlpha(tile_ink, 0.30), 1);
             try c.icon(.bot, w.rect(card.x + 15.75, card.y + 15.75, 12.5, 12.5), tile_ink);
             try c.labelWeight(w.rect(card.x + 42, card.y + 10, @max(0, card.w - 205), 22), if (task.Title.len > 0) task.Title else task.ID, 13.5, .semibold, p.text, false);
             var att_buf: [32]u8 = undefined;
@@ -1163,7 +1163,7 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
             if (findings.len > 0) {
                 const verdict_txt = if (linked_review) |rev| rev.Verdict.decision else "";
                 const rev_hdr = try std.fmt.allocPrint(c.temp(), "{s} ({d}) {s}", .{ tr(lang, "Review Findings", "审查发现"), findings.len, verdict_txt });
-                try c.labelWeight(w.rect(card.x + 12, ay, card.w - 24, 20), rev_hdr, 11.5, .medium, p.warning, false);
+                try c.labelStyled(w.rect(card.x + 12, ay, card.w - 24, 20), rev_hdr, .{ .px = 11.5, .weight = .medium, .color = p.warning, .tnum = true, .ellipsis = true });
                 ay += 22;
                 for (findings[0..@min(findings.len, 6)], 0..) |fnd, fi| {
                     const fr = w.rect(card.x + 12, ay, card.w - 24, 22);
@@ -1171,7 +1171,7 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
                     const loc_w = @min(160, ui.scene.number(loc.len) * 6.5 + 14);
                     const fid = w.childId(std.hash.Wyhash.hash(ti, "ws.finding"), fi);
                     const fhit = try c.control(fid, w.rect(fr.x, fr.y, loc_w, 20), fnd.file.len > 0);
-                    try c.box(w.rect(fr.x, fr.y, loc_w, 20), 5, if (fhit.hovered) p.accent_surface else p.surface);
+                    try c.box(w.rect(fr.x, fr.y, loc_w, 20), 6, if (fhit.hovered) p.accent_surface else p.surface);
                     try c.labelStyled(w.rect(fr.x + 5, fr.y, loc_w - 10, 20), loc, .{ .px = 11, .mono = true, .color = p.accent });
                     if (fhit.clicked and fnd.file.len > 0) {
                         state.sink.emit(.{ .open_file_line = .{ .path = fnd.file, .line = fnd.line } });
@@ -1183,32 +1183,37 @@ fn paintHandoffsPanel(c: *w.UiContext, r: w.Rect, state: *WorkspaceState) !void 
 
             // Action strip
             var bx = card.x + 10;
-            const act_y = card.bottom() - 34;
+            const act_y = card.bottom() - 36;
+            const btn_h: f32 = w.ControlMetrics.compact;
+            const btn_gap: f32 = w.ControlMetrics.glass_gap;
             const is_ready = std.ascii.eqlIgnoreCase(task.State, "ready");
             const is_reviewing = std.ascii.eqlIgnoreCase(task.State, "reviewing");
-            if (is_ready) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.accept"), ti), w.rect(bx, act_y, 82, 26), .{ .variant = .primary, .label = tr(lang, "Accept", "接受") })).clicked)
+            const can_cancel = !std.ascii.eqlIgnoreCase(task.State, "accepted") and !std.ascii.eqlIgnoreCase(task.State, "cancelled");
+            const cancel_r = w.rect(card.right() - 78, act_y, 68, btn_h);
+            const strip_max = if (can_cancel) cancel_r.x - btn_gap else card.right() - 10;
+            if (is_ready and bx + 82 <= strip_max) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.accept"), ti), w.rect(bx, act_y, 82, btn_h), .{ .variant = .primary, .label = tr(lang, "Accept", "接受") })).clicked)
                     state.sink.emit(.{ .task_accept = task.ID });
-                bx += 88;
+                bx += 82 + btn_gap;
             }
-            if (is_ready or is_reviewing) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.revise"), ti), w.rect(bx, act_y, 98, 26), .{ .variant = .secondary, .label = tr(lang, "Revise", "请求修改") })).clicked)
+            if ((is_ready or is_reviewing) and bx + 98 <= strip_max) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.revise"), ti), w.rect(bx, act_y, 98, btn_h), .{ .variant = .secondary, .label = tr(lang, "Revise", "请求修改") })).clicked)
                     state.sink.emit(.{ .task_request_revision = task.ID });
-                bx += 104;
+                bx += 98 + btn_gap;
             }
             const rev_id = if (task.ReviewID.len > 0) task.ReviewID else if (linked_review) |rev| rev.ID else "";
-            if (rev_id.len > 0) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.review"), ti), w.rect(bx, act_y, 96, 26), .{ .variant = .subtle, .label = tr(lang, "View review", "查看审查") })).clicked)
+            if (rev_id.len > 0 and bx + 96 <= strip_max) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.review"), ti), w.rect(bx, act_y, 96, btn_h), .{ .variant = .subtle, .label = tr(lang, "View review", "查看审查") })).clicked)
                     state.sink.emit(.{ .task_open_review = rev_id });
-                bx += 102;
+                bx += 96 + btn_gap;
             }
-            if (task.WorkerThreadID.len > 0) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.worker"), ti), w.rect(bx, act_y, 88, 26), .{ .variant = .subtle, .label = tr(lang, "Worker", "查看执行") })).clicked)
+            if (task.WorkerThreadID.len > 0 and bx + 88 <= strip_max) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.worker"), ti), w.rect(bx, act_y, 88, btn_h), .{ .variant = .subtle, .label = tr(lang, "Worker", "查看执行") })).clicked)
                     state.sink.emit(.{ .task_open_worker = task.WorkerThreadID });
-                bx += 94;
+                bx += 88 + btn_gap;
             }
-            if (!std.ascii.eqlIgnoreCase(task.State, "accepted") and !std.ascii.eqlIgnoreCase(task.State, "cancelled")) {
-                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.cancel"), ti), w.rect(card.right() - 78, act_y, 68, 26), .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked)
+            if (can_cancel) {
+                if ((try w.button(c, w.childId(std.hash.Wyhash.hash(0, "ws.task.cancel"), ti), cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked)
                     state.sink.emit(.{ .task_cancel = task.ID });
             }
         }
