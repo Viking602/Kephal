@@ -418,7 +418,12 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
     const pct = summary(f);
     const label = s.tr("Quota", "配额速览");
     const tw = try b.textWidth(c, label, 11.5, .medium);
-    const width = 38 + tw + @as(f32, if (pct != null) 78 else 0);
+    const pct_label = if (pct) |value| try std.fmt.allocPrint(c.temp(), "{d:.0}%", .{@round(value)}) else "";
+    const pct_w = if (pct != null) @max(try b.tnumWidth(c, "99%", 11.5, .semibold), try b.tnumWidth(c, pct_label, 11.5, .semibold)) else 0;
+    const width = if (pct != null)
+        10 + 12 + 6 + tw + 8 + 36 + 8 + pct_w + 10
+    else
+        10 + 12 + 6 + tw + 10;
     const r = rect(right - width, y, width, 28);
     const hit = try c.control(b.id("hud.open"), r, true);
     if (hit.clicked) {
@@ -449,8 +454,9 @@ pub fn headerPill(f: *b.Frame, right: f32, y: f32) !b.R {
         try c.labelWeight(rect(r.x + 28, y, tw + 1, 28), label, 11.5, .medium, c.palette.text, false);
         if (pct) |value| {
             const ink = if (value <= 20) health(c, value) else cols.bar;
-            try fuel(c, rect(r.x + 35 + tw, y + 11.75, 36, 4.5), try headerFuel(c, value), ink, cols.track);
-            try percent(c, rect(r.right() - 44, y, 34, 28), value, if (value <= 20) ink else c.palette.text);
+            const fuel_x = r.x + 28 + tw + 8;
+            try fuel(c, rect(fuel_x, y + 11.75, 36, 4.5), try headerFuel(c, value), ink, cols.track);
+            try numericLabel(c, rect(fuel_x + 36 + 8, y, pct_w + 1, 28), pct_label, 11.5, .semibold, if (value <= 20) ink else c.palette.text, true);
         }
     }
     if (hit.hovered and !s.quota_open and !hit.focused) {

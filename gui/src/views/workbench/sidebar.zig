@@ -736,9 +736,9 @@ fn paintThreadGlideIfNeeded(f: *b.Frame) !void {
                 if (clipped.isEmpty()) return;
                 try c.scene.pushClip(c.pixels(clipped), 0);
                 defer c.scene.popClip() catch unreachable;
-                try lens.paint(c, paint_r, 8.5, paint_op);
+                try lens.paint(c, paint_r, 8, paint_op);
             } else {
-                try lens.paint(c, paint_r, 8.5, paint_op);
+                try lens.paint(c, paint_r, 8, paint_op);
             }
             s.sel_lens_start = c.scene.items.items.len;
         }
@@ -1260,7 +1260,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, entry: RowEntry, r: b.R) !void {
                 return;
             }
             const is_ws = project.isWorkspace();
-            const trailing_w: f32 = if (is_ws) 56 else 30;
+            const trailing_w: f32 = if (is_ws) 60 else 30;
             // Project header h=32, r=8: .folder_open/.folder (or .layers for Workspace), 13.5px medium name,
             // inline monospace branch / folder count, trailing edit (for Workspace) + SquarePen new-session button.
             const hdr_r = rect(tile.x, tile.y, @max(0, tile.w - trailing_w), tile.h);
@@ -1341,11 +1341,11 @@ fn paintRowContent(c: *b.C, f: *b.Frame, entry: RowEntry, r: b.R) !void {
 
             if (is_ws) {
                 const edit_key = w.childId(key, 2);
-                const edit_r = rect(tile.right() - 56, tile.y + (tile.h - 28) / 2, 26, 28);
+                const edit_r = rect(tile.right() - 58, tile.y + (tile.h - 28) / 2, 28, 28);
                 const ed_btn = try c.control(edit_key, edit_r, true);
-                if (ed_btn.hovered or ed_btn.focused) try c.box(edit_r, 7, c.palette.sidebar_row_hover);
+                if (ed_btn.hovered or ed_btn.focused) try c.box(edit_r, 8, c.palette.sidebar_row_hover);
                 const ed_ink = if (ed_btn.hovered or ed_btn.focused) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.7);
-                try c.icon(.settings, rect(edit_r.x + 6, edit_r.y + 7, 13.5, 13.5), ed_ink);
+                try c.icon(.settings, rect(edit_r.x + (edit_r.w - 13.5) / 2, edit_r.y + (edit_r.h - 13.5) / 2, 13.5, 13.5), ed_ink);
                 if (ed_btn.hovered) {
                     const elapsed = c.now - c.hover_since;
                     if (elapsed >= 0.5) try w.tooltip(c, edit_r, f.s.tr("Manage workspace", "管理工作空间")) else c.scheduleWake(0.5 - elapsed);
@@ -1358,7 +1358,7 @@ fn paintRowContent(c: *b.C, f: *b.Frame, entry: RowEntry, r: b.R) !void {
             const add_key = w.childId(key, 1);
             const add = rect(tile.right() - 28, tile.y + (tile.h - 28) / 2, 28, 28);
             const pen = try c.control(add_key, add, true);
-            if (pen.hovered or pen.focused) try c.box(add, 7, c.palette.sidebar_row_hover);
+            if (pen.hovered or pen.focused) try c.box(add, 8, c.palette.sidebar_row_hover);
             const pen_ink = if (pen.hovered or pen.focused) c.palette.text else b.ui.theme.withAlpha(c.palette.text_subtle, 0.75);
             try c.icon(.square_pen, rect(add.x + 7, add.y + 7, 14, 14), pen_ink);
             if (pen.hovered) {
@@ -1384,9 +1384,9 @@ fn paintRowContent(c: *b.C, f: *b.Frame, entry: RowEntry, r: b.R) !void {
             };
             const selected = entry.selected(f);
             if (selected) {
-                if (!s.sel_pill_painted) try b.ui.glass.paintLiquidActivePill(c, tile, 8.5, 1);
+                if (!s.sel_pill_painted) try b.ui.glass.paintLiquidActivePill(c, tile, 8, 1);
             } else if (v.hovered and !s.sel_scrub.active()) {
-                try c.box(tile, 8.5, c.palette.sidebar_row_hover);
+                try c.box(tile, 8, c.palette.sidebar_row_hover);
             }
             const run: ?b.p.Run = if (device) |dev| blk: {
                 const remote = dev.threads[i];
@@ -1508,7 +1508,7 @@ fn renameContent(c: *b.C, r: b.R) !void {
     const f = b.Frame.get(c);
     const s = &f.s.side;
     const edit = try w.textInput(c, b.id("rename.input"), rect(r.x + 8, r.y + 8, r.w - 16, 32), &s.rename, .{});
-    const ok = (try w.button(c, b.id("rename.save"), rect(r.right() - 98, r.y + 47, 90, 30), .{ .label = f.s.tr("Rename", "重命名"), .variant = .primary })).clicked;
+    const ok = (try w.button(c, b.id("rename.save"), rect(r.right() - 98, r.y + 48, 90, 32), .{ .label = f.s.tr("Rename", "重命名"), .variant = .primary })).clicked;
     if (edit.submitted or ok) {
         const title = std.mem.trim(u8, s.rename.text(), " \t\r\n");
         if (title.len == 0) return;
@@ -1887,10 +1887,11 @@ fn flatRow(f: *b.Frame, id: u64, r: b.R, icon: w.IconId, label: []const u8, acti
     const active_t = try c.tween(w.childId(id, 776), if (active) 1.0 else 0.0, 0.16, .softEase);
     const hover_t = try c.tween(w.childId(id, 777), if (!active and (v.hovered or v.focused)) 1.0 else 0.0, 0.14, .softEase);
     if (active_t > 0.005) {
-        try c.box(r, 8.5, b.ui.theme.withAlpha(c.palette.sidebar_row_selected, c.palette.sidebar_row_selected[3] * active_t));
+        try c.box(r, 8, b.ui.theme.withAlpha(c.palette.sidebar_row_selected, c.palette.sidebar_row_selected[3] * active_t));
     } else if (hover_t > 0.005) {
-        try c.box(r, 8.5, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * hover_t));
+        try c.box(r, 8, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, c.palette.sidebar_row_hover[3] * hover_t));
     }
+    try c.focusRing(v.focused, r, 8);
     const compact = r.w < 90;
     const ix = if (label.len == 0) r.x + (r.w - 15.5) / 2 else r.x + (if (compact) @as(f32, 4) else 10);
     const text_x = ix + (if (compact) @as(f32, 21) else 25.5);
@@ -1929,8 +1930,8 @@ fn companionRow(c: *b.C, index: usize, area: b.R) !void {
     const key = b.keyId(b.id("side.bot"), item.id);
     const hit = try c.control(key, r, true);
     const hot = try c.tween(w.childId(key, 777), if (hit.pressed or active) 1 else if (hit.hovered) 0.5 else 0, 0.15, .softEase);
-    if (hot > 0) try c.box(r, 9, if (hot <= 0.5) b.ui.theme.mix(@splat(0), c.palette.sidebar_row_hover, hot * 2) else b.ui.theme.mix(c.palette.sidebar_row_hover, c.palette.sidebar_row_selected, hot * 2 - 1));
-    if (hit.focused and c.focus_visible) try c.border(r, 9, @splat(0), c.palette.focus, 1.5);
+    if (hot > 0) try c.box(r, 8, if (hot <= 0.5) b.ui.theme.mix(@splat(0), c.palette.sidebar_row_hover, hot * 2) else b.ui.theme.mix(c.palette.sidebar_row_hover, c.palette.sidebar_row_selected, hot * 2 - 1));
+    try c.focusRing(hit.focused, r, 8);
     const avatar = rect(r.x + 7, r.y + 8, 32, 32);
     try b.bot.avatar(f, avatar, item);
     const x = avatar.right() + 9;
@@ -1955,24 +1956,24 @@ fn companionSection(f: *b.Frame, area: b.R, y: f32) !f32 {
     const c = f.c;
     const s = &f.s.side;
     const count = f.s.bots.state.bots.len;
-    const head = rect(area.x + 12, y + 3, area.w - 52, 26);
+    const head = rect(area.x + 10, y + 3, @max(0, area.w - 56), 28);
     const hit = try c.control(b.id("side.companions"), head, true);
     const hover = try c.tween(b.id("side.companions.hover"), if (hit.pressed) 1 else if (hit.hovered) 0.7 else 0, 0.15, .softEase);
-    if (hover > 0) try c.box(head, 7, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, hover * c.palette.sidebar_row_hover[3]));
-    if (hit.focused and c.focus_visible) try c.border(head, 7, @splat(0), c.palette.focus, 1.5);
+    if (hover > 0) try c.box(head, 8, b.ui.theme.withAlpha(c.palette.sidebar_row_hover, hover * c.palette.sidebar_row_hover[3]));
+    try c.focusRing(hit.focused, head, 8);
     const label = if (count == 0) f.s.tr("New bot", "新建 Bot") else f.s.tr("Assistants", "助手");
     const expansion = try c.tweenInteractive(b.id("side.companions.show"), if (s.companions_closed) 0 else 1, 0.20, .softEase);
-    const mark = rect(head.x + 4, head.y + 6, 14, 14);
+    const mark = rect(head.x + 10, head.y + (head.h - 14) / 2, 14, 14);
     if (count == 0) try c.icon(.bot, mark, b.ui.theme.mix(c.palette.icon_muted, c.palette.accent, hover)) else try b.live_shimmer.paintChevron(c, mark, expansion);
-    try c.labelWeight(rect(head.x + 23, head.y, head.w - 23, head.h), label, 12.5, .medium, c.palette.text_muted, false);
+    try c.labelWeight(rect(head.x + 30, head.y, @max(0, head.w - 30), head.h), label, 12.5, .medium, c.palette.text_muted, false);
     if (hit.clicked) {
         if (count == 0) try f.emit(.{ .bot_panel = .create }) else s.companions_closed = !s.companions_closed;
         c.requestFrame();
     }
-    if (try b.bot.panelButton(c, b.id("side.bot.new"), rect(area.right() - 38, y + 2, 28, 28), .plus, f.s.tr("New bot", "新建 Bot"))) try f.emit(.{ .bot_panel = .create });
+    if (try b.bot.panelButton(c, b.id("side.bot.new"), rect(area.right() - 38, y + 3, 28, 28), .plus, f.s.tr("New bot", "新建 Bot"))) try f.emit(.{ .bot_panel = .create });
     const h: f32 = expansion * @min(50 * b.num(count), std.math.clamp(@floor((area.h - 380) / 50) * 50, 50, if (f.s.bot_active) @as(f32, 400) else 200));
-    if (h > 0) try w.virtualListView(c, b.id("side.companions.list"), rect(area.x + 9, y + 32, area.w - 14, h), &s.companions, count, companionRow);
-    return y + 34 + h;
+    if (h > 0) try w.virtualListView(c, b.id("side.companions.list"), rect(area.x + 10, y + 34, @max(0, area.w - 16), h), &s.companions, count, companionRow);
+    return y + 36 + h;
 }
 
 pub const CliCounts = struct {
@@ -2080,6 +2081,7 @@ fn threadList(f: *b.Frame, r: b.R) !void {
                     c.hovered = saved_hover;
                 };
                 try w.virtualListViewWithOptions(c, list_id, r, &f.s.cli_tab_list, f.s.side.cli_rows.items.len, cliRow, .{
+                    // Read row heights only after the list has bound this frame's tabs and DAG rows.
                     .before_paint = b.cli_stage.prepareTabGlide,
                     .out_rows_end = &rows_end,
                     .out_paint_rect = &paint_rect,
@@ -2411,9 +2413,9 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     };
     var y = start_y + 4;
 
-    // Shared searchable project scope strip (h=30, r=9, frosted liquid glass) + matching 30×30 Add project button
+    // Shared searchable project scope strip (h=30, capsule, frosted liquid glass) + matching 30×30 Add project button (8 DIP gap)
     if (active_projects > 0 or f.s.surface == .desktop) {
-        const trigger_r = rect(area.x + 10, y, @max(0, area.w - 56), 30);
+        const trigger_r = rect(area.x + 10, y, @max(0, area.w - 58), 30);
         s.scope_anchor = trigger_r;
         const hit = try c.control(b.id("side.scope.open"), trigger_r, true);
         const filtered = s.project_filter_ids.count() > 0;
@@ -2495,11 +2497,11 @@ fn paintScopeAndFilterBar(f: *b.Frame, area: b.R, start_y: f32) !f32 {
     // a single unified header row rendered below instead of stacking two rows.
     if (f.s.surface.usesSessions()) return y;
 
-    // Desktop chat mode: render "In progress · N" & borderless "Running only" toggle (h=24, r=7)
-    const bar = rect(area.x + 12, y, area.w - 22, 24);
+    // Desktop chat mode: render "In progress · N" & borderless "Running only" toggle aligned with sidebar axis
+    const bar = rect(area.x + 10, y, @max(0, area.w - 20), 24);
     const count_lbl = try std.fmt.allocPrint(c.temp(), "{s} · {d}", .{ f.s.tr("In progress", "进行中"), live_count });
     const toggle_x = try runningOnlyToggle(f, bar.right(), bar.y, bar.w * 0.56);
-    var cnt_x = bar.x + 2;
+    var cnt_x = bar.x + 10;
     if (live_count > 0) {
         try c.box(rect(cnt_x, bar.y + 9, 6, 6), 3, c.palette.marker);
         cnt_x += 12;
@@ -2936,7 +2938,7 @@ pub fn paint(f: *b.Frame, r: b.R) !f32 {
                 else => {},
             }
         }
-        _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 84 }, &s.renaming, renameContent);
+        _ = try w.popover(c, b.id("rename.pop"), s.anchor, .{ .w = 260, .h = 88 }, &s.renaming, renameContent);
         const arch_w = @min(@as(f32, 412), @max(260, c.viewport.w - 24));
         const arch_r = rect(c.viewport.x + (c.viewport.w - arch_w) / 2, c.viewport.y + (c.viewport.h - 164) / 2, arch_w, 164);
         _ = try w.glassModal(c, c.viewport, arch_r, .{
@@ -2973,16 +2975,16 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
     var y = area.y + 10;
 
     const nav_first = c.scene.items.items.len;
-    // Right controls: Back / Forward history (when history > 1) + Sidebar collapse toggle (.panel_left_close 32×32 r=8.5)
+    // Right controls: Back / Forward history (when history > 1) + Sidebar collapse toggle (uniform 28×28 circles)
     var right_edge = area.right() - 10;
-    const toggle = rect(right_edge - 32, y + 1, 32, 32);
+    const toggle = rect(right_edge - 28, y + 3, 28, 28);
     // The terminal sidebar opens in the same frame as the title bar "Show sidebar" click, so its
     // collapse button needs its own id: a shared id would read that click as a collapse.
     if ((try utilityIconButton(c, if (term) b.id("side.collapse") else b.id("sidebar.toggle"), toggle, .panel_left_close, false, f.s.tr("Collapse sidebar", "收起侧栏"))).clicked) {
         if (term) s.terminal_open = false else s.mode = .rail;
         c.requestFrame();
     }
-    right_edge = toggle.x - 2;
+    right_edge = toggle.x - 4;
     if (chrome.thread_list and s.nav_history.items.len > 1 and width >= 220) {
         const fwd_r = rect(right_edge - 28, y + 3, 28, 28);
         if ((try w.iconButton(c, b.id("side.nav.forward"), fwd_r, .arrow_right, .{ .disabled = !s.canGoForward(), .tooltip = f.s.tr("Forward", "前进") })).clicked and s.canGoForward()) {
@@ -2992,7 +2994,7 @@ fn paintShelf(f: *b.Frame, area: b.R) !void {
             try f.emit(.nav_forward);
             try f.emit(.{ .select_thread = .{ .project = try c.temp().dupe(u8, dest.project), .thread = try c.temp().dupe(u8, dest.thread) } });
         }
-        const back_r = rect(fwd_r.x - 30, y + 3, 28, 28);
+        const back_r = rect(fwd_r.x - 32, y + 3, 28, 28);
         if ((try w.iconButton(c, b.id("side.nav.back"), back_r, .arrow_left, .{ .disabled = !s.canGoBack(), .tooltip = f.s.tr("Back", "后退") })).clicked and s.canGoBack()) {
             s.nav_index -= 1;
             const dest = s.nav_history.items[s.nav_index];
@@ -3648,6 +3650,33 @@ test "sidebar CLI session counts separate running agents from plain shells and f
     try t.expect(!isAgentCliTab(tabs[0]));
     try t.expect(isAgentCliTab(tabs[1]));
     try t.expect(isAgentCliTab(tabs[2]));
+}
+
+test "CLI sidebar paints the first shell and newly added tabs on their first frame" {
+    const t = std.testing;
+    const c = try b.C.init(t.allocator, null);
+    defer c.deinit();
+    var store = try b.Store.init(t.allocator, "cli-tabs");
+    defer store.deinit();
+    var state = try b.WorkbenchState.init(t.allocator);
+    defer state.deinit();
+    state.surface = .cli;
+    const tabs = [_]b.CliTab{
+        .{ .block_id = "vpty-1", .live = true },
+        .{ .block_id = "vpty-2", .live = true },
+    };
+    for ([_]usize{ 0, 1, 2, 1 }, 0..) |count, i| {
+        state.cli_tabs = tabs[0..count];
+        state.active_cli_block = if (count == 0) "" else tabs[count - 1].block_id;
+        try c.beginFrame(320, 400, 1, @floatFromInt(i + 1));
+        var frame = b.Frame{ .c = c, .s = &state, .store = &store, .snap = .{} };
+        c.user_data = &frame;
+        defer c.user_data = null;
+        try threadList(&frame, rect(0, 0, 320, 400));
+        _ = try c.finishFrame(false);
+        try t.expectEqual(count, state.cli_tab_list.itemCount());
+        if (count > 0) try t.expectEqual(@as(?usize, count - 1), state.side.cli_glide_row_index);
+    }
 }
 
 test "sidebar thread list supports press-hold lift, vertical drag scrub commit, cancel outside, and 0 FPS settle" {

@@ -123,7 +123,7 @@ fn roleLabel(f: *b.Frame, proc: pm.ProcessInfo) []const u8 {
 
 /// Compact 26x26 titlebar icon button opening the on-demand Runtime Monitor popover.
 pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
-    if (edge.* - 28 - 6 < min_x) {
+    if (edge.* - 28 - w.ControlMetrics.glass_gap < min_x) {
         f.s.monitor.anchor = .{};
         return;
     }
@@ -179,7 +179,7 @@ pub fn headerButton(f: *b.Frame, edge: *f32, min_x: f32, bar_y: f32) !void {
         // popover() releases the sample when the transition unmounts.
         c.requestFrame();
     }
-    edge.* = r.x - 6;
+    edge.* = r.x - w.ControlMetrics.glass_gap;
 }
 
 fn metricTile(c: *b.C, r: b.R, label: []const u8, value: []const u8, ink: Color) !void {

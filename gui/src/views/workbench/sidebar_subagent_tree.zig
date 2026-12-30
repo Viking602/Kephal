@@ -313,13 +313,13 @@ pub fn syncActiveNativeCache(f: *b.Frame, tree: *TreeState) !void {
             const label = b.fallback(cleanLabel(data.name), b.fallback(cleanLabel(data.role), tools.preview(data.prompt)));
             const rt = b.fallback(data.runtime, f.thread.Runtime);
             const fallback_name = b.chat.assistantName(b.p.canonicalRuntimeId(rt)) orelse f.s.tr("Subagent", "子代理");
-            const is_codex_native = tools.nameIs(e.Title, "subAgentActivity") or tools.nameIs(e.Title, "collab:spawnAgent");
+            const is_native = agents.isNativeHistoryEntry(e);
             try collected.append(temp, .{
                 .key = key,
                 .parent_thread_id = tid,
                 .parent_title = parent_title,
                 .child_thread_id = data.thread_id,
-                .native_run_id = if (is_codex_native and agents.childThread(f, data.thread_id) == null) e.RunID else "",
+                .native_run_id = if (is_native and agents.childThread(f, data.thread_id) == null) e.RunID else "",
                 .entry_index = ei,
                 .runtime = rt,
                 .label = b.fallback(label, fallback_name),

@@ -805,7 +805,10 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
     // Align controls to the 42 DIP visible interior (below the 1px stage border and above the 1px divider).
     const bar = rect(r.x, r.y + 1, r.w, @max(@as(f32, 0), r.h - 2));
     if (s.mode != .chat) {
-        if ((try w.button(c, id("studio.back"), rect(bar.x + 6, bar.y + (bar.h - 30) / 2, 84, 30), .{ .label = s.tr("Chat", "对话"), .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
+        const back_lbl = s.tr("Chat", "对话");
+        const back_w = @ceil(42 + try textWidth(c, back_lbl, 12, weight(560)));
+        const back_r = rect(bar.x + 8, bar.y + (bar.h - w.ControlMetrics.compact) / 2, back_w, w.ControlMetrics.compact);
+        if ((try w.button(c, id("studio.back"), back_r, .{ .label = back_lbl, .leading = .arrow_left, .variant = .ghost })).clicked) try f.emit(.{ .switch_studio_mode = .chat });
         const label = switch (s.mode) {
             .board => s.tr("Task Board", "任务看板"),
             .dag => s.tr("DAG Studio", "DAG 编排"),
@@ -813,7 +816,7 @@ fn header(f: *Frame, r: R, live_glass: bool) !void {
             .models => s.tr("Models", "模型"),
             .chat => unreachable,
         };
-        try c.labelWeight(rect(bar.x + 98, bar.y, bar.w - 114, bar.h), label, 13, .medium, p_pal.text, false);
+        try c.labelWeight(rect(back_r.right() + 10, bar.y, @max(0, bar.right() - back_r.right() - 24), bar.h), label, 13, .medium, p_pal.text, false);
         return;
     }
     var needs_reconcile = s.machines.host == null and s.needs_reconcile;
