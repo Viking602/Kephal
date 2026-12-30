@@ -32,6 +32,53 @@ const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGPIPE: c_int = 13;
 
+// The original daemon owns the keeper, and only the keeper can prove the
+// program is still its child after the program gives up its controlling tty.
+// Block both requests in the keeper fork before reporting the program pid.
+// They remain pending across exec, even for a tab closed during startup.
+const Stop = struct {
+    var requests: std.atomic.Value(u8) = .init(0);
+
+    fn mask(how: u32) void {
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .USR1);
+        std.posix.sigaddset(&set, .USR2);
+        std.posix.sigprocmask(how, &set, null);
+    }
+
+    fn handle(sig: std.posix.SIG) callconv(.c) void {
+        _ = requests.fetchOr(if (sig == .USR2) 2 else 1, .monotonic);
+    }
+
+    fn listenForStop() void {
+        const act: std.posix.Sigaction = .{ .handler = .{ .handler = handle }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        std.posix.sigaction(.USR1, &act, null);
+        std.posix.sigaction(.USR2, &act, null);
+        mask(std.posix.SIG.UNBLOCK);
+    }
+};
+
+pub fn blockStopRequests() void {
+    Stop.mask(std.posix.SIG.BLOCK);
+}
+
+pub fn requestStop(keeper_pid: c_int, force: bool) void {
+    _ = std.c.kill(keeper_pid, if (force) .USR2 else .USR1);
+    if (force) _ = std.c.kill(keeper_pid, .CONT);
+}
+
+/// Call only after waitpid confirms a live direct child. A just-forked
+/// program may not have created its own process group yet.
+pub fn stopChild(pid: c_int, force: bool) void {
+    if (force) {
+        _ = std.c.kill(-pid, .KILL);
+        _ = std.c.kill(pid, .KILL);
+    } else {
+        if (std.c.kill(-pid, .HUP) != 0) _ = std.c.kill(pid, .HUP);
+        _ = std.c.kill(pid, .TERM);
+    }
+}
+
 const SockAddrUn = if (builtin.os.tag == .macos) extern struct {
     len: u8 = 0,
     family: u8 = 0,
@@ -120,6 +167,7 @@ pub fn main(args: anytype) u8 {
     _ = signal(SIGHUP, SIG_IGN);
     _ = signal(SIGINT, SIG_IGN);
     _ = signal(SIGPIPE, SIG_IGN);
+    Stop.listenForStop();
     _ = fcntl(master, F_SETFD, FD_CLOEXEC);
 
     var path_z: [256]u8 = @splat(0);
@@ -148,14 +196,18 @@ pub fn main(args: anytype) u8 {
     const hello = std.fmt.bufPrint(&hello_buf, "K1 {d}\n", .{pid}) catch unreachable;
     while (true) {
         var status: c_int = 0;
-        if (waitpid(pid, &status, WNOHANG) == pid) {
-            const code = exitCode(status);
+        const child = waitpid(pid, &status, WNOHANG);
+        if (child < 0 and std.c.errno(child) == .INTR) continue;
+        if (child != 0) {
+            const code = if (child == pid) exitCode(status) else 127;
             var line_buf: [16]u8 = undefined;
             const line = std.fmt.bufPrint(&line_buf, "X {d}\n", .{code}) catch unreachable;
             for (clients) |c| if (c >= 0) writeAll(c, line);
             if (lfd >= 0) _ = unlink(path_c);
             return code;
         }
+        const requests = Stop.requests.swap(0, .monotonic);
+        if (requests != 0) stopChild(pid, requests & 2 != 0);
         var fds: [1 + clients.len]PollFd = undefined;
         var n: usize = 0;
         if (lfd >= 0) {
@@ -166,7 +218,8 @@ pub fn main(args: anytype) u8 {
             fds[n] = .{ .fd = c, .events = POLLIN, .revents = 0 };
             n += 1;
         };
-        if (poll(&fds, n, 200) <= 0) continue;
+        // Check once promptly after signaling, then return to idle polling.
+        if (poll(&fds, n, if (requests != 0) 10 else 200) <= 0) continue;
         for (fds[0..n]) |p| {
             if (p.revents == 0) continue;
             if (p.fd == lfd) {

@@ -84,7 +84,6 @@ const unix_pty = if (!is_windows) struct {
     pub extern "c" fn ioctl(fd: c_int, req: c_ulong, ...) c_int;
     pub extern "c" fn waitpid(pid: std.c.pid_t, status: ?*c_int, options: c_int) std.c.pid_t;
     pub extern "c" fn tcgetsid(fd: c_int) std.c.pid_t;
-    pub extern "c" fn kill(pid: std.c.pid_t, sig: c_int) c_int;
     pub extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
     pub extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
@@ -708,7 +707,10 @@ pub const PtySession = struct {
                     _ = std.c.close(pp[1]);
                     break :pid 0; // the program: the child code below
                 }
-                if (g > 0) _ = std.c.write(pp[1], @ptrCast(&g), @sizeOf(std.c.pid_t));
+                keeper.blockStopRequests();
+                while (g > 0 and std.c.write(pp[1], @ptrCast(&g), @sizeOf(std.c.pid_t)) < 0) {
+                    if (std.c.errno(-1) != .INTR) break;
+                }
                 _ = std.c.close(pp[1]);
                 if (g < 0) std.c._exit(127);
                 _ = std.c.close(slave);
@@ -727,7 +729,7 @@ pub const PtySession = struct {
             keeper_pid = k;
             _ = std.c.close(pp[1]);
             var g: std.c.pid_t = -1;
-            const got = std.c.read(pp[0], @ptrCast(&g), @sizeOf(std.c.pid_t));
+            const got = std.posix.read(pp[0], std.mem.asBytes(&g)) catch 0;
             _ = std.c.close(pp[0]);
             if (got != @sizeOf(std.c.pid_t) or g <= 0) {
                 var st: c_int = 0;
@@ -1288,9 +1290,49 @@ pub const PtySession = struct {
         }
     }
 
+    const UnixStop = struct {
+        stage: enum { running, stopping, forcing, reaping } = .running,
+        deadline: i64 = 0,
+
+        // Only called after waitpid returned zero for our direct child, or
+        // while an adopted keeper's connection is still open.
+        fn advance(self: *UnixStop, session: *PtySession, now: i64) void {
+            switch (self.stage) {
+                .running => {},
+                .stopping => if (now < self.deadline and !session.force_stop.load(.acquire)) return,
+                .forcing => {
+                    if (now < self.deadline) return;
+                    // A stalled keeper must not pin a removed tab forever.
+                    if (session.keeper_pid > 0) _ = std.c.kill(session.keeper_pid, .KILL);
+                    self.stage = .reaping;
+                    return;
+                },
+                .reaping => return,
+            }
+            const force = self.stage == .stopping or session.force_stop.load(.acquire);
+            if (session.keeper_pid > 0) {
+                keeper.requestStop(session.keeper_pid, force);
+            } else if (session.keeper_sock >= 0) {
+                // We cannot waitpid either process after a daemon restart.
+                // Only target a program still associated with our terminal.
+                if (unix_pty.tcgetsid(session.master_fd) != session.child_pid) return;
+                _ = std.c.kill(-session.child_pid, if (force) .KILL else .HUP);
+                if (!force) _ = std.c.kill(session.child_pid, .TERM);
+            } else {
+                keeper.stopChild(session.child_pid, force);
+            }
+            if (!force) {
+                self.stage = .stopping;
+                self.deadline = now + 500;
+            } else if (session.keeper_pid > 0) {
+                self.stage = .forcing;
+                self.deadline = now + 3000;
+            } else self.stage = .reaping;
+        }
+    };
+
     // The reader is the sole owner of both signaling and waitpid. A child
     // cannot have its PID recycled between our nonblocking wait and kill.
-    // A keeper reaps its own program, so also check the terminal session ID.
     fn finishUnix(self: *PtySession) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         defer {
@@ -1302,8 +1344,7 @@ pub const PtySession = struct {
         }
         const waited = if (self.keeper_pid > 0) self.keeper_pid else self.child_pid;
         const keeper_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 3000;
-        var kill_at: ?i64 = null;
-        var killed = false;
+        var shutdown: UnixStop = .{};
         while (!self.detached.load(.acquire)) {
             if (self.keeper_sock >= 0) {
                 // A reclaimed keeper reports the exit code over its socket.
@@ -1331,22 +1372,8 @@ pub const PtySession = struct {
 
             // EOF may precede process exit. A later stop must still be able
             // to interrupt the wait, including when a descendant holds the tty.
-            if (!killed and self.closed.load(.acquire) and self.child_pid > 0 and
-                (!self.hasKeeper() or unix_pty.tcgetsid(self.master_fd) == self.child_pid))
-            {
-                const now = std.Io.Clock.awake.now(io).toMilliseconds();
-                if (self.force_stop.load(.acquire) or (kill_at != null and now >= kill_at.?)) {
-                    _ = unix_pty.kill(-self.child_pid, 9);
-                    if (!self.hasKeeper()) _ = unix_pty.kill(self.child_pid, 9);
-                    killed = true;
-                } else if (kill_at == null) {
-                    // A directly spawned child may not have called setsid yet.
-                    if (unix_pty.kill(-self.child_pid, 1) != 0 and !self.hasKeeper())
-                        _ = unix_pty.kill(self.child_pid, 1);
-                    _ = unix_pty.kill(self.child_pid, 15); // SIGTERM
-                    kill_at = now + 500;
-                }
-            }
+            if (self.closed.load(.acquire) and self.child_pid > 0)
+                shutdown.advance(self, std.Io.Clock.awake.now(io).toMilliseconds());
             if (self.keeper_sock < 0) io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
     }
@@ -4348,6 +4375,54 @@ test "CLI tab allocation failures leave no published session or outstanding work
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "closing a keeper tab reaps its program even after it drops the controlling tty" {
+    if (!keeper.supported) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    // Keep the socket name short even in a deeply nested checkout.
+    const data_dir = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(data_dir);
+    // On Linux use TIOCNOTTY when Python is available. On other hosts
+    // exercise the same escalation with a signal-resistant shell.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "resist.sh", .data =
+        \\trap '' HUP TERM
+        \\if [ "$(uname -s)" = Linux ] && command -v python3 >/dev/null; then
+        \\    exec python3 -I -S -c 'import fcntl, termios, time
+        \\fcntl.ioctl(0, termios.TIOCNOTTY)
+        \\print("RESISTING", flush=True)
+        \\time.sleep(8)'
+        \\fi
+        \\printf 'RESISTING'
+        \\exec sleep 8
+        \\
+    });
+    var mgr: PtyManager = .{ .allocator = a };
+    var running = true;
+    defer if (running) mgr.deinit();
+    mgr.enableKeepers(data_dir, @import("test_options").kephal_exe);
+    a.free(try mgr.saveConfigJsonAlloc(a,
+        \\{"shell":"custom","custom_shell_path":"/bin/sh","custom_shell_args":"resist.sh"}
+    ));
+    const id = try mgr.spawnCliTab("", dir, "shell", "", "");
+    defer a.free(id);
+    errdefer if (running) {
+        _ = mgr.closeCliTab(id);
+    };
+    const sess = mgr.retainCliSession(id) orelse return error.MissingCliSession;
+    defer sess.release();
+    try t.expect(sess.keeper_pid > 0);
+    try expectPtyOutput(sess, "RESISTING");
+    try t.expect(mgr.closeCliTab(id));
+    mgr.deinit();
+    running = false;
+    try t.expect(sess.exited.load(.acquire));
+    try t.expectEqual(137, sess.exit_code.load(.acquire));
 }
 
 test "reclaiming a CLI tab transfers keeper descriptors only after all allocations succeed" {
