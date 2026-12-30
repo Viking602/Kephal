@@ -263,6 +263,10 @@ pub const SpawnOptions = struct {
     /// socket path of the keeper.
     keeper_exe: []const u8 = "",
     keeper_sock: []const u8 = "",
+
+    fn isShell(self: *const SpawnOptions) bool {
+        return self.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(self.agent_kind, "shell");
+    }
 };
 
 pub const StreamDelta = struct {
@@ -421,7 +425,7 @@ pub const PtySession = struct {
     // A single input or VT reply may take several writes. Shutdown must
     // remain able to wake a blocked writer without acquiring this lock.
     write_mu: std.Io.Mutex = .init,
-    replies: ReplyWriter = .{},
+    writer: InputWriter = .{},
     win_hpc: if (is_windows) ?win_pty.HPCON else void = if (is_windows) null else {},
     win_in_write: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
     win_out_read: if (is_windows) ?win_pty.HANDLE else void = if (is_windows) null else {},
@@ -487,6 +491,7 @@ pub const PtySession = struct {
                 keeper.closeFd(self.keeper_sock);
             }
             self.ring.deinit(self.allocator);
+            self.allocator.free(self.writer.initial);
             self.allocator.free(self.id);
             self.allocator.free(self.cwd);
             self.allocator.free(self.title);
@@ -586,6 +591,21 @@ pub const PtySession = struct {
         return self;
     }
 
+    // A shell gets its command as terminal input. Agent commands already
+    // include their prompt on the command line, and adoption must not replay it.
+    fn prepareInitialInput(self: *PtySession, opts: *const SpawnOptions) !void {
+        if (opts.isShell() and opts.initial_prompt.len > 0)
+            self.writer.initial = try std.mem.concat(self.allocator, u8, &.{ opts.initial_prompt, "\r" });
+    }
+
+    fn spawnReader(self: *PtySession, workers: ?*PtyWorkers) !std.Thread {
+        // Reserve the writer before reporting success. It waits for the
+        // reader to start, so a failed launch cannot run the initial command.
+        if (self.writer.initial.len > 0) try InputWriter.start(self);
+        errdefer InputWriter.finish(self);
+        return self.spawnWorker(workers, readLoop);
+    }
+
     pub fn spawnEx(a: Allocator, id: []const u8, opts: SpawnOptions) !*PtySession {
         if (is_windows) return spawnExWindows(a, id, opts);
         var master: c_int = -1;
@@ -618,7 +638,7 @@ pub const PtySession = struct {
             null;
         defer if (pane_env_z) |p| a.free(p);
 
-        const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
+        const is_shell = opts.isShell();
         const login_argv0: ?[:0]u8 = if (is_shell and opts.login_shell)
             try std.fmt.allocPrintSentinel(a, "-{s}", .{std.fs.path.basename(shell_str)}, 0)
         else
@@ -664,6 +684,7 @@ pub const PtySession = struct {
         defer if (keeper_sock_z) |k| a.free(k);
         const self = try prepare(a, id, opts, resolved_cwd, std.fs.path.basename(shell_str), ws.ws_col, ws.ws_row);
         errdefer self.release();
+        try self.prepareInitialInput(&opts);
         self.wake_pipe = try unix_pty.wakePipe();
 
         var keeper_pid: std.c.pid_t = 0;
@@ -775,7 +796,7 @@ pub const PtySession = struct {
         self.master_fd = master;
         self.child_pid = pid;
         self.keeper_pid = keeper_pid;
-        const t = self.spawnWorker(opts.workers, readLoop) catch |err| {
+        const t = self.spawnReader(opts.workers) catch |err| {
             // No reader took ownership of waitpid or the master.
             self.stop(true);
             self.finishUnix();
@@ -783,13 +804,6 @@ pub const PtySession = struct {
             return err;
         };
         t.detach();
-
-        // For interactive blank shell with an initial prompt, write it into stdin immediately.
-        if (is_shell and opts.initial_prompt.len > 0) {
-            self.write(opts.initial_prompt) catch {};
-            self.write("\r") catch {};
-        }
-
         return self;
     }
 
@@ -807,7 +821,7 @@ pub const PtySession = struct {
         self.keeper_sock = claimed.sock;
         // On failure the caller still owns both descriptors from claim().
         errdefer self.keeper_sock = -1;
-        const t = try self.spawnWorker(opts.workers, readLoop);
+        const t = try self.spawnReader(opts.workers);
         t.detach();
         return self;
     }
@@ -822,8 +836,6 @@ pub const PtySession = struct {
         const shell_str = if (opts.shell_path.len > 0) opts.shell_path else owned_def_shell.?;
 
         const resolved_cwd = if (opts.cwd.len > 0) opts.cwd else homeDir();
-        const is_shell = opts.agent_kind.len == 0 or std.ascii.eqlIgnoreCase(opts.agent_kind, "shell");
-
         var args: std.ArrayList(u8) = .empty;
         defer args.deinit(a);
         for (opts.args, 0..) |arg, i| {
@@ -840,6 +852,7 @@ pub const PtySession = struct {
 
         const self = try prepare(a, id, opts, resolved_cwd, std.fs.path.basename(shell_str), cols, rows);
         errdefer self.release();
+        try self.prepareInitialInput(&opts);
         var pty_in_read: ?win_pty.HANDLE = null;
         var pty_in_write: ?win_pty.HANDLE = null;
         var pty_out_read: ?win_pty.HANDLE = null;
@@ -948,7 +961,7 @@ pub const PtySession = struct {
         // watcher startup fails, release the reader only to drain and join it
         // before returning the callback context to the caller.
         const io = std.Io.Threaded.global_single_threaded.io();
-        const reader = self.spawnWorker(opts.workers, readLoop) catch |err| {
+        const reader = self.spawnReader(opts.workers) catch |err| {
             if (self.win_out_read) |handle| _ = win_pty.CloseHandle(handle);
             self.win_out_read = null;
             self.stop(true);
@@ -965,12 +978,6 @@ pub const PtySession = struct {
         self.win_started.set(io);
         reader.detach();
         watcher.detach();
-
-        if (is_shell and opts.initial_prompt.len > 0) {
-            self.write(opts.initial_prompt) catch {};
-            self.write("\r") catch {};
-        }
-
         return self;
     }
 
@@ -1361,6 +1368,11 @@ pub const PtySession = struct {
         var vt_responder: VtQueryResponder = .{};
         var conpty_osc_filter: ConPtyOsc133AFilter = .{};
         if (is_windows) self.win_started.waitUncancelable(io);
+        if (self.writer.thread != null) {
+            self.mu.lockUncancelable(io);
+            self.writer.scheduleLocked();
+            self.mu.unlock(io);
+        }
         while (if (is_windows) true else !self.closed.load(.acquire)) {
             const n_bytes: usize = if (is_windows) blk: {
                 const h = self.win_out_read orelse break;
@@ -1379,7 +1391,7 @@ pub const PtySession = struct {
             self.ring.append(chunk);
             self.loc.feedOutput(chunk);
             self.paste_mode.feed(chunk);
-            vt_responder.feed(chunk, self, ReplyWriter.enqueueLocked);
+            vt_responder.feed(chunk, self, InputWriter.enqueueLocked);
             self.total_bytes += chunk.len;
             self.seq += 1;
             self.cv.broadcast(io);
@@ -1399,7 +1411,7 @@ pub const PtySession = struct {
         }
         // The master has been retired or the ConPTY output pipe reached
         // EOF. Join the writer before notifying anyone that the reader exited.
-        ReplyWriter.finish(self);
+        InputWriter.finish(self);
         self.mu.lockUncancelable(io);
         self.exited.store(true, .release);
         self.seq += 1;
@@ -1425,42 +1437,56 @@ pub const PtySession = struct {
     // The reader queues complete replies before publishing output. Both the
     // helper and a new input writer take the pending batch under write_mu,
     // so later keystrokes cannot pass replies and replies cannot split a paste.
-    const ReplyWriter = struct {
+    const InputWriter = struct {
         const Reply = VtQueryResponder.Reply;
         const Batch = [16 * 1024]Reply;
 
         // Guard the batch and wakeups with the same mutex as the output ring.
         pending: Batch = undefined,
         len: usize = 0,
+        initial: []u8 = &.{},
+        scheduled: bool = false,
         ready: std.Io.Condition = .init,
         stopping: bool = false,
         thread: ?std.Thread = null,
 
+        fn start(session: *PtySession) !void {
+            session.writer.thread = try std.Thread.spawn(shared.worker_thread, run, .{session});
+        }
+
+        fn scheduleLocked(self: *InputWriter) void {
+            if (self.scheduled) return;
+            self.scheduled = true;
+            self.ready.signal(std.Io.Threaded.global_single_threaded.io());
+        }
+
         fn enqueueLocked(session: *PtySession, reply: Reply) void {
-            const self = &session.replies;
-            if (self.thread == null)
-                self.thread = std.Thread.spawn(shared.worker_thread, run, .{session}) catch return;
+            const self = &session.writer;
+            if (self.thread == null) start(session) catch return;
             // A non-reading child can send queries indefinitely. Drop whole
             // excess replies and keep draining its output.
             if (self.len == self.pending.len) return;
             self.pending[self.len] = reply;
             self.len += 1;
-            if (self.len == 1) self.ready.signal(std.Io.Threaded.global_single_threaded.io());
+            self.scheduleLocked();
         }
 
-        fn takeLocked(self: *ReplyWriter, batch: *Batch) []const Reply {
+        fn takeLocked(self: *InputWriter, batch: *Batch) struct { replies: []const Reply, initial: []u8 } {
             const result = batch[0..self.len];
             @memcpy(result, self.pending[0..self.len]);
+            const initial = self.initial;
+            self.initial = &.{};
             self.len = 0;
-            return result;
+            self.scheduled = false;
+            return .{ .replies = result, .initial = initial };
         }
 
         fn run(session: *PtySession) void {
             const io = std.Io.Threaded.global_single_threaded.io();
-            const self = &session.replies;
+            const self = &session.writer;
             while (true) {
                 session.mu.lockUncancelable(io);
-                while (self.len == 0 and !self.stopping) self.ready.waitUncancelable(io, &session.mu);
+                while (!self.scheduled and !self.stopping) self.ready.waitUncancelable(io, &session.mu);
                 const stopping = self.stopping;
                 session.mu.unlock(io);
                 if (stopping) return;
@@ -1469,7 +1495,7 @@ pub const PtySession = struct {
         }
 
         fn finish(session: *PtySession) void {
-            const self = &session.replies;
+            const self = &session.writer;
             const thread = self.thread orelse return;
             const io = std.Io.Threaded.global_single_threaded.io();
             session.mu.lockUncancelable(io);
@@ -1491,13 +1517,18 @@ pub const PtySession = struct {
         if (self.closed.load(.acquire) or self.exited.load(.acquire) or self.detached.load(.acquire)) return error.Closed;
         // Take a single snapshot. Queries that arrive while we write belong
         // after this input and must not starve it or block the reader.
-        var batch: ReplyWriter.Batch = undefined;
+        var batch: InputWriter.Batch = undefined;
         self.mu.lockUncancelable(io);
-        const replies = self.replies.takeLocked(&batch);
+        const pending = self.writer.takeLocked(&batch);
         self.mu.unlock(io);
-        for (replies) |reply| try self.writeRaw(reply.bytes());
+        defer self.allocator.free(pending.initial);
+        for (pending.replies) |reply| try self.writeRaw(reply.bytes());
+        if (pending.initial.len > 0) try self.writeInput(pending.initial);
+        if (input) |data| try self.writeInput(data);
+    }
 
-        const data = input orelse return;
+    fn writeInput(self: *PtySession, data: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         self.loc.noteInput(data);
         self.mu.unlock(io);
@@ -2262,7 +2293,6 @@ pub const CliTab = struct {
         shell_label: []const u8,
         shell_path: []const u8,
         cwd: []const u8,
-        initial_prompt: []const u8 = "",
     };
 
     block_id: []u8 = &.{},
@@ -2275,7 +2305,6 @@ pub const CliTab = struct {
     shell_label: []u8 = &.{},
     shell_path: []u8 = &.{},
     cwd: []u8 = &.{},
-    initial_prompt: []u8 = &.{},
     focused: bool = false,
     session: ?*PtySession = null,
     /// Split panes of this tab. Null until the first pane RPC.
@@ -3035,7 +3064,6 @@ pub const PtyManager = struct {
             .shell_label = sh.label,
             .shell_path = sh.path,
             .cwd = resolved_cwd,
-            .initial_prompt = initial_prompt,
         });
         errdefer tab.deinit(a, false);
         tab.session = try self.spawnCliPtyLocked(block_id, .{
@@ -4243,13 +4271,73 @@ test "Codex CLI uses its private profile on open, reopen and fresh attach" {
     }
 }
 
+test "CLI initial input cannot pin the manager when a child stops reading" {
+    if (is_windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    // Issue a query but never read the response or the initial input.
+    // The sleep bounds a broken implementation. Shutdown should interrupt it.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "quiet.sh", .data =
+        \\stty raw -echo || exit 1
+        \\printf '\033[cQUIET'
+        \\exec sleep 8
+        \\
+    });
+    var mgr: PtyManager = .{ .allocator = a };
+    var running = true;
+    defer if (running) mgr.deinit();
+    a.free(try mgr.saveConfigJsonAlloc(a,
+        \\{"shell":"custom","custom_shell_path":"/bin/sh","custom_shell_args":"quiet.sh"}
+    ));
+    const prompt = try a.alloc(u8, 256 << 10);
+    defer a.free(prompt);
+    @memset(prompt, '\n');
+    const id = try mgr.spawnCliTab("", dir, "shell", prompt, "");
+    defer a.free(id);
+    const sess = mgr.retainCliSession(id) orelse return error.MissingCliSession;
+    defer sess.release();
+    try expectPtyOutput(sess, "\x1b[cQUIET");
+    mgr.deinit();
+    running = false;
+    try t.expect(sess.exited.load(.acquire));
+    try t.expect(sess.exit_code.load(.acquire) != 0);
+}
+
+test "shell initial input is owned and precedes the next write exactly once" {
+    if (is_windows) return error.SkipZigTest;
+    const t = std.testing;
+    var workers: PtyWorkers = .{};
+    var prompt = "first".*;
+    const sess = try PtySession.spawnEx(t.allocator, "initial", .{
+        .shell_path = "/bin/sh",
+        .args = &.{ "-c", "read -r one && read -r two && printf 'GOT:%s/%s' \"$one\" \"$two\"" },
+        .cwd = "/tmp",
+        .login_shell = false,
+        .initial_prompt = &prompt,
+        .workers = &workers,
+    });
+    defer {
+        sess.stop(true);
+        sess.release();
+        workers.wait();
+    }
+    @memset(&prompt, 'z');
+    try sess.write("second\r");
+    try expectSoleOwner(t.io, sess, true);
+    try expectPtyOutput(sess, "GOT:first/second");
+}
+
 test "CLI tab allocation failures leave no published session or outstanding worker" {
     if (is_windows) return error.SkipZigTest;
     const Check = struct {
         fn run(a: Allocator) !void {
             var mgr: PtyManager = .{ .allocator = a };
             defer mgr.deinit();
-            const id = mgr.spawnCliTab("project", "/", "shell", "", "parent") catch |err| {
+            const id = mgr.spawnCliTab("project", "/", "shell", ":", "parent") catch |err| {
                 try std.testing.expectEqual(0, mgr.cli_tabs.items.len);
                 try std.testing.expectEqual(0, mgr.last_spawned_block_id.len);
                 return err;
