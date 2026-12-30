@@ -137,14 +137,14 @@ fn projects(c: *C, bounds: Rect) !void {
     if (c.layer.interactive and c.layer.trap != c.layout.focus_trap) c.layer.initial_focus = search_id;
     const r = bounds.inset(.all(7));
     const input = rect(r.x, r.y, r.w, 30);
-    try inputBackground(c, search_id, input);
+    try inputBackground(c, search_id, input, input.h * 0.5);
     const result = try w.textInput(c, search_id, input, &f.search, .{
         .placeholder = s.tr("Search projects or paths", "搜索项目或路径"),
-        .leading_inset = 22,
+        .leading_inset = 24,
         .borderless = true,
         .font = .{ .px = 12.5 },
     });
-    try c.icon(.search, rect(input.x + 9, input.y + 8, 14, 14), c.palette.icon_muted);
+    try c.icon(.search, rect(input.x + 11, input.y + 8, 14, 14), c.palette.icon_muted);
     const query = std.mem.trim(u8, f.search.text(), " \r\n\t");
     var rows: std.ArrayList(p.Project) = .empty;
     if (!f.draft.invalidated and std.ascii.findIgnoreCase(s.tr("All projects", "全部项目"), query) != null) try rows.append(c.temp(), .{});
@@ -211,19 +211,20 @@ fn effortLabel(s: *const bot.State, effort: Str) Str {
     return effort;
 }
 
-fn inputBackground(c: *C, key: u64, r: Rect) !void {
+fn inputBackground(c: *C, key: u64, r: Rect, radius: f32) !void {
     const pal = c.palette;
     const hover = try c.tween(w.childId(key, 777), if (c.hovered == key) 1 else 0, 0.14, .softEase);
     const focus = try c.tween(w.childId(key, 778), if (c.layout.focused == key) 1 else 0, 0.16, .softEase);
     const fill = ui.theme.mixSurface(ui.glass.glassControlBg(pal, false), ui.glass.glassHoverBg(pal), @max(hover, focus));
     const edge = ui.theme.mix(ui.theme.mix(controls.rim(pal), pal.border_strong, hover), pal.focus, focus);
-    if (focus > 0) try c.box(r.inset(.all(-2)), 10, ui.theme.withAlpha(pal.focus, 0.13 * focus));
-    try c.border(r, 8, fill, edge, 1);
+    if (focus > 0) try c.box(r.inset(.all(-2)), radius + 2, ui.theme.withAlpha(pal.focus, 0.13 * focus));
+    try c.border(r, radius, fill, edge, 1);
 }
 
 fn field(c: *C, r: Rect, y: f32, label_w: f32, label: Str) !Rect {
-    try c.labelWeight(rect(r.x, y, label_w - 6, 31), label, 12, .medium, c.palette.text_muted, false);
-    return rect(r.x + label_w, y, r.w - label_w, 31);
+    const field_h: f32 = w.ControlMetrics.regular;
+    try c.labelWeight(rect(r.x, y, label_w - 6, field_h), label, 12, .medium, c.palette.text_muted, false);
+    return rect(r.x + label_w, y, r.w - label_w, field_h);
 }
 
 fn iconButton(c: *C, key: u64, r: Rect, icon: w.IconId, tip: Str) !bool {
@@ -274,8 +275,8 @@ fn edits(c: *C, r: Rect, s: *bot.State, model: ?p.BotModel, unavailable: bool) !
         if (c.layer.trap == null) c.layout.focused = name_id;
     }
     const name = try field(c, r, y, label_w, s.tr("Name", "名称"));
-    try inputBackground(c, name_id, name);
-    _ = try w.textInput(c, name_id, name, &f.name, .{
+    try inputBackground(c, name_id, name, name.h * 0.5);
+    _ = try w.textInput(c, name_id, name.inset(.symmetric(4, 0)), &f.name, .{
         .placeholder = s.tr("e.g. Code reviewer", "例如，代码审查助手"),
         .font = .{ .px = 12.5 },
         .borderless = true,
@@ -306,13 +307,15 @@ fn edits(c: *C, r: Rect, s: *bot.State, model: ?p.BotModel, unavailable: bool) !
     const model_r = try field(c, r, y, label_w, s.tr("Model", "决策模型"));
     const with_model = f.draft.model.model_id.len > 0;
     const progress = try c.tweenInteractive(id("bot.model.reveal"), if (with_model) 1 else 0, 0.18, .softEase);
+    const gap: f32 = w.ControlMetrics.glass_gap;
+    const clear_s: f32 = w.ControlMetrics.regular;
     const test_w: f32 = if (model_r.w > 280) 70 else 52;
-    try modelField(c, model_r.inset(.{ .right = (test_w + 39) * progress }), s);
+    try modelField(c, model_r.inset(.{ .right = (test_w + clear_s + gap * 2) * progress }), s);
     if (with_model and progress > 0.05) {
         const first = c.scene.items.items.len;
         const clips = c.scene.clips.items.len;
         const test_r = model_r.inset(.{ .left = model_r.w - test_w });
-        if (try iconButton(c, id("bot.settings.clear"), rect(test_r.x - 34, y, 29, 31), .x, s.tr("Clear model and use manual dispatch", "清除模型，仅手动派单"))) {
+        if (try iconButton(c, id("bot.settings.clear"), rect(test_r.x - gap - clear_s, y, clear_s, clear_s), .x, s.tr("Clear model and use manual dispatch", "清除模型，仅手动派单"))) {
             try f.chooseModel(.{});
             c.requestFrame();
         }
@@ -326,13 +329,13 @@ fn edits(c: *C, r: Rect, s: *bot.State, model: ?p.BotModel, unavailable: bool) !
     }
     const has_result = f.tested and s.data.test_ref != null and s.data.test_ref.?.eql(f.draft.model) and s.data.test_message.len > 0;
     const feedback = try c.tweenFade(id("bot.test.feedback"), if (has_result) 1 else 0, 0.16, .softEase);
-    const hint = rect(model_r.x, y + 33, model_r.w, 19);
+    const hint = rect(model_r.x, y + 34, model_r.w, 19);
     const ink = if (unavailable) c.palette.warning else c.palette.text_muted;
     const result_ink = if (s.data.test_ok) c.palette.success else c.palette.danger;
     const info = if (has_result) s.data.test_message else try capabilities(c, s, model);
     try c.labelStyled(hint, info, .{ .px = 11.5, .color = ui.theme.mix(ink, result_ink, feedback), .ellipsis = true });
     if (has_result and hint.contains(c.pointer) and c.layer.trap == c.layout.focus_trap) try hintAfterHover(c, hint, info);
-    y += row_h + 19;
+    y += row_h + 20;
     const reveal = try c.tweenInteractive(id("bot.effort.reveal"), if (levels.len > 0) 1 else 0, 0.18, .softEase);
     if (levels.len > 0 and reveal > 0.01) {
         const names = try c.temp().alloc(Str, levels.len + 1);
@@ -362,7 +365,7 @@ fn edits(c: *C, r: Rect, s: *bot.State, model: ?p.BotModel, unavailable: bool) !
     var instruction_r = try field(c, r, y, label_w, s.tr("Instructions", "工作指令"));
     instruction_r.h = @max(32, r.bottom() - y);
     const instruction_id = id("bot.settings.instructions");
-    try inputBackground(c, instruction_id, instruction_r);
+    try inputBackground(c, instruction_id, instruction_r, 12);
     _ = try w.textArea(c, instruction_id, instruction_r, &f.instructions, .{
         .placeholder = s.tr("How should this bot plan tasks and report results?", "希望 Bot 如何安排任务、汇总结果？"),
         .font = .{ .px = 12.5 },
@@ -457,11 +460,14 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
             if (picker.menu == id("bot.settings.model")) picker.menu = null;
         }
     }
+    const hdr_gap: f32 = w.ControlMetrics.glass_gap;
+    const close_r = rect(r.right() - 28, r.y + 13, 28, 28);
+    const remove_r = rect(close_r.x - hdr_gap - 28, r.y + 13, 28, 28);
     try avatar(c, rect(r.x, r.y + 12, 30, 30), s);
-    try c.labelWeight(rect(r.x + 42, r.y, r.w - 110, 54), if (editing) s.tr("Bot settings", "Bot 设置") else s.tr("New bot", "新建 Bot"), 14.5, .semibold, c.palette.text, false);
+    const title_right = if (editing) remove_r.x - 8 else close_r.x - 8;
+    try c.labelWeight(rect(r.x + 42, r.y, @max(0, title_right - (r.x + 42)), 54), if (editing) s.tr("Bot settings", "Bot 设置") else s.tr("New bot", "新建 Bot"), 14.5, .semibold, c.palette.text, false);
     if (editing) {
-        const remove = rect(r.right() - 58, r.y + 13, 28, 28);
-        if (!s.data.busy and !running and try iconButton(c, id("bot.settings.delete"), remove, .trash, s.tr("Delete bot", "删除 Bot"))) {
+        if (!s.data.busy and !running and try iconButton(c, id("bot.settings.delete"), remove_r, .trash, s.tr("Delete bot", "删除 Bot"))) {
             f.remove_open = !f.remove_open;
             c.requestFrame();
         }
@@ -475,7 +481,7 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
             .content = removePrompt,
         });
     }
-    if (try iconButton(c, id("bot.settings.close"), rect(r.right() - 26, r.y + 13, 28, 28), .x, s.tr("Close", "关闭"))) {
+    if (try iconButton(c, id("bot.settings.close"), close_r, .x, s.tr("Close", "关闭"))) {
         s.open = false;
         c.requestFrame();
     }
@@ -501,13 +507,16 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
     try edits(c, r.inset(.{ .top = 61, .bottom = 66 + extra }), s, selected, unavailable);
     if (status.len > 0) try c.label(rect(r.x, footer_y - 26, r.w, 21), status, 11.5, c.palette.warning, false);
     try w.divider(c, rect(r.x, footer_y, r.w, 1), false);
-    const y = footer_y + 11;
-    const providers = rect(r.x - 5, y, @min(104, r.w - 163), 30);
+    const btn_h: f32 = w.ControlMetrics.regular;
+    const y = footer_y + (52 - btn_h) * 0.5;
+    const save_r = rect(r.right() - 76, y, 76, btn_h);
+    const cancel_r = rect(save_r.x - hdr_gap - 68, y, 68, btn_h);
+    const providers = rect(r.x, y, @min(108, @max(0, cancel_r.x - r.x - hdr_gap)), btn_h);
     const manage = try controls.shellButton(c, id("bot.settings.providers"), providers);
-    try c.icon(.layers, rect(providers.x + 6, y + 8, 14, 14), c.palette.icon_muted);
-    try c.label(providers.inset(.{ .left = 26 }), s.tr("Providers", "管理供应商"), 12, c.palette.text_muted, false);
+    try c.icon(.layers, rect(providers.x + 8, y + (btn_h - 14) * 0.5, 14, 14), c.palette.icon_muted);
+    try c.label(providers.inset(.{ .left = 28, .right = 6 }), s.tr("Providers", "管理供应商"), 12, c.palette.text_muted, false);
     if (manage.clicked) s.emit(.manage_providers);
-    if (try controls.glassButton(c, id("bot.settings.cancel"), rect(r.right() - 150, y, 68, 30), s.tr("Cancel", "取消"), null, !s.data.busy)) {
+    if (try controls.glassButton(c, id("bot.settings.cancel"), cancel_r, s.tr("Cancel", "取消"), null, !s.data.busy)) {
         s.open = false;
         c.requestFrame();
     }
@@ -515,7 +524,7 @@ pub fn paint(c: *C, bounds: Rect, s: *bot.State) !void {
     const enabled = !s.data.busy and !s.data.loading and !running and value.name.len > 0 and value.name.len <= 200 and
         value.instructions.len <= 16384 and !value.invalidated and !unavailable;
     const label = if (editing) s.tr("Save", "保存") else s.tr("Create", "创建");
-    if (try controls.accentButtonState(c, id("bot.settings.save"), rect(r.right() - 74, y, 74, 30), label, null, enabled, s.data.saving))
+    if (try controls.accentButtonState(c, id("bot.settings.save"), save_r, label, null, enabled, s.data.saving))
         s.emit(.{ .save = value });
 }
 
