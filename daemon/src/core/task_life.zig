@@ -368,7 +368,11 @@ pub fn createLocked(d: *Daemon, a: Allocator, command_id: []const u8, p: Delegat
     var wid_buf: [24]u8 = undefined;
     const worker_id = derivedId(&wid_buf, "worker/", command_id);
     const target_token = str(target, "WorkspaceToken");
-    const allocation = try @import("agentic.zig").prepareLocked(d, a, ar, project, worker_id, target_id, "isolated", base_commit, if (eql(str(target, "WorkspaceMode"), "agenticfs")) target_token else null);
+    const allocation = try @import("agentic.zig").prepareLocked(d, a, ar, project, worker_id, target_id, .{
+        .mode = "isolated",
+        .head = base_commit,
+        .expected_parent = if (eql(str(target, "WorkspaceMode"), "agenticfs")) target_token else null,
+    });
     var prepared = allocation.ws;
     defer prepared.deinit(a);
     {

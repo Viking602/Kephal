@@ -473,6 +473,65 @@ test "agenticFS switching during an agent turn leaves its running lease pinned u
     try t.expectEqualStrings("initial", (try afs.files.read(a, src, "file.txt")).?.bytes);
 }
 
+test "agenticFS automatic isolation keeps Git subdirectories and unsupported trees on worktrees" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = temp.path("afs-compatible-sources");
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    const src = try fs.join(a, root, "project");
+    const data = try fs.join(a, root, "store");
+    const app = try TestApp.start(a, data);
+    defer app.close();
+    try app.seed(src);
+    const sub = try fs.join(a, src, "sub");
+    try Dir.cwd().createDirPath(io(), sub);
+    const nested = try app.call("project.open", "", .{ .Path = sub });
+    const id = field(nested, "ID").string;
+    const isolated = try app.call("thread.create", "subdir", .{ .ProjectID = id, .WorkspaceMode = "isolated" });
+    try t.expectEqualStrings("worktree", field(isolated, "WorkspaceMode").string);
+    try t.expect(try fs.exists(try fs.join(a, field(isolated, "Worktree").string, "file.txt")));
+    try t.expect(!try afs.Project.configured(a, data, id));
+    try t.expectError(error.InvalidProjectRoot, app.call("thread.create", "subdir-strict", .{ .ProjectID = id, .WorkspaceMode = "agenticfs" }));
+    const retry = try app.call("thread.create", "subdir-retry", .{ .ProjectID = id, .WorkspaceMode = "isolated" });
+    try t.expectEqualStrings("worktree", field(retry, "WorkspaceMode").string);
+
+    // A gitlink is enough to test submodule handling without a network clone.
+    const head = try afs.git.cmd(a, src, &.{ "rev-parse", "HEAD" });
+    _ = try afs.git.cmd(a, src, &.{ "update-index", "--add", "--cacheinfo", "160000", head, "vendor" });
+    _ = try afs.git.cmd(a, src, &.{ "commit", "-qm", "gitlink" });
+    _ = try app.call("project.open", "", .{ .Path = src });
+    const fallback = try app.call("thread.create", "gitlink", .{ .ProjectID = "project", .WorkspaceMode = "isolated" });
+    try t.expectEqualStrings("worktree", field(fallback, "WorkspaceMode").string);
+    try t.expect(fallback.object.get("WorkspaceToken") == null);
+    try t.expectError(error.AgenticSubmoduleUnsupported, app.call("thread.create", "strict-gitlink", .{ .ProjectID = "project", .WorkspaceMode = "agenticfs" }));
+    _ = try app.call("agenticfs.configure", "storage-limit", .{ .ProjectID = "project", .max_base_bytes = 1 });
+    try t.expectError(error.AgenticBaseBudgetExceeded, app.call("thread.create", "honor-limit", .{ .ProjectID = "project", .WorkspaceMode = "isolated" }));
+}
+
+test "agenticFS inherited folder preferences preserve local behavior without changing an explicit isolation request" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = temp.path("afs-inherited-folder");
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    const data = try fs.join(a, root, "store");
+    const app = try TestApp.start(a, data);
+    defer app.close();
+    for ([_]Str{ "plain", "unborn" }) |name| {
+        const dir = try fs.join(a, root, name);
+        try Dir.cwd().createDirPath(io(), dir);
+        if (fs.eq(name, "unborn")) try afs.git.initRepo(a, dir, "sha1", false);
+        const project = try app.call("project.open", "", .{ .Path = dir });
+        const id = field(project, "ID").string;
+        _ = try app.call("project.update", try std.mem.concat(a, u8, &.{ "prefer-", name }), .{ .ProjectID = id, .WorkspaceMode = "worktree" });
+        const local = try app.call("thread.create", name, .{ .ProjectID = id });
+        try t.expectEqualStrings(dir, field(local, "Worktree").string);
+        try t.expect(!try afs.Project.configured(a, data, id));
+        try t.expectError(error.CommittedGitRootRequired, app.call("thread.create", try std.mem.concat(a, u8, &.{ "explicit-", name }), .{ .ProjectID = id, .WorkspaceMode = "isolated" }));
+    }
+}
+
 test "agenticFS recovers an unreadable startup switch on a revision-zero enable" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

@@ -77,7 +77,7 @@ fn threadFork(ctx: *const rpc.Ctx) anyerror![]u8 {
         const project = try store.getProjectJsonAlloc(project_id) orelse return error.NotFound;
         defer a.free(project);
         const pr = try std.json.parseFromSliceLeaky(std.json.Value, arena, project, .{});
-        branch = try agentic.prepareLocked(d, a, arena, pr.object, tid, p.value.ThreadID, "isolated", "", token);
+        branch = try agentic.prepareLocked(d, a, arena, pr.object, tid, p.value.ThreadID, .{ .mode = "isolated", .expected_parent = token });
         if (!d.pty.bindings.current(p.value.ThreadID, token)) return error.StaleWorkspaceBinding;
         if (try store.getThreadJsonAlloc(tid)) |existing| {
             a.free(existing);

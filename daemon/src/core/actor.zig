@@ -3680,7 +3680,12 @@ pub const Daemon = struct {
             const tid = tid_buf[0..24];
 
             const parent_token = jsonGetStr(p_obj, "ParentWorkspaceToken");
-            const allocation = try agentic.prepareLocked(self, a, pp.arena.allocator(), proj_obj, tid, raw_parent, eff_ws_mode, proj_commit, if (parent_token.len > 0) parent_token else null);
+            const allocation = try agentic.prepareLocked(self, a, pp.arena.allocator(), proj_obj, tid, raw_parent, .{
+                .mode = eff_ws_mode,
+                .head = proj_commit,
+                .inherited = norm_ws_in.len == 0,
+                .expected_parent = if (parent_token.len > 0) parent_token else null,
+            });
             const ws = allocation.ws;
             defer ws.deinit(a);
 
