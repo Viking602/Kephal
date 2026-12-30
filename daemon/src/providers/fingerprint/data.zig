@@ -27,12 +27,19 @@ fn io() std.Io {
 
 pub const Detector = struct {
     parent_a: Allocator,
+    refs: std.atomic.Value(usize) = .init(1),
     arena: std.heap.ArenaAllocator,
     bank: types.Bank,
     data: *codec.DetectorData,
     version_sha256: []const u8 = "",
 
+    pub fn retain(self: *Detector) *Detector {
+        _ = self.refs.fetchAdd(1, .monotonic);
+        return self;
+    }
+
     pub fn deinit(self: *Detector) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         self.data.deinit(self.parent_a);
         self.arena.deinit();
         self.parent_a.destroy(self);

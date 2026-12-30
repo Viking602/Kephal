@@ -230,7 +230,8 @@ fn isOfficialAnthropicBase(base_url: []const u8) bool {
 /// Resolves a Kephal provider/model selection (including multi-protocol providers,
 /// Magpie, OpenCode OAuth, env-var API keys, and custom headers) into a ready-to-run `DetectConfig`.
 pub fn resolveProviderConfigAlloc(ar: Allocator, data_dir: []const u8, p: ProviderRequest) !types.DetectConfig {
-    const model = trim(p.model);
+    // The RPC arena goes away before a background sampler finishes.
+    const model = try ar.dupe(u8, trim(p.model));
     if (model.len == 0) return error.MissingModel;
 
     // Special case: shared Codex OAuth (`provider_id == "codex_oauth"` or `"openai-codex"` with empty base_url).
@@ -244,8 +245,8 @@ pub fn resolveProviderConfigAlloc(ar: Allocator, data_dir: []const u8, p: Provid
             .api_key = auth.access_token,
             .model = model,
             .api = "responses",
-            .effort = p.effort,
-            .service_tier = p.service_tier,
+            .effort = try ar.dupe(u8, p.effort),
+            .service_tier = try ar.dupe(u8, p.service_tier),
             .no_stream = p.no_stream,
             .strict = p.strict,
             .count = if (p.count == 0) 3 else p.count,
@@ -317,17 +318,17 @@ pub fn resolveProviderConfigAlloc(ar: Allocator, data_dir: []const u8, p: Provid
             const v = trim(kv.value_ptr.*);
             if (k.len == 0 or v.len == 0) continue;
             if (is_oauth and (std.ascii.eqlIgnoreCase(k, "authorization") or std.ascii.eqlIgnoreCase(k, "x-opencode-org-id"))) continue;
-            try extra.append(ar, .{ .name = k, .value = v });
+            try extra.append(ar, .{ .name = try ar.dupe(u8, k), .value = try ar.dupe(u8, v) });
         }
     }
 
     return .{
-        .base_url = resolved.url,
-        .api_key = api_key,
+        .base_url = try ar.dupe(u8, resolved.url),
+        .api_key = try ar.dupe(u8, api_key),
         .model = model,
         .api = dubias_api,
-        .effort = p.effort,
-        .service_tier = p.service_tier,
+        .effort = try ar.dupe(u8, p.effort),
+        .service_tier = try ar.dupe(u8, p.service_tier),
         .no_stream = p.no_stream,
         .strict = p.strict,
         .count = if (p.count == 0) 3 else p.count,
@@ -393,8 +394,6 @@ const Job = struct {
     id: []u8,
     data_dir: []u8,
     data_dir_override: []u8,
-    provider_id: []u8,
-    model: []u8,
     config_arena: std.heap.ArenaAllocator,
     config: types.DetectConfig,
     cancel: std.atomic.Value(bool) = .init(false),
@@ -411,11 +410,6 @@ const Job = struct {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
             self.status_arena.deinit();
             self.config_arena.deinit();
-            self.a.free(self.id);
-            self.a.free(self.data_dir);
-            self.a.free(self.data_dir_override);
-            self.a.free(self.provider_id);
-            self.a.free(self.model);
             self.a.destroy(self);
         }
     }
@@ -494,6 +488,7 @@ const Job = struct {
             return;
         };
 
+        defer det.deinit();
         self.mu.lockUncancelable(io());
         const ar = self.status_arena.allocator();
         self.status.phase = "sampling";
@@ -618,7 +613,7 @@ pub const JobManager = struct {
         self.load_mu.lockUncancelable(io());
         defer self.load_mu.unlock(io());
         if (self.cached_detector) |det| {
-            if (std.mem.eql(u8, self.cached_key, key)) return det;
+            if (std.mem.eql(u8, self.cached_key, key)) return det.retain();
         }
         const sources: []const []const u8 = if (data_dir_override.len > 0) &.{data_dir_override} else &.{};
         const det = try data.load(self.a, .{
@@ -628,11 +623,13 @@ pub const JobManager = struct {
             .progress = progress,
             .allow_background_refresh = data_dir_override.len == 0,
         });
+        errdefer det.deinit();
+        const owned_key = try self.a.dupe(u8, key);
         if (self.cached_detector) |old| old.deinit();
         if (self.cached_key.len > 0) self.a.free(self.cached_key);
         self.cached_detector = det;
-        self.cached_key = try self.a.dupe(u8, key);
-        return det;
+        self.cached_key = owned_key;
+        return det.retain();
     }
 
     /// Starts an asynchronous fingerprint job and returns its initial status JSON.
@@ -654,10 +651,9 @@ pub const JobManager = struct {
         }
 
         var rnd: [8]u8 = undefined;
-        io().randomSecure(&rnd) catch @memset(&rnd, 0x77);
+        try io().randomSecure(&rnd);
         const id_hex = std.fmt.bytesToHex(rnd, .lower);
-        const job_id = try std.fmt.allocPrint(self.a, "fp_{s}", .{id_hex});
-        errdefer self.a.free(job_id);
+        const job_id = try std.fmt.allocPrint(cfg_arena.allocator(), "fp_{s}", .{id_hex});
 
         const job = try self.a.create(Job);
         errdefer self.a.destroy(job);
@@ -668,31 +664,43 @@ pub const JobManager = struct {
         const init_samples = try sar.alloc(JobSample, count);
         for (init_samples, 0..) |*s, i| s.* = .{ .index = i, .state = "queued" };
 
+        const status: JobStatus = .{
+            .job_id = job_id,
+            .phase = "loading_data",
+            .provider_id = try sar.dupe(u8, req.provider_id),
+            .model = try sar.dupe(u8, req.model),
+            .api = try sar.dupe(u8, cfg.api),
+            .samples = init_samples,
+        };
+        const job_dir = try cfg_arena.allocator().dupe(u8, data_dir);
+        const override = try cfg_arena.allocator().dupe(u8, req.data_dir_override);
+        // Only move arenas into the job after completing all their allocations.
         job.* = .{
             .a = self.a,
             .id = job_id,
-            .data_dir = try self.a.dupe(u8, data_dir),
-            .data_dir_override = try self.a.dupe(u8, req.data_dir_override),
-            .provider_id = try self.a.dupe(u8, req.provider_id),
-            .model = try self.a.dupe(u8, req.model),
+            .data_dir = job_dir,
+            .data_dir_override = override,
             .config_arena = cfg_arena,
             .config = cfg,
             .status_arena = st_arena,
-            .status = .{
-                .job_id = job_id,
-                .phase = "loading_data",
-                .provider_id = try sar.dupe(u8, req.provider_id),
-                .model = try sar.dupe(u8, req.model),
-                .api = try sar.dupe(u8, cfg.api),
-                .samples = init_samples,
-            },
+            .status = status,
             .notify_ctx = notify_ctx,
             .notify_fn = notify_fn,
             .manager = self,
         };
 
+        const snap = try job.snapshotJsonAlloc(out_a);
+        errdefer out_a.free(snap);
+        const latest = try self.a.dupe(u8, job.id);
+        errdefer self.a.free(latest);
         self.mu.lockUncancelable(io());
-        // Cancel previous active jobs and prune finished old jobs beyond 8 entries.
+        defer self.mu.unlock(io());
+        if (self.jobs.contains(job.id)) return error.DuplicateJobId;
+        try self.jobs.ensureUnusedCapacity(self.a, 1);
+        // Publish only after spawn succeeds. No fallible operation may remove
+        // the manager's reference while the worker is running.
+        const th = try std.Thread.spawn(.{}, Job.run, .{job});
+        // Prune finished old jobs beyond 8 entries.
         if (self.jobs.count() >= 8) {
             var to_remove: std.ArrayList([]const u8) = .empty;
             defer to_remove.deinit(self.a);
@@ -704,16 +712,9 @@ pub const JobManager = struct {
                 if (self.jobs.fetchRemove(k)) |removed| removed.value.release();
             }
         }
-        try self.jobs.put(self.a, job.id, job);
+        self.jobs.putAssumeCapacity(job.id, job);
         if (self.latest_id.len > 0) self.a.free(self.latest_id);
-        self.latest_id = try self.a.dupe(u8, job.id);
-        const snap = try job.snapshotJsonAlloc(out_a);
-        self.mu.unlock(io());
-
-        const th = std.Thread.spawn(.{}, Job.run, .{job}) catch |err| {
-            job.release();
-            return err;
-        };
+        self.latest_id = latest;
         th.detach();
         return snap;
     }
@@ -766,6 +767,42 @@ pub fn sharedManager() *JobManager {
 // ── Unit Tests ───────────────────────────────────────────────────────────────
 
 const t = std.testing;
+
+test "fingerprint config owns request strings after RPC cleanup" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var input = std.heap.ArenaAllocator.init(t.allocator);
+    defer input.deinit();
+    const req = try std.json.parseFromSliceLeaky(ProviderRequest, input.allocator(),
+        \\{"base_url":"https://example.org/v1","api":"openai-completions","api_key":"test-key",
+        \\ "model":"example-model","effort":"low","service_tier":"fast","headers":{"X-Tag":"example"}}
+    , .{ .allocate = .alloc_always });
+    const cfg = try resolveProviderConfigAlloc(arena.allocator(), "", req);
+    _ = input.reset(.free_all);
+    try t.expect(std.mem.startsWith(u8, cfg.base_url, "https://example.org/v1"));
+    try t.expectEqualStrings("test-key", cfg.api_key);
+    try t.expectEqualStrings("example-model", cfg.model);
+    try t.expectEqualStrings("low", cfg.effort);
+    try t.expectEqualStrings("fast", cfg.service_tier);
+    try t.expectEqualStrings("X-Tag", cfg.extra_headers[0].name);
+    try t.expectEqualStrings("example", cfg.extra_headers[0].value);
+}
+
+test "fingerprint failed initial snapshot leaves the manager usable and no job published" {
+    var manager = JobManager.init(t.allocator);
+    try t.expectError(error.OutOfMemory, manager.startJsonAlloc(t.failing_allocator, "", .{
+        .base_url = "https://example.org/v1",
+        .model = "example-model",
+        .api_key = "test-key",
+    }, null, null));
+    try t.expect(manager.mu.tryLock());
+    manager.mu.unlock(io());
+    defer manager.deinit();
+    try t.expectEqual(0, manager.jobs.count());
+    try t.expectEqualStrings("", manager.latest_id);
+    const snapshot = try manager.statusJsonAlloc(t.allocator, "");
+    defer t.allocator.free(snapshot);
+}
 
 test "parseNumbers matches Dubias unicode, out-of-range, and run-splitting cases" {
     const Case = struct { text: []const u8, expected: []const i32 };
