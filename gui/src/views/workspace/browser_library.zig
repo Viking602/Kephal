@@ -380,17 +380,17 @@ fn paintEmptyState(c: *C, area: Rect, icon: w.IconId, tint: w.Color, title: []co
     const card = rect(area.x + (area.w - card_w) * 0.5, area.y + @max(12, (area.h - card_h) * 0.36), card_w, card_h);
     var sh = c.pixels(card);
     sh[1] += 8 * c.scale;
-    try c.scene.shadow(sh, 16 * c.scale, ui.theme.withAlpha(p.shadow, if (p.dark) 0.28 else 0.08), 18 * c.scale, c.pixels(card), false);
-    try c.border(card, 16, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1 / c.scale);
+    try c.scene.shadow(sh, 12 * c.scale, ui.theme.withAlpha(p.shadow, if (p.dark) 0.28 else 0.08), 18 * c.scale, c.pixels(card), false);
+    try c.border(card, 12, ui.glass.glassCardFill(p), ui.glass.glassCardBorder(p), 1 / c.scale);
     const inner = card.inset(.all(22));
     const med = rect(inner.x + (inner.w - 46) * 0.5, inner.y, 46, 46);
-    try c.border(med, 14, ui.theme.withAlpha(tint, if (p.dark) 0.18 else 0.11), ui.theme.withAlpha(tint, 0.28), 1 / c.scale);
+    try c.border(med, 12, ui.theme.withAlpha(tint, if (p.dark) 0.18 else 0.11), ui.theme.withAlpha(tint, 0.28), 1 / c.scale);
     try c.icon(icon, med.inset(.all(11)), tint);
     try c.labelWeight(rect(inner.x, med.bottom() + 12, inner.w, 22), title, 14.5, .semibold, p.text, true);
     try paintWrappedCentered(c, rect(inner.x + 6, med.bottom() + 36, @max(0, inner.w - 12), 38), subtitle, 12, p.text_muted);
     if (has_cta) {
         const bw = @min(inner.w, 164);
-        const btn = rect(inner.x + (inner.w - bw) * 0.5, card.bottom() - 48, bw, 30);
+        const btn = rect(inner.x + (inner.w - bw) * 0.5, card.bottom() - 50, bw, w.ControlMetrics.regular);
         return (try w.button(c, cta_id.?, btn, .{
             .variant = if (cta_primary) .primary else .secondary,
             .leading = cta_icon,
@@ -531,7 +531,7 @@ fn paintLeftRail(c: *C, rail: Rect, s: *bv.State, tab: Record, downloads: []cons
             pose.bud_amount = nav_scrub.bud_amount;
         }
         pill_bounds = rect(nav_view.x + pose.bounds.x, nav_view.y + pose.bounds.y, pose.bounds.w, pose.bounds.h);
-        try pose.paint(c, pill_bounds, 9, 1);
+        try pose.paint(c, pill_bounds, 8, 1);
         pill_lens_start = c.scene.items.items.len;
     }
 
@@ -541,9 +541,9 @@ fn paintLeftRail(c: *C, rail: Rect, s: *bv.State, tab: Record, downloads: []cons
         const ov = pill_bounds.intersect(row);
         const cov: f32 = if (row.h > 0) std.math.clamp(ov.h / row.h, 0, 1) else 0;
         if (!active and !nav_scrub.active() and nav_hits[i].hovered) {
-            try c.box(row, 9, ui.glass.glassHoverBg(p));
+            try c.box(row, 8, ui.glass.glassHoverBg(p));
         }
-        if (nav_hits[i].focused and c.focus_visible) try c.border(row, 9, @splat(0), p.focus, 1 / c.scale);
+        try c.focusRing(nav_hits[i].focused, row, 8);
         const icon_ink = ui.theme.mix(if (nav_hits[i].hovered) p.text else p.icon_muted, p.accent, cov);
         const icon_id: w.IconId = if (def.drawer == .bookmarks and cov > 0.5) .star_filled else def.icon;
         try c.icon(icon_id, rect(row.x + 10, row.y + (row.h - 15) * 0.5, 15, 15), icon_ink);
@@ -719,7 +719,7 @@ fn paintCompactHeader(c: *C, area: Rect, s: *bv.State, tab: Record, downloads: [
     const lang = s.language;
     const section = s.drawer orelse return 0;
     const pad: f32 = 10;
-    const close_r = rect(area.right() - pad - 28, area.y + 8, 28, 28);
+    const close_r = rect(area.right() - pad - 28, area.y + 9, 28, 28);
     const tabs_r = rect(area.x + pad, area.y + 8, @max(120, close_r.x - area.x - pad - 8), 30);
     const labels = [_]w.Tab{
         .{ .icon = .star, .label = tr(lang, "Bookmarks", "书签") },
@@ -743,10 +743,10 @@ fn paintCompactHeader(c: *C, area: Rect, s: *bv.State, tab: Record, downloads: [
     const cur = s.drawer orelse section;
     const row2_y = area.y + 44;
     const act_w: f32 = if (cur == .history and s.history.len > 0) 82 else if (cur == .bookmarks and !bv.isNewTabUrl(tab.snapshot.url) and !isBookmarked(s, tab.snapshot.url)) 82 else 0;
-    const search_r = rect(area.x + pad, row2_y, @max(80, area.w - 2 * pad - (if (act_w > 0) act_w + 6 else 0)), 30);
+    const search_r = rect(area.x + pad, row2_y, @max(80, area.w - 2 * pad - (if (act_w > 0) act_w + 8 else 0)), 30);
     try paintSearchPillField(c, search_r, s, cur);
     if (act_w > 0) {
-        const act_r = rect(search_r.right() + 6, row2_y, act_w, 30);
+        const act_r = rect(search_r.right() + 8, row2_y, act_w, 30);
         if (cur == .history) {
             if ((try w.button(c, clear_history_trigger_id, act_r, .{ .variant = .secondary, .label = tr(lang, "Clear", "清除") })).clicked) {
                 s.clear_history_confirm = !s.clear_history_confirm;
@@ -796,37 +796,70 @@ fn paintSearchPillField(c: *C, r: Rect, s: *bv.State, section: bv.Drawer) !void 
     }
 }
 
-fn paintClearHistoryConfirm(c: *C, col: Rect, s: *bv.State, sink: Sink) !f32 {
-    if (!s.clear_history_confirm or s.drawer != .history or s.history.len == 0) return 0;
+const ClearHistoryEnv = struct { state: *bv.State, sink: Sink };
+
+fn paintClearHistoryModalBody(c: *C, r: Rect) !void {
+    const env: *ClearHistoryEnv = @ptrCast(@alignCast(c.user_data.?));
+    const s = env.state;
     const p = c.palette;
     const lang = s.language;
-    const bar_h: f32 = if (col.w < 430) 76 else 44;
-    const bar = rect(col.x, col.y, col.w, bar_h);
-    try c.border(bar, 11, p.danger_surface, ui.theme.withAlpha(p.danger, 0.36), 1 / c.scale);
-    const inner = bar.inset(.symmetric(12, 7));
-    try c.icon(.alert_triangle, rect(inner.x, inner.y + 5, 16, 16), p.danger);
-    const msg = try std.fmt.allocPrint(c.temp(), "{s} ({d})", .{
-        tr(lang, "Clear all browsing history? This cannot be undone.", "确定要清空全部浏览记录吗？此操作无法撤销"),
-        s.history.len,
-    });
-    const confirm_w: f32 = 88;
-    const cancel_w: f32 = 64;
-    const btn_y = if (bar_h > 50) inner.bottom() - 28 else inner.y + (inner.h - 28) * 0.5;
-    const confirm_r = rect(inner.right() - confirm_w, btn_y, confirm_w, 28);
-    const cancel_r = rect(confirm_r.x - cancel_w - 6, btn_y, cancel_w, 28);
-    const msg_w = if (bar_h > 50) @max(0, inner.w - 24) else @max(0, cancel_r.x - inner.x - 30);
-    try c.labelWeight(rect(inner.x + 24, inner.y + 3, msg_w, 20), msg, 12.5, .medium, p.text, false);
-    if ((try w.button(c, clear_history_cancel_id, cancel_r, .{ .variant = .ghost, .label = tr(lang, "Cancel", "取消") })).clicked) {
+    const body = r.inset(.all(20));
+    const badge = rect(body.x, body.y, 28, 28);
+    try c.border(badge, 8, ui.theme.withAlpha(p.danger, if (p.dark) 0.18 else 0.12), ui.theme.withAlpha(p.danger, 0.34), 1 / c.scale);
+    try c.icon(.alert_triangle, rect(badge.x + 6.5, badge.y + 6.5, 15, 15), p.danger);
+    try c.labelWeight(rect(badge.right() + 10, body.y, @max(0, body.right() - badge.right() - 10), 28), tr(lang, "Clear browsing history?", "清空浏览记录？"), 15, w.numericWeight(640), p.text, false);
+
+    const msg = if (lang == .zh_CN)
+        try std.fmt.allocPrint(c.temp(), "确定要清空全部 {d} 条浏览记录吗？此操作无法撤销。", .{s.history.len})
+    else
+        try std.fmt.allocPrint(c.temp(), "Clear all {d} browsing history entries? This cannot be undone.", .{s.history.len});
+    var layout = try c.text.layoutLines(c.temp(), msg, .{ .px = 12.5 * c.scale, .tnum = true }, @max(1, body.w * c.scale), .word, false);
+    defer layout.deinit();
+    const desc_y = body.y + 38;
+    const max_desc_h = @max(0, body.bottom() - w.ControlMetrics.regular - 14 - desc_y);
+    const clip_r = rect(body.x, desc_y, body.w, max_desc_h);
+    try c.scene.pushClip(c.pixels(clip_r), 0);
+    try layout.emitGlyphs(c.scene, body.x * c.scale, desc_y * c.scale, p.text_muted);
+    c.scene.popClip() catch unreachable;
+
+    const btn_h: f32 = w.ControlMetrics.regular;
+    const gap: f32 = w.ControlMetrics.glass_gap;
+    const btn_w = @max(0, (body.w - gap) * 0.5);
+    const act_y = body.bottom() - btn_h;
+    const cancel_r = rect(body.x, act_y, btn_w, btn_h);
+    const confirm_r = rect(cancel_r.right() + gap, act_y, btn_w, btn_h);
+    if ((try w.button(c, clear_history_cancel_id, cancel_r, .{ .variant = .secondary, .label = tr(lang, "Cancel", "取消") })).clicked) {
         s.clear_history_confirm = false;
         c.requestFrame();
     }
-    if ((try w.button(c, clear_history_confirm_id, confirm_r, .{ .variant = .danger, .label = tr(lang, "Clear all", "清空记录") })).clicked) {
+    if ((try w.button(c, clear_history_confirm_id, confirm_r, .{ .variant = .danger, .leading = .trash, .label = tr(lang, "Clear all", "清空记录") })).clicked) {
         s.clear_history_confirm = false;
         s.library_offset = 0;
-        sink.emit(.{ .browser_command = .{ .tab_id = s.active_tab, .command = .clear_history } });
+        env.sink.emit(.{ .browser_command = .{ .tab_id = s.active_tab, .command = .clear_history } });
         c.requestFrame();
     }
-    return bar_h + 10;
+}
+
+fn paintClearHistoryConfirm(c: *C, _: Rect, s: *bv.State, sink: Sink) !f32 {
+    if (s.drawer != .history or s.history.len == 0) {
+        s.clear_history_confirm = false;
+        return 0;
+    }
+    const mw = @min(@as(f32, 420), @max(240, c.viewport.w - 24));
+    const mh: f32 = 172;
+    const modal_r = rect(c.viewport.x + (c.viewport.w - mw) * 0.5, c.viewport.y + (c.viewport.h - mh) * 0.5, mw, mh);
+    var env = ClearHistoryEnv{ .state = s, .sink = sink };
+    const saved = c.user_data;
+    c.user_data = &env;
+    defer c.user_data = saved;
+    _ = try w.glassModal(c, c.viewport, modal_r, .{
+        .id = id("clear.history.modal"),
+        .open = &s.clear_history_confirm,
+        .radius = 14,
+        .dialog_material = true,
+        .content = paintClearHistoryModalBody,
+    });
+    return 0;
 }
 
 const HistoryVisualRow = union(enum) {
@@ -1404,9 +1437,9 @@ pub fn paintLibrary(c: *C, r: Rect, s: *bv.State, tab: Record, sink: Sink) !void
     if (wide) {
         // Wide mode sticky header bar: section title + count subtitle + capsule search pill + close button
         const hdr_h: f32 = 42;
-        const close_r = rect(col_x + col_w - 28, content_top + 6, 28, 28);
+        const close_r = rect(col_x + col_w - 28, content_top + 7, 28, 28);
         const search_w = std.math.clamp(col_w * 0.42, 180, 280);
-        const search_r = rect(close_r.x - search_w - 10, content_top + 5, search_w, 32);
+        const search_r = rect(close_r.x - search_w - 8, content_top + 5, search_w, 32);
         const title_w = @max(0, search_r.x - col_x - 12);
         const heading = switch (cur) {
             .bookmarks => tr(lang, "Bookmarks", "书签"),
