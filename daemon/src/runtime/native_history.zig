@@ -36,13 +36,7 @@ pub fn validPair(parent: Str, child: Str) bool {
     return true;
 }
 
-pub fn bounded(raw: Str, limit: usize) Str {
-    if (raw.len <= limit) return raw;
-    var end = limit;
-    while (end > 0 and raw[end] & 0xc0 == 0x80) end -= 1;
-    return raw[0..end];
-}
-
+pub const bounded = @import("child_steps.zig").bounded;
 pub const max_bytes = 8 * 1024 * 1024;
 const max_rows = 240;
 

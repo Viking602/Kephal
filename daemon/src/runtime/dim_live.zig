@@ -12,6 +12,7 @@
 //! custom provider models through startup.connection (dim_wire.zig).
 
 const std = @import("std");
+const ChildSteps = @import("child_steps.zig");
 const builtin = @import("builtin");
 const core = @import("core.zig");
 const preview = @import("preview.zig");
@@ -446,6 +447,10 @@ const Turn = struct {
     text_streams: std.StringHashMapUnmanaged(StreamState) = .empty,
     thinking_streams: std.StringHashMapUnmanaged(StreamState) = .empty,
     tools: std.StringHashMapUnmanaged(ToolInfo) = .empty,
+    /// Nested child steps keyed by root parent tool `call_id` (Dim native subagents).
+    child_steps: std.StringHashMapUnmanaged(ChildSteps) = .empty,
+    /// Maps child `call_id` -> parent `call_id` so multi-level child calls roll up cleanly.
+    child_call_parent: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Tool call ids that update the plan card.
     plan_ids: std.StringHashMapUnmanaged(void) = .empty,
     /// Question card ids already shown (event or request id + ":" + call id).
@@ -571,10 +576,13 @@ const Turn = struct {
             }
         }
         const failed = is_error or (exit_code != null and exit_code.? != 0);
+        const augmented = if (self.child_steps.getPtr(id)) |cs| cs.encode(self.a, info.input, .{}) catch null else null;
+        defer if (augmented) |bytes| self.a.free(bytes);
+        const input_text = augmented orelse info.input;
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(self.a);
-        if (info.input.len > 0) body.appendSlice(self.a, info.input) catch {};
-        if (info.input.len > 0 and out.items.len > 0) body.append(self.a, '\n') catch {};
+        if (input_text.len > 0) body.appendSlice(self.a, input_text) catch {};
+        if (input_text.len > 0 and out.items.len > 0) body.append(self.a, '\n') catch {};
         body.appendSlice(self.a, out.items) catch {};
         self.sink.emit(.{
             .kind = .tool_end,
@@ -585,6 +593,92 @@ const Turn = struct {
             .status = if (failed) "failed" else "completed",
             .exit_code = exit_code,
         });
+    }
+
+    fn resolveRootParent(self: *const Turn, parent_call_id: []const u8) []const u8 {
+        var cur = parent_call_id;
+        var depth: usize = 0;
+        while (depth < 8) : (depth += 1) {
+            const next = self.child_call_parent.get(cur) orelse break;
+            if (next.len == 0 or std.mem.eql(u8, next, cur)) break;
+            cur = next;
+        }
+        return cur;
+    }
+
+    fn recordChildCall(self: *Turn, steps: *ChildSteps, parent: []const u8, call: std.json.ObjectMap) bool {
+        const id = getStr(call, "id");
+        if (!(steps.beginTool(self.ar, id, getStr(call, "name"), call.get("input")) catch false)) return false;
+        if (id.len > 0) self.child_call_parent.put(self.ar, self.dup(id), self.dup(parent)) catch {};
+        return true;
+    }
+
+    fn recordChildResult(self: *Turn, steps: *ChildSteps, id: []const u8, result: ?std.json.ObjectMap) bool {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.a);
+        var failed = false;
+        if (result) |r| {
+            if (r.get("isError")) |e| failed = e == .bool and e.bool;
+            if (r.get("content")) |content| switch (content) {
+                .string => |text| return steps.finishTool(self.ar, id, text, failed) catch false,
+                .array => |arr| for (arr.items) |item| {
+                    if (item != .object) continue;
+                    const text = getStr(item.object, "text");
+                    if (text.len == 0) continue;
+                    if (out.items.len > 0) out.append(self.a, '\n') catch break;
+                    const clipped = ChildSteps.bounded(text, ChildSteps.max_text -| out.items.len);
+                    out.appendSlice(self.a, clipped) catch break;
+                    if (out.items.len >= ChildSteps.max_text or clipped.len < text.len) break;
+                },
+                else => {},
+            };
+        }
+        return steps.finishTool(self.ar, id, out.items, failed) catch false;
+    }
+
+    fn emitChildUpdate(self: *Turn, parent_id: []const u8, cs: *const ChildSteps) void {
+        const info = self.tools.get(parent_id) orelse return;
+        const merged = cs.encode(self.a, info.input, .{}) catch return;
+        defer self.a.free(merged);
+        self.sink.emit(.{
+            .kind = .tool_update,
+            .id = parent_id,
+            .title = firstNonEmpty(info.name, "tool"),
+            .text = merged,
+            .replace = true,
+            .status = "running",
+            .background = true,
+        });
+    }
+
+    fn recordChildEvent(self: *Turn, parent_call_id: []const u8, event_type: []const u8, data: ?std.json.ObjectMap) void {
+        const root_parent = self.resolveRootParent(parent_call_id);
+        if (!self.tools.contains(root_parent)) return;
+        const gop = self.child_steps.getOrPut(self.ar, root_parent) catch return;
+        if (!gop.found_existing) {
+            gop.key_ptr.* = self.dup(root_parent);
+            gop.value_ptr.* = .{};
+        }
+        const cs = gop.value_ptr;
+        var changed = false;
+
+        if (std.mem.eql(u8, event_type, "step/tool-call")) {
+            for (getArr(data, "calls")) |call| if (call == .object) {
+                changed = self.recordChildCall(cs, root_parent, call.object) or changed;
+            };
+        } else if (std.mem.eql(u8, event_type, "step/tool-use")) {
+            if (getObj(data, "call")) |call| changed = self.recordChildCall(cs, root_parent, call);
+        } else if (std.mem.eql(u8, event_type, "step/tool-completed")) {
+            changed = self.recordChildResult(cs, getStr(data, "call_id"), getObj(data, "result"));
+        } else if (std.mem.eql(u8, event_type, "step/tool-result")) {
+            for (getArr(data, "results")) |row| if (row == .object) {
+                changed = self.recordChildResult(cs, getStr(row.object, "call_id"), getObj(row.object, "result")) or changed;
+            };
+        } else if (std.mem.eql(u8, event_type, "step/thinking") or std.mem.eql(u8, event_type, "step/text")) {
+            const kind: ChildSteps.TextKind = if (std.mem.eql(u8, event_type, "step/thinking")) .reasoning else .assistant;
+            changed = cs.addText(self.ar, kind, getStr(data, "delta"), .delta) catch false;
+        }
+        if (changed) self.emitChildUpdate(root_parent, cs);
     }
 
     fn onUsage(self: *Turn, u: ?std.json.ObjectMap) void {
@@ -658,19 +752,25 @@ const Turn = struct {
     /// Go onTimelineEvent.
     fn onEvent(self: *Turn, branch_raw: []const u8, ev: std.json.ObjectMap) void {
         const branch = firstNonEmpty(branch_raw, self.branch_id);
-        const primary = std.mem.eql(u8, branch, self.branch_id) and getStr(ev, "parent_call_id").len == 0;
+        const parent_call_id = getStr(ev, "parent_call_id");
+        const primary = std.mem.eql(u8, branch, self.branch_id) and parent_call_id.len == 0;
         var type_buf: [128]u8 = undefined;
         const event_type = std.fmt.bufPrint(&type_buf, "{s}/{s}", .{ getStr(ev, "type"), getStr(ev, "name") }) catch return;
         const data = getObj(ev, "data");
         if (primary and self.handleBoundary(event_type, data)) return;
         const active = primary and self.isActive();
         if (std.mem.eql(u8, event_type, "step/tool-call")) {
-            // Child calls can ask questions too; only this turn's own calls get tool rows.
+            // Child calls can ask questions too; only this turn's own calls get top-level tool rows.
             for (getArr(data, "calls")) |c| if (c == .object) {
                 if (active) self.startTool(getStr(c.object, "id"), getStr(c.object, "name"), c.object.get("input"));
                 if (std.mem.eql(u8, getStr(c.object, "name"), "ask_user"))
                     self.askUser(branch, getStr(ev, "id"), getStr(data, "request_id"), c.object);
             };
+            if (parent_call_id.len > 0 and self.isActive()) self.recordChildEvent(parent_call_id, event_type, data);
+            return;
+        }
+        if (parent_call_id.len > 0 and self.isActive()) {
+            self.recordChildEvent(parent_call_id, event_type, data);
             return;
         }
         if (!active) return;
@@ -1620,6 +1720,63 @@ const ScriptDim = struct {
         }
     }
 };
+
+test "Dim Turn aggregates parent_call_id nested child tool calls into parent _steps" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Rec = struct {
+        a: Allocator,
+        last_update: []u8 = &.{},
+        last_end: []u8 = &.{},
+        fn deinit(self: *@This()) void {
+            if (self.last_update.len > 0) self.a.free(self.last_update);
+            if (self.last_end.len > 0) self.a.free(self.last_end);
+        }
+        fn emit(ctx: *anyopaque, ev: core.TurnEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (ev.kind == .tool_update and std.mem.eql(u8, ev.id, "p1")) {
+                if (self.last_update.len > 0) self.a.free(self.last_update);
+                self.last_update = self.a.dupe(u8, ev.text) catch &.{};
+            } else if (ev.kind == .tool_end and std.mem.eql(u8, ev.id, "p1")) {
+                if (self.last_end.len > 0) self.a.free(self.last_end);
+                self.last_end = self.a.dupe(u8, ev.text) catch &.{};
+            }
+        }
+        fn cancelled(_: *anyopaque) bool {
+            return false;
+        }
+    };
+    var rec: Rec = .{ .a = a };
+    defer rec.deinit();
+    var fake_client: Client = undefined;
+    var turn: Turn = .{
+        .a = a,
+        .ar = arena.allocator(),
+        .client = &fake_client,
+        .sink = .{ .ctx = &rec, .emit_fn = Rec.emit },
+        .hooks = .{ .ctx = &rec, .cancelled = Rec.cancelled },
+        .branch_id = "b1",
+        .observed = "t1",
+        .active = "t1",
+    };
+    const events = [_][]const u8{
+        "{\"type\":\"step\",\"name\":\"tool-call\",\"data\":{\"calls\":[{\"id\":\"p1\",\"name\":\"subagent\",\"input\":{\"prompt\":\"Inspect\"}}]}}",
+        "{\"type\":\"step\",\"name\":\"thinking\",\"parent_call_id\":\"p1\",\"data\":{\"delta\":\"Checking code\"}}",
+        "{\"type\":\"step\",\"name\":\"tool-call\",\"parent_call_id\":\"p1\",\"data\":{\"calls\":[{\"id\":\"c1\",\"name\":\"read_file\",\"input\":{\"path\":\"a.zig\"}}]}}",
+        "{\"type\":\"step\",\"name\":\"tool-completed\",\"parent_call_id\":\"p1\",\"data\":{\"call_id\":\"c1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}}",
+        "{\"type\":\"step\",\"name\":\"tool-completed\",\"data\":{\"call_id\":\"p1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Subagent done\"}]}}}",
+    };
+    for (events) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        turn.onEvent("b1", parsed.value.object);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"_stepCount\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_update, "\"name\":\"read_file\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "\"_stepCount\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rec.last_end, "Subagent done") != null);
+}
 
 const ScriptRecorder = struct {
     a: Allocator,
