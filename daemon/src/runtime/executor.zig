@@ -920,7 +920,9 @@ const LiveSink = struct {
                 if (ev.exit_code) |ec| gop.value_ptr.exit_code = ec;
                 const is_done = ev.kind == .tool_end;
                 if (is_done) gop.value_ptr.done = true;
-                if (!gop.found_existing) {
+                // A delayed child completion can be its own timeline row.
+                // Sync still records activity without replacing the reply phase.
+                if (!gop.found_existing and !(ev.background and is_done)) {
                     if (self.watchdog) |wd| wd.noteWorkingEvent();
                 }
                 self.syncWatchdogOpenTools();
@@ -8142,6 +8144,14 @@ test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and
 
     LiveSink.onEvent(&sink, .{ .kind = .text_delta, .text = "Here is the final answer." });
     LiveSink.onEvent(&sink, .{ .kind = .text_end });
+    LiveSink.onEvent(&sink, .{
+        .kind = .tool_end,
+        .id = "agy-sub-done-child",
+        .title = "subAgentActivity",
+        .text = "{\"kind\":\"completed\",\"agentThreadId\":\"child\"}",
+        .status = "completed",
+        .background = true,
+    });
 
     var waited: usize = 0;
     while (!wd.isSettled() and waited < 100) : (waited += 1) {
@@ -8164,6 +8174,7 @@ test "LiveSink + TurnStallWatchdog tracks open command tools across runtimes and
     const tl = try d.store.queryThreadTimelineRaw(pt.value.ID, 0, 50);
     defer a.free(tl);
     try std.testing.expect(std.mem.indexOf(u8, tl, "Here is the final answer.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tl, "subAgentActivity") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "\"Status\":\"interrupted\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "\"Kind\":\"diagnostic\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tl, "\"Title\":\"warning\"") != null);
