@@ -426,6 +426,39 @@ pub const Reports = struct {
         self.signature = sig;
     }
 
+    fn applyTaskOutput(a: A, row: b.p.Entry, doc: t.Payload, live: bool, data: *SubagentData) !void {
+        const raw = t.trim(b.fallback(row.OutputTail, b.fallback(doc.trailing, row.OutputHead)));
+        const result = (try t.payload(a, raw)).root;
+        const task = t.field(result, &.{"task"});
+        const state_fields = &.{ "status", "state" };
+        const retrieval = t.string(result, &.{"retrieval_status"});
+        const pending = t.oneOf(retrieval, &.{ "not_ready", "timeout", "timed_out", "pending", "running" });
+        const state = b.fallback(t.string(task, state_fields), if (pending) "" else t.string(result, state_fields));
+        const block = t.field(doc.args, &.{"block"});
+        const blocking = block == .null or (block == .bool and block.bool);
+
+        // The query can finish before its target. Older blocking calls return
+        // only the final text, whereas a poll needs an explicit child state.
+        const plain_reply = result == .null and raw.len > 0 and raw[0] != '{' and raw[0] != '[' and
+            !t.oneOf(raw, &.{ "not_ready", "timeout", "running", "pending" });
+        const status = if (blocking and plain_reply and statusOf(row.Status, true) == .completed)
+            .completed
+        else
+            statusOf(state, true);
+        const txt = if (result == .null) try t.outputText(a, raw) else b.fallback(output(task, 0), output(result, 0));
+        data.summary = b.fallback(txt, data.summary);
+        if (status == .running or status == .waiting) {
+            // A stale poll cannot restart an archived conversation.
+            if (live) {
+                data.status = status;
+                data.ended_at = "";
+            }
+            return;
+        }
+        data.status = status;
+        data.ended_at = b.fallback(t.string(task, &.{ "endedAt", "finishedAt" }), b.fallback(row.EndedAt, data.ended_at));
+    }
+
     pub fn resolve(self: *const Reports, a: A, entries: []const b.p.Entry, run: []const u8, live: bool, data: *SubagentData) !void {
         var latest: ?Source = null;
         for ([_][]const u8{ data.agent_id, data.thread_id, data.name }) |id| {
@@ -450,17 +483,7 @@ pub const Reports = struct {
             return;
         }
         if (t.nameIs(b.p.agent_events.operation(row.Title, row.Text), "taskoutput")) {
-            const raw_out = b.fallback(row.OutputTail, b.fallback(doc.trailing, row.OutputHead));
-            const out_root = if (raw_out.len > 0) (try t.payload(a, raw_out)).root else V.null;
-            const out_st = t.string(out_root, &.{ "status", "state" });
-            data.status = if ((row.ExitCode orelse 0) != 0 or statusOf(row.Status, true) == .failed)
-                .failed
-            else
-                statusOf(b.fallback(out_st, row.Status), live and row.EndedAt.len == 0);
-            const txt = if (out_root != .null) output(out_root, 0) else try t.outputText(a, raw_out);
-            data.summary = b.fallback(txt, data.summary);
-            data.ended_at = b.fallback(row.EndedAt, data.ended_at);
-            return;
+            return applyTaskOutput(a, row, doc, live, data);
         }
         const states = t.field(root, &.{"agentsStates"});
         const state = if (states == .object) states.object.get(data.thread_id) orelse return else blk: {
@@ -3104,6 +3127,46 @@ test "subagent replies keep prose containing JSON and unmatched opening braces" 
         try std.testing.expectEqualStrings(reply, result.summary);
         try std.testing.expectEqualStrings("", result.thread_id);
     }
+}
+
+test "completed TaskOutput polls do not finish a running Claude agent" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var entries = [_]b.p.Entry{
+        .{ .Kind = "tool", .RunID = "r", .Title = "Agent", .Status = "completed", .Text = "{\"agentId\":\"worker\",\"state\":\"running\"}" },
+        .{ .Kind = "tool", .RunID = "r", .Title = "TaskOutput", .Status = "completed", .EndedAt = "poll end", .Text = "{\"task_id\":\"worker\",\"block\":false}" },
+    };
+    var reports = Reports{};
+    var data = try parseAgent(a, entries[0], true, false);
+    for ([_][]const u8{
+        "",
+        "partial log",
+        "{\"status\":\"running\"}",
+        "{\"retrieval_status\":\"timeout\"}",
+        "{\"retrieval_status\":\"not_ready\",\"status\":\"success\"}",
+        "{\"status\":\"completed\",\"task\":{\"status\":\"running\",\"output\":\"working\"}}",
+    }) |reply| {
+        entries[1].OutputTail = reply;
+        try reports.update(a, a, &entries, 0);
+        try reports.resolve(a, &entries, "r", true, &data);
+        try testing.expectEqual(Status.running, data.status);
+        try testing.expectEqualStrings("", data.ended_at);
+    }
+    try testing.expectEqualStrings("working", data.summary);
+    var archived = try parseAgent(a, entries[0], false, false);
+    try reports.resolve(a, &entries, "r", false, &archived);
+    try testing.expectEqual(Status.interrupted, archived.status);
+    try testing.expectEqualStrings("", archived.ended_at);
+    entries[1].OutputTail =
+        \\{"retrieval_status":"success","task":{"status":"completed","output":"report","finishedAt":"child end"}}
+    ;
+    try reports.update(a, a, &entries, 1);
+    try reports.resolve(a, &entries, "r", true, &data);
+    try testing.expectEqual(Status.completed, data.status);
+    try testing.expectEqualStrings("child end", data.ended_at);
+    try testing.expectEqualStrings("report", data.summary);
 }
 
 test "OpenCode task keeps opencode runtime, Claude TaskOutput resolves async Agent, and Codex resumeAgent reopens closed child" {
