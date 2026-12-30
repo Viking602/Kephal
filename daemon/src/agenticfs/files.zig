@@ -25,7 +25,7 @@ pub fn stable(x: std.Io.File.Stat, y: std.Io.File.Stat) bool {
 }
 
 pub fn read(a: A, root: Str, path: Str) !?File {
-    var dir = fs.parent(root, path, false) catch |err| switch (err) {
+    var dir = fs.parent(root, path, .read) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -87,7 +87,7 @@ pub fn replacementBits(before: ?u16, after: ?Entry) ?u16 {
 
 pub fn metadata(db: Db, root: Str, path: Str, current: ?File) !?u16 {
     const file = current orelse return null;
-    var dir = try fs.parent(root, path, false);
+    var dir = try fs.parent(root, path, .read);
     defer dir.close(io());
     return metadataAt(db, dir, std.fs.path.basename(path), file);
 }
@@ -114,7 +114,7 @@ pub fn replaceChecked(store: Db, base: git.Base, root: Str, path: Str, before: ?
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const db = store.withAllocator(scratch.allocator());
-    var dir = try fs.parent(root, path, after != null);
+    var dir = try fs.parent(root, path, if (after != null) .create else .modify);
     defer dir.close(io());
     const name = std.fs.path.basename(path);
     const original = try expectAt(db.a, dir, name, path, before);

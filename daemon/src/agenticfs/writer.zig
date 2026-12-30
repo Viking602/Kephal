@@ -54,7 +54,7 @@ pub fn acquire(db: Db, path: Str) !Writer {
         defer previous.close();
         try @import("journal.zig").checkAvailable(previous, "");
     } else |err| if (err != error.FileNotFound) return err;
-    var out = try dir.createFileAtomic(io(), marker, .{ .permissions = fs.private_file });
+    var out = try dir.createFileAtomic(io(), marker, .{ .replace = true, .permissions = fs.private_file });
     defer out.deinit(io());
     try out.file.writeStreamingAll(io(), project);
     try out.file.sync(io());

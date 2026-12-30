@@ -32,7 +32,7 @@ fn checkName(path: Str) !void {
 }
 
 fn inspect(p: Project, root: Str, name: Str, path: Str, slot: Str) !?Entry {
-    var parent = try fs.parent(root, name, false);
+    var parent = try fs.parent(root, name, .read);
     defer parent.close(io());
     const st = parent.statFile(io(), std.fs.path.basename(name), .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -95,7 +95,7 @@ pub fn prepare(p: Project, owner: Str) !void {
         _ = try location(p, owner);
         return;
     }
-    var root = try Dir.cwd().openDir(io(), p.db.root, .{ .follow_symlinks = false });
+    var root = try Dir.cwd().openDir(io(), p.db.root, .{ .follow_symlinks = false, .iterate = true });
     defer root.close(io());
     const name = try std.fmt.allocPrint(p.a, "private-{s}", .{try fs.newId(p.a)});
     try root.createDir(io(), name, fs.private_dir);
@@ -133,7 +133,7 @@ pub fn transfer(p: Project, owner: Str, run: Str, entries: []const Entry, direct
         if ((local == null) == (saved == null) or !matches(local orelse saved.?, item)) return error.RecoveryConflict;
         if ((direction == .seal) == (local != null)) try pending.append(p.a, item);
     }
-    var storage = try Dir.cwd().openDir(io(), vault, .{ .follow_symlinks = false });
+    var storage = try Dir.cwd().openDir(io(), vault, .{ .follow_symlinks = false, .iterate = true });
     defer storage.close(io());
     for (pending.items) |item| {
         const from = if (direction == .seal) run else vault;
@@ -141,7 +141,7 @@ pub fn transfer(p: Project, owner: Str, run: Str, entries: []const Entry, direct
         const current = try inspect(p, from, source_name, item.path, item.slot) orelse return error.RecoveryConflict;
         if (!matches(current, item)) return error.RecoveryConflict;
         const name = std.fs.path.basename(item.path);
-        var local = try fs.parent(run, item.path, false);
+        var local = try fs.parent(run, item.path, .modify);
         defer local.close(io());
         const source = if (direction == .seal) local else storage;
         const destination = if (direction == .seal) storage else local;

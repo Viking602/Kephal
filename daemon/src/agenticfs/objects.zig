@@ -66,7 +66,7 @@ pub const Ref = struct {
 };
 
 pub fn open(db: Db, create: bool) !Dir {
-    var root = try Dir.cwd().openDir(io(), db.root, .{ .follow_symlinks = false });
+    var root = try Dir.cwd().openDir(io(), db.root, .{ .follow_symlinks = false, .iterate = create });
     defer root.close(io());
     if (create) {
         if (root.createDir(io(), folder, fs.private_dir)) |_| {

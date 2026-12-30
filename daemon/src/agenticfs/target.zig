@@ -62,7 +62,7 @@ pub fn project(p: afs.Project, base: git.Base, delta: []const afs.journal.Patch,
 }
 
 fn exists(root: Str, path: Str) !bool {
-    var dir = fs.parent(root, path, false) catch |err| switch (err) {
+    var dir = fs.parent(root, path, .read) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };

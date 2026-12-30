@@ -143,7 +143,7 @@ pub fn suspendSelected(p: Project, expected: afs.Binding, exclusive: bool, optio
     try private.transfer(p, w.id, path, selected, .seal);
     var released: u64 = 0;
     if (!options.keep_sources) for (entries) |entry| {
-        var dir = try fs.parent(path, entry.path, false);
+        var dir = try fs.parent(path, entry.path, .read);
         defer dir.close(io());
         const name = std.fs.path.basename(entry.path);
         if (!try afs.files.plainFile(dir, name, p.db.guard)) return error.ConcurrentWorkspaceChange;
@@ -205,9 +205,9 @@ pub fn restore(p: Project, w: Workspace) !usize {
     if (missing.items.len == 0) return 0;
     const cloned = try afs.checkout.populateNative(p.db, base, stage, w.index_root, w.root, (try p.policy()).native_clone);
     for (missing.items) |entry| {
-        var from = try fs.parent(stage, entry.path, false);
+        var from = try fs.parent(stage, entry.path, .modify);
         defer from.close(io());
-        var to = try fs.parent(path, entry.path, true);
+        var to = try fs.parent(path, entry.path, .create);
         defer to.close(io());
         const name = std.fs.path.basename(entry.path);
         try from.renamePreserve(name, to, name, io());
@@ -302,7 +302,7 @@ fn restoreKept(p: Project, w: Workspace, base: afs.git.Base, path: Str, seal: Se
         if (try afs.journal.matches(p.db, current, patch.after)) continue;
         if (!try afs.journal.matches(p.db, current, patch.before)) return error.RecoveryConflict;
         if (current != null) {
-            var dir = try fs.parent(path, patch.path, false);
+            var dir = try fs.parent(path, patch.path, .read);
             defer dir.close(io());
             if (!try afs.files.plainFile(dir, std.fs.path.basename(patch.path), p.db.guard)) return error.RecoveryConflict;
         }

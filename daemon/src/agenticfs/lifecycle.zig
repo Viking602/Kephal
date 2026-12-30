@@ -117,7 +117,7 @@ fn checkCopy(db: afs.Db, base: Base, removing: bool) !void {
     while (i != 0) {
         i -= 1;
         const entry = present.items[i];
-        var parent = try fs.parent(root, entry.path, false);
+        var parent = try fs.parent(root, entry.path, .modify);
         defer parent.close(io());
         const name = std.fs.path.basename(entry.path);
         try checkMember(db.a, parent, name, entry);

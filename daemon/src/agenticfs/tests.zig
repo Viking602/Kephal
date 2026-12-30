@@ -42,6 +42,24 @@ test "agenticFS portable names and links" {
     try t.expectError(error.UnsafeAgenticLink, fs.validateLink("src/header", "../../config"));
 }
 
+test "agenticFS write parents support durable creation and removal at every depth" {
+    const root = temp.path("afs-sync-parent");
+    try Dir.cwd().createDir(io(), root, fs.private_dir);
+    defer Dir.cwd().deleteTree(io(), root) catch {};
+    try t.expectError(error.FileNotFound, fs.parent(root, "missing/file", .modify));
+    for ([_]Str{ "top", "src/mid", "src/lib/nested" }) |path| {
+        const name = std.fs.path.basename(path);
+        var created = try fs.parent(root, path, .create);
+        defer created.close(io());
+        try created.writeFile(io(), .{ .sub_path = name, .data = "test" });
+        try afs.files.syncDir(created);
+        var existing = try fs.parent(root, path, .modify);
+        defer existing.close(io());
+        try existing.deleteFile(io(), name);
+        try afs.files.syncDir(existing);
+    }
+}
+
 const git = @import("git.zig");
 const tree = @import("tree.zig");
 
@@ -68,7 +86,7 @@ const Fixture = struct {
         Dir.cwd().deleteTree(io(), f.root) catch {};
     }
     fn write(f: Fixture, path: Str, contents: Str) !void {
-        var dir = try fs.parent(f.src, path, true);
+        var dir = try fs.parent(f.src, path, .create);
         defer dir.close(io());
         try dir.writeFile(io(), .{ .sub_path = std.fs.path.basename(path), .data = contents });
     }
@@ -1244,7 +1262,7 @@ test "agenticFS host-selected private text survives partial migration and restar
         path = a.path;
         owner = a.binding.workspace_id;
         for (names, values, 0..) |name, bytes, i| {
-            var dir = try fs.parent(path, name, true);
+            var dir = try fs.parent(path, name, .create);
             defer dir.close(io());
             try dir.writeFile(io(), .{ .sub_path = std.fs.path.basename(name), .data = bytes, .flags = .{ .permissions = fs.private_file } });
             identities[i] = @intCast((try afs.files.read(f.a, path, name)).?.stat.inode);

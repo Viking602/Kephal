@@ -201,7 +201,7 @@ pub fn beginImport(p: afs.Project, policy: afs.Policy, allowed: ?[]const Str) !g
         const items = try p.a.alloc(Input, names.len);
         for (names, items) |path, *item| {
             try tree.authorize(p.db, path);
-            var parent = try fs.parent(src.path, path, false);
+            var parent = try fs.parent(src.path, path, .read);
             defer parent.close(io());
             const st = try parent.statFile(io(), std.fs.path.basename(path), .{ .follow_symlinks = false });
             if (st.kind != .file and st.kind != .sym_link) return error.UnsupportedAgenticFile;

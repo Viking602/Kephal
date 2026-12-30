@@ -145,7 +145,7 @@ pub fn protect(db: afs.Db, dir: Dir, root: Str, path: Str, file: afs.files.File,
     if (comptime !supported) return false;
     if (file.stat.kind != .file or file.stat.nlink != 1) return false;
     if (try db.has("blob", digest) or try db.has("manifest", digest)) return false;
-    var from = fs.parent(root, path, false) catch return false;
+    var from = fs.parent(root, path, .read) catch return false;
     defer from.close(io());
     const source = from.openFile(io(), std.fs.path.basename(path), .{ .follow_symlinks = false, .allow_directory = false }) catch return false;
     defer source.close(io());
@@ -184,7 +184,7 @@ pub fn protect(db: afs.Db, dir: Dir, root: Str, path: Str, file: afs.files.File,
 /// mtime is deliberately current, including when a cache survives a restore.
 pub fn tracked(a: A, db: afs.Db, base: afs.git.Base, root: Str, entry: afs.tree.Entry) !bool {
     if (!supported or (entry.blob.len != 0 and base.protection != .native) or (entry.mode != .file and entry.mode != .executable)) return false;
-    var from = fs.parent(base.source.path, entry.path, false) catch return false;
+    var from = fs.parent(base.source.path, entry.path, .read) catch return false;
     defer from.close(io());
     const name = try a.dupeSentinel(u8, std.fs.path.basename(entry.path), 0);
     const stat = from.statFile(io(), name, .{ .follow_symlinks = false }) catch return false;
@@ -197,7 +197,7 @@ pub fn tracked(a: A, db: afs.Db, base: afs.git.Base, root: Str, entry: afs.tree.
     const bytes = try a.alloc(u8, @intCast(stat.size));
     if ((source.readPositionalAll(io(), bytes, 0) catch return false) != stat.size or
         !try entry.contentMatches(a, bytes)) return false;
-    var dest = try fs.parent(root, entry.path, true);
+    var dest = try fs.parent(root, entry.path, .create);
     defer dest.close(io());
     if (!try native(source, dest, name)) return false;
     var accepted = false;
