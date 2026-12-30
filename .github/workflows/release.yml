@@ -301,11 +301,15 @@ jobs:
               f.write(data)
           ' "$CERT_P12"
 
+          USER_KEYCHAINS="$(security list-keychains -d user)"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security import "$CERT_P12" -P "${MACOS_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          # codesign searches this list for intermediates bundled in the P12.
+          # Preserve quoted paths and order. delete-keychain removes the appended entry.
+          printf '%s\n"%s"\n' "$USER_KEYCHAINS" "$KEYCHAIN_PATH" | xargs security list-keychains -d user -s
           IDENTITIES="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
           echo "$IDENTITIES"
           if echo "$IDENTITIES" | grep -q '0 valid identities found'; then
