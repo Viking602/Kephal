@@ -1398,7 +1398,10 @@ fn candidates(f: *b.Frame, tr: b.core.editor_core.Trigger) ![]const Choice {
         const probed: []const b.p.AgentCommand = catalog orelse for (f.s.runtimes) |rt| {
             if (b.same(models.runtimeID(rt), runtime)) break rt.Commands orelse &.{};
         } else &.{};
-        for (probed) |cmd|
+        for (probed) |cmd| {
+            // A probe predates project and runtime skill filtering. Wait for
+            // runtime.commands before offering any skill in the picker.
+            if (catalog == null and (b.same(cmd.kind, "skill") or std.ascii.endsWithIgnoreCase(cmd.path, "SKILL.md"))) continue;
             try addChoice(a, &items, .{
                 .name = std.mem.trimStart(u8, std.mem.trimStart(u8, cmd.name, "/"), "$"),
                 .description = b.fallback(cmd.description, cmd.argumentHint),
@@ -1406,6 +1409,7 @@ fn candidates(f: *b.Frame, tr: b.core.editor_core.Trigger) ![]const Choice {
                 .host_action = cmd.hostAction,
                 .kind = .command,
             }, tr.query);
+        }
         const builtins = [_]Choice{
             .{ .name = "plan", .description = f.s.tr("Create an execution plan", "制定执行计划"), .kind = .command, .icon = .list_checks },
             .{ .name = "review", .description = f.s.tr("Review the changes", "审查代码变更"), .kind = .command, .icon = .file_diff },

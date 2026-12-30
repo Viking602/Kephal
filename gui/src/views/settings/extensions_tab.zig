@@ -11,6 +11,7 @@ const agents = [_]struct { rid: m.Str, label: m.Str }{
     .{ .rid = "agy", .label = "AGY" },
     .{ .rid = "pi", .label = "Pi" },
     .{ .rid = "dim", .label = "Dim" },
+    .{ .rid = "opencode", .label = "OpenCode" },
 };
 const pcol = m.protocol;
 const Pane = l.Pane;
@@ -1577,7 +1578,8 @@ test "extension lens, item scope, search and host import use the visible tab" {
     try View.click(a, m.keyed(skill, "pi"));
     const changed = view.last.?.extensions_save_settings.managed_skills.?[0];
     try t.expectEqualStrings("review", changed.id);
-    try t.expectEqual(@as(usize, 4), changed.runtimes.?.len);
+    try t.expectEqual(agents.len - 1, changed.runtimes.?.len);
+    try t.expectEqualStrings("opencode", changed.runtimes.?[agents.len - 2]);
     for (changed.runtimes.?) |rid| try t.expect(!m.equal(rid, "pi"));
     // Multi-select scope popover stays open on toggle; Escape closes it cleanly.
     try t.expect(view.state.ext_scope_menu != null);

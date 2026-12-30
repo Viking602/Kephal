@@ -72,35 +72,73 @@ const Slot = enum {
     subagent_timeline,
     agentic_status,
 };
-/// The runtime.commands catalog of the GUI slash menu (Go
-/// desktop.runtimeCommands for one key). The key is "runtime|worktree|project".
+/// Keep paths as typed values throughout a scan. A ticket identifies one
+/// attempt, even when the user changes skill settings and rescans the same tree.
 pub const RuntimeCommands = struct {
-    arena: ?std.heap.ArenaAllocator = null,
-    commands: []const p.AgentCommand = &.{},
-    runtime: []const u8 = "",
-    loaded_key: []u8 = &.{},
-    pending_key: []u8 = &.{},
-    failed_key: []u8 = &.{},
-    failed_at: f64 = 0,
+    const Scope = p.RuntimeCommandsParams;
+    const Scan = struct {
+        scope: Scope,
+        arena: std.heap.ArenaAllocator,
+        ticket: u64,
+        commands: []const p.AgentCommand = &.{},
 
-    pub fn setPending(rc: *RuntimeCommands, a: std.mem.Allocator, key: []const u8) !void {
-        const owned = try a.dupe(u8, key);
-        a.free(rc.pending_key);
-        rc.pending_key = owned;
+        fn replace(slot: *?Scan, next: ?Scan) void {
+            if (slot.*) |*prev| prev.arena.deinit();
+            slot.* = next;
+        }
+
+        fn matches(slot: ?Scan, scope: Scope) bool {
+            const scan = slot orelse return false;
+            return same(scope.Runtime, scan.scope.Runtime) and sameLocation(scope, scan.scope);
+        }
+    };
+
+    loaded: ?Scan = null,
+    pending: ?Scan = null,
+    failed: ?Scan = null,
+    retry_at: f64 = 0,
+
+    fn sameLocation(a: Scope, b: Scope) bool {
+        return same(a.Worktree, b.Worktree) and same(a.ProjectPath, b.ProjectPath);
     }
 
-    fn setKey(a: std.mem.Allocator, slot: *[]u8, key: []const u8) void {
-        const owned = a.dupe(u8, key) catch return;
-        a.free(slot.*);
-        slot.* = owned;
+    fn request(rc: *RuntimeCommands, d: *D, scope: Scope) !void {
+        if (Scan.matches(rc.loaded, scope) or Scan.matches(rc.pending, scope)) return;
+        if (Scan.matches(rc.failed, scope) and d.c.now < rc.retry_at) return;
+        var arena = std.heap.ArenaAllocator.init(d.a);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const owned = Scope{
+            .Runtime = try a.dupe(u8, scope.Runtime),
+            .Worktree = try a.dupe(u8, scope.Worktree),
+            .ProjectPath = try a.dupe(u8, scope.ProjectPath),
+        };
+        const ticket = try d.submit("runtime.commands", owned);
+        Scan.replace(&rc.pending, .{ .scope = owned, .arena = arena, .ticket = ticket });
     }
 
-    pub fn deinit(rc: *RuntimeCommands, a: std.mem.Allocator) void {
-        if (rc.arena) |*ar| ar.deinit();
-        a.free(rc.loaded_key);
-        a.free(rc.pending_key);
-        a.free(rc.failed_key);
-        rc.* = .{};
+    fn finish(rc: *RuntimeCommands, node: *const Item, now: f64) bool {
+        var scan = rc.pending orelse return false;
+        if (node.ticket != scan.ticket) return false;
+        rc.pending = null;
+        scan.commands = blk: {
+            const res = node.outcome.rpc catch break :blk null;
+            if (res.response.value.@"error" != null) break :blk null;
+            break :blk (parse(?[]const p.AgentCommand, scan.arena.allocator(), res.response.value.result.bytes) catch break :blk null) orelse &.{};
+        } orelse {
+            Scan.replace(&rc.failed, scan);
+            rc.retry_at = now + 5;
+            return false;
+        };
+        Scan.replace(&rc.failed, null);
+        Scan.replace(&rc.loaded, scan);
+        return true;
+    }
+
+    pub fn deinit(rc: *RuntimeCommands) void {
+        Scan.replace(&rc.pending, null);
+        Scan.replace(&rc.failed, null);
+        Scan.replace(&rc.loaded, null);
     }
 };
 
@@ -122,6 +160,8 @@ pub const Models = struct {
     status_bytes: [@typeInfo(Slot).@"enum".field_names.len]?Str = @splat(null),
     runtimes: []const p.RuntimeInfo = &.{},
     extensions: p.ExtensionsState = .{},
+    extensions_ticket: u64 = 0,
+    extensions_preview: ?p.ExtensionsState = null,
     market: []const root.settings.MarketItem = &.{},
     quotas: []const p.ProviderQuotaInfo = &.{},
     quota_requests: usize = 0,
@@ -236,7 +276,7 @@ pub const Models = struct {
         m.thread_runs.deinit(a);
         m.rules.deinit(a);
         if (m.favorites_arena) |*arena| arena.deinit();
-        m.runtime_commands.deinit(a);
+        m.runtime_commands.deinit();
         if (m.site_data_arena) |*ar| ar.deinit();
         if (m.settings_json) |bytes| a.free(bytes);
         if (m.settings_projection) |v| v.deinit();
@@ -362,7 +402,7 @@ pub fn project(d: *D) void {
     var view = m.store_projection;
     m.projectSettings(d.a, &view);
     view.runtimes = m.runtimes;
-    view.extensions = m.extensions;
+    view.extensions = m.extensions_preview orelse m.extensions;
     view.market = m.market;
     view.quotas = m.quotas;
     view.sandbox_backends = m.backends;
@@ -579,54 +619,59 @@ fn syncBrowserLanguage(d: *D) void {
     m.browser_language = lang;
 }
 
-/// Go commandsFor: loads the runtime.commands catalog of a runtime for the
-/// active session worktree and project. One request per key; a failed
-/// request waits 5 s before the next try.
 pub fn loadRuntimeCommands(d: *D, runtime: Str) !void {
-    const rc = &d.catalog.runtime_commands;
-    var scope_buf: [2048]u8 = undefined;
-    const scope = commandScope(d, &scope_buf);
-    var key_buf: [2200]u8 = undefined;
-    const key = std.fmt.bufPrint(&key_buf, "{s}|{s}", .{ runtime, scope }) catch return;
-    if (same(key, rc.pending_key) or same(key, rc.loaded_key)) return;
-    if (same(key, rc.failed_key) and d.c.now - rc.failed_at < 5000) return;
-    const sep = std.mem.indexOfScalar(u8, scope, '|') orelse return;
-    try rc.setPending(d.a, key);
-    errdefer rc.setPending(d.a, "") catch {};
-    try d.rpc("runtime.commands", .{ .Runtime = runtime, .Worktree = scope[0..sep], .ProjectPath = scope[sep + 1 ..] });
+    if (d.catalog.extensions_preview == null)
+        try d.catalog.runtime_commands.request(d, commandScope(d, runtime));
+}
+
+pub fn invalidateRuntimeCommands(d: *D) void {
+    d.work.runtime_commands = &.{};
+    d.work.runtime_commands_runtime = "";
+    d.catalog.runtime_commands.deinit();
+}
+
+/// Reflect a switch in the next frame. Consecutive edits use this copy while
+/// the daemon is still scanning the first save. Its storage lives exactly as
+/// long as the current extensions response, including the borrowed metadata.
+pub fn previewExtensionSave(d: *D, ticket: u64, settings: p.ExtensionSettings) !void {
+    const m = &d.catalog;
+    m.extensions_ticket = ticket;
+    invalidateRuntimeCommands(d);
+    const arena = if (m.arenas[@backingInt(Slot.extensions)]) |*slot| slot else return;
+    const a = arena.allocator();
+    const raw = try std.json.Stringify.valueAlloc(a, settings, .{ .emit_null_optional_fields = false });
+    var next = m.extensions;
+    next.settings = try parse(p.ExtensionSettings, a, raw);
+    if (next.skills) |items| {
+        const copy = try a.dupe(p.SkillItem, items);
+        for (copy) |*sk| {
+            if (std.mem.startsWith(u8, sk.key, "managed:")) {
+                for (next.settings.managed_skills orelse &.{}) |managed| {
+                    if (!std.ascii.eqlIgnoreCase(managed.id, sk.key["managed:".len..])) continue;
+                    sk.enabled = managed.enabled;
+                    sk.runtimes = managed.runtimes;
+                    break;
+                }
+            } else if (std.mem.startsWith(u8, sk.key, "shared:") or std.mem.startsWith(u8, sk.key, "project:")) {
+                const overrides = next.settings.shared_skill_overrides orelse p.Map(p.ExtensionOverride){};
+                const ov = overrides.map.get(sk.key) orelse p.ExtensionOverride{};
+                sk.enabled = !ov.disabled;
+                sk.runtimes = ov.runtimes;
+            }
+        }
+        next.skills = copy;
+    }
+    m.extensions_preview = next;
+    d.c.requestFrame();
 }
 
 /// Stores the runtime.commands reply when it answers the pending key. A
 /// failed reply keeps the probed commands and allows a new try after 5 s.
 fn runtimeCommandsReply(d: *D, node: *const Item) void {
-    const rc = &d.catalog.runtime_commands;
-    const P = struct { Runtime: Str = "", Worktree: Str = "", ProjectPath: Str = "" };
-    var arena = std.heap.ArenaAllocator.init(d.a);
-    var keep = false;
-    defer if (!keep) arena.deinit();
-    const a = arena.allocator();
-    const params = std.json.parseFromSliceLeaky(P, a, node.params_json, .{ .ignore_unknown_fields = true }) catch return;
-    const key = std.fmt.allocPrint(a, "{s}|{s}|{s}", .{ params.Runtime, params.Worktree, params.ProjectPath }) catch return;
-    if (!same(key, rc.pending_key)) return;
-    rc.setPending(d.a, "") catch {};
-    const cmds: ?[]const p.AgentCommand = blk: {
-        const result = node.outcome.rpc catch break :blk null;
-        if (result.response.value.@"error" != null) break :blk null;
-        break :blk (parse(?[]const p.AgentCommand, a, result.response.value.result.bytes) catch break :blk null) orelse &.{};
-    };
-    const list = cmds orelse {
-        RuntimeCommands.setKey(d.a, &rc.failed_key, key);
-        rc.failed_at = d.c.now;
-        return;
-    };
-    const runtime = a.dupe(u8, params.Runtime) catch return;
-    if (rc.arena) |*old| old.deinit();
-    rc.arena = arena;
-    keep = true;
-    rc.commands = list;
-    rc.runtime = runtime;
-    RuntimeCommands.setKey(d.a, &rc.loaded_key, key);
-    d.c.requestFrame();
+    if (d.catalog.runtime_commands.finish(node, d.c.now)) {
+        projectRuntimeCommands(d);
+        d.c.requestFrame();
+    }
 }
 
 /// Stores the browser.site_data reply for the site popover. A failed reply
@@ -653,34 +698,31 @@ fn siteDataReply(d: *D, node: *const Item) void {
     b.site_data = data;
 }
 
-/// "worktree|project" of the active session: the part of a runtime.commands
-/// key that does not name the runtime.
-fn commandScope(d: *D, buf: []u8) []const u8 {
-    var worktree: Str = "";
-    var project_path: Str = "";
+fn commandScope(d: *const D, runtime: Str) RuntimeCommands.Scope {
+    var scope = RuntimeCommands.Scope{ .Runtime = runtime };
     if (d.store.snapshot) |snap| {
         for (snap.value.Threads orelse &.{}) |th| if (same(th.ID, d.store.active_thread)) {
-            worktree = th.Worktree;
+            scope.Worktree = th.Worktree;
             break;
         };
         for (snap.value.Projects orelse &.{}) |pr| if (same(pr.ID, d.store.active_project)) {
-            project_path = pr.Path;
+            scope.ProjectPath = pr.Path;
             break;
         };
     }
-    return std.fmt.bufPrint(buf, "{s}|{s}", .{ worktree, project_path }) catch "";
+    return scope;
 }
 
-/// Shows the loaded catalog only in the session it was loaded for. In
-/// another session the slash menu asks for a new catalog.
 fn projectRuntimeCommands(d: *D) void {
-    const rc = &d.catalog.runtime_commands;
-    var buf: [2048]u8 = undefined;
-    const scope = commandScope(d, &buf);
-    const loaded_scope = if (std.mem.indexOfScalar(u8, rc.loaded_key, '|')) |i| rc.loaded_key[i + 1 ..] else "";
-    const ok = rc.runtime.len > 0 and same(scope, loaded_scope);
-    d.work.runtime_commands = if (ok) rc.commands else &.{};
-    d.work.runtime_commands_runtime = if (ok) rc.runtime else "";
+    if (d.catalog.runtime_commands.loaded) |scan| {
+        if (RuntimeCommands.sameLocation(commandScope(d, ""), scan.scope)) {
+            d.work.runtime_commands = scan.commands;
+            d.work.runtime_commands_runtime = scan.scope.Runtime;
+            return;
+        }
+    }
+    d.work.runtime_commands = &.{};
+    d.work.runtime_commands_runtime = "";
 }
 
 /// Follow just the local conversation. No changes to panels in a different
@@ -2955,6 +2997,17 @@ fn consume(d: *D, node: *const Item) !void {
         if (node.outcome.rpc) |_| {} else |_| d.work.cli_starting = false;
     }
     if (same(method, "cli.status")) clearCliStatusPending(&m.cli_status_pending_ticket, node.ticket);
+    if (same(method, "extensions.get") or same(method, "extensions.save")) {
+        if (node.ticket < m.extensions_ticket) return;
+        if (same(method, "extensions.save")) {
+            // Roll back optimistic values on a failed save. Refresh in case
+            // an earlier edit succeeded while the latest one was pending.
+            m.extensions_preview = null;
+            d.c.requestFrame();
+            const failed = if (node.outcome.rpc) |res| res.response.value.@"error" != null else |_| true;
+            if (failed) d.rpc("extensions.get", extensionsQuery(d)) catch {};
+        }
+    }
     const result = node.outcome.rpc catch |err| {
         if (surface_ensure) return browser.failed(d, err);
         if (same(method, "updater.check")) {
@@ -3161,6 +3214,7 @@ fn consume(d: *D, node: *const Item) !void {
         return;
     }
     if (project_patch) {
+        invalidateRuntimeCommands(d);
         d.store.refresh_settings = true;
         try d.rpc("extensions.get", extensionsQuery(d));
         return;
@@ -3544,6 +3598,9 @@ fn consume(d: *D, node: *const Item) !void {
         }
         if (same(method, "extensions.get") or same(method, "extensions.save")) {
             m.extensions = try parse(p.ExtensionsState, a, bytes);
+            m.extensions_preview = null;
+            m.extensions_ticket = node.ticket;
+            invalidateRuntimeCommands(d);
             break :out .extensions;
         }
         if (same(method, "extensions.probe_mcp")) {
@@ -5085,6 +5142,99 @@ const ProviderTest = struct {
         return error.MissingProviderRequest;
     }
 };
+
+test "skill switches reflect consecutive edits before save replies arrive" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    const initial =
+        \\{"settings":{"managed_skills":[{"id":"managed","enabled":true}]},"skills":[{"key":"shared:one","enabled":true},{"key":"managed:managed","enabled":true}]}
+    ;
+    try ProviderTest.reply(&d, "extensions.get", 1, initial);
+    var settings = d.catalog.extensions.settings;
+    var overrides: p.Map(p.ExtensionOverride) = .{};
+    try overrides.map.put(d.c.temp(), "shared:one", .{ .disabled = true });
+    settings.shared_skill_overrides = overrides;
+    try previewExtensionSave(&d, 2, settings);
+    try t.expect(!d.catalog.extensions_preview.?.skills.?[0].enabled);
+    settings = d.catalog.extensions_preview.?.settings;
+    settings.managed_skills = &.{.{ .id = "managed", .enabled = false }};
+    try previewExtensionSave(&d, 3, settings);
+    try ProviderTest.reply(&d, "extensions.save", 2, initial);
+    const edited = d.catalog.extensions_preview.?.skills.?;
+    try t.expect(!edited[0].enabled and !edited[1].enabled);
+    try ProviderTest.reply(&d, "extensions.save", 3,
+        \\{"skills":[{"key":"shared:one","enabled":false},{"key":"managed:managed","enabled":false}]}
+    );
+    try t.expect(d.catalog.extensions_preview == null);
+    try t.expect(!d.catalog.extensions.skills.?[0].enabled and !d.catalog.extensions.skills.?[1].enabled);
+}
+
+test "runtime command scopes retain long opaque paths and failed scans retry after five seconds" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    try d.select("p", "t");
+    const long = try t.allocator.alloc(u8, 3100);
+    defer t.allocator.free(long);
+    @memset(long, 'z');
+    const snapshot = try std.json.Stringify.valueAlloc(t.allocator, .{
+        .Projects = &.{.{ .ID = "p", .Path = long }},
+        .Threads = &.{.{ .ID = "t", .ProjectID = "p", .Worktree = "/feature|one" }},
+    }, .{});
+    defer t.allocator.free(snapshot);
+    try d.store.applySnapshot(try p.parse(p.Snapshot, d.a, snapshot), "t");
+    const rc = &d.catalog.runtime_commands;
+    d.c.now = 11;
+    try loadRuntimeCommands(&d, "codex");
+    const scan = rc.pending.?;
+    try t.expectEqualStrings("/feature|one", scan.scope.Worktree);
+    try t.expectEqualStrings(long, scan.scope.ProjectPath);
+    const failed = Item{ .allocator = d.a, .ticket = scan.ticket, .method = "runtime.commands", .outcome = .{ .rpc = error.DaemonOffline } };
+    runtimeCommandsReply(&d, &failed);
+    d.c.now = 15.99;
+    try loadRuntimeCommands(&d, "codex");
+    try t.expect(rc.pending == null);
+    d.c.now = 16;
+    try loadRuntimeCommands(&d, "codex");
+    try t.expect(rc.pending.?.ticket > scan.ticket);
+}
+
+test "saving extensions drops the loaded skill menu and ignores a late scan for the same scope" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    const rc = &d.catalog.runtime_commands;
+    const reply = try root.app.ipc_client.framing.decodeResponse(t.allocator,
+        \\{"version":1,"request_id":"r","result":[{"kind":"skill","name":"demo"}]}
+    , "r");
+    defer reply.deinit();
+
+    try loadRuntimeCommands(&d, "codex");
+    const item = Item{
+        .allocator = d.a,
+        .ticket = rc.pending.?.ticket,
+        .method = "runtime.commands",
+        .params_json =
+        \\{"Runtime":"codex"}
+        ,
+        .outcome = .{ .rpc = reply },
+    };
+    runtimeCommandsReply(&d, &item);
+    projectRuntimeCommands(&d);
+    try t.expectEqualStrings("demo", d.work.runtime_commands[0].name);
+    try ProviderTest.reply(&d, "extensions.save", 2, "{}");
+    try t.expectEqual(@as(usize, 0), d.work.runtime_commands.len);
+    try t.expectEqualStrings("", d.work.runtime_commands_runtime);
+    try loadRuntimeCommands(&d, "codex");
+    const ticket = rc.pending.?.ticket;
+    try t.expect(ticket > item.ticket);
+    runtimeCommandsReply(&d, &item);
+    try t.expectEqual(ticket, rc.pending.?.ticket);
+    try t.expect(rc.loaded == null);
+}
 
 test "first provider sync drops retired presets, keeps hand-added models, and preserves extensions" {
     const t = std.testing;
