@@ -1229,9 +1229,10 @@ pub const TurnStallWatchdog = struct {
         return res.usage;
     }
 
-    pub fn drainAgySubagentEvents(self: *TurnStallWatchdog, dst_a: Allocator, out: *std.ArrayList(AgySubagentEvent)) void {
+    pub fn drainAgySubagentEvents(self: *TurnStallWatchdog, refresh: bool, dst_a: Allocator, out: *std.ArrayList(AgySubagentEvent)) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (refresh and self.agy_tracker.pollStateOnly(self.io)) self.touchActivityLocked();
         self.agy_tracker.drainSubagentEvents(dst_a, out);
     }
 

@@ -3225,8 +3225,12 @@ const AgyTranscriptUsageTail = struct {
         return self.ensure().poll(io, include_context).usage;
     }
 
-    fn drainSubagentEvents(self: *AgyTranscriptUsageTail, dst_a: Allocator, out: *std.ArrayList(turn_watchdog.AgySubagentEvent)) void {
-        if (self.inner) |*tr| tr.drainSubagentEvents(dst_a, out);
+    fn drainSubagentEvents(self: *AgyTranscriptUsageTail, io: std.Io, wd: ?*turn_watchdog.TurnStallWatchdog, refresh: bool, dst_a: Allocator, out: *std.ArrayList(turn_watchdog.AgySubagentEvent)) void {
+        if (wd) |watchdog| return watchdog.drainAgySubagentEvents(refresh, dst_a, out);
+        if (self.inner) |*tr| {
+            if (refresh) _ = tr.pollStateOnly(io);
+            tr.drainSubagentEvents(dst_a, out);
+        }
     }
 };
 
@@ -3377,17 +3381,13 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
             if (st.held_warning_msg.len > 0) st.a.free(st.held_warning_msg);
         }
 
-        fn emitAgySubagentEvents(st: *@This()) void {
+        fn emitAgySubagentEvents(st: *@This(), refresh: bool) void {
             var events: std.ArrayList(turn_watchdog.AgySubagentEvent) = .empty;
             defer {
                 for (events.items) |*ev| ev.deinit(st.a);
                 events.deinit(st.a);
             }
-            if (st.sink.watchdog) |wd| {
-                wd.drainAgySubagentEvents(st.a, &events);
-            } else {
-                st.transcript_tail.drainSubagentEvents(st.a, &events);
-            }
+            st.transcript_tail.drainSubagentEvents(st.io, st.sink.watchdog, refresh, st.a, &events);
             for (events.items) |ev| {
                 switch (ev.kind) {
                     .started => {
@@ -3479,7 +3479,7 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                     LiveSink.onEvent(st.sink, uev);
                 }
             }
-            st.emitAgySubagentEvents();
+            st.emitAgySubagentEvents(false);
         }
 
         fn clearHeldWarning(st: *@This()) void {
@@ -3886,7 +3886,9 @@ fn runAgyLive(a: Allocator, daemon: *Daemon, spec: *const LiveTurnSpec, exe: []c
                             }
                         };
                     };
-                    if (!got_result_usage) st.pollTranscriptUsage() else st.emitAgySubagentEvents();
+                    // An ACP usage report replaces transcript accounting, but
+                    // child completions may have arrived since the last read.
+                    if (got_result_usage) st.emitAgySubagentEvents(true) else st.pollTranscriptUsage();
                     st.flushHeldWarning();
                     LiveSink.onEvent(st.sink, .{ .kind = .completed });
                 }
@@ -7417,6 +7419,36 @@ test "AgyTranscriptUsageTail streams per-step input/cache/output only for the ac
     try std.testing.expectEqual(@as(i64, 693250), ev2.total_tokens);
     try std.testing.expectEqual(@as(i64, 347500), ev2.context_tokens);
     try std.testing.expect(ev2.cache_known);
+
+    // A prompt reply with its own usage still needs the last activity read.
+    // Test both the standalone reader and the mutex-protected watchdog.
+    for ([_]bool{ false, true }) |use_watchdog| {
+        var wd = turn_watchdog.TurnStallWatchdog.init(a, io, "agy", false, false, .{});
+        defer wd.deinit();
+        const watcher = if (use_watchdog) &wd else null;
+        if (watcher) |w| w.beginAgyTurn(brain_root, sid) else tail.beginTurn(io, brain_root, sid);
+        const last =
+            \\{"type":"PLANNER_RESPONSE","input_tokens":7,"tool_calls":[{"name":"invoke_subagent"}]}
+            \\{"type":"GENERIC","content":"{\"conversationId\":\"155f0218-9066-4eda-93b6-2f79d5518ee6\"}"}
+            \\{"type":"SYSTEM_MESSAGE","content":"[Message] sender=155f0218-9066-4eda-93b6-2f79d5518ee6 content=Done"}
+            \\
+        ;
+        const f = try std.Io.Dir.cwd().openFile(io, transcript_path, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, last, (try f.stat(io)).size);
+        var events: std.ArrayList(turn_watchdog.AgySubagentEvent) = .empty;
+        defer {
+            for (events.items) |*ev| ev.deinit(a);
+            events.deinit(a);
+        }
+        tail.drainSubagentEvents(io, watcher, true, a, &events);
+        tail.drainSubagentEvents(io, watcher, true, a, &events);
+        try std.testing.expectEqual(2, events.items.len);
+        try std.testing.expectEqualStrings("Done", events.items[1].summary);
+        const pending = if (watcher) |w| w.pollAgyUsage(false) else tail.poll(io, false);
+        try std.testing.expectEqual(7, pending.?.input_tokens);
+        try std.testing.expect((if (watcher) |w| w.pollAgyUsage(false) else tail.poll(io, false)) == null);
+    }
 }
 
 test "LiveSink counts thinking streaming duration and cumulative Pi output across multi-step turns" {
