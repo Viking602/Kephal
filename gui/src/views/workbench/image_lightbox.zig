@@ -1148,7 +1148,7 @@ pub fn stepImageReveal(c: *b.C, key: u64, tex: Texture) !ImageReveal {
 
     if (m.tween) |*tw| {
         const can_step = if (c.scheduler.reduce_motion)
-            !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)
+            c.scheduler.isVisible(c.layer.motion_layer)
         else
             !c.paused();
         if (can_step) {

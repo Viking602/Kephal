@@ -84,9 +84,6 @@ pub const Layer = struct {
     pivot_x: f32 = 0,
     pivot_y: f32 = 0,
     motion_layer: core.motion.Layer = .workbench,
-    // A translucent sheet can leave live output visible. Keep its input
-    // regions and pointer lighting on the occluded workbench layer.
-    live_backdrop: bool = false,
     clip: Rect,
     // A translucent overlay may need more of the layer painted than is interactive.
     hit_clip: ?Rect = null,
@@ -532,19 +529,23 @@ pub const UiContext = struct {
     pub fn animationRateRange(c: *const UiContext) core.motion.FrameRateRange {
         if (!c.scheduler.window_visible) return .idle;
         const max_hz = c.refreshRate();
-        const wb_ok = !c.scheduler.modal_occludes_workbench;
         var range: core.motion.FrameRateRange = .idle;
-        if (wb_ok) range = range.merge(c.rate_demand[0]);
-        range = range.merge(c.rate_demand[1]);
-        if ((c.active[0] and wb_ok) or c.active[1] or c.scheduler.frameRequested()) {
-            range = range.merge(core.motion.FrameRateRange.interactive(max_hz));
-        }
-        if ((c.scroll[0] and wb_ok) or c.scroll[1]) {
-            const sc = @min(max_hz, platform.scroll_frame_hz);
-            range = range.merge(core.motion.FrameRateRange.init(@min(sc, 60), sc, sc));
-        }
-        if ((c.ambient[0] and wb_ok) or c.ambient[1]) {
-            range = range.merge(core.motion.FrameRateRange.ambient(platform.ambient_frame_hz, max_hz));
+        // Cap only the visible background under a modal. Foreground motion
+        // retains its own cadence and an idle layer never requests a frame.
+        for ([_]core.motion.Layer{ .workbench, .overlay }) |layer| {
+            if (!c.scheduler.isVisible(layer)) continue;
+            const i = @backingInt(layer);
+            var demand = c.rate_demand[i];
+            if (c.active[i] or c.scheduler.layerRequested(layer))
+                demand = demand.merge(core.motion.FrameRateRange.interactive(max_hz));
+            if (c.scroll[i]) {
+                const sc = @min(max_hz, platform.scroll_frame_hz);
+                demand = demand.merge(core.motion.FrameRateRange.init(@min(sc, 60), sc, sc));
+            }
+            if (c.ambient[i])
+                demand = demand.merge(core.motion.FrameRateRange.ambient(platform.ambient_frame_hz, max_hz));
+            if (layer == .workbench and c.has_modal) demand = demand.clamp(30);
+            range = range.merge(demand);
         }
         return range.clamp(max_hz);
     }
@@ -554,25 +555,13 @@ pub const UiContext = struct {
     pub fn needsFrame(c: *const UiContext) bool {
         return c.requested or c.animationRate() != 0;
     }
-    // Only real content transitions behind the sheet may request frames.
-    // Merge with, never throttle, an interactive foreground animation.
-    fn backdropFrame(c: *UiContext) bool {
-        if (!c.layer.live_backdrop) return false;
-        if (!c.paused()) {
-            const slot = &c.rate_demand[@backingInt(core.motion.Layer.overlay)];
-            slot.* = slot.merge(core.motion.FrameRateRange.ambient(30, c.refreshRate()));
-        }
-        return true;
-    }
     pub fn requestFrameRate(c: *UiContext, range: core.motion.FrameRateRange) void {
         c.animation_marks +%= 1;
-        if (c.backdropFrame()) return;
         const slot = &c.rate_demand[@backingInt(c.layer.motion_layer)];
         slot.* = slot.merge(range);
     }
     pub fn animate(c: *UiContext) void {
         c.animation_marks +%= 1;
-        if (c.backdropFrame()) return;
         c.active[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames scaled dynamically to visual velocity (DIP/s) for ProMotion VRR.
@@ -582,34 +571,28 @@ pub const UiContext = struct {
     /// Request continuous frames at the scroll inertia cadence (`scroll_frame_hz`, 120 Hz).
     pub fn animateScroll(c: *UiContext) void {
         c.animation_marks +%= 1;
-        if (c.backdropFrame()) return;
         c.scroll[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames at the lower ambient/streaming cadence (`ambient_frame_hz`)
     /// so text streaming, shimmers, and spinners stay smooth with ~1% GPU usage.
     pub fn animateAmbient(c: *UiContext) void {
         c.animation_marks +%= 1;
-        if (c.backdropFrame()) return;
         c.ambient[@backingInt(c.layer.motion_layer)] = true;
     }
     /// Request continuous frames at a subtle 24 Hz cadence (evenly dividing 120 Hz ProMotion)
     /// for tiny breathing dots, sidebar spinners, and gentle status shimmers.
     pub fn animateSubtle(c: *UiContext) void {
-        if (c.parkIndicator()) return;
-        c.requestFrameRate(core.motion.FrameRateRange.subtle(c.refreshRate()));
+        _ = c.requestIndicatorFrame();
     }
-    /// Keep decorative spinners behind a blocking menu off the frame clock.
-    /// A waiting run only needs its one-second status update. Streaming,
-    /// scrolling and the menu's own animation keep their independent cadence.
-    pub fn parkIndicator(c: *UiContext) bool {
-        if (c.layer != c.root) return false;
-        if (c.layout.focus_trap == null) {
-            if (!c.settled_run) return false;
+    /// Return whether the indicator should paint its moving pose. A waiting
+    /// run needs only a one-second refresh, independent of keyboard focus.
+    pub fn requestIndicatorFrame(c: *UiContext) bool {
+        if (c.layer == c.root and c.settled_run) {
             c.scheduleRefresh(1);
-            return true;
+            return false;
         }
-        // Keep parked indicators out of static islands so they resume on close.
-        c.animation_marks +%= 1;
+        if (c.paused()) return false;
+        c.requestFrameRate(core.motion.FrameRateRange.subtle(c.refreshRate()));
         return true;
     }
     /// Schedule a single future wake without spinning at monitor refresh rate.
@@ -625,7 +608,7 @@ pub const UiContext = struct {
         if (c.next_wake_at == 0 or at < c.next_wake_at) c.next_wake_at = at;
     }
     pub fn paused(c: *UiContext) bool {
-        return c.scheduler.isPaused(if (c.layer.live_backdrop) .overlay else c.layer.motion_layer);
+        return c.scheduler.isPaused(c.layer.motion_layer);
     }
     pub fn memory(c: *UiContext, id: u64) !*Memory {
         if (c.island_recording) try c.recording_mem_ids.append(c.a, id);
@@ -851,7 +834,7 @@ pub const UiContext = struct {
             }
         }
         const can_step = if (allow_reduce_motion)
-            !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)
+            c.scheduler.isVisible(c.layer.motion_layer)
         else
             !c.paused();
         if (c.instant_transition or (c.scheduler.reduce_motion and !allow_reduce_motion)) {
@@ -922,7 +905,7 @@ pub const UiContext = struct {
                 a.alpha.retargetProportional(want_alpha, dur, 0.025, .easeOutCubic);
             }
         }
-        if (!c.instant_transition and !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)) {
+        if (!c.instant_transition and c.scheduler.isVisible(c.layer.motion_layer)) {
             _ = a.alpha.step(c.dt);
         } else {
             a.alpha.snap();
@@ -939,10 +922,9 @@ pub const UiContext = struct {
         if ((move_p < 1 and !c.scheduler.reduce_motion and !c.instant_transition and !c.paused()) or a.alpha.active) c.animate();
         return .{ .r = cur_r, .alpha = @floatCast(a.alpha.value) };
     }
-    /// True whenever a modal overlay is active (either already pushed this frame,
-    /// active during the previous frame's hit-testing, or occluding the workbench).
+    /// Input is routed against the previous frame until composition finishes.
     pub fn hasModal(c: *const UiContext) bool {
-        return c.has_modal or c.prev_has_modal or c.scheduler.modal_occludes_workbench;
+        return c.has_modal or c.prev_has_modal;
     }
     pub fn hitIdAt(c: *const UiContext, x: f32, y: f32) ?u64 {
         return if (c.layout.hitTest(x, y)) |h| h.id else null;
@@ -1499,10 +1481,7 @@ pub const UiContext = struct {
         try c.layer.children.append(c.temp(), l);
         c.layer = l;
         c.scene = &l.scene;
-        if (modal) {
-            c.has_modal = true;
-            c.scheduler.modal_occludes_workbench = true;
-        }
+        if (modal) c.has_modal = true;
     }
     pub fn popOverlay(c: *UiContext) void {
         c.layer = c.layer.parent.?;
@@ -1644,7 +1623,6 @@ pub const UiContext = struct {
             c.layout.focused = null;
         };
         if (c.foremost_trap != null and c.layout.focused == null) _ = c.layout.focusNext(false);
-        c.scheduler.modal_occludes_workbench = c.has_modal;
         const old_hover = c.hovered;
         _ = c.pointAt(c.pointer);
         if (old_hover != c.hovered or old_focus != c.layout.focused) c.requestFrame();
@@ -2052,21 +2030,29 @@ test "UiContext ProMotion rate demands merge without throttling and respect subt
     try std.testing.expectEqual(@as(u32, 0), c.animationRate());
 }
 
-test "a focus trap parks only background decorations and keeps data deadlines" {
+test "a settled context menu keeps the background indicator ticking until the run settles" {
     const t = std.testing;
     const c = try UiContext.init(t.allocator, null);
     defer c.deinit();
-    try c.beginFrame(800, 600, 1, 1);
-    c.layout.focus_trap = 42;
-    const before = c.animation_marks;
-    c.animateSubtle();
-    try t.expectEqual(0, c.animationRate());
-    try t.expect(c.animation_marks > before);
-    try c.pushOverlay(42, false);
-    c.animateSubtle();
+    const menus = @import("widget_overlays.zig");
+    const icons_motion = @import("kubai_motion.zig");
+    const items = [_]menus.RichMenuItem{ .{ .label = "Refresh" }, .{ .label = "Collapse all", .enabled = false, .separator_before = true } };
+    var open = true;
+    var previous_alpha: f32 = -1;
+    for (0..24) |i| {
+        try c.beginFrame(800, 600, 1, @as(f64, @floatFromInt(i)) * 0.04);
+        const before = c.animation_marks;
+        try icons_motion.paintIcon(c, .loader, rect(30, 30, 18, 18), c.workbench_time, icons_motion.resolveThemeColors(c.palette, .thinking), 1, true);
+        const alpha = c.scene.items.items[0].i.color[3];
+        try t.expect(alpha != previous_alpha);
+        previous_alpha = alpha;
+        try t.expectEqual(24, c.animationRate());
+        try t.expect(c.animation_marks > before);
+        _ = try menus.richContextMenu(c, 42, rect(20, 20, 1, 1), &items, &open, .{ .opened_this_frame = i == 0 });
+        _ = try c.finishFrame(false);
+        try t.expect(open and c.layout.focus_trap != null);
+    }
     try t.expectEqual(24, c.animationRate());
-    c.popOverlay();
-    c.layout.focus_trap = null;
     try c.beginFrame(800, 600, 1, 1);
     c.settled_run = true;
     c.animateSubtle();
@@ -2076,11 +2062,42 @@ test "a focus trap parks only background decorations and keeps data deadlines" {
     try t.expect(c.animationRate() > 0);
     c.next_wake_at = 0;
     c.scheduler.reduce_motion = true;
+    c.settled_run = false;
+    try t.expect(!c.requestIndicatorFrame());
     c.scheduleRefresh(1);
     try t.expectEqual(2, c.next_wake_at);
     c.scheduler.window_visible = false;
     c.scheduleRefresh(0.5);
     try t.expectEqual(2, c.next_wake_at);
+}
+
+test "nested modals keep background time and wakeups without limiting foreground animation or creating idle work" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    for (0..5) |i| {
+        const before = c.workbench_time;
+        try c.beginFrame(800, 600, 1, 1 + @as(f64, @floatFromInt(i)) * 0.04);
+        try t.expect(!c.paused() and c.workbench_time > before);
+        if (i < 2) c.animateScroll();
+        try c.pushOverlay(10, true);
+        try c.region(10, c.viewport, false, .default);
+        try c.pushOverlay(11, true);
+        try c.region(11, c.viewport, false, .default);
+        if (i == 0) c.animate();
+        c.popOverlay();
+        c.popOverlay();
+        if (i == 2) c.scheduleWake(0.25);
+        _ = try c.finishFrame(false);
+        try t.expect(c.has_modal and c.layout.focus_trap == 11);
+        try t.expectEqual(switch (i) {
+            0 => c.refreshRate(),
+            1 => @as(u32, 30),
+            else => @as(u32, 0),
+        }, c.animationRate());
+        if (i == 2) try t.expectEqual(c.now + 0.25, c.next_wake_at);
+        if (i >= 3) try t.expect(!c.needsFrame() and c.next_wake_at == 0);
+    }
 }
 
 test "releaseFrameArenas detaches selection and preserves queued input events without use-after-free" {

@@ -513,7 +513,6 @@ pub const WorkbenchState = struct {
     cached_titlebar_y: f32 = 0,
     cached_sidebar_w: f32 = 0,
     last_error: ?anyerror = null,
-    scheduler: ?*core.motion.FrameScheduler = null,
     /// Initialize once and deinit before destroying the window's UiContext.
     pub fn init(a: std.mem.Allocator) !WorkbenchState {
         var side = try sidebar.State.init(a);
@@ -549,7 +548,6 @@ pub const WorkbenchState = struct {
         s.images = null;
     }
     pub fn deinit(s: *WorkbenchState) void {
-        s.detach();
         s.monitor.deinit(s.allocator);
         s.title_jobs.deinit(s.allocator);
         s.telemetry_cache.tier.deinit(s.allocator);
@@ -565,14 +563,6 @@ pub const WorkbenchState = struct {
         s.timeline.deinit(s.allocator);
         s.compose.deinit(s.allocator);
         s.* = undefined;
-    }
-    /// Call when removing the entire view from the window's paint tree.
-    pub fn detach(s: *WorkbenchState) void {
-        if (s.scheduler) |sched| sched.unregister(s.motionId());
-        s.scheduler = null;
-    }
-    pub fn motionId(s: *WorkbenchState) u64 {
-        return w.childId(id("orbit"), @intFromPtr(s));
     }
     pub fn tr(s: *const WorkbenchState, en: []const u8, zh: []const u8) []const u8 {
         return if (s.language == .en) en else zh;
@@ -1240,15 +1230,6 @@ pub fn paintOnBackdrop(c: *C, s: *WorkbenchState, store: *const Store, viewport:
     s.cli_terminal_rect = .{};
     s.last_error = null;
     c.is_zh = s.language != .en;
-    if (s.scheduler != &c.scheduler) s.detach();
-    s.scheduler = &c.scheduler;
-    // While a modal is mounted the scheduler parks this request. Dismissing
-    // the last modal releases one frame so visible indicators can resume,
-    // even when neither focus nor hover has changed.
-    if (c.scheduler.modal_occludes_workbench and !c.scheduler.reduce_motion)
-        try c.scheduler.register(s.motionId(), .workbench, true)
-    else
-        c.scheduler.setActive(s.motionId(), false);
     var f = Frame{ .c = c, .s = s, .store = store, .snap = if (store.snapshot) |snap| snap.value else .{} };
     const caller = c.user_data;
     c.user_data = &f;

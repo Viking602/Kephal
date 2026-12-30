@@ -1527,7 +1527,7 @@ fn languageFile(lang: []const u8) ?[]const u8 {
 const CopyTimer = struct {
     fn arm(c: *b.C, state: ?*MarkdownState, until: f64) !void {
         // Feedback expiration is a one-shot state change even under reduced motion.
-        if (c.scheduler.reduce_motion and c.scheduler.window_visible and !(c.layer.motion_layer == .workbench and c.scheduler.modal_occludes_workbench)) {
+        if (c.scheduler.reduce_motion and c.scheduler.isVisible(c.layer.motion_layer)) {
             if (c.next_wake_at == 0 or until < c.next_wake_at) c.next_wake_at = until;
         } else c.scheduleWake(until - c.now);
         if (state) |s| if (s.wake_at) |wake| {

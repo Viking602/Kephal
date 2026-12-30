@@ -707,7 +707,6 @@ pub const State = struct {
     live_turn_key: ?u64 = null,
     layout_sig: u64 = 0,
     observed_start: f64 = 0,
-    displayed_seconds: i64 = 0,
     usage: std.AutoHashMapUnmanaged(usize, usize) = .empty,
     list: b.core.virtual_list.VirtualList,
     streams: std.AutoHashMapUnmanaged(u64, stream.StreamPacer) = .empty,
@@ -3430,16 +3429,12 @@ fn turnHeader(f: *b.Frame, g: Segment, r: b.R) !f32 {
     } else try c.region(g.key, head, false, .default);
     const first = c.scene.items.items.len;
     const clip = c.scene.clips.items.len;
-    var seconds = @divTrunc(g.duration_us, 1000000);
-    if (g.live) {
-        const s = &f.s.timeline;
-        if (!c.scheduler.modal_occludes_workbench) s.displayed_seconds = @intFromFloat(@max(0, c.now - s.observed_start));
-        seconds = s.displayed_seconds;
-    }
+    const seconds: i64 = if (g.live)
+        @intFromFloat(@max(0, c.now - f.s.timeline.observed_start))
+    else
+        @divTrunc(g.duration_us, 1000000);
     const open = if (g.live) !f.s.timeline.live_collapsed.contains(g.key) else f.s.timeline.expanded.contains(g.key);
     try turnLine(f, g, head, if (g.runtime != .unknown) g.runtime.id() else assistantRuntime(f, ""), if (g.live or g.duration_us > 0) seconds else null, f.s.timeline.turnFoldProgress(g.key, open));
-    // The shell clock is frozen behind Settings. The live heading must
-    // still finish its entrance and release its frame request.
     const age = c.now - f.s.timeline.header_start;
     if (g.live and age >= 0 and age < 0.22 and !c.instant_transition and !c.paused() and b.isAnimatingRun(f, f.run)) {
         const u: f32 = @floatCast(b.core.motion.Easing.sample(.softEase, age / 0.22));
@@ -8900,16 +8895,6 @@ const Anchor = struct {
         list.target_y = std.math.clamp(desired + anchor.pending_scroll, 0, limit);
     }
 };
-// Keep the same motion policy for preparation, pre-measurement and paint.
-// A final delta may outlive its run while the glyphs and footer settle.
-fn liveBackdrop(f: *b.Frame) bool {
-    const c = f.c;
-    if (!f.s.settings_open or !c.scheduler.modal_occludes_workbench or
-        c.scheduler.isPaused(.overlay) or c.instant_transition or
-        !f.store.connected or f.store.timeline_pending or f.s.needs_reconcile) return false;
-    const s = &f.s.timeline;
-    return if (f.run != null) b.runAllowsMotion(f, f.run, .stream) else s.run_key != null or s.isCompletionAnimating(c.now);
-}
 
 fn threadKey(f: *const b.Frame) u64 {
     return b.keyId(b.id("chat.thread"), f.store.active_thread);
@@ -8932,9 +8917,6 @@ pub fn snapSession(f: *const b.Frame) bool {
 }
 
 pub fn prepare(f: *b.Frame) !?Anchor {
-    const layer = f.c.layer;
-    layer.live_backdrop = liveBackdrop(f);
-    defer layer.live_backdrop = false;
     const s = &f.s.timeline;
     const compose = &f.s.compose;
     const composer_has_escape = compose.picker_open or compose.effort_open or compose.perm_open or compose.tier_open or compose.orch_open or compose.worktree_open or (f.c.layout.focused == b.id("composer.editor") and (compose.draft().editor.composition() != null or (compose.trigger_key != null and compose.hidden_trigger != compose.trigger_key)));
@@ -9015,7 +8997,6 @@ pub fn prepare(f: *b.Frame) !?Anchor {
         s.tail_at = if (s.known_seeded and s.list.following_bottom and motionAllowed(f) and !f.c.scheduler.reduce_motion) f.c.now else -10;
         s.header_start = f.c.now;
         s.observed_start = f.c.now;
-        s.displayed_seconds = 0;
         if (f.run) |run| if (timestamp(b.fallback(run.StartedAt, run.CreatedAt))) |us| {
             if (f.s.now_unix > 0) s.observed_start -= @floatFromInt(@max(0, f.s.now_unix - @divTrunc(us, 1000000)));
         };
@@ -10803,9 +10784,6 @@ pub fn paint(f: *b.Frame, pane: b.R, bottom_inset: f32, plan_visible: bool, hist
 
 pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32, plan_visible: bool, history_anchor: ?Anchor) !void {
     const c = f.c;
-    const layer = c.layer;
-    layer.live_backdrop = liveBackdrop(f);
-    defer layer.live_backdrop = false;
     const s = &f.s.timeline;
     s.releaseBubbleLayouts();
     s.wanted_details = .empty;
@@ -11086,9 +11064,7 @@ pub fn paintWithHeader(f: *b.Frame, pane: b.R, top_inset: f32, bottom_inset: f32
     }
     for (s.measurements.items) |m| measurePaintedRow(s, m);
     if (c.scene.scroll_blit == null) s.scroll_cache_origin = 0;
-    if (s.measurements.items.len > 0) {
-        if (layer.live_backdrop) c.animateAmbient() else if (!c.scheduler.isPaused(.workbench)) c.requestFrame();
-    }
+    if (s.measurements.items.len > 0 and !c.paused()) c.requestFrame();
     const remaining = s.list.maxScroll() - s.list.scroll_y;
     const want_bottom = !s.list.following_bottom and remaining > 40 and r.h >= 38;
     const show_bottom = if (want_bottom or c.state.contains(b.id("chat.bottom.show")))

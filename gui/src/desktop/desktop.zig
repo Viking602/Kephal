@@ -2046,6 +2046,7 @@ pub const Desktop = struct {
     /// minimized, occluded, hidden, or screen-locked.
     pub fn reclaimBackground(d: *Desktop) void {
         d.clearWave();
+        if (d.pane.browser.sent_visible_tab != 0) data.syncBrowserVisibility(d);
         if (d.c.renderer) |r| r.reclaimBackground();
         d.pane.browser.trimFrames(true);
         d.c.cache.scroll_blit_valid = false;
@@ -2145,8 +2146,10 @@ pub const Desktop = struct {
         c.text.preferred_sans = c.text.familyIndex(d.prefs.value.UIFont);
         c.text.preferred_mono = c.text.familyIndex(d.prefs.value.CodeFont);
         c.scheduler.reduce_motion = reduce_motion;
-        c.scheduler.modal_occludes_workbench = d.overlay();
         try c.beginFrame(width, height, scale, now);
+        // Route input correctly even before the first paint of a new modal.
+        // Composition will replace this hint with the actual mounted layers.
+        c.has_modal = d.overlay();
         c.user_data = d;
         // Commit replacements before a cached surface can replay old handles.
         if (r) |renderer| if (d.work.images) |*cache| try cache.drainDecoded(c, renderer);
@@ -2523,7 +2526,15 @@ test "composited theme waves wait for one cleanup deadline while retaining a sta
     }
 }
 
-test "settings keeps live replies streaming behind the sheet and parks once output settles" {
+test "settings keeps running indicators and live replies moving until the run settles" {
+    try checkLiveBackdrop(.settings);
+}
+
+test "an open image lightbox keeps running indicators and live replies moving until the run settles" {
+    try checkLiveBackdrop(.lightbox);
+}
+
+fn checkLiveBackdrop(overlay: enum { settings, lightbox }) !void {
     const t = std.testing;
     const Snapshot = app.protocol.Snapshot;
     const renderer = draw.gpu.Renderer.open(null, 1280, 800, 1) catch null;
@@ -2551,14 +2562,32 @@ test "settings keeps live replies streaming behind the sheet and parks once outp
     var now: f64 = 1;
     _ = try d.frame(1280, 800, 1, now, false);
     const key = wb.chat.entryKey("thread", d.store.timeline[1]);
-    d.modal.show(.agents);
+    switch (overlay) {
+        .settings => d.modal.show(.agents),
+        .lightbox => {
+            const cache = if (d.work.images) |*images| images else return error.SkipZigTest;
+            const key_png = "mem://preview.png";
+            const encoded = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            var png: [68]u8 = undefined;
+            try std.base64.standard.Decoder.decode(&png, encoded);
+            try t.expect(try cache.putMemoryImageBytes(d.c, key_png, &png) != null);
+            d.work.lightbox.openImage(key_png, "preview.png");
+        },
+    }
     for (0..24) |_| {
         now += 0.04;
         _ = try d.frame(1280, 800, 1, now, false);
     }
-    try t.expect(d.c.scheduler.isPaused(.workbench) and d.c.layout.focus_trap != null);
+    try t.expect(d.c.has_modal and !d.c.scheduler.isPaused(.workbench) and d.c.layout.focus_trap != null);
+    try t.expectApproxEqAbs(now, d.c.workbench_time, 0.0001);
     try t.expectEqual(seed.len, d.work.timeline.streams.get(key).?.shown);
-    try t.expectEqual(0, d.c.animationRate());
+    try t.expect(d.c.animationRate() > 0 and d.c.animationRate() <= 30);
+    if (overlay == .lightbox) {
+        // The entrance is over. Only the running indicators can change pixels.
+        try t.expect(!d.work.lightbox.morph.active);
+        now += 0.04;
+        try t.expect(try d.frame(1280, 800, 1, now, false) != .unchanged);
+    }
 
     // One IPC update must drive several visible frames without mouse input.
     try d.store.applySnapshot(try app.protocol.parse(Snapshot, t.allocator, prefix ++ reply ++ tail), "thread");
@@ -2567,7 +2596,7 @@ test "settings keeps live replies streaming behind the sheet and parks once outp
     const first = d.work.timeline.streams.get(key).?.shown;
     try t.expect(first < reply.len);
     try t.expect(d.c.animationRate() > 0 and d.c.animationRate() <= 30);
-    try t.expect(d.c.scheduler.isPaused(.workbench) and d.c.layout.focus_trap != null);
+    try t.expect(!d.c.scheduler.isPaused(.workbench) and d.c.layout.focus_trap != null);
     const stride = 1280 * 4;
     const start_pixels = if (renderer) |r| blk: {
         const pixels = try t.allocator.alloc(u8, stride * 800);
@@ -2581,7 +2610,7 @@ test "settings keeps live replies streaming behind the sheet and parks once outp
         _ = try d.frame(1280, 800, 1, now, false);
     }
     try t.expect(d.work.timeline.streams.get(key).?.shown > first);
-    // The sheet must sample the changes to the underlying scene.
+    // Changes underneath the settled overlay must reach the composited pixels.
     if (renderer) |r| {
         const pixels = try t.allocator.alloc(u8, stride * 800);
         defer t.allocator.free(pixels);
@@ -2595,7 +2624,7 @@ test "settings keeps live replies streaming behind the sheet and parks once outp
         _ = try d.frame(1280, 800, 1, now, false);
         if (i > 0 and !d.frameRequested()) break;
     }
-    try t.expect(d.modal.open and d.c.layout.focus_trap != null);
+    try t.expect(d.overlay() and d.c.layout.focus_trap != null);
     try t.expectEqual(reply.len, d.work.timeline.streams.get(key).?.shown);
     try t.expect(!d.frameRequested());
 }
@@ -2635,8 +2664,8 @@ test "settings preserves consecutive tool flips and respects Reduce Motion" {
     try t.expect(d.c.animationRate() > 0);
     _ = try d.frame(1280, 800, 1, 2.55, false);
     try t.expectEqual(0, d.work.timeline.tool_flips.count());
-    try t.expectEqual(shell_time, d.c.workbench_time);
-    try t.expect(d.c.paused() and !d.c.layer.live_backdrop);
+    try t.expect(d.c.workbench_time > shell_time);
+    try t.expect(!d.c.paused() and d.c.hasModal());
     d.prefs.value.ReduceMotion = true;
     try d.store.applySnapshot(try app.protocol.parse(app.protocol.Snapshot, t.allocator, last ++ "]}"), "thread");
     _ = try d.frame(1280, 800, 1, 2.6, false);

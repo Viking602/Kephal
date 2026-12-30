@@ -738,7 +738,8 @@ fn browserWatch(d: *const D) Str {
 /// Report foreground changes even with the browser closed. Only the selected
 /// tab should stream frames while a reveal animation is in progress.
 pub fn syncBrowserVisibility(d: *D) void {
-    browser.sync(d);
+    const visible_workbench = d.c.scheduler.isVisible(.workbench);
+    if (visible_workbench) browser.sync(d);
     const m = &d.catalog;
     if (!d.store.connected) {
         m.browser_watch = 0;
@@ -748,7 +749,8 @@ pub fn syncBrowserVisibility(d: *D) void {
     }
     const b = &d.pane.browser;
     b.revealing_tab = if (m.browser_reveal) |reveal| reveal.tab_id else 0;
-    const shown = browser.paneShown(d) and b.drawer == null and !d.overlay();
+    // The library replaces the page. Translucent overlays still show its frames.
+    const shown = visible_workbench and browser.paneShown(d) and b.drawer == null;
     const visible: u64 = if (shown) b.active().snapshot.tab_id else 0;
     const thread = browserWatch(d);
     const watch = if (thread.len != 0) std.hash.Wyhash.hash(0, thread) else 0;
@@ -1045,8 +1047,7 @@ pub fn pollComputerInstall(d: *D) !void {
         m.computer_poll = try d.submit("computer.install.status", .{ .progress_only = true });
         m.computer_poll_at = d.c.now + 0.2;
     }
-    // This is a data deadline. Motion is paused behind the settings modal
-    // and under Reduce Motion, but a visible installer must still refresh.
+    // A visible installer needs data refreshes even under Reduce Motion.
     const due = if (m.computer_poll_at > d.c.now) m.computer_poll_at else d.c.now + 0.2;
     if (d.c.next_wake_at == 0 or due < d.c.next_wake_at) d.c.next_wake_at = due;
 }
@@ -5556,6 +5557,37 @@ test "empty browser panes need no engine or frame connection and late failures s
     browser.failed(&d, error.BrowserDisconnected);
     try t.expect(d.catalog.browser_recovery.ticket == null and d.catalog.browser_recovery.retry_at == null);
     try t.expect(!d.toast_active and !b.surface_unavailable);
+}
+
+test "a browser behind a modal keeps streaming until its viewport is replaced or hidden" {
+    const t = std.testing;
+    var d = try D.init(t.allocator, t.io, .{ .persist = false }, null);
+    defer d.deinit();
+    d.worker = try root.app.worker.AsyncWorker.createRpcOnly(t.allocator, .{ .io = t.io, .data_dir = "" }, null, null);
+    d.store.connected = true;
+    d.work.workspace_open = true;
+    d.pane.tab = .browser;
+    const b = &d.pane.browser;
+    b.tabs = &.{.{ .snapshot = .{ .tab_id = 4 } }};
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, b.sent_visible_tab);
+    const before = d.worker.?.next_ticket;
+    d.modal.show(.agents);
+    syncBrowserVisibility(&d);
+    try t.expectEqual(before, d.worker.?.next_ticket);
+    try t.expectEqual(4, b.sent_visible_tab);
+    b.drawer = .bookmarks;
+    syncBrowserVisibility(&d);
+    try t.expectEqual(0, b.sent_visible_tab);
+    b.drawer = null;
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, b.sent_visible_tab);
+    d.c.scheduler.window_visible = false;
+    d.reclaimBackground();
+    try t.expectEqual(0, b.sent_visible_tab);
+    d.c.scheduler.window_visible = true;
+    syncBrowserVisibility(&d);
+    try t.expectEqual(4, b.sent_visible_tab);
 }
 
 test "surface EOF discards late input and schedules a fresh browser connection" {

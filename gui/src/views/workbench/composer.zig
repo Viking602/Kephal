@@ -3292,7 +3292,7 @@ pub fn paint(f: *b.Frame, dock: b.R) !void {
     var toggle_picker = cap_res.model_clicked;
     for (c.events.items) |ev| {
         if (ev.input == .key and ev.input.key.mods.primary() and @backingInt(ev.input.key.code) == 'M' and
-            (c.layout.focus_trap == null or (s.picker_open and !c.scheduler.modal_occludes_workbench)))
+            !c.hasModal() and (c.layout.focus_trap == null or s.picker_open))
             toggle_picker = true;
     }
     if (!on_host and toggle_picker) {
