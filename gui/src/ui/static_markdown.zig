@@ -77,9 +77,14 @@ pub const Document = struct {
         const scratch = local.allocator();
         var storage = std.heap.ArenaAllocator.init(a);
         errdefer storage.deinit();
-        var extended: ?gfm.Document = if (needsExtensions(source)) try gfm.parse(scratch, source) else null;
+        // Paragraph padding is not part of the rendered content. Never
+        // trim the body of an unterminated code fence.
+        const body = std.mem.trimEnd(u8, source, " \t");
+        const padded_code = body.len != source.len and
+            (std.mem.findScalar(u8, body, '`') != null or std.mem.findScalar(u8, body, '~') != null);
+        var extended: ?gfm.Document = if (padded_code or needsExtensions(body)) try gfm.parse(scratch, source) else null;
         defer if (extended) |*doc| doc.deinit();
-        const blocks: []const md.Block = if (extended == null) (try md.parse(scratch, source)).blocks else &.{};
+        const blocks: []const md.Block = if (extended == null) (try md.parse(scratch, body)).blocks else &.{};
         const count = if (extended) |doc| doc.blocks.len else blocks.len;
         // Allow for top-level lists and tables. Nested content can grow
         // the list in the arena without invalidating the source or runs.
@@ -101,7 +106,10 @@ pub const Document = struct {
         var retained = std.heap.BufferFirstAllocator.init(chunk, storage.allocator());
         const keep = retained.allocator();
         const saved = try keep.dupe(u8, source);
-        var builder: Builder = .{ .a = keep, .scratch = scratch, .source = source, .saved = saved };
+        // Kit borrows the input. The content parser owns its own copy.
+        // In both cases rebase raw text and links onto our retained source.
+        const parsed_source = if (extended) |doc| doc.source else source;
+        var builder: Builder = .{ .a = keep, .scratch = scratch, .source = parsed_source, .saved = saved };
         try builder.rows.ensureTotalCapacityPrecise(keep, rows);
         if (extended) |*doc| {
             try builder.appendExtended(doc);
@@ -127,37 +135,76 @@ pub const Document = struct {
     }
 };
 
+// Kit preserves newlines in code spans. If a backtick run has no
+// matching delimiter on this line, let the content parser handle padding
+// and line endings. Ordinary inline code and fenced blocks stay with Kit.
+fn openCodeSpan(line: Str) bool {
+    if (std.mem.startsWith(u8, line, "```")) return false;
+    var rest = line;
+    var open: usize = 0;
+    while (std.mem.findScalar(u8, rest, '`')) |i| {
+        const run = rest[i..];
+        rest = std.mem.trimStart(u8, run, "`");
+        const ticks = run.len - rest.len;
+        if (open == 0) open = ticks else if (open == ticks) open = 0;
+    }
+    return open != 0;
+}
+
 // Kit 0.1.4 treats GFM autolinks, link definitions and entities as plain
 // text. Choose one parser up front so a linked release note stays clickable.
 fn needsExtensions(source: Str) bool {
     if (std.mem.startsWith(u8, source, "---\n") or std.mem.startsWith(u8, source, "---\r\n")) return true;
     // Kit treats indented code and Setext underlines as paragraph text.
+    const has_code = std.mem.findScalar(u8, source, '`') != null;
     var lines = std.mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        const body = std.mem.trimStart(u8, line, " ");
+        const body = std.mem.trimEnd(u8, line, "\r");
         if (body.len == 0) continue;
-        if (line.len - body.len >= 4 or body[0] == '\t') return true;
+        // Leading indentation and spaces before soft or hard breaks
+        // change the rendered text. The content parser owns those rules.
+        if (std.ascii.isWhitespace(body[0]) or std.ascii.isWhitespace(body[body.len - 1])) return true;
+        if (has_code and openCodeSpan(body)) return true;
         if (body[0] == '=' or body[0] == '-') {
-            const rest = std.mem.trimEnd(u8, body[1..], " \t\r");
-            if (std.mem.allEqual(u8, rest, body[0])) return true;
+            if (std.mem.allEqual(u8, body[1..], body[0])) return true;
         }
     }
     // Check punctuation instead of visiting every h and w in prose.
-    inline for (.{ ']', '&', ':', '.', '!' }) |ch| {
+    inline for (.{ ']', '&', ':', '.', '!', '\\', '<', '@', '\r', '~', '*', '_' }) |ch| {
         var pos: usize = 0;
         while (std.mem.findScalarPos(u8, source, pos, ch)) |i| {
             pos = i + 1;
             const tail = source[i..];
             switch (ch) {
+                // Angle autolinks, email addresses and the full CommonMark
+                // punctuation escape set need the content parser.
+                '<' => if (tail.len > 1 and std.ascii.isAlphanumeric(tail[1])) return true,
+                '@' => if (i != 0 and !std.ascii.isWhitespace(source[i - 1])) return true,
+                '\r' => if (tail.len == 1 or tail[1] != '\n') return true,
+                // Use the content package's flanking rules for ambiguous
+                // delimiters. Kit handles ordinary strong and strike pairs.
+                '~' => {
+                    const run = tail.len - std.mem.trimStart(u8, tail, "~").len;
+                    if (run == 1) return true;
+                    pos = i + run;
+                },
+                '*' => {
+                    if (tail.len < 2 or tail[1] != '*') continue;
+                    if (tail.len > 2 and (tail[2] == '*' or
+                        (i > 0 and std.ascii.isAlphanumeric(source[i - 1]) and std.mem.findScalar(u8, "([{", tail[2]) != null))) return true;
+                    pos += 1;
+                },
+                '_' => if (std.mem.startsWith(u8, tail, "__")) return true,
+                '\\' => if (tail.len > 1 and std.ascii.isPunctuation(tail[1])) return true,
                 // Kit's image spans omit the URL associated with the alt text.
                 '!' => if (std.mem.startsWith(u8, tail, "![")) return true,
                 ']' => {
                     if (std.mem.startsWith(u8, tail, "]:")) return true;
                     if (std.mem.startsWith(u8, tail, "](")) {
                         const end = std.mem.findScalarPos(u8, source, i + 2, ')') orelse return true;
-                        // Escaped destinations and optional titles need GFM decoding.
-                        if (std.mem.findAny(u8, source[i + 2 .. end], " \t\n\\") != null) return true;
+                        // Only simple destinations can end at the first ')'.
+                        // Leave balanced parentheses and titles to GFM.
+                        if (std.mem.findAny(u8, source[i + 2 .. end], "( \t\r\n\\") != null) return true;
                         pos = end + 1;
                     }
                 },
@@ -231,7 +278,7 @@ const Builder = struct {
     fn extendedText(self: *Builder, doc: *const gfm.Document, range: gfm.Range) !Text {
         const src = range.slice(doc.spans);
         if (src.len == 1 and src[0].kind == .text and src[0].url == null and std.meta.eql(src[0].style, gfm.Style{})) {
-            return .{ .bytes = try self.a.dupe(u8, doc.text(src[0].text)) };
+            return .{ .bytes = try self.retain(doc.text(src[0].text)) };
         }
         const runs = try self.a.alloc(Run, src.len);
         var len: usize = 0;
@@ -271,7 +318,7 @@ const Builder = struct {
             switch (block.kind) {
                 .code_block, .frontmatter => {
                     const raw = if (block.kind == .code_block) doc.text(block.raw_code) else block.source.slice(doc.source);
-                    row.content = .{ .code = try self.a.dupe(u8, raw) };
+                    row.content = .{ .code = try self.retain(raw) };
                 },
                 .table => {
                     var cells = block.cells.slice(doc.table_cells);
@@ -437,6 +484,8 @@ test "extended release notes preserve link references, autolinks, entities and t
     try t.expect(needsExtensions(source));
     try t.expect(!needsExtensions("[Docs](https://example.org) and \"quoted\" text"));
     try t.expect(!needsExtensions("[Project](https://www.example.org/)"));
+    try t.expect(!needsExtensions("Read [**more**](https://example.org/) and `test` with @kephal."));
+    try t.expect(!needsExtensions("## Fixes\n\n- **Open** a project\n\n```zig\nx();\n```\n"));
     try t.expect(needsExtensions("Visit www.example.org"));
     try t.expect(needsExtensions("https://example.org"));
     try t.expect(needsExtensions("http://example.org"));
@@ -498,4 +547,75 @@ test "release note destinations unescape punctuation and preserve image links" {
         try t.expectEqualStrings(item.url, doc.linkUrl(1));
         try t.expectEqual(1, doc.rows[0].content.text.body.runs[0].link_id);
     }
+}
+
+test "release notes keep inline code on one line and normalize its padding" {
+    const t = std.testing;
+    for ([_]Str{ "Use `first\nsecond`.", "Use `` first\r\nsecond ``.", "Use `\nfirst second\n`." }) |input| {
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        var doc = try Document.init(t.allocator, scratch.allocator(), input);
+        defer doc.deinit();
+        _ = scratch.reset(.free_all);
+        const body = doc.rows[0].content.text.body;
+        try t.expectEqualStrings("Use first second.", body.bytes);
+        try t.expect(body.runs[1].code);
+        try t.expectEqual("Use first second".len, body.runs[1].end);
+    }
+}
+
+test "release notes unescape ASCII punctuation without eating literal backslashes" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    var doc = try Document.init(t.allocator, scratch.allocator(), "Cost \\$5\\; C:\\Tools\\zig");
+    defer doc.deinit();
+    try t.expectEqualStrings("Cost $5; C:\\Tools\\zig", doc.rows[0].content.text.body.bytes);
+}
+
+test "release notes preserve the exact destination before opening links" {
+    const t = std.testing;
+    for ([_]struct { source: Str, label: Str, url: Str }{
+        .{ .source = "[Docs](https://example.org/a(b) \"Title\")", .label = "Docs", .url = "https://example.org/a(b)" },
+        .{ .source = "[Docs](https://example.org/a(b(c)) 'Title')", .label = "Docs", .url = "https://example.org/a(b(c))" },
+        .{ .source = "<git+ssh://host/a>", .label = "git+ssh://host/a", .url = "git+ssh://host/a" },
+        .{ .source = "me+1@host.test", .label = "me+1@host.test", .url = "mailto:me+1@host.test" },
+    }) |item| {
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        var doc = try Document.init(t.allocator, scratch.allocator(), item.source);
+        defer doc.deinit();
+        _ = scratch.reset(.free_all);
+        try t.expectEqualStrings(item.label, doc.rows[0].content.text.body.bytes);
+        try t.expectEqual(1, doc.links.len);
+        try t.expectEqualStrings(item.url, doc.linkUrl(1));
+    }
+}
+
+test "release notes distinguish paragraph spacing from code and emphasis" {
+    const t = std.testing;
+    for ([_]struct { source: Str, text: Str }{
+        .{ .source = "  hello  ", .text = "hello" },
+        .{ .source = "hello \n  world", .text = "hello world" },
+        .{ .source = "hello\rworld", .text = "hello world" },
+        .{ .source = "**Version 0.2**  ", .text = "Version 0.2" },
+        .{ .source = "**nested *style***", .text = "nested style" },
+        .{ .source = "start**(v1)**a", .text = "start**(v1)**a" },
+        .{ .source = "__a__b", .text = "__a__b" },
+        .{ .source = "some~text~", .text = "sometext" },
+    }) |item| {
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        var doc = try Document.init(t.allocator, scratch.allocator(), item.source);
+        defer doc.deinit();
+        try t.expectEqualStrings(item.source, doc.source);
+        try t.expectEqualStrings(item.text, doc.rows[0].content.text.body.bytes);
+    }
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    var code = try Document.init(t.allocator, scratch.allocator(), "~~~\nx  ");
+    defer code.deinit();
+    _ = scratch.reset(.free_all);
+    try t.expectEqualStrings("x  ", code.rows[0].content.code);
+    try t.expectEqual(@intFromPtr(code.source.ptr) + 4, @intFromPtr(code.rows[0].content.code.ptr));
 }
