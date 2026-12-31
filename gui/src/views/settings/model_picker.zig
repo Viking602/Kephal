@@ -688,11 +688,6 @@ fn textWidth(c: *w.UiContext, text: Str, px: f32, weight: ui.text.FontWeight) !f
     return line.metrics.width / c.scale;
 }
 
-fn containsFold(haystack: Str, needle: Str) bool {
-    if (needle.len == 0) return true;
-    return std.ascii.findIgnoreCase(haystack, needle) != null;
-}
-
 fn isFavorited(s: *const m.SettingsState, row: Row) bool {
     if (row.is_cli_default) return false;
     if (row.source.len != 0) {
@@ -1002,7 +997,8 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
     }
     try c.divider(rect(right_x, r.y + 42, right_w, 1));
 
-    const query = std.mem.trim(u8, ed.text(), " \t\n\r");
+    const search = try core.search.Query.init(c.temp(), ed.text());
+    const query = search.literal;
     var items: std.ArrayList(Item) = .empty;
     var exact = false;
     var custom_runtime = m.fallback(ctx.opts.scoped_runtime orelse "", m.fallback(ctx.selected.provider, "codex"));
@@ -1014,15 +1010,15 @@ fn paintContent(ctx: *MenuCtx, r: Rect) !void {
         if (filter == g.key and !g.custom and ctx.opts.scoped_runtime == null) custom_runtime = g.provider_id;
         const header_idx = items.items.len;
         try items.append(c.temp(), .{ .header = .{ .group = g, .count = 0 } });
-        const by_provider = containsFold(g.name, query);
+        const by_provider = search.matches(g.name);
         for (g.rows.items) |row| {
             if (fav_only and !isFavorited(s, row)) continue;
             const row_prov_name = if (row.source.len == 0 and row.provider.len > 0) providerDisplayName(s, row.provider) else g.name;
             var matches_id = query.len > 0 and (std.ascii.eqlIgnoreCase(row.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query)));
-            var matches_text = by_provider or containsFold(row.label, query) or containsFold(row.subtitle_hint, query) or containsFold(row.model, query) or containsFold(row.resolved, query) or containsFold(row.runtime, query) or containsFold(row.provider, query) or containsFold(row_prov_name, query);
+            var matches_text = by_provider or search.matches(row.label) or search.matches(row.subtitle_hint) or search.matchesLiteral(row.model) or search.matchesLiteral(row.resolved) or search.matchesLiteral(row.runtime) or search.matchesLiteral(row.provider) or search.matches(row_prov_name);
             for (row.aliases) |alias| {
                 matches_id = matches_id or (query.len > 0 and std.ascii.eqlIgnoreCase(alias, query));
-                matches_text = matches_text or containsFold(alias, query);
+                matches_text = matches_text or search.matchesLiteral(alias);
             }
             if (!matches_text) continue;
             exact = exact or matches_id;

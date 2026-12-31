@@ -630,11 +630,11 @@ const Parser = struct {
             '[' => {
                 p.rest = p.rest[1..];
                 p.space();
-                var list = json.Array.init(p.a);
+                var list: json.Array = .empty;
                 if (!p.take(']')) {
-                    try list.ensureTotalCapacityPrecise(2);
+                    try list.ensureTotalCapacityPrecise(p.a, 2);
                     while (true) {
-                        try list.append(try p.dynamic(depth + 1));
+                        try list.append(p.a, try p.dynamic(depth + 1));
                         if (!try p.more(']')) break;
                     }
                 }

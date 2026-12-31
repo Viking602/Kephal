@@ -142,7 +142,7 @@ pub fn delete(a: Allocator, data_dir: []const u8, k: Kind, id: []const u8) !void
 
 /// Appends every <name>.json file of dir_path and, for the Go package layout,
 /// every <name>/<flow|node>.json, sorted by name.
-fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayList([]u8), ids: *std.StringHashMap(void)) !void {
+fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayList([]u8), scratch: Allocator, ids: *std.StringHashMap(void)) !void {
     var dir = std.Io.Dir.cwd().openDir(io(), dir_path, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound, error.NotDir => return,
         else => return e,
@@ -175,14 +175,14 @@ fn appendJsonDir(a: Allocator, dir_path: []const u8, k: Kind, out: *std.ArrayLis
             else => continue,
         };
         errdefer a.free(raw);
-        const id = entryId(ids.allocator, raw) catch |err| switch (err) {
+        const id = entryId(scratch, raw) catch |err| switch (err) {
             error.InvalidCatalogEntry => {
                 a.free(raw);
                 continue;
             },
             else => return err,
         };
-        if ((try ids.getOrPut(id)).found_existing) {
+        if ((try ids.getOrPut(scratch, id)).found_existing) {
             a.free(raw);
             continue;
         }
@@ -204,13 +204,13 @@ pub fn listAlloc(a: Allocator, data_dir: []const u8, k: Kind) ![][]u8 {
     defer a.free(dir_path);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var ids = std.StringHashMap(void).init(arena.allocator());
-    try appendJsonDir(a, dir_path, k, &out, &ids);
+    var ids: std.StringHashMap(void) = .empty;
+    try appendJsonDir(a, dir_path, k, &out, arena.allocator(), &ids);
     // The Go layout stays readable after the first save in the new layout. A saved
     // entry wins over a Go entry with the same id.
     const legacy_dir = try std.fs.path.join(a, &.{ data_dir, k.dirName() });
     defer a.free(legacy_dir);
-    try appendJsonDir(a, legacy_dir, k, &out, &ids);
+    try appendJsonDir(a, legacy_dir, k, &out, arena.allocator(), &ids);
     return out.toOwnedSlice(a);
 }
 

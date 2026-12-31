@@ -446,8 +446,8 @@ fn applyHostFilterAlloc(
     var block: std.json.Value = .{ .object = .empty };
     try block.object.put(a, "type", .{ .string = "text" });
     try block.object.put(a, "text", .{ .string = summary });
-    var content = std.json.Array.init(a);
-    try content.append(block);
+    var content: std.json.Array = .empty;
+    try content.append(a, block);
     try result.object.put(a, "content", .{ .array = content });
     return try std.json.Stringify.valueAlloc(a, result, .{});
 }

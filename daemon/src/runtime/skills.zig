@@ -45,20 +45,20 @@ pub const Plan = struct {
         var root = try std.json.parseFromSliceLeaky(std.json.Value, temp, if (current.len == 0) "{}" else current, .{});
         if (root != .object) return error.InvalidOpenCodeConfig;
         const perms = try root.object.getOrPut(temp, "permissions");
-        if (!perms.found_existing) perms.value_ptr.* = .{ .array = std.json.Array.init(temp) };
+        if (!perms.found_existing) perms.value_ptr.* = .{ .array = .empty };
         if (perms.value_ptr.* != .array) return error.InvalidOpenCodeConfig;
         for (self.denied_names) |name| {
             var rule: std.json.Value = .{ .object = .empty };
             try rule.object.put(temp, "action", .{ .string = "skill" });
             try rule.object.put(temp, "resource", .{ .string = name });
             try rule.object.put(temp, "effect", .{ .string = "deny" });
-            try perms.value_ptr.array.append(rule);
+            try perms.value_ptr.array.append(temp, rule);
         }
         try env.put("OPENCODE_CONFIG_CONTENT", try std.json.Stringify.valueAlloc(temp, root, .{}));
     }
 };
 
-fn addName(a: Allocator, names: *std.StringArrayHashMapUnmanaged(void), name: Str) !void {
+fn addName(a: Allocator, names: *std.array_hash_map.String(void), name: Str) !void {
     // Never turn an untrusted file name into a wildcard permission rule.
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "*?[]\r\n") != null) return;
     try names.put(a, name, {});
@@ -83,9 +83,9 @@ pub fn resolve(a: Allocator, data_dir: Str, settings_json: ?Str, home_override: 
     const agy = std.mem.eql(u8, rt, "agy");
     const by_name = dim or std.mem.eql(u8, rt, "claude") or std.mem.eql(u8, rt, "opencode");
     var denied: ext.DisabledSkills = .{};
-    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var names: std.array_hash_map.String(void) = .empty;
     var allowed: std.ArrayList(Str) = .empty;
-    var enabled_names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var enabled_names: std.array_hash_map.String(void) = .empty;
     const items = try ext.discoverSkillItems(a, &settings, home, root, .paths);
     for (items) |sk| {
         if (ext.skillEnabled(sk, project, rt)) continue;

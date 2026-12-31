@@ -1212,7 +1212,7 @@ fn prepareCodeWindow(f: *b.Frame, key: u64, area: b.R, src: []const u8, lang: sy
     try index.update(f, key, area.w, src, lang);
     const bounds = rect(area.x, area.y, area.w, index.height);
     var prepared = PreparedCode{ .window = .{ .selection = .{ .source = src, .bounds = bounds, .start = 0 }, .area = area } };
-    if (!draw or bounds.intersect(c.layer.clip).isEmpty()) return prepared;
+    if (!draw or !bounds.intersects(c.layer.clip)) return prepared;
 
     const first = index.pages.items[index.pageAt(c.layer.clip.y - area.y - 19)];
     const next = index.pageAt(c.layer.clip.bottom() - area.y + 19) + 1;
@@ -1395,7 +1395,7 @@ fn table(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, r: b.R
     const outer = rect(r.x, r.y, r.w, total);
     const selecting = selectionActive(c);
     const clip = c.layer.clip;
-    if (outer.intersect(clip).isEmpty() and !selecting) return total;
+    if (!outer.intersects(clip) and !selecting) return total;
     try c.scene.pushClip(c.pixels(outer), 8 * c.scale);
     defer c.scene.popClip() catch unreachable;
     const start = if (selecting) 0 else index.rowAt(clip.y - r.y);
@@ -1690,12 +1690,12 @@ fn codeCard(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, are
     const h = header_h + 15 + body_h;
     if (!draw) return h;
     const card = rect(area.x, area.y, area.w, h);
-    const card_visible = !card.intersect(c.layer.clip).isEmpty() or selectionActive(c);
+    const card_visible = card.intersects(c.layer.clip) or selectionActive(c);
     const radius: f32 = if (light_spring) 11 else 10;
     const q = c.pixels(card);
     if (light_spring) {
         const shadow_box = rect(card.x - 16, card.y - 13, card.w + 32, card.h + 32);
-        if (!shadow_box.intersect(c.layer.clip).isEmpty()) {
+        if (shadow_box.intersects(c.layer.clip)) {
             try c.scene.shadow(.{ q[0], q[1] + 3 * c.scale, q[2], q[3] }, radius * c.scale, b.ui.theme.rgba(36, 42, 53, 0.04), 5 * c.scale, q, false);
         }
     }
@@ -1914,7 +1914,7 @@ fn callout(f: *b.Frame, key: u64, doc: *const md.Document, block: md.Block, area
     const h = if (block.spans.len() == 0) @as(f32, 37) else 35 + body_h + 10;
     if (draw) {
         const card = rect(area.x, area.y, area.w, h);
-        if (card.intersect(c.layer.clip).isEmpty() and !selectionActive(c)) return h;
+        if (!card.intersects(c.layer.clip) and !selectionActive(c)) return h;
         try c.border(card, 10, alpha(ink, 0.07), alpha(ink, 0.22), 1);
         try c.scene.pushClip(c.pixels(card), 10 * c.scale);
         defer c.scene.popClip() catch unreachable;
@@ -1990,7 +1990,7 @@ fn directive(a: std.mem.Allocator, src: []const u8, streaming: bool) !?Directive
     if (colons == 3) {
         var lines = std.mem.splitScalar(u8, src[i..], '\n');
         if (std.mem.trim(u8, lines.next().?, " \t\r").len == 0) {
-            const begin = lines.index orelse src.len - i;
+            const begin = lines.index orelse (src.len - i);
             while (lines.next()) |line| {
                 const end = (lines.index orelse (src.len - i + 1)) - 1;
                 if (end - begin > 1024) break;
@@ -2483,7 +2483,7 @@ fn imageDimensions(w: f32, h: f32, area_w: f32, group: bool) ThumbnailSize {
 fn imageFooter(f: *b.Frame, img: InlineImage) !bool {
     const c = f.c;
     const r = img.footer;
-    if (r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return false;
+    if (!r.intersects(c.layer.clip)) return false;
     const caption = f.s.tr("Show in folder", "打开目录");
     const width = 30 + try b.textWidth(c, caption, 11.5, .medium);
     const compact = r.w < width + 66;
@@ -2559,7 +2559,7 @@ fn imageGroup(f: *b.Frame, images: []InlineImage, area: b.R, draw: bool) !f32 {
         if (img.known_size and img.link.len == 0) {
             try gallery.append(c.temp(), .{ .path = img.path, .title = img.alt, .tile = img.box, .key = img.key, .size = 0, .radius = img.radius });
         }
-        if (img.box.intersect(c.layer.clip).isEmpty() and img.footer.intersect(c.layer.clip).isEmpty()) continue;
+        if (!img.box.intersects(c.layer.clip) and !img.footer.intersects(c.layer.clip)) continue;
         const hit = try c.control(img.key, img.box, true);
         const filename_clicked = try imageFooter(f, img);
         if (c.contextClick(img.key) != null) try f.setContextLink(b.fallback(img.link, img.url));
@@ -2920,7 +2920,7 @@ fn paintIndexedParagraph(
     const bounds = rect(area.x, area.y, area.w, index.height);
     const selection_id = b.keyId(key, "text");
     const clip = c.layer.clip;
-    if (bounds.intersect(clip).isEmpty()) {
+    if (!bounds.intersects(clip)) {
         if (selectionActive(c)) {
             try index.retainForFrame(f);
             try c.selection.registerBorrowed(c.a, c.temp(), selection_id, bounds, index.bytes, .{});
@@ -3077,7 +3077,7 @@ fn paintSingleBlock(
                     };
                     if (cached) |cf| {
                         const block_bounds = rect(r.x, r.y + y, r.w, cf.height);
-                        const visible = !block_bounds.intersect(c.layer.clip).isEmpty();
+                        const visible = block_bounds.intersects(c.layer.clip);
                         if (draw and (visible or selectionActive(c))) {
                             if (visible and list) try listMarker(c, block, r.x + depth, flow_area.y + cf.first_baseline, size);
                             if (visible and block.kind == .blockquote) try c.box(rect(r.x, r.y + y, 3, cf.height), 1.5, c.palette.border_strong);

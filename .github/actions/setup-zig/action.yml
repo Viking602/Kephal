@@ -1,0 +1,36 @@
+name: Set up Zig
+description: Install the exact Zig toolchain pinned by Kephal
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: echo "version=$(tr -d '\r\n' < .zigversion)" >> "$GITHUB_OUTPUT"
+    - uses: mlugg/setup-zig@v2
+      with:
+        version: ${{ steps.pin.outputs.version }}
+    # translate-c and rc -> resinator require different Aro APIs. A root
+    # dependency would override both. Seed each local package directory since
+    # this Zig snapshot still contacts Git on a global cache hit.
+    - name: Fetch pinned Aro dependencies from Codeberg archives
+      shell: bash
+      run: |
+        set -euo pipefail
+        fetch_aro() {
+          local commit=$1 expected=$2 dir="$RUNNER_TEMP/aro-$1" package
+          shift 2
+          curl -fsSL --retry 4 --retry-all-errors --max-time 90 \
+            "https://codeberg.org/ziglang/arocc/archive/$commit.tar.gz" -o "$dir.tar.gz"
+          mkdir "$dir"
+          tar -xzf "$dir.tar.gz" -C "$dir" --strip-components=1
+          if [[ "$(zig fetch "$dir")" != "$expected" ]]; then
+            echo "Unexpected Aro package hash for $commit" >&2
+            return 1
+          fi
+          for package in "$@"; do
+            mkdir -p "$package/zig-pkg"
+            cp -R "$dir" "$package/zig-pkg/$expected"
+          done
+        }
+        fetch_aro d5b615daea17bc3b5cd4e1e6dc4702aabbf5aa10 aro-0.2.0-dev-zsf.4-JSD1QsgdOgAYvUz-i2TCcRdpSrjnIaSx6q5vyDN-RQMj gui installer
+        fetch_aro d92d31f6b5d872a82a70231e06a3574b30fb2518 aro-0.2.0-dev-zsf.2-JSD1Qs_KOQDsuRXqA2QkKY7n8ULIfxgSxuumXGnY69_N gui installer daemon browser-engine

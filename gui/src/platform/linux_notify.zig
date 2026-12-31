@@ -167,24 +167,8 @@ pub fn sanitizeDbusStringZ(a: std.mem.Allocator, raw: []const u8) ![:0]u8 {
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    var i: usize = 0;
-    while (i < raw.len) {
-        if (raw[i] == 0) {
-            try out.append(a, ' ');
-            i += 1;
-            continue;
-        }
-        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
-        if (seq_len > 0 and i + seq_len <= raw.len) {
-            if (std.unicode.utf8Decode(raw[i .. i + seq_len])) |_| {
-                try out.appendSlice(a, raw[i .. i + seq_len]);
-                i += seq_len;
-                continue;
-            } else |_| {}
-        }
-        try out.appendSlice(a, "\xef\xbf\xbd");
-        i += 1;
-    }
+    try @import("core").utf8.appendSanitized(a, &out, raw);
+    std.mem.replaceScalar(u8, out.items, 0, ' ');
     return try out.toOwnedSliceSentinel(a, 0);
 }
 
@@ -928,7 +912,7 @@ pub const Service = struct {
         }
 
         const term = child.wait(io) catch return reported_ok;
-        if (!term.success()) return reported_ok;
+        if (!term.eql(.success)) return reported_ok;
         if (!reported_ok) self.reportOutcome(job.tag, .ok);
         if (isOpenAction(stdout_buf.items)) {
             self.reportClick(job.notif_id, null);
@@ -1079,7 +1063,7 @@ fn runCommandSuccess(a: std.mem.Allocator, argv: []const []const u8, env: *const
     const res = std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env }) catch return false;
     a.free(res.stdout);
     a.free(res.stderr);
-    return res.term.success();
+    return res.term.eql(.success);
 }
 
 var default_service: Service = .{};

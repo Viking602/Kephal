@@ -1062,8 +1062,8 @@ fn benchHeavyStreamingText(a: std.mem.Allocator, io: std.Io) !void {
         const n_f: f64 = @floatFromInt(sample_count);
         std.debug.print(
             "[10b] Full Workbench Heavy Streaming ({s}, {d:.1} KiB, {d} tail frames, renderer={s})\n" ++
-                "      CPU total:  p50={d:.2} ms  p95={d:.2} ms  max={d:.2} ms  (flow hits={d:.1}/miss={d:.1})\n" ++
-                "      Phases p50: sidebar={d:.2}ms  chat={d:.2}ms  diff={d:.2}ms  compile={d:.2}ms  submit={d:.2}ms\n" ++
+                "      CPU total:  p50={d:.4} ms  p95={d:.4} ms  max={d:.4} ms  (flow hits={d:.1}/miss={d:.1})\n" ++
+                "      Phases p50: sidebar={d:.4}ms  chat={d:.4}ms  diff={d:.4}ms  compile={d:.4}ms  submit={d:.4}ms\n" ++
                 "      Render time p50={d:.1} us  p95={d:.1} us  max={d:.1} us  | instances avg={d:.0} max={d} | draws={d:.1} | blur_passes={d:.2}/f\n" ++
                 "      Scene:      items avg={d:.0} max={d} | scroll_blit={d}/{d} frames\n",
             .{
@@ -1151,6 +1151,53 @@ fn benchHeavyStreamingText(a: std.mem.Allocator, io: std.Io) !void {
     }
 }
 
+// Exercise the same settings pane and frame arena as the desktop. Evict only
+// the parsed notes on alternate frames, keeping the renderer and fonts warm.
+fn benchReleaseNotes(a: std.mem.Allocator, io: std.Io) !void {
+    const settings = @import("settings");
+    const ctx = try ui.widgets.UiContext.init(a, null);
+    defer ctx.deinit();
+    var state = settings.SettingsState.init(a);
+    defer state.deinit();
+    var outer: settings.Scroll = .{};
+    var frame_id: usize = 0;
+    for (@import("bench_notes.zig").cases) |case| {
+        var first: [150]u64 = undefined;
+        var repeat: [150]u64 = undefined;
+        var items: usize = 0;
+        for (0..first.len + 5) |index| {
+            for (0..2) |pass| {
+                if (pass == 0) {
+                    if (state.release_document) |*doc| doc.deinit();
+                    state.release_document = null;
+                }
+                frame_id += 1;
+                try ctx.beginFrame(900, 720, 1, @as(f64, @floatFromInt(frame_id)) / 60);
+                var frame = settings.Frame{ .c = ctx, .s = &state };
+                {
+                    var pane = try settings.controls.Pane.begin(&frame, ctx.viewport, 680, settings.id("bench.notes"), &outer);
+                    defer pane.restore();
+                    const start = nowNs(io);
+                    try settings.release_notes.paint(&pane, case.source);
+                    const elapsed = elapsedNs(io, start);
+                    if (index >= 5) {
+                        if (pass == 0) first[index - 5] = elapsed else repeat[index - 5] = elapsed;
+                    }
+                    items = ctx.scene.items.items.len;
+                    try pane.finish();
+                }
+                _ = try ctx.finishFrame(false);
+            }
+        }
+        if (items == 0 or state.release_document == null or state.updater_notes_scroll.height <= 0) return error.MissingReleaseNotes;
+        const fresh = computeStats(&first);
+        const cached = computeStats(&repeat);
+        std.debug.print("[11] Release notes {s} | first paint p50={d:.2} us p95={d:.2} us | cached p50={d:.2} us p95={d:.2} us | items={d} height={d:.1}\n", .{
+            case.name, fresh.p50_us, fresh.p95_us, cached.p50_us, cached.p95_us, items, state.updater_notes_scroll.height,
+        });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const a = std.heap.c_allocator;
     const io = init.io;
@@ -1164,5 +1211,6 @@ pub fn main(init: std.process.Init) !void {
     try benchTextEngine(a, io);
     try benchIpcV1VsV2(a, io);
     try benchHeavyStreamingText(a, io);
+    try benchReleaseNotes(a, io);
     std.debug.print("=== Done ===\n", .{});
 }

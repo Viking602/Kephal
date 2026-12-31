@@ -267,7 +267,7 @@ test "independent record buffers and changing nonces match std.crypto at vector 
             };
             var nonce: [12]u8 = undefined;
             random.bytes(&nonce);
-            const ad = aad[0..(13 * i % (aad.len + 1))];
+            const ad = aad[0..((13 * i) % (aad.len + 1))];
             const ciphertext = output[offset..][0..size];
             const original = source[offset..][0..size];
             var reference_tag: [16]u8 = undefined;

@@ -3,6 +3,9 @@
 const std = @import("std");
 const core = @import("core");
 const ctx = @import("widget_context.zig");
+const inputs = @import("zui_kit").widgets.inputs;
+pub const Spinner = inputs.Spinner;
+pub const LinearScale = @import("zui_kit").charts.LinearScale;
 const theme = ctx.theme;
 const glass = @import("glass.zig");
 pub const liquid = @import("liquid.zig");
@@ -1498,7 +1501,7 @@ test "section rules stay visible on all panels and hairlines land on device pixe
 pub fn progressBar(c: *UiContext, r: Rect, fraction: f32, tone: Tone) !void {
     const track = theme.withAlpha(c.palette.text_subtle, if (c.palette.dark) 0.24 else 0.22);
     try c.box(r, r.h / 2, track);
-    const fill = std.math.clamp(fraction, 0, 1);
+    const fill = (inputs.Progress{ .value = fraction }).span(0).end;
     if (fill > 0) {
         try c.box(rect(r.x, r.y, r.w * fill, r.h), r.h / 2, toneColor(c, tone));
     }
@@ -1509,7 +1512,8 @@ pub fn quotaMeter(c: *UiContext, r: Rect, label: []const u8, used: u64, limit: u
     const width = @min(r.w, num(counts.len) * 8 + 8);
     try c.label(rect(r.x, r.y, r.w - width, r.h - 8), label, 13, c.palette.text, false);
     try c.label(rect(r.right() - width, r.y, width, r.h - 8), counts, 12, toneColor(c, tone), true);
-    try progressBar(c, rect(r.x, r.bottom() - 5, r.w, 5), if (limit > 0) num(used) / num(limit) else 0, tone);
+    const meter = inputs.Meter{ .value = @floatFromInt(used), .max = @floatFromInt(limit) };
+    try progressBar(c, rect(r.x, r.bottom() - 5, r.w, 5), meter.fraction(), tone);
 }
 fn elevation(c: *UiContext, r: Rect, radius: f32, offset: f32, sigma: f32, alpha: f32) !void {
     if (r.isEmpty()) return;

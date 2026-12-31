@@ -13,6 +13,7 @@ pub const model_studio = @import("model_studio.zig");
 pub const model_picker = @import("model_picker.zig");
 pub const fingerprint_modal = @import("fingerprint_modal.zig");
 pub const controls = @import("controls.zig");
+pub const release_notes = @import("release_notes.zig");
 pub const Language = app.i18n.Language;
 pub const Theme = ui.theme.Preset;
 pub const Str = []const u8;
@@ -118,8 +119,8 @@ pub const Terminal = struct {
         if (v.ansi_index) |idx| if (idx < 16) if (v.ansi_color) |rgb| {
             const entry = try color_target.getOrPut(a, "ANSI");
             if (!entry.found_existing or entry.value_ptr.* != .array) {
-                var arr = std.json.Array.init(a);
-                try arr.resize(16);
+                var arr: std.json.Array = .empty;
+                try arr.resize(a, 16);
                 for (arr.items) |*slot| {
                     var zero = std.json.ObjectMap.empty;
                     try zero.put(a, "R", .{ .integer = 0 });
@@ -131,7 +132,7 @@ pub const Terminal = struct {
                 entry.value_ptr.* = .{ .array = arr };
             } else if (entry.value_ptr.array.items.len < 16) {
                 const old_len = entry.value_ptr.array.items.len;
-                try entry.value_ptr.array.resize(16);
+                try entry.value_ptr.array.resize(a, 16);
                 for (entry.value_ptr.array.items[old_len..]) |*slot| {
                     var zero = std.json.ObjectMap.empty;
                     try zero.put(a, "R", .{ .integer = 0 });
@@ -517,7 +518,7 @@ pub const MarketItem = struct {
 };
 /// One entry per provider, independent of the selected card or wizard.
 pub const ProviderSync = struct {
-    pub const Map = std.StringArrayHashMapUnmanaged(ProviderSync);
+    pub const Map = std.array_hash_map.String(ProviderSync);
     pub const Phase = enum { idle, saving, reading, fetching, updating, ready, save_failed, fetch_failed, empty };
 
     phase: Phase = .idle,
@@ -721,7 +722,7 @@ pub const SettingsState = struct {
     picker_dir_cache_valid: bool = false,
     picker_dir_cache_path: [512]u8 = @splat(0),
     picker_dir_cache_len: usize = 0,
-    picker_dir_entries: std.ArrayListUnmanaged(PickerDirEntry) = .empty,
+    picker_dir_entries: std.ArrayList(PickerDirEntry) = .empty,
     rail_filter_open: bool = false,
     rail_scroll: Scroll = .{},
     pages: [14]Scroll = @splat(.{}),
@@ -753,7 +754,7 @@ pub const SettingsState = struct {
     provider_draft_image_compat_key: u64 = 0,
     provider_models_key: u64 = 0,
     provider_models_source_hash: u64 = 0,
-    provider_models_draft: std.ArrayListUnmanaged(protocol.CustomModelEntry) = .empty,
+    provider_models_draft: std.ArrayList(protocol.CustomModelEntry) = .empty,
     provider_models_arena: ?std.heap.ArenaAllocator = null,
     provider: ?u64 = null,
     provider_agent_filter: usize = 0,
@@ -806,7 +807,7 @@ pub const SettingsState = struct {
     computer_logs_scroll: Scroll = .{},
     computer_log_job: u64 = 0,
     updater_notes_scroll: Scroll = .{},
-    release_document: ?@import("rich").markdown.Document = null,
+    release_document: ?ui.static_markdown.Document = null,
     remote_page: ?usize = null,
     remote_controls: Scroll = .{},
     tailnet_advanced: bool = false,
@@ -1181,6 +1182,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = release_notes;
     _ = @import("extensions_tab.zig");
     _ = @import("overlays.zig");
     _ = @import("sandbox_projects.zig");

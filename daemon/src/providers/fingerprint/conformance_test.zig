@@ -133,7 +133,7 @@ test "fingerprint Responses follows the actual payload through a proxy and rejec
         const stream = "\xef\xbb\xbf: keep-alive\r\n\r\nevent: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" ++ numbers ++ "\"}\r\n\r\n" ++
             "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"upstream\",\"status\":\"completed\"}}";
 
-        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const reply = http.LoopbackServer.writeResponse;
             if (std.mem.eql(u8, req.target, "/codex/responses")) return reply(t.allocator, fd, 200, "application/json", stream);
             if (std.mem.eql(u8, req.target, "/json/responses")) return reply(t.allocator, fd, 200, "text/event-stream", "\xef\xbb\xbf" ++ body);
@@ -171,7 +171,7 @@ test "fingerprint: loopback SSE truncation, JSON completion, refusal, and HTTP e
     const ar = arena.allocator();
 
     const Handler = struct {
-        fn handle(_: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(_: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             if (std.mem.startsWith(u8, req.target, "/trunc/")) {
                 const body =
                     "data: {\"id\":\"chat-1\",\"model\":\"real-gpt\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"1, 2, 3, 4, 5, 6, 7, 8, 9, 10, \"}}]}\n\n" ++
@@ -327,7 +327,7 @@ test "fingerprint: upstream Dubias conformance suite (env-gated)" {
 
         const StreamSrv = struct {
             cases: []const std.json.Value,
-            fn handle(ctx_ptr: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+            fn handle(ctx_ptr: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
                 const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
                 for (self.cases) |cv| {
                     const name = cv.object.get("name").?.string;

@@ -1,0 +1,13 @@
+.{
+    .name = .windows_resources,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.18.0-dev.2038+a539e62dd",
+    .fingerprint = 0xc2eec5f4abe4d41,
+    .dependencies = .{
+        .rc = .{
+            .url = "https://codeberg.org/ziglang/rc/archive/f71a274b4848f9dac14fe70489796bfe1c9af8a4.tar.gz",
+            .hash = "rc-2.0.0-dev.4-rMftL4KFAADVd8T9Rkg0bf-Q6VwJ2L4vyBUMscWFl2ae",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "kephal.rc", "kephal.ico" },
+}

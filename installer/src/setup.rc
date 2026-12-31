@@ -1,3 +1,4 @@
+// The dialog uses UTF-8, matching the resource compiler code page.
 #pragma code_page(65001)
 #include <windows.h>
 

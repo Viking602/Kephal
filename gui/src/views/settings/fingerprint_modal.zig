@@ -341,7 +341,7 @@ fn paintCandidates(d: *const Dialog, pane: *l.Pane) !void {
         const bar_w: f32 = if (row.w > 340) 80 else 0;
         const bar_x = row.right() - 116 - bar_w;
         if (bar_w > 0) {
-            const frac = item.probability orelse item.score / @max(0.001, d.candidates[0].score);
+            const frac = item.probability orelse (item.score / @max(0.001, d.candidates[0].score));
             try w.progressBar(c, rect(bar_x, row.y + 11, bar_w, 4), @floatCast(frac), if (i == 0) .accent else .neutral);
         }
         try c.labelWeight(rect(row.x + 42, row.y, @max(0, bar_x - row.x - 52), row.h), m.fallback(item.display_name, item.model), 12.5, if (i == 0) .semibold else .regular, ink, false);

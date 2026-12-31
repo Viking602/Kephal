@@ -956,7 +956,7 @@ const Turn = struct {
     // home. Use the per-session name list and retain enabled plugin skills.
     fn selectedSkills(self: *Turn, opts: Options) !?[]const []const u8 {
         if (!opts.skill_plan.restricted) return null;
-        var selected: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var selected: std.array_hash_map.String(void) = .empty;
         for (opts.skill_plan.allowed_names) |name| {
             if (!opts.skill_plan.denies(name)) try selected.put(self.ar, name, {});
         }
@@ -1352,10 +1352,10 @@ const Turn = struct {
                 return;
             }
             _ = self.flushSteers(false);
-            const line = self.client.nextNotification(250) catch {
+            const line = (self.client.nextNotification(250) catch {
                 self.fail(firstNonEmpty(self.last_error, "dim daemon connection closed"));
                 return;
-            } orelse continue;
+            }) orelse continue;
             defer self.a.free(line);
             self.handleLine(line);
         }

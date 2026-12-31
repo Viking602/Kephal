@@ -44,7 +44,7 @@ pub const FakeRegistry = struct {
         return null;
     }
 
-    fn handle(_: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+    fn handle(_: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
         {
             const io = std.Io.Threaded.global_single_threaded.io();
             mu.lockUncancelable(io);

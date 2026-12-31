@@ -22,7 +22,7 @@ pub fn nextWord(rest: *[]const u8) []const u8 {
     }
     const quote = s[0] == '\'' or s[0] == '"';
     const start: usize = @intFromBool(quote);
-    const end = if (quote) (std.mem.indexOfScalar(u8, s[1..], s[0]) orelse s.len - 1) + 1 else std.mem.indexOfAny(u8, s, " \t\r\n") orelse s.len;
+    const end = if (quote) (std.mem.indexOfScalar(u8, s[1..], s[0]) orelse (s.len - 1)) + 1 else std.mem.indexOfAny(u8, s, " \t\r\n") orelse s.len;
     rest.* = trim(s[@min(end + start, s.len)..]);
     return s[start..end];
 }

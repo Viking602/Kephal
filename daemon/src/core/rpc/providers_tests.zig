@@ -24,7 +24,7 @@ const Fake = struct {
         self.last_auth_len = n;
     }
 
-    fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+    fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         const a = std.heap.c_allocator;
         const json = "application/json";

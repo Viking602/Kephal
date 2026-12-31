@@ -554,7 +554,7 @@ const LocalForm = struct {
     options_html: []const u8 = "",
     posts: std.atomic.Value(u32) = .init(0),
 
-    fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+    fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
         const form: *LocalForm = @ptrCast(@alignCast(ctx));
         if (std.mem.eql(u8, req.target, "/export.tsv")) {
             http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, 200, "text/tab-separated-values", "id\tamount\n1\t30\n");

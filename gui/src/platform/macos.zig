@@ -62,8 +62,6 @@ extern "c" fn kephal_macos_window_schedule_wake_ns(?*Handle, i64) void;
 extern "c" fn kephal_macos_window_cancel_wake(?*Handle) void;
 extern "c" fn kephal_macos_clipboard_write([*]const u8, usize) bool;
 extern "c" fn kephal_macos_clipboard_read(*usize) ?[*]u8;
-extern "c" fn kephal_macos_select_path(?*Handle, u8, *usize) ?[*]u8;
-extern "c" fn kephal_macos_select_files(?*Handle, *usize) ?[*]u8;
 extern "c" fn kephal_macos_open_url([*]const u8, usize) bool;
 extern "c" fn kephal_macos_reveal_path([*]const u8, usize) bool;
 extern "c" fn kephal_macos_open_path([*]const u8, usize) bool;
@@ -108,18 +106,6 @@ pub fn sleepMs(ms: u32) void {
 
 pub fn currentPid() u32 {
     return @intCast(std.c.getpid());
-}
-
-extern fn kephal_macos_accessibility_flags() u8;
-
-pub fn systemAppearance() @import("kit_appearance").Appearance {
-    const flags = kephal_macos_accessibility_flags();
-    return .{
-        .dark = systemPrefersDark(),
-        .reduce_motion = flags & 1 != 0,
-        .reduce_transparency = flags & 2 != 0,
-        .high_contrast = flags & 4 != 0,
-    };
 }
 
 pub fn systemPrefersDark() bool {
@@ -167,35 +153,6 @@ pub fn enumerateFontFamilies(a: std.mem.Allocator) ![]const []const u8 {
         try list.append(a, try a.dupe(u8, line));
     }
     return try list.toOwnedSlice(a);
-}
-
-pub fn selectPath(a: std.mem.Allocator, window: ?*Window, kind: ui.PathKind) !?[]u8 {
-    const code: u8 = switch (kind) {
-        .file => 0,
-        .directory => 1,
-        .new_directory => 2,
-    };
-    var len: usize = 0;
-    const raw = kephal_macos_select_path(if (window) |w| w.handle else null, code, &len) orelse return null;
-    defer kephal_macos_free(raw);
-    return try a.dupe(u8, raw[0..len]);
-}
-
-pub fn selectFiles(a: std.mem.Allocator, window: ?*Window) ![][]u8 {
-    var len: usize = 0;
-    const raw = kephal_macos_select_files(if (window) |w| w.handle else null, &len) orelse return &.{};
-    defer kephal_macos_free(raw);
-    var out: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (out.items) |p| a.free(p);
-        out.deinit(a);
-    }
-    var it = std.mem.splitScalar(u8, raw[0..len], '\n');
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        try out.append(a, try a.dupe(u8, line));
-    }
-    return try out.toOwnedSlice(a);
 }
 
 extern "c" fn malloc_zone_pressure_relief(zone: ?*anyopaque, goal: usize) usize;

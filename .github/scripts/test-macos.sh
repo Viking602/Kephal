@@ -14,5 +14,5 @@ fi
 if [[ "${TEST_GUI:-true}" == true ]]; then
   KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
   export KEPHAL_GHOSTTY_VT_LIB
-  (cd gui && zig build test-core test-rich test-app --test-timeout 120s --summary all)
+  (cd gui && zig build test-core test-rich test-notes test-app test-platform --test-timeout 120s --summary all)
 fi

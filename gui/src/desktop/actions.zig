@@ -1471,10 +1471,10 @@ fn saveSettingsSection(d: *D, key: Str, value: anytype) !void {
     try saveSettings(d, settings);
 }
 
-fn providerList(a: std.mem.Allocator, settings: std.json.Value) !std.json.Value {
+fn providerList(settings: std.json.Value) !std.json.Value {
     const providers = settings.object.get("model_providers") orelse .null;
     return switch (providers) {
-        .null => .{ .array = std.json.Array.init(a) },
+        .null => .{ .array = .empty },
         .array => providers,
         else => error.InvalidSettings,
     };
@@ -1483,14 +1483,14 @@ fn providerList(a: std.mem.Allocator, settings: std.json.Value) !std.json.Value 
 fn stripAgyAgents(a: std.mem.Allocator, obj: *std.json.ObjectMap) !void {
     const av = obj.getPtr("agents") orelse return;
     if (av.* != .array) return;
-    var filtered = std.json.Array.init(a);
+    var filtered: std.json.Array = .empty;
     var removed = false;
     for (av.array.items) |it| {
         if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) {
             removed = true;
             continue;
         }
-        try filtered.append(it);
+        try filtered.append(a, it);
     }
     const empty_after_strip = removed and filtered.items.len == 0;
     av.* = .{ .array = filtered };
@@ -1503,7 +1503,7 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     if (v.id.len == 0) return error.ProviderIdRequired;
     var snapshot = try editableSettings(d);
     const a = d.c.temp();
-    var providers = try providerList(a, snapshot);
+    var providers = try providerList(snapshot);
     var patch = try jsonValue(a, v);
     if (patch == .object) try stripAgyAgents(a, &patch.object);
     const index = entryIndex(providers.array.items, v.id);
@@ -1518,7 +1518,7 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     const staged = if (same(d.catalog.fetched_provider, v.id)) d.catalog.fetched_json else null;
     if (patch.object.get("models") orelse staged) |models| {
         if (models != .array) return error.InvalidModels;
-        var merged = std.json.Array.init(a);
+        var merged: std.json.Array = .empty;
         for (models.array.items) |model| {
             if (model != .object) continue;
             const key_val = model.object.get("id") orelse continue;
@@ -1535,7 +1535,7 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
             }
             try mergeFields(a, &row, model);
             if (row == .object) try stripAgyAgents(a, &row.object);
-            try merged.append(row);
+            try merged.append(a, row);
         }
         try patch.object.put(a, "models", .{ .array = merged });
     }
@@ -1544,7 +1544,7 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
     } else {
         try mergeFields(a, &entry, patch);
         if (entry == .object) try stripAgyAgents(a, &entry.object);
-        if (index) |i| providers.array.items[i] = entry else try providers.array.append(entry);
+        if (index) |i| providers.array.items[i] = entry else try providers.array.append(a, entry);
         try snapshot.object.put(a, "model_providers", providers);
         try saveSettings(d, snapshot);
     }
@@ -1565,7 +1565,7 @@ pub fn saveProvider(d: *D, v: p.ProviderConfig) !void {
 pub fn saveProviderModels(d: *D, id: Str, models: std.json.Value) !void {
     const a = d.c.temp();
     var snapshot = try editableSettings(d);
-    const providers = try providerList(a, snapshot);
+    const providers = try providerList(snapshot);
     const index = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
     if (supportsPatches(d)) {
         try submitPatch(d, "providers.save", .{ .id = id, .models = models });
@@ -1585,7 +1585,7 @@ pub fn deleteProvider(d: *D, id: Str) !void {
         return;
     }
     var snapshot = try editableSettings(d);
-    var providers = try providerList(d.c.temp(), snapshot);
+    var providers = try providerList(snapshot);
     const i = entryIndex(providers.array.items, id) orelse return error.ProviderNotFound;
     _ = providers.array.orderedRemove(i);
     try snapshot.object.put(d.c.temp(), "model_providers", providers);
@@ -1972,7 +1972,11 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return d.rpc("codex.quota.reset", .{ .email = account.email, .workspace = account.workspace, .credit_id = v.credit_id, .idempotency_key = key });
         },
         .project_import, .project_create, .project_clone => {
-            const path = try platform.selectPath(d.a, d.window, if (action == .project_create) .new_directory else .directory) orelse return;
+            const kind: platform.PathKind = if (action == .project_create)
+                .{ .new_directory = d.work.tr("New project folder", "新建项目文件夹") }
+            else
+                .directory;
+            const path = try platform.selectPath(d.a, d.window, kind) orelse return;
             defer d.a.free(path);
             switch (action) {
                 .project_import => try d.rpc("project.import", .{ .Path = path }),

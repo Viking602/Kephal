@@ -7077,7 +7077,7 @@ test "codex turn with a custom chat provider reaches the upstream through the da
         auth_buf: [64]u8 = undefined,
         auth_len: usize = 0,
         saw_proxy_token: bool = false,
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const auth = req.header("Authorization") orelse "";
             const n = @min(auth.len, self.auth_buf.len);

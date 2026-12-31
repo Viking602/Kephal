@@ -871,7 +871,7 @@ pub const State = struct {
         };
     }
 
-    fn matchesHubFilter(s: *const State, item: Item) bool {
+    fn matchesHubFilter(s: *const State, item: Item, query: *const core.search.Query) bool {
         if (s.hub_tab != .checks) {
             const state_ok = switch (s.hub_state) {
                 .all => true,
@@ -881,21 +881,9 @@ pub const State = struct {
             };
             if (!state_ok) return false;
         }
-        const p = s.hub_search.parts();
-        if (p[0].len + p[1].len == 0) return true;
-        var stack: [256]u8 = undefined;
-        const raw: []const u8 = if (p[1].len == 0)
-            p[0]
-        else if (p[0].len + p[1].len <= stack.len) blk: {
-            @memcpy(stack[0..p[0].len], p[0]);
-            @memcpy(stack[p[0].len .. p[0].len + p[1].len], p[1]);
-            break :blk stack[0 .. p[0].len + p[1].len];
-        } else p[0];
-        const query = std.mem.trim(u8, raw, " \t\r\n");
-        if (query.len == 0) return true;
-        return std.ascii.findIgnoreCase(item.title, query) != null or
-            std.ascii.findIgnoreCase(item.author, query) != null or
-            std.ascii.findIgnoreCase(item.body, query) != null;
+        // Titles are display text. Keep usernames and code in issue bodies
+        // searchable by the exact phrase entered in the GitHub search box.
+        return query.matches(item.title) or query.matchesLiteral(item.author) or query.matchesLiteral(item.body);
     }
 
     fn reconcileCommit(s: *State, commits: []const protocol.GitCommitInfo) void {
@@ -2366,8 +2354,7 @@ fn paintAvatarPill(c: *C, s: *State, x: f32, y: f32, size: f32, author: str) !vo
         try c.icon(.users, r.inset(.all(size * 0.23)), colors[1]);
     } else {
         var ascii = [_]u8{std.ascii.toUpper(login[0])};
-        const len = std.unicode.utf8ByteSequenceLength(login[0]) catch 0;
-        const text = if (login[0] < 128) ascii[0..] else if (len > 0 and len <= login.len and std.unicode.utf8ValidateSlice(login[0..len])) login[0..len] else "?";
+        const text = if (login[0] < 128) ascii[0..] else core.utf8.firstScalar(login) orelse "?";
         try c.labelWeight(r, text, std.math.clamp(size * 0.44, 9, 14), w.numericWeight(650), colors[1], true);
     }
     try c.border(r, size / 2, .{ 0, 0, 0, 0 }, ui.theme.withAlpha(c.palette.border, 0.7), 1);
@@ -3433,8 +3420,9 @@ pub fn paintHub(c: *C, r: Rect, s: *State, sink: Sink) !void {
             return listFeedback(c, body, s, sink, load);
     }
     s.filtered_indices.clearRetainingCapacity();
+    const query = try core.search.Query.init(c.temp(), s.hub_search.text());
     for (all_items, 0..) |item, idx| {
-        if (s.matchesHubFilter(item)) try s.filtered_indices.append(s.allocator, idx);
+        if (s.matchesHubFilter(item, &query)) try s.filtered_indices.append(s.allocator, idx);
     }
 
     if (s.filtered_indices.items.len == 0) {

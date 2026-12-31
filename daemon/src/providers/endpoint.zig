@@ -29,7 +29,8 @@ fn preferredNative(m: ObjectMap) ?Wire {
         var buf: [64]u8 = undefined;
         const t = trim(e.string);
         if (t.len > buf.len) continue;
-        const low = std.ascii.lowerString(&buf, t);
+        const low = buf[0..t.len];
+        std.ascii.lowerString(low, t);
         const table = [_]struct { w: Wire, names: []const []const u8 }{
             .{ .w = .anthropic, .names = &.{ "/v1/messages", "messages", "anthropic-messages", "anthropic_messages" } },
             .{ .w = .responses, .names = &.{ "/v1/responses", "responses", "openai-responses" } },

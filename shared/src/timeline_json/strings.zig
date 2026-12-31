@@ -57,7 +57,7 @@ pub const String = struct {
             copyBlock(dest[j..], s.bytes[i..], pairs);
             j += n - @popCount(pairs);
             i += n;
-            if (unicode != 0 or n == 31 and starts >> 31 != 0) {
+            if (unicode != 0 or (n == 31 and starts >> 31 != 0)) {
                 const escape = readEscape(s.bytes[i..]) catch unreachable;
                 escape.write(dest[j..]);
                 i += escape.consumed;

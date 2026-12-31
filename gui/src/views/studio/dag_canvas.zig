@@ -1821,19 +1821,26 @@ fn nodeEditor(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const clip = try g.Clip.begin(c, list, owner);
         defer clip.end(c);
         try c.region(owner, list, false, .default);
-        g.wheelOffset(c, owner, &d.plugin_scroll, g.num(d.node_plugins.len) * 38, list.h);
-        var y = list.y - d.plugin_scroll;
-        for (d.node_plugins) |plug| {
+        const query = try core.search.Query.init(c.temp(), d.plugin_search.text());
+        var matches: std.ArrayList(usize) = .empty;
+        for (d.node_plugins, 0..) |plug, idx| {
+            if (selected == null or d.plugin_selection == g.itemId(owner, plug.id)) selected = plug;
+            if (query.literal.len > 0 and (query.matches(plug.name) or query.matchesLiteral(plug.id) or query.matches(plug.category))) {
+                try matches.append(c.temp(), idx);
+            }
+        }
+        const count = if (query.literal.len > 0) matches.items.len else d.node_plugins.len;
+        g.wheelOffset(c, owner, &d.plugin_scroll, g.num(count) * 38, list.h);
+        const visible = core.virtual_list.fixedRange(count, 38, d.plugin_scroll, d.plugin_scroll + list.h, 0, 0);
+        for (visible.first..visible.last) |i| {
+            const plug = d.node_plugins[if (query.literal.len > 0) matches.items[i] else i];
             const key = g.itemId(owner, plug.id);
-            if (selected == null or d.plugin_selection == key) selected = plug;
-            if (std.ascii.findIgnoreCase(plug.name, d.plugin_search.text()) == null and std.ascii.findIgnoreCase(plug.id, d.plugin_search.text()) == null and std.ascii.findIgnoreCase(plug.category, d.plugin_search.text()) == null) continue;
-            const row = rect(list.x, y, list.w, 35);
+            const row = rect(list.x, list.y + g.num(i) * 38 - d.plugin_scroll, list.w, 35);
             const hit = try c.control(key, row, true);
             if (hit.clicked) clicked = plug;
             const is_sel = d.plugin_selection == key;
             if (is_sel or hit.hovered) try g.w.paintGlassRowHighlight(c, row, 8, if (is_sel) 1 else 0, 1);
             try c.labelWeight(row.inset(.symmetric(8, 0)), g.fallback(plug.name, plug.id), 12, .medium, c.palette.text, false);
-            y += 38;
         }
     }
     const main = r.inset(.{ .left = lw });

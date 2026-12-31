@@ -434,9 +434,12 @@ fn namedPatch(a: A, raw: []const u8, files: *std.ArrayList(FileChange)) !void {
 /// Parses daemon files, git patches, name-status lists and Codex path + hunk blocks.
 /// Strings/rows borrow the input and caller's arena.
 pub fn parseTurnChanges(a: A, e: b.p.Entry) ![]const FileChange {
-    var files: std.ArrayList(FileChange) = .empty;
     const raw = t.trim(b.fallback(e.Text, e.OutputTail));
-    const doc = try t.payload(a, raw);
+    return parseFiles(a, raw, try t.payload(a, raw), .summary);
+}
+
+fn parseFiles(a: A, raw: []const u8, doc: t.Payload, mode: enum { summary, step }) ![]const FileChange {
+    var files: std.ArrayList(FileChange) = .empty;
     if (doc.root != .null) {
         const list = if (doc.args == .array) doc.args else t.field(doc.args, &.{ "files", "changes" });
         if (list == .array) {
@@ -462,13 +465,16 @@ pub fn parseTurnChanges(a: A, e: b.p.Entry) ![]const FileChange {
     } else if (std.mem.startsWith(u8, raw, "diff --git ") or std.mem.startsWith(u8, raw, "--- ")) {
         try unified(a, raw, &files);
     } else if (doc.trailing.len > 0 and !std.mem.startsWith(u8, raw, "@@")) {
+        // A step discards bare paths. Skip the CRLF copy and per-line path
+        // allocations only for this format, after decoding the tool envelope.
+        if (mode == .step and !hasPathHunk(raw)) return &.{};
         var blocks = std.mem.splitSequence(u8, try std.mem.replaceOwned(u8, a, raw, "\r\n", "\n"), "\n\n");
         while (blocks.next()) |block| {
             var lines = std.mem.splitScalar(u8, t.trim(block), '\n');
             const first = lines.next() orelse continue;
             var change = pathRow(first) orelse continue;
             const patch = lines.rest();
-            if (std.mem.startsWith(u8, patch, "@@") or std.mem.startsWith(u8, patch, "diff --git ") or std.mem.startsWith(u8, patch, "--- ")) {
+            if (startsUnifiedPatch(patch)) {
                 const counts = delta(patch);
                 change.diff = patch;
                 change.added = counts.add;
@@ -483,19 +489,32 @@ pub fn parseTurnChanges(a: A, e: b.p.Entry) ![]const FileChange {
     return files.items;
 }
 
+fn startsUnifiedPatch(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "@@") or std.mem.startsWith(u8, text, "diff --git ") or std.mem.startsWith(u8, text, "--- ");
+}
+
+fn hasPathHunk(raw: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    _ = lines.next(); // a path precedes the hunk
+    while (lines.next()) |line| if (startsUnifiedPatch(line)) return true;
+    return false;
+}
+
 /// Preserve file boundaries and languages even when one tool edited several files.
 pub fn stepFiles(a: A, e: b.p.Entry, fallback_path: []const u8) ![]const FileChange {
-    for ([_][]const u8{ e.Text, e.OutputTail, e.OutputHead }) |raw| {
+    for ([_][]const u8{ e.Text, e.OutputTail, e.OutputHead }) |source| {
+        const raw = t.trim(source);
         if (raw.len == 0) continue;
-        const parts = try parseTurnChanges(a, .{ .Text = raw });
+        const doc = try t.payload(a, raw);
+        const parts = try parseFiles(a, raw, doc, .step);
         var files: std.ArrayList(FileChange) = .empty;
         for (parts) |part| if (part.diff.len > 0) try files.append(a, part);
         if (files.items.len > 0) return files.items;
-        const doc = try t.payload(a, raw);
-        for ([_][]const u8{ t.string(doc.args, &.{ "diff", "patch", "patch_text", "unified_diff" }), doc.trailing, try t.outputText(a, raw) }) |patch| {
-            if (std.mem.startsWith(u8, patch, "@@") or std.mem.startsWith(u8, patch, "diff --git ") or
-                std.mem.startsWith(u8, patch, "--- ") or std.mem.startsWith(u8, patch, "*** Begin Patch"))
-            {
+        // Plain stdout is already in trailing. Only JSON strings and
+        // structured results can reveal another patch when decoded.
+        const decoded = if (doc.root != .null or raw[0] == '"') try t.outputText(a, raw) else "";
+        for ([_][]const u8{ t.string(doc.args, &.{ "diff", "patch", "patch_text", "unified_diff" }), doc.trailing, decoded }) |patch| {
+            if (startsUnifiedPatch(patch) or std.mem.startsWith(u8, patch, "*** Begin Patch")) {
                 try files.append(a, .{ .path = fallback_path, .diff = patch });
                 return files.items;
             }
@@ -894,6 +913,70 @@ pub fn paintTurnSummary(f: *b.Frame, key: u64, r: b.R, files: []const FileChange
     try c.labelWeight(rect(view.x + 23, view.y, view.w - 26, 24), open_label, 12, .medium, c.palette.text_muted, false);
     try drawTree(f, tree.children.items);
     return height;
+}
+
+test "ordinary build logs need no step file storage and turn summaries still retain paths" {
+    const log = "running tests\r\n[ok] check diff --git and @@ markers\r\nfinished\r\n";
+    const steps = try stepFiles(std.testing.failing_allocator, .{
+        .Text = "zig build test",
+        .OutputTail = log,
+        .OutputHead = "M main.zig\nA extra.zig",
+    }, "");
+    try std.testing.expectEqual(@as(usize, 0), steps.len);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const files = try parseTurnChanges(arena.allocator(), .{ .Text = "M main.zig\r\nA extra.zig" });
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    try std.testing.expectEqualStrings("extra.zig", files[1].path);
+}
+
+test "step previews keep encoded patches, named files and hunks following CRLF paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hunk = "@@ -1 +1 @@\n-a\n+b";
+    for ([_][]const u8{
+        "  " ++ hunk,
+        "\"\\u0040\\u0040 -1 +1 @@\\n-a\\n+b\"",
+        "{\"output\":\"@@ -1 +1 @@\\n-a\\n+b\"}",
+        "[{\"path\":\"main.zig\",\"diff\":\"@@ -1 +1 @@\\n-a\\n+b\"}]",
+        "ARGUMENTS: {\"path\":\"main.zig\"}\n" ++ hunk,
+        "*** Begin Patch\n*** Update File: main.zig\n" ++ hunk ++ "\n*** End Patch",
+    }) |source| {
+        const one = try stepFiles(a, .{ .Text = "zig build", .OutputTail = "build done", .OutputHead = source }, "main.zig");
+        try std.testing.expectEqual(@as(usize, 1), one.len);
+        try std.testing.expectEqualStrings("main.zig", one[0].path);
+        try std.testing.expectEqualStrings(hunk, one[0].diff);
+    }
+
+    const multi = try stepFiles(a, .{ .OutputTail = "M one.zig\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n\r\nA two.zig\r\n--- /dev/null\r\n+++ two.zig\r\n+x" }, "");
+    try std.testing.expectEqual(@as(usize, 2), multi.len);
+    try std.testing.expectEqualStrings("one.zig", multi[0].path);
+    try std.testing.expectEqualStrings(hunk, multi[0].diff);
+    try std.testing.expectEqualStrings("two.zig", multi[1].path);
+    try std.testing.expectEqualStrings("--- /dev/null\n+++ two.zig\n+x", multi[1].diff);
+}
+
+test "step previews recognize add and delete patches after a status envelope without unified hunks" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "*** Begin Patch\n*** Add File: one.zig\n+first\n*** Add File: two.zig\n+second\n*** End Patch",
+        "*** Begin Patch\n*** Delete File: old.zig\n*** End Patch",
+    }) |patch| {
+        for ([_][]const u8{
+            try std.mem.concat(a, u8, &.{ "{\"status\":\"success\"}\r\n", patch }),
+            try std.mem.concat(a, u8, &.{ "arguments: \r\n", patch }),
+            try std.json.Stringify.valueAlloc(a, .{ .status = "ok", .output = patch }, .{}),
+            try std.json.Stringify.valueAlloc(a, patch, .{}),
+        }) |raw| {
+            const files = try stepFiles(a, .{ .OutputTail = raw }, "result");
+            try std.testing.expectEqual(@as(usize, 1), files.len);
+            try std.testing.expectEqualStrings(patch, files[0].diff);
+        }
+    }
 }
 
 test "diff viewport caps and serialized totals include omitted files" {

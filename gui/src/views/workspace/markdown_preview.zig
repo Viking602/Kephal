@@ -1270,8 +1270,9 @@ fn paintBlocks(c: *C, area: Rect, cull: Rect, doc: *const md.Document, top_y: f3
                     }
                     if (cache) |mc| {
                         const top = y + header_h + 6;
-                        const first: usize = @intFromFloat(std.math.clamp(@floor((cull.y - top) / line_h) - 1, 0, num(line_count - 1)));
-                        const end: usize = @intFromFloat(std.math.clamp(@ceil((cull.bottom() - top) / line_h) + 1, num(first + 1), num(line_count)));
+                        const visible = @import("core").virtual_list.fixedRange(line_count, line_h, cull.y - top, cull.bottom() - top, 1, 1);
+                        const first = visible.first;
+                        const end = visible.last;
                         const cb = try buildCachedCodeBlock(c, mc, block_index, syn_lang, code, line_count, first, end);
                         const max_code_w = @max(0, area.w - 18) * c.scale;
                         var any_overflow = false;

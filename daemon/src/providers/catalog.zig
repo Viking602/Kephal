@@ -23,7 +23,8 @@ pub fn normalizeApi(raw: []const u8) Api {
     var buf: [64]u8 = undefined;
     const t = std.mem.trim(u8, raw, " \t\r\n");
     if (t.len > buf.len) return .openai_completions;
-    const low = std.ascii.lowerString(&buf, t);
+    const low = buf[0..t.len];
+    std.ascii.lowerString(low, t);
     if (anyEql(low, &.{ "openai-responses", "responses" })) return .openai_responses;
     if (anyEql(low, &.{ "google", "gemini", "google-generative-ai" })) return .google;
     if (anyEql(low, &.{ "anthropic", "anthropic-messages", "claude" })) return .anthropic;

@@ -899,11 +899,7 @@ fn settingsContent(f: *m.Frame, bounds: w.Rect) !void {
     if (s.tab != .model_providers or s.new_provider != null or pane.body.w < 620) pane.y += if (s.tab == .model_providers and s.new_provider != null) @as(f32, 28) else 16;
     try pane.finish();
 }
-pub fn matches(text: m.Str, query: m.Str) bool {
-    if (query.len > text.len) return false;
-    for (0..text.len - query.len + 1) |i| if (std.ascii.eqlIgnoreCase(text[i..][0..query.len], query)) return true;
-    return false;
-}
+pub const matches = @import("core").search.contains;
 
 test "refresh status stays inside the clip on reverse navigation and an upward pull" {
     const t = std.testing;

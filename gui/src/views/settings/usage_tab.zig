@@ -710,9 +710,9 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
 
     // Dashed average line + right-aligned label
     const avg_val = if (s.trend_tokens) summary.avg_tokens else summary.avg_turns;
-    const max_den = @max(1.0, summary.max_val);
+    const y_scale = w.LinearScale{ .domain = .{ 0, @max(1.0, summary.max_val) }, .clamp = true };
     if (avg_val > 0 and summary.max_val > 0) {
-        const avg_frac: f32 = @floatCast(std.math.clamp(avg_val / max_den, 0, 1));
+        const avg_frac = y_scale.map(avg_val);
         const avg_y = bar_area.bottom() - bar_area.h * avg_frac;
         var dash = plot.x;
         while (dash < plot.right()) : (dash += 7) {
@@ -727,7 +727,7 @@ fn paintTrendCard(f: *m.Frame, card_r: w.Rect, stats: m.protocol.UsageStats, tod
     // The first sample is already final, including data delivered after navigation.
     for (window, 0..) |d, idx| {
         const raw_v = @max(0, if (s.trend_tokens) d.total_tokens else d.turns);
-        const frac: f32 = if (summary.max_val > 0) @floatCast(@as(f64, @floatFromInt(raw_v)) / max_den) else 0;
+        const frac = y_scale.map(@floatFromInt(raw_v));
         const item_id = m.keyed(id("usage.trend.bar"), d.date);
         const bar_key = w.childId(item_id, 1);
         const anim_frac = try c.tweenInteractive(bar_key, frac, 0.26, .disclosureOpen);

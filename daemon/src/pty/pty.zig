@@ -2417,11 +2417,11 @@ pub const PtyManager = struct {
     bindings: @import("bindings.zig") = .{},
     // Short-lived exclusions for directory replacement or sealing. Protected
     // by the very same mutex as spawn/reopen/split, including CLI keepers.
-    reserved_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
+    reserved_dirs: std.ArrayList([]const u8) = .empty,
     /// Split panes of session terminals, by ThreadID. The entry exists after
     /// the first pane RPC. The primary pane is also in `sessions`.
     thread_groups: std.StringHashMapUnmanaged(*PaneGroup) = .empty,
-    cli_tabs: std.ArrayListUnmanaged(*CliTab) = .empty,
+    cli_tabs: std.ArrayList(*CliTab) = .empty,
     last_spawned_block_id: []u8 = &.{},
     next_block_seq: u64 = 1,
     config: ?CliConfig = null,

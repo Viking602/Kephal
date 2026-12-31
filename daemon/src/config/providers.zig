@@ -26,14 +26,14 @@ fn validate(a: Allocator, seen: *std.StringHashMapUnmanaged(Str), id: Str) !void
 pub fn expand(b: *files.Batch, ids: Value) !Value {
     if (ids == .null) return .null;
     if (ids != .array) return error.InvalidConfigFile;
-    var list = std.json.Array.init(b.a);
+    var list: std.json.Array = .empty;
     var seen: std.StringHashMapUnmanaged(Str) = .empty;
     for (ids.array.items) |id| {
         if (id != .string) return error.InvalidProviderId;
         try validate(b.a, &seen, id.string);
         const p = try b.required(try fileName(b.a, id.string));
         if (!std.mem.eql(u8, string(p, "id"), id.string)) return error.InvalidProviderId;
-        try list.append(p);
+        try list.append(b.a, p);
     }
     return .{ .array = list };
 }
@@ -41,7 +41,7 @@ pub fn expand(b: *files.Batch, ids: Value) !Value {
 /// Index order determines routing priority. On a targeted edit, don't even
 /// open the other provider files.
 pub fn split(b: *files.Batch, previous: ?Value, list: ?Value, target: ?Str) !?Value {
-    var ids = std.json.Array.init(b.a);
+    var ids: std.json.Array = .empty;
     var seen: std.StringHashMapUnmanaged(Str) = .empty;
     if (list) |items| if (items != .null) {
         if (items != .array) return error.InvalidProviders;
@@ -49,7 +49,7 @@ pub fn split(b: *files.Batch, previous: ?Value, list: ?Value, target: ?Str) !?Va
             const id = string(p, "id");
             try validate(b.a, &seen, id);
             if (p.object.get("models")) |m| if (m != .null and m != .array) return error.InvalidModels;
-            try ids.append(.{ .string = id });
+            try ids.append(b.a, .{ .string = id });
             if (target == null or std.mem.eql(u8, target.?, id)) try b.put(try fileName(b.a, id), p);
         }
     };
@@ -71,7 +71,7 @@ pub fn edit(a: Allocator, root: *Value, params: Value, remove: bool) !Str {
     const id = string(params, "id");
     if (id.len == 0) return error.InvalidProviderId;
     var list = root.object.get("model_providers") orelse .null;
-    if (list == .null) list = .{ .array = std.json.Array.init(a) };
+    if (list == .null) list = .{ .array = .empty };
     if (list != .array) return error.InvalidProviders;
     for (list.array.items, 0..) |*v, i| {
         const current = string(v.*, "id");
@@ -86,7 +86,7 @@ pub fn edit(a: Allocator, root: *Value, params: Value, remove: bool) !Str {
         break;
     } else {
         if (remove) return error.ProviderNotFound;
-        try list.array.append(params);
+        try list.array.append(a, params);
     }
     try root.object.put(a, "model_providers", list);
     return id;

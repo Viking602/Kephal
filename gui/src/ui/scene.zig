@@ -691,15 +691,22 @@ pub const Scene = struct {
         }
     }
     fn item(s: *Scene, q: Rect, radius: f32, color: Vec4, classes: u32) !*Item {
-        var i = std.mem.zeroes(gpu.Instance);
-        i.rect = q;
-        i.radii = @splat(std.math.sign(radius) * @min(@abs(radius), @max(0, @min(q[2], q[3]) * 0.5)));
-        i.color = color;
-        i.params[3] = 1;
-        i.transform0[0] = 1;
-        i.transform1 = .{ 0, 1, 0, 3 };
-        try s.items.append(s.a, .{ .i = i, .classes = classes, .flags = @intFromBool(radius < 0), .clip = s.active_clip, .area = bounds(q, 1) });
-        return &s.items.items[s.items.items.len - 1];
+        // Initialize the full instance in place, including slots reused after reset.
+        const it = try s.items.addOne(s.a);
+        it.* = .{
+            .i = std.mem.zeroes(gpu.Instance),
+            .classes = classes,
+            .flags = @intFromBool(radius < 0),
+            .clip = s.active_clip,
+            .area = bounds(q, 1),
+        };
+        it.i.rect = q;
+        it.i.radii = @splat(std.math.sign(radius) * @min(@abs(radius), @max(0, @min(q[2], q[3]) * 0.5)));
+        it.i.color = color;
+        it.i.params[3] = 1;
+        it.i.transform0[0] = 1;
+        it.i.transform1 = .{ 0, 1, 0, 3 };
+        return it;
     }
     pub fn box(s: *Scene, q: Rect, radius: f32, color: Vec4) !void {
         _ = try s.item(q, radius, color, 2);
@@ -4208,7 +4215,12 @@ pub const Scene = struct {
                     occ_count = 0;
                     continue;
                 }
-                const vis = it.area.intersect(s.clipBounds(it.clip));
+                // Until the first opaque fill, glyphs and other non-fills
+                // can neither hide another item nor be occluded.
+                const fill = it.classes == 2 or it.classes == 4;
+                if (!fill and occ_count == 0) continue;
+                const clip_box = s.clipBounds(it.clip);
+                const vis = it.area.intersect(clip_box);
                 if (!vis.empty() and occ_count > 0) {
                     for (occluders[0..occ_count]) |occ| {
                         if (std.meta.eql(occ.intersect(vis), vis)) {
@@ -4217,8 +4229,8 @@ pub const Scene = struct {
                         }
                     }
                 }
-                if (!occluded[rev] and occ_count < occluders.len) {
-                    if (s.itemOpaqueCore(it, s.clipBounds(it.clip))) |core| {
+                if (fill and !occluded[rev] and occ_count < occluders.len) {
+                    if (s.itemOpaqueCore(it, clip_box)) |core| {
                         occluders[occ_count] = core;
                         occ_count += 1;
                     }
@@ -4229,7 +4241,8 @@ pub const Scene = struct {
         var prev_hollow = false;
         for (0..item_count) |item_idx| {
             if (occluded[item_idx]) continue;
-            const it = if (scroll_items) |src| src.at(items, item_idx) else items[item_idx];
+            const shifted = if (scroll_items) |src| src.at(items, item_idx) else undefined;
+            const it = if (scroll_items != null) &shifted else &items[item_idx];
             if (damage) |areas| {
                 if (it.area.intersect(enclosing).empty()) continue;
                 for (areas) |area| {
@@ -4331,7 +4344,7 @@ pub const Scene = struct {
                 b.scissor = b.scissor.intersect(b.bounds);
             }
             if (b.scissor.intersect(b.bounds).empty() or (cached and it.uniform_blur)) continue;
-            if (s.isOpaqueBlendNone(&it, i, &b)) b.flags |= 4;
+            if (s.isOpaqueBlendNone(it, i, &b)) b.flags |= 4;
             used += 1;
             if (it.stops_len > 0) {
                 i.color2 = .{ number(stops.items.len), number(it.stops_len), 0, 0 };
@@ -4352,7 +4365,7 @@ pub const Scene = struct {
                     try uniforms.append(a, s.waves.items[it.wave]);
                     b.shader_textures = .{ it.textures[0], it.textures[1], 0, 0 };
                 } else {
-                    const bk = if (screen_backdrop) |sbk| sbk.bk else backdrop(sampleRect(&it), b.scissor, it.blur);
+                    const bk = if (screen_backdrop) |sbk| sbk.bk else backdrop(sampleRect(it), b.scissor, it.blur);
                     if (it.effect == 1) i.resolveGlass(&bk);
                     if (cached) if (it.region_slot) |slot| {
                         b.flags |= gpu.retained_sample;
@@ -4375,7 +4388,7 @@ pub const Scene = struct {
                 }
             }
             const cur_hollow = blk: {
-                const hc = hollowCenter(&it);
+                const hc = hollowCenter(it);
                 break :blk !hc.empty() and areaSize(hc.intersect(b.scissor)) >= 20_000;
             };
             if (batches.items.len > 0 and b.effect_id == 0) {
@@ -4804,6 +4817,36 @@ fn backdrop(q: Rect, clip: Box, blur: f32) gpu.Backdrop {
     return b;
 }
 
+test "glyphs in a reused scene keep their own mask, color and clip" {
+    const t = std.testing;
+    const q: Rect = .{ 4.25, 8.5, 12, 13 };
+    const uv: Vec4 = .{ 16, 32, 28, 45 };
+    const ink: Vec4 = .{ 0.25, 0.5, 0.75, 1 };
+    var s = Scene.init(t.allocator, 80, 80, @splat(0));
+    defer s.deinit();
+    try s.pushClip(.{ 1, 2, 60, 60 }, 3);
+    try s.glyph(q, uv, ink, false);
+    try s.popClip();
+    const mask = s.items.items[0];
+    try t.expect(mask.clip != none);
+    try t.expectEqual(16, mask.classes);
+    try t.expectEqual(2, mask.i.params[0]);
+    try t.expectEqual(1, mask.i.inner[0]);
+    try t.expectEqualDeep(uv, mask.i.uv);
+
+    s.reset(80, 80, @splat(0));
+    try s.glyph(q, uv, ink, true);
+    const color = s.items.items[0];
+    try t.expectEqual(none, color.clip);
+    try t.expectEqual(64, color.classes);
+    try t.expectEqual(3, color.i.params[0]);
+    try t.expectEqualDeep(@as(Vec4, @splat(0)), color.i.radii);
+    try t.expectEqualDeep(@as(Vec4, @splat(0)), color.i.inner);
+    try t.expectEqualDeep(ink, color.i.color);
+    try t.expectEqualDeep(q, color.i.rect);
+    try t.expectEqualDeep(mask.area, color.area);
+}
+
 test "scroll header can share the ring only with a disjoint padded input" {
     if (comptime !@hasDecl(R, "supports_ca_layers")) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -5133,7 +5176,7 @@ pub fn expectGlassPixels(expected: []const u8, pixels: []const u8, stride: usize
     var rounded: usize = 0;
     for (expected, pixels, 0..) |want, got, i| {
         if (want == got) continue;
-        const x = i % stride / 4;
+        const x = (i % stride) / 4;
         const y = i / stride;
         const inside = x >= lens[0] and x < lens[0] + lens[2] and y >= lens[1] and y < lens[1] + lens[3];
         if (!inside or i % 4 == 3 or @abs(@as(i16, want) - got) > 1) {
@@ -5283,6 +5326,30 @@ test "rounded rows scroll through straight pane edges without rebuilding masks" 
         if (i < 5) try t.expectEqual(0, r.resources.canvases.count());
         try expectWholePixels(&s, r, reference);
     }
+}
+
+test "only glyphs fully covered by a later opaque fill are culled" {
+    const t = std.testing;
+    const r = try R.open(null, 320, 200, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var s = Scene.init(t.allocator, 320, 200, @splat(0));
+    defer s.deinit();
+    const uv: Vec4 = .{ 0, 0, 1, 1 };
+    const edge: Rect = .{ 15, 48, 14, 20 };
+    const cover: Rect = .{ 20, 16, 270, 168 };
+    const front: Rect = .{ 52, 48, 14, 20 };
+    try s.glyph(.{ 32, 48, 14, 20 }, uv, @splat(1), false);
+    try s.glyph(edge, uv, @splat(1), false);
+    try s.box(cover, 0, @splat(1));
+    try s.glyph(front, uv, @splat(1), true);
+    const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
+    try t.expectEqual(3, list.instance_count);
+    const out: [*]align(1) const gpu.Instance = @ptrCast(list.instances.?);
+    try t.expectEqual(edge, out[0].rect);
+    try t.expectEqual(cover, out[1].rect);
+    try t.expectEqual(front, out[2].rect);
 }
 
 test "translated hairlines move their fill and gradient together while strokes keep local coverage" {

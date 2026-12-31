@@ -1,4 +1,4 @@
-//! Run from daemon/ with Zig 0.17.1 using "zig build bench-history -Doptimize=ReleaseFast".
+//! Run from daemon/ with the compiler pinned in ../.zigversion using "zig build bench-history -Doptimize=ReleaseFast".
 //! Opt-in only. Writes a synthetic 300 MiB JSONL file and its archive once
 //! in a test directory. All runs that follow have a warm filesystem cache.
 //! Pass -Dhistory-jsonl=<path> to only read an existing Entry JSONL file.

@@ -360,7 +360,7 @@ fn decodeViaCommand(a: Allocator, argv: []const []const u8, bytes: []const u8) !
 
     writer_thread.join();
     const term = child.wait(io) catch return error.CodecUnavailable;
-    if (!term.success() or out.items.len < png_sig.len or !std.mem.startsWith(u8, out.items, png_sig)) {
+    if (!term.eql(.success) or out.items.len < png_sig.len or !std.mem.startsWith(u8, out.items, png_sig)) {
         return error.InvalidImage;
     }
     return (try Png.parse(out.items)).decode(a);
@@ -1025,7 +1025,7 @@ const Png = struct {
             samples[ch] = switch (p.depth) {
                 16 => std.mem.readInt(u16, row[i * 2 ..][0..2], .big),
                 8 => row[i],
-                else => @as(u16, row[i * p.depth / 8] >> @intCast(8 - p.depth - (i * p.depth % 8))) & @as(u16, @intCast(max)),
+                else => @as(u16, row[i * p.depth / 8] >> @intCast(8 - p.depth - ((i * p.depth) % 8))) & @as(u16, @intCast(max)),
             };
             values[ch] = @intCast((samples[ch] * @as(u32, 255) + max / 2) / max);
         }
@@ -1180,7 +1180,7 @@ fn decodeIco(a: Allocator, bytes: []const u8) !DecodedImage {
         const ew: u64 = if (entry[0] == 0) 256 else entry[0];
         const eh: u64 = if (entry[1] == 0) 256 else entry[1];
         const bpp: u64 = le16(entry[6..8]);
-        const score = (ew * eh << 16) | bpp;
+        const score = ((ew * eh) << 16) | bpp;
         if (best_idx == null or score > best_score) {
             best_idx = i;
             best_score = score;

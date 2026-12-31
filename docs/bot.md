@@ -74,7 +74,7 @@ Bot 本身无需安装外部 Agent。派单时才需要相应的运行时和它�
 
 界面位置参考 Cindy 源码中的 `BotsFeatureLayout` 和 `BotSessionView`，对话按用户提供的 Grok Bot 截图组织，主题、尺寸和动效遵循 [design.md](../design.md)。执行层参考 [fx 的会话和工具事件](https://github.com/vercel-labs/fx/blob/main/sdk/README.md) 以及 OpenBot 的[收件队列](https://github.com/openbot-hub/openbot/blob/fc2c0d944e02a8957e8605121db2e7f19a3e72af/src/backend/agent/drain-scheduler.ts)和[启动恢复](https://github.com/openbot-hub/openbot/blob/fc2c0d944e02a8957e8605121db2e7f19a3e72af/src/backend/agent/boot-recovery.ts)。Kephal 的执行代码在本仓库的 Zig 模块内。
 
-协议见 [Bot RPC 与样例](../protocol/README.md)。使用 Zig 0.17.1，测试时为 HOME 和数据目录指定隔离路径，GUI 指向同一次构建的守护进程。
+协议见 [Bot RPC 与样例](../protocol/README.md)。使用 [Zig 0.18-dev](../.zigversion)，测试时为 HOME 和数据目录指定隔离路径，GUI 指向同一次构建的守护进程。
 
 ```sh
 (cd shared && zig build test --summary all)

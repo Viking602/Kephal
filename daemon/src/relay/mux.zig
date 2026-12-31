@@ -109,7 +109,7 @@ pub fn decodeFrame(a: Allocator, raw: []const u8) !Frame {
     const hdr = raw[5..][0..hdr_len];
     var parsed = try std.json.parseFromSlice(std.json.Value, a, hdr, .{});
     errdefer parsed.deinit();
-    if (parsed.value != .object) parsed.value = .{ .object = .{} };
+    if (parsed.value != .object) parsed.value = .{ .object = .empty };
     return .{ .typ = raw[0], .parsed = parsed, .payload = raw[5 + hdr_len ..] };
 }
 

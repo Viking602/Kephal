@@ -145,12 +145,12 @@ fn projects(c: *C, bounds: Rect) !void {
         .font = .{ .px = 12.5 },
     });
     try c.icon(.search, rect(input.x + 11, input.y + 8, 14, 14), c.palette.icon_muted);
-    const query = std.mem.trim(u8, f.search.text(), " \r\n\t");
+    const query = try core.search.Query.init(c.temp(), f.search.text());
     var rows: std.ArrayList(p.Project) = .empty;
-    if (!f.draft.invalidated and std.ascii.findIgnoreCase(s.tr("All projects", "全部项目"), query) != null) try rows.append(c.temp(), .{});
+    if (!f.draft.invalidated and query.matches(s.tr("All projects", "全部项目"))) try rows.append(c.temp(), .{});
     for (s.data.projects) |pr| {
         if (!bot.availableProject(pr)) continue;
-        if (std.ascii.findIgnoreCase(pr.Name, query) != null or std.ascii.findIgnoreCase(pr.Path, query) != null)
+        if (query.matches(pr.Name) or query.matchesLiteral(pr.Path))
             try rows.append(c.temp(), pr);
     }
     const area = r.inset(.{ .top = 35 });

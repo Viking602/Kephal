@@ -9,7 +9,7 @@ else
   ZIG_FLAGS :=
 endif
 
-.PHONY: build build-release build-daemon build-browser-engine build-installer build-gui dev-macos shared-macos test test-shared test-tailnet test-daemon test-browser-engine test-installer test-gui smoke-gui clean
+.PHONY: build build-release build-daemon build-browser-engine build-installer build-gui dev-macos shared-macos test test-shared test-tailnet test-daemon test-browser-engine test-installer test-kits test-gui smoke-gui clean
 
 # Default local builds use fast hybrid mode (<30s); pass OPT=ReleaseFast for full LLVM -O3.
 OPT ?= fast
@@ -95,6 +95,11 @@ test-browser-engine:
 test-installer:
 	cd installer && zig build test --test-timeout $(TEST_TIMEOUT)
 
+# Standalone packages also run through test-core and test-rich in the GUI.
+test-kits:
+	cd kits/kephal-core && zig build test --test-timeout $(TEST_TIMEOUT) --summary all
+	cd kits/kephal-content && zig build test --test-timeout $(TEST_TIMEOUT) --summary all
+
 # Every GUI test module has its own build step (gui/build.zig moduleTestStep).
 # They run one after another from one build cache, and a failed module does not
 # stop the next one. The rich and desktop tests load libghostty-vt from
@@ -120,6 +125,8 @@ smoke-gui:
 clean:
 	rm -rf bin dist \
 		gui/.zig-cache gui/zig-out \
+		kits/kephal-core/.zig-cache kits/kephal-core/zig-out \
+		kits/kephal-content/.zig-cache kits/kephal-content/zig-out \
 		daemon/.zig-cache daemon/zig-out \
 		browser-engine/.zig-cache browser-engine/zig-out \
 		installer/.zig-cache installer/zig-out \

@@ -90,16 +90,16 @@ jobs:
           NIX="false"
           # A short-circuiting grep -q can SIGPIPE the writer on large PRs.
           # With pipefail that turns a successful match into a skipped job.
-          if grep -Eq '^(daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(packaging/windows/|daemon/|zig-tailnet/|browser-engine/|installer/|shared/|assets/|third_party/|protocol/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.zigversion$|\.github/actions/setup-zig/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             CORE="true"
           fi
-          if grep -Eq '^(gui/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(gui/|kits/|zig-tailnet/|shared/|protocol/|scripts/|packaging/|\.github/scripts/(test-macos|test-windows|prepare-wine)\.sh$|\.zigversion$|\.github/actions/setup-zig/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             GUI="true"
           fi
-          if grep -Eq '^(protocol/|shared/|zig-tailnet/|daemon/|gui/src/app/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(protocol/|shared/|zig-tailnet/|daemon/|gui/src/app/|\.zigversion$|\.github/actions/setup-zig/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             PROTOCOL="true"
           fi
-          if grep -Eq '^(flake\.nix$|flake\.lock$|packaging/nix/|packaging/linux/package-linux-nix\.sh$|packaging/linux/kephal\.desktop$|gui/build\.zig(\.zon)?$|daemon/build\.zig(\.zon)?$|browser-engine/build\.zig(\.zon)?$|scripts/ghostty-vt\.pin$|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
+          if grep -Eq '^(kits/|packaging/licenses/|packaging/windows/build\.zig(\.zon)?$|flake\.nix$|flake\.lock$|packaging/nix/|packaging/linux/package-linux-nix\.sh$|packaging/linux/kephal\.desktop$|gui/build\.zig(\.zon)?$|daemon/build\.zig(\.zon)?$|browser-engine/build\.zig(\.zon)?$|scripts/ghostty-vt\.pin$|\.zigversion$|\.github/actions/setup-zig/|\.github/workflows/ci\.yml$)' <<<"$CHANGED"; then
             NIX="true"
           fi
 
@@ -125,10 +125,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Test shared
         working-directory: shared
@@ -165,37 +162,44 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Syntax check Zig sources (Linux)
         shell: bash
         run: |
           set -euo pipefail
-          for dir in gui daemon zig-tailnet browser-engine shared installer; do
+          for dir in gui kits/kephal-core kits/kephal-content daemon zig-tailnet browser-engine shared installer; do
             while IFS= read -r -d '' file; do
               zig ast-check "$file"
             done < <(find "$dir/src" -name '*.zig' -print0)
           done
 
-      # Fast, deterministic CPU-only GUI unit test modules (full release GUI binaries are built in release.yml).
-      - name: GUI unit tests (core / rich / app)
+      - name: Test standalone Kephal kits
+        run: make test-kits TEST_TIMEOUT=120s
+
+      - name: Install platform test headers and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev desktop-file-utils
+
+      # Platform tests exercise the tray protocol without a panel or display.
+      - name: GUI unit tests (core / rich / notes / app / platform)
         shell: bash
         run: |
           set -euo pipefail
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
           export KEPHAL_GHOSTTY_VT_LIB
           cd gui
-          zig build test-core test-rich test-app --test-timeout 120s --summary all
+          ZUI_VULKAN_INCLUDE=/usr/include zig build test-core test-rich test-notes test-app test-platform --test-timeout 120s --summary all
+
+      - name: Check Kit results and report CPU and allocation measurements
+        working-directory: gui
+        run: zig build kit-bench -Doptimize=ReleaseFast --summary all
 
       - name: Check Linux packaging scripts
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils
           bash -n packaging/linux/package-linux.sh
           bash -n packaging/linux/package-linux-arch.sh
           bash -n packaging/linux/package-linux-nix.sh
@@ -211,9 +215,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Set up Wine
         run: bash .github/scripts/prepare-wine.sh
@@ -257,9 +259,30 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ inputs.run_macos_memory_benchmark && '0' || '1' }}
 
+      # A baseline from before a compiler upgrade needs its own Zig.
+      - name: Read the macOS memory benchmark baseline toolchain
+        if: github.event_name == 'workflow_dispatch' && inputs.run_macos_memory_benchmark
+        id: baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(git show origin/main:gui/build.zig.zon | awk -F'"' '/\.minimum_zig_version/ {print $2}')"
+          if [[ -n "$version" && "$version" != "$(tr -d '\r\n' < .zigversion)" ]]; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: mlugg/setup-zig@v2
+        if: steps.baseline.outputs.version
         with:
-          version: 0.17.1
+          version: ${{ steps.baseline.outputs.version }}
+          use-cache: false
+
+      - name: Save the baseline compiler path
+        if: steps.baseline.outputs.version
+        shell: bash
+        run: echo "BASE_ZIG=$(command -v zig)" >> "$GITHUB_ENV"
+
+      - uses: ./.github/actions/setup-zig
 
       - name: Test macOS modules
         timeout-minutes: 15
@@ -279,12 +302,18 @@ jobs:
           flags=(--search-prefix "$BREW_PREFIX")
           BASE_SHA="$(git rev-parse origin/main)"
           previous="$(mktemp -d "$RUNNER_TEMP/kephal-memory.XXXXXXXX")"
-          git archive "$BASE_SHA" -- gui shared assets third_party | tar -x -C "$previous"
+          sources=(gui shared assets third_party packaging/windows)
+          if git cat-file -e "$BASE_SHA:kits" 2>/dev/null; then
+            sources+=(kits)
+          fi
+          git archive "$BASE_SHA" -- "${sources[@]}" | tar -x -C "$previous"
           # Each revision must select and link its own renderer. Both use the
           # same 8192-update workload, build flags and runner.
           echo "Base $BASE_SHA"
-          (cd "$previous/gui" && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
+          "${BASE_ZIG:-zig}" version
+          (cd "$previous/gui" && "${BASE_ZIG:-zig}" build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
           echo "Head $GITHUB_SHA"
+          zig version
           (cd gui && zig build memory-stream -Doptimize=ReleaseSmall "${flags[@]}")
 
           # The original SVG filter aborts during icon warm-up in ReleaseSafe
@@ -296,7 +325,7 @@ jobs:
             cp gui/src/rich/svg.zig "$previous/gui/src/rich/"
           fi
           (cd gui && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
-          (cd "$previous/gui" && zig build gui -Doptimize=ReleaseSafe "${flags[@]}")
+          (cd "$previous/gui" && "${BASE_ZIG:-zig}" build gui -Doptimize=ReleaseSafe "${flags[@]}")
           zig build-exe -OReleaseFast -lc --dep shared \
             -Mroot=scripts/gui-memory-replay.zig --dep network -Mshared=shared/src/mod.zig -Mnetwork=shared/src/network.zig \
             -femit-bin="$previous/replay"
@@ -339,10 +368,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Validate JSON fixture syntax
         shell: bash

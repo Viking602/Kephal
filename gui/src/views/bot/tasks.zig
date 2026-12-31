@@ -262,10 +262,6 @@ const Rows = struct {
     }
 };
 
-fn contains(text: Str, query: Str) bool {
-    return std.ascii.findIgnoreCase(text, query) != null;
-}
-
 fn paintList(c: *C, r: Rect, s: *bot.State, scope: Str) !void {
     const t = &s.tasks;
     const threads = s.page == .threads;
@@ -281,19 +277,20 @@ fn paintList(c: *C, r: Rect, s: *bot.State, scope: Str) !void {
     try c.icon(.search, rect(field.x + 10, field.y + 9, 14, 14), c.palette.icon_muted);
     if (search.changed) list.scrollTo(0);
     const view = r.inset(.{ .top = 42 });
-    const q = std.mem.trim(u8, editor.text(), " \r\n\t");
+    const filter = try core.search.Query.init(c.temp(), editor.text());
+    const q = filter.literal;
     if (threads) {
         for (s.data.state.threads, 0..) |th, i| {
             if (!inScope(scope, th.project_id)) continue;
-            if (q.len == 0 or contains(th.title, q) or contains(th.id, q) or contains(th.agent, q) or
-                contains(th.project_id, q) or contains(s.projectName(th.project_id), q)) try rows.append(c.temp(), i);
+            if (q.len == 0 or filter.matches(th.title) or filter.matchesLiteral(th.id) or filter.matchesLiteral(th.agent) or
+                filter.matchesLiteral(th.project_id) or filter.matches(s.projectName(th.project_id))) try rows.append(c.temp(), i);
         }
     } else {
         for (s.data.state.dispatches, 0..) |run, i| {
             if (!inScope(scope, run.project_id)) continue;
-            if (q.len == 0 or contains(run.task, q) or contains(run.result, q) or contains(run.run_id, q) or
-                contains(run.agent, q) or contains(run.thread_id, q) or contains(run.project_id, q) or
-                contains(s.projectName(run.project_id), q)) try rows.append(c.temp(), i);
+            if (q.len == 0 or filter.matches(run.task) or filter.matches(run.result) or filter.matchesLiteral(run.run_id) or
+                filter.matchesLiteral(run.agent) or filter.matchesLiteral(run.thread_id) or filter.matchesLiteral(run.project_id) or
+                filter.matches(s.projectName(run.project_id))) try rows.append(c.temp(), i);
         }
     }
     if (view.isEmpty()) return;

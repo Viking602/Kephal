@@ -1,4 +1,5 @@
 const std = @import("std");
+const Query = @import("core").search.Query;
 const ui = @import("ui");
 const w = ui.widgets;
 const m = @import("mod.zig");
@@ -1013,12 +1014,12 @@ fn ScopePanel(comptime kind: Kind) type {
             var inner = r.inset(.all(10));
             try c.labelWeight(rect(inner.x + 6, inner.y, inner.w - 12, 18), s.local("Agent scope", "适用 Agent"), 11, w.numericWeight(580), c.palette.text_subtle, false);
             inner = inner.inset(.{ .top = 22 });
-            var query: m.Str = "";
+            var query: Query = .{};
             if (agents.len > 6) {
                 const search = w.childId(self.key, id("scope.search"));
                 const ed = try s.editor(search, "", false);
                 _ = try w.textInput(c, search, rect(inner.x, inner.y, inner.w, 28), ed, .{ .placeholder = s.local("Search agents…", "搜索 Agent…") });
-                query = ed.text();
+                query = try Query.init(c.temp(), ed.text());
                 inner = inner.inset(.{ .top = 32 });
             }
             const all = rect(inner.x, inner.y, inner.w, 30);
@@ -1036,7 +1037,7 @@ fn ScopePanel(comptime kind: Kind) type {
             var y = all.bottom() + 5;
             try c.divider(rect(inner.x, y - 3, inner.w, 1));
             for (agents) |agent| {
-                if (query.len > 0 and std.ascii.findIgnoreCase(agent.label, query) == null) continue;
+                if (!query.matches(agent.label)) continue;
                 const on = item.selected(agent.rid);
                 const eligible = item.eligible(agent.rid);
                 const tile = rect(inner.x, y, inner.w, 28);
@@ -1313,7 +1314,7 @@ fn library(p: *Pane, comptime kind: Kind) !void {
             }
         },
     }
-    const query = try searchFilters(p, kind);
+    const query = try Query.init(f.c.temp(), try searchFilters(p, kind));
     var filtered: std.ArrayList(usize) = .empty;
     const items = entries(kind, &s.data.extensions);
     for (items, 0..) |raw, i| {
@@ -1325,9 +1326,8 @@ fn library(p: *Pane, comptime kind: Kind) !void {
             3 => if (item.shared() or item.read_only or item.builtin()) continue,
             else => {},
         }
-        if (query.len > 0 and std.ascii.findIgnoreCase(item.name, query) == null and
-            std.ascii.findIgnoreCase(item.desc, query) == null and std.ascii.findIgnoreCase(item.key, query) == null and
-            std.ascii.findIgnoreCase(item.hook_event orelse "", query) == null) continue;
+        if (!query.matches(item.name) and !query.matches(item.desc) and
+            !query.matchesLiteral(item.key) and !query.matchesLiteral(item.hook_event orelse "")) continue;
         try filtered.append(f.c.temp(), i);
     }
     try p.section(try f.fmt("{s} ({d})", .{ listTitle(s, kind), filtered.items.len }));
@@ -1370,7 +1370,7 @@ fn hostImport(p: *Pane, total: usize) !void {
             f.c.requestFrame();
         }
     }
-    const q = filter.text();
+    const q = try Query.init(f.c.temp(), filter.text());
     if (total == 0) {
         try p.beginSection();
         try emptyRow(p, s.local("No host candidates found", "未找到可导入的本机扩展"));
@@ -1384,15 +1384,20 @@ fn hostImport(p: *Pane, total: usize) !void {
     const done_label = s.local("Imported", "已导入");
     const add_w = try l.buttonWidth(f.c, add_label, .download);
     const done_w = try l.buttonWidth(f.c, done_label, .check);
+    const filtering = s.ext_agent_filter != 0 or q.literal.len != 0;
+    var filtered: std.ArrayList(usize) = .empty;
     inline for (kinds) |kind| {
         const candidates = hostEntries(kind, &s.data.extensions);
         const previews = remaining[0..candidates.len];
         remaining = remaining[candidates.len..];
-        var count: usize = 0;
-        for (candidates) |cand| {
-            const cfg = if (kind == .mcp or kind == .hook) cand.config else cand;
-            if (matchesHost(cfg.origin, s.ext_agent_filter) and std.ascii.findIgnoreCase(m.fallback(cfg.name, cand.key), q) != null) count += 1;
+        filtered.clearRetainingCapacity();
+        if (filtering) {
+            for (candidates, 0..) |cand, i| {
+                const cfg = if (kind == .mcp or kind == .hook) cand.config else cand;
+                if (matchesHost(cfg.origin, s.ext_agent_filter) and q.matches(m.fallback(cfg.name, cand.key))) try filtered.append(f.c.temp(), i);
+            }
         }
+        const count = if (filtering) filtered.items.len else candidates.len;
         if (count != 0) {
             const title = switch (kind) {
                 .skill => s.local("Host CLI skills", "本机 CLI 技能"),
@@ -1401,12 +1406,11 @@ fn hostImport(p: *Pane, total: usize) !void {
                 .hook => s.local("Host hooks", "本机钩子"),
             };
             try p.section(try f.fmt("{s} ({d})", .{ title, count }));
-            var shown: usize = 0;
-            for (candidates, 0..) |cand, i| {
+            for (0..count) |shown| {
+                const i = if (filtering) filtered.items[shown] else shown;
+                const cand = candidates[i];
                 const cfg = if (kind == .mcp or kind == .hook) cand.config else cand;
-                if (!matchesHost(cfg.origin, s.ext_agent_filter) or std.ascii.findIgnoreCase(m.fallback(cfg.name, cand.key), q) == null) continue;
                 if (shown > 0) try divider(p);
-                shown += 1;
                 const fallback = switch (kind) {
                     .skill, .plugin => cfg.path,
                     .mcp => m.fallback(cfg.url, cfg.command),

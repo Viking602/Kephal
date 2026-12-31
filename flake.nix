@@ -45,19 +45,19 @@
       });
 
       # Dev shell for Linux hosts without an FHS layout (NixOS).
-      # Uses the pinned Zig 0.17.1 toolchain required by Kephal.
+      # Uses the Zig toolchain pinned in .zigversion.
       # gui/build.zig finds FreeType and HarfBuzz headers through pkg-config.
       # ZUI_VULKAN_INCLUDE points zui at the Vulkan headers.
       devShells = forAll (
         system:
         let
           pkgs = import nixpkgs { inherit system; };
-          zig017 = self.packages.${system}.kephal.zig;
+          zig018 = self.packages.${system}.kephal.zig;
         in
         {
           default = pkgs.mkShell {
             nativeBuildInputs = [
-              zig017
+              zig018
               pkgs.pkg-config
               pkgs.gnumake
               pkgs.bash

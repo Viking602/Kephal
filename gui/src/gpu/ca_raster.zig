@@ -974,7 +974,7 @@ fn paintBox(t: Target, i: *const Instance, clip: Box, stops: []align(1) const St
                         if (is_hollow) {
                             if (blend == .copy) @memset(line[@intCast(span_l - t.ox)..@intCast(span_r - t.ox)], @splat(0));
                         } else {
-                            const fill = solid_fill orelse evalPaintPre(i, stops, pre_ok2, num(span_l) + 0.5, y) * splat(i.params[3]);
+                            const fill = solid_fill orelse (evalPaintPre(i, stops, pre_ok2, num(span_l) + 0.5, y) * splat(i.params[3]));
                             blendRun(line[@intCast(span_l - t.ox)..@intCast(span_r - t.ox)], fill, blend);
                         }
                         col = span_r;

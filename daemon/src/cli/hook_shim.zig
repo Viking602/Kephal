@@ -268,7 +268,7 @@ pub fn augmentPayloadExtra(a: Allocator, raw: []const u8, rt: []const u8, getenv
     if (existing) |agent_raw| {
         // Go re-marshals the payload as map[string]json.RawMessage: sorted keys, compact values.
         const agent_members = objectMembers(a, agent_raw) catch return raw;
-        var merged: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+        var merged: std.array_hash_map.String([]const u8) = .empty;
         var it = extra.iterator();
         while (it.next()) |kv| {
             var vb: std.Io.Writer.Allocating = .init(a);
@@ -278,7 +278,7 @@ pub fn augmentPayloadExtra(a: Allocator, raw: []const u8, rt: []const u8, getenv
         for (agent_members) |m| try merged.put(a, m.key, m.value);
         var extra_buf: std.Io.Writer.Allocating = .init(a);
         try writeRawObject(a, &extra_buf.writer, merged);
-        var top: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+        var top: std.array_hash_map.String([]const u8) = .empty;
         for (members) |m| try top.put(a, m.key, m.value);
         try top.put(a, "extra", extra_buf.written());
         try writeRawObject(a, w, top);
@@ -298,7 +298,7 @@ pub fn augmentPayloadExtra(a: Allocator, raw: []const u8, rt: []const u8, getenv
 }
 
 /// Go json.Marshal of a map[string]json.RawMessage.
-fn writeRawObject(a: Allocator, w: *std.Io.Writer, m: std.StringArrayHashMapUnmanaged([]const u8)) !void {
+fn writeRawObject(a: Allocator, w: *std.Io.Writer, m: std.array_hash_map.String([]const u8)) !void {
     const keys = try a.dupe([]const u8, m.keys());
     std.mem.sort([]const u8, keys, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {

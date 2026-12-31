@@ -1441,7 +1441,7 @@ pub const AsyncWorker = struct {
             while (self.ready.len >= 32 and !self.stopping.isSet()) self.cv.waitUncancelable(io, &self.mutex);
             self.mutex.unlock(io);
             if (self.stopping.isSet()) return;
-            const node = spare orelse self.allocator.create(Completion) catch {
+            const node = (spare orelse self.allocator.create(Completion)) catch {
                 io.sleep(.fromMilliseconds(100), .awake) catch return;
                 continue;
             };

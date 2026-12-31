@@ -2,7 +2,7 @@
 """Measure lazy forks, separate source edits or real Kephal builds in a disposable project.
 
 Uses the committed HEAD only. Needs Git, tar, a local agenticFS-enabled Kephal
-binary, and Zig 0.17.1 for --build. No model call, login or running daemon
+binary, and the pinned Zig compiler for --build. No model call, login or running daemon
 is needed. Timings are observations, never pass/fail thresholds.
 """
 import argparse
@@ -24,7 +24,7 @@ import time
 
 
 REPO = Path(__file__).resolve().parents[1]
-ZIG_VERSION = "0.17.1"
+ZIG_VERSION = (REPO / ".zigversion").read_text().strip()
 
 
 def require(ok, message):
@@ -508,7 +508,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="afs.", dir="/tmp") as tmp:
         fixture = Fixture(Path(tmp).resolve(), args.kephal)
         if args.build:
-            require(fixture.run(["zig", "version"]).stdout.strip() == ZIG_VERSION, "need Zig 0.17.1")
+            require(fixture.run(["zig", "version"]).stdout.strip() == ZIG_VERSION, f"need Zig {ZIG_VERSION}")
         fixture.exercise(args.count, args.build, args.edits, args.chunked, args.packed)
 
 

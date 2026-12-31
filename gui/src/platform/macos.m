@@ -2091,15 +2091,6 @@ bool kephal_macos_window_focused(const KephalMacWindow *w) {
     return w && w->window.isKeyWindow;
 }
 
-uint8_t kephal_macos_accessibility_flags(void) {
-    @autoreleasepool {
-        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
-        return (ws.accessibilityDisplayShouldReduceMotion ? 1 : 0) |
-               (ws.accessibilityDisplayShouldReduceTransparency ? 2 : 0) |
-               (ws.accessibilityDisplayShouldIncreaseContrast ? 4 : 0);
-    }
-}
-
 bool kephal_macos_window_take_appearance_changed(KephalMacWindow *w) {
     if (!w) return false;
     bool changed = w->appearance_changed;
@@ -2508,34 +2499,6 @@ char *kephal_macos_clipboard_read(size_t *out_len) {
     }
 }
 
-char *kephal_macos_select_path(KephalMacWindow *w, uint8_t kind, size_t *out_len) {
-    (void)w;
-    @autoreleasepool {
-        NSURL *picked = nil;
-        if (kind == 2) {
-            NSSavePanel *panel = [NSSavePanel savePanel];
-            panel.title = @"New project folder";
-            panel.canCreateDirectories = YES;
-            if ([panel runModal] == NSModalResponseOK) picked = panel.URL;
-        } else {
-            NSOpenPanel *panel = [NSOpenPanel openPanel];
-            panel.allowsMultipleSelection = NO;
-            panel.canChooseFiles = (kind == 0);
-            panel.canChooseDirectories = (kind == 1);
-            panel.canCreateDirectories = (kind == 1);
-            if ([panel runModal] == NSModalResponseOK) picked = panel.URLs.firstObject;
-        }
-        if (!picked || !picked.path.UTF8String) return NULL;
-        const char *utf8 = picked.path.UTF8String;
-        size_t len = strlen(utf8);
-        char *copy = (char *)malloc(len + 1);
-        if (!copy) return NULL;
-        memcpy(copy, utf8, len + 1);
-        if (out_len) *out_len = len;
-        return copy;
-    }
-}
-
 bool kephal_macos_open_url(const uint8_t *bytes, size_t len) {
     @autoreleasepool {
         NSString *str = [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
@@ -2543,31 +2506,6 @@ bool kephal_macos_open_url(const uint8_t *bytes, size_t len) {
         NSURL *url = [NSURL URLWithString:str];
         if (!url) return false;
         return [[NSWorkspace sharedWorkspace] openURL:url];
-    }
-}
-
-char *kephal_macos_select_files(KephalMacWindow *w, size_t *out_len) {
-    (void)w;
-    @autoreleasepool {
-        NSOpenPanel *panel = [NSOpenPanel openPanel];
-        panel.allowsMultipleSelection = YES;
-        panel.canChooseFiles = YES;
-        panel.canChooseDirectories = NO;
-        if ([panel runModal] != NSModalResponseOK || panel.URLs.count == 0) return NULL;
-        NSMutableString *joined = [NSMutableString string];
-        for (NSURL *url in panel.URLs) {
-            if (!url.path || url.path.length == 0) continue;
-            if (joined.length > 0) [joined appendString:@"\n"];
-            [joined appendString:url.path];
-        }
-        if (joined.length == 0) return NULL;
-        const char *utf8 = joined.UTF8String;
-        size_t len = strlen(utf8);
-        char *copy = (char *)malloc(len + 1);
-        if (!copy) return NULL;
-        memcpy(copy, utf8, len + 1);
-        if (out_len) *out_len = len;
-        return copy;
     }
 }
 

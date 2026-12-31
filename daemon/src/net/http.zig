@@ -315,12 +315,7 @@ pub const LoopbackServer = struct {
         read_timeout_ms: u32 = 0,
     };
 
-    /// Client socket handle. It is `std.c.fd_t` on every target: an fd on POSIX, a HANDLE on Windows.
-    pub const HandlerFn = *const fn (ctx: *anyopaque, req: HttpRequest, client_fd: std.c.fd_t) void;
-
-    comptime {
-        std.debug.assert(std.c.fd_t == std.Io.net.Socket.Handle);
-    }
+    pub const HandlerFn = *const fn (ctx: *anyopaque, req: HttpRequest, client_fd: std.Io.net.Socket.Handle) void;
 
     pub fn start(a: Allocator, ctx: *anyopaque, handler: HandlerFn) !*LoopbackServer {
         return startWith(a, ctx, handler, .{});
@@ -530,18 +525,18 @@ pub const LoopbackServer = struct {
         }, stream.socket.handle);
     }
 
-    fn streamFor(fd: std.c.fd_t) std.Io.net.Stream {
+    fn streamFor(fd: std.Io.net.Socket.Handle) std.Io.net.Stream {
         return .{ .socket = .{ .handle = fd, .address = .{ .ip4 = .loopback(0) } } };
     }
 
-    fn writeRaw(cfd: std.c.fd_t, parts: []const Str) !void {
+    fn writeRaw(cfd: std.Io.net.Socket.Handle, parts: []const Str) !void {
         var buf: [4096]u8 = undefined;
         var output = streamFor(cfd).writer(std.Io.Threaded.global_single_threaded.io(), &buf);
         for (parts) |data| try output.interface.writeAll(data);
         try output.interface.flush();
     }
 
-    pub fn writeResponse(a: Allocator, cfd: std.c.fd_t, status: u16, content_type: []const u8, body: []const u8) void {
+    pub fn writeResponse(a: Allocator, cfd: std.Io.net.Socket.Handle, status: u16, content_type: []const u8, body: []const u8) void {
         const code = std.math.cast(u10, status) orelse return;
         const reason = @as(std.http.Status, @fromBackingInt(@intCast(code))).phrase() orelse "";
         const hdr = std.fmt.allocPrint(a, "HTTP/1.1 {d} {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, reason, content_type, body.len }) catch return;
@@ -553,7 +548,7 @@ pub const LoopbackServer = struct {
 test "LoopbackServer can stop while idle without dispatching its wake connection" {
     var called = false;
     const handler = struct {
-        fn handle(ctx: *anyopaque, _: HttpRequest, _: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, _: HttpRequest, _: std.Io.net.Socket.Handle) void {
             const invoked: *bool = @ptrCast(@alignCast(ctx));
             invoked.* = true;
         }
@@ -568,7 +563,7 @@ test "LoopbackServer + shared outbound fetch roundtrip" {
     const State = struct { a: Allocator };
     var st: State = .{ .a = a };
     const handler = struct {
-        fn handle(ctx: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const s: *State = @ptrCast(@alignCast(ctx));
             if (std.mem.eql(u8, req.target, "/health")) {
                 LoopbackServer.writeResponse(s.a, cfd, 200, "application/json", "{\"ok\":true}");
@@ -589,7 +584,7 @@ test "LoopbackServer + shared outbound fetch roundtrip" {
     try std.testing.expectEqualStrings("{\"ok\":true}", resp.body);
 }
 
-fn testWsUpgrade(req: HttpRequest, cfd: std.c.fd_t) !void {
+fn testWsUpgrade(req: HttpRequest, cfd: std.Io.net.Socket.Handle) !void {
     const key = req.header("Sec-WebSocket-Key") orelse return error.MissingKey;
     const accept = Client.WebSocket.acceptKey(key);
     try LoopbackServer.writeRaw(cfd, &.{
@@ -599,7 +594,7 @@ fn testWsUpgrade(req: HttpRequest, cfd: std.c.fd_t) !void {
     });
 }
 
-fn testWsHoldOpen(_: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+fn testWsHoldOpen(_: *anyopaque, req: HttpRequest, cfd: std.Io.net.Socket.Handle) void {
     testWsUpgrade(req, cfd) catch return;
     var b: [64]u8 = undefined;
     while (LoopbackServer.readSome(LoopbackServer.streamFor(cfd), &b, 0) > 0) {}
@@ -610,7 +605,7 @@ test "WsConn handshake, text echo, server ping, close" {
     // Fake WebSocket server: answers the upgrade, pings, echoes one text frame, then closes.
     const Server = struct {
         got_pong: bool = false,
-        fn readAll(fd: std.c.fd_t, buf: []u8) bool {
+        fn readAll(fd: std.Io.net.Socket.Handle, buf: []u8) bool {
             var off: usize = 0;
             while (off < buf.len) {
                 const n = LoopbackServer.readSome(LoopbackServer.streamFor(fd), buf[off..], 0);
@@ -620,7 +615,7 @@ test "WsConn handshake, text echo, server ping, close" {
             return true;
         }
         /// Reads one masked client frame (payload < 126 bytes).
-        fn readFrame(fd: std.c.fd_t, out: *[125]u8) ?struct { op: u8, len: usize } {
+        fn readFrame(fd: std.Io.net.Socket.Handle, out: *[125]u8) ?struct { op: u8, len: usize } {
             var h2: [2]u8 = undefined;
             if (!readAll(fd, &h2)) return null;
             if (h2[1] & 0x80 == 0) return null; // client frames must be masked
@@ -632,7 +627,7 @@ test "WsConn handshake, text echo, server ping, close" {
             for (out[0..len], 0..) |*b, i| b.* ^= mask[i % 4];
             return .{ .op = h2[0] & 0x0f, .len = len };
         }
-        fn handle(ctx: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             testWsUpgrade(req, cfd) catch return;
             var buf: [125]u8 = undefined;
@@ -687,7 +682,7 @@ test "WsConn signalClose wakes a blocked receiver" {
 test "WsConn rejects a server that does not upgrade" {
     const a = std.testing.allocator;
     const Server = struct {
-        fn handle(_: *anyopaque, _: HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(_: *anyopaque, _: HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 404, "text/plain", "no");
         }
     };
@@ -702,7 +697,7 @@ test "WsConn rejects a server that does not upgrade" {
 test "WsConn wss to a plain server fails with an error" {
     const a = std.testing.allocator;
     const Server = struct {
-        fn handle(_: *anyopaque, _: HttpRequest, _: std.c.fd_t) void {}
+        fn handle(_: *anyopaque, _: HttpRequest, _: std.Io.net.Socket.Handle) void {}
     };
     var dummy: u8 = 0;
     const srv = try LoopbackServer.start(a, &dummy, Server.handle);
@@ -730,7 +725,7 @@ test "fetch through a SOCKS5 proxy: socks5h sends the host name, socks5 sends a 
     const a = std.testing.allocator;
     // Echoes the Host header, so the body proves which target the tunnel served.
     const handler = struct {
-        fn handle(_: *anyopaque, req: HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(_: *anyopaque, req: HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             LoopbackServer.writeResponse(std.heap.page_allocator, cfd, 200, "text/plain", req.header("Host") orelse "");
         }
     }.handle;
@@ -806,7 +801,7 @@ test "http.fetch returns the response of each repeated request" {
     const a = std.testing.allocator;
     const Mock = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        fn handle(ctx: *anyopaque, req: HttpRequest, fd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const n = self.calls.fetchAdd(1, .acq_rel) + 1;
             var body_buf: [64]u8 = undefined;
@@ -848,7 +843,7 @@ test "redirects preserve method on 307, drop credentials on an origin change and
         statuses: usize = 0,
         status: u16 = 0,
 
-        fn serve(ctx: *anyopaque, req: HttpRequest, fd: std.c.fd_t) void {
+        fn serve(ctx: *anyopaque, req: HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const eq = std.mem.eql;
             const valid_auth = eq(u8, req.header("authorization") orelse "", "local-only") and eq(u8, req.header("X-Api-Key") orelse "", "second");

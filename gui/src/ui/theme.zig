@@ -1,5 +1,6 @@
 const std = @import("std");
-pub const Color = [4]f32;
+const motion = @import("core").motion;
+pub const Color = @import("zui").Color;
 pub fn rgb(r: u8, g: u8, b: u8) Color {
     return rgba(r, g, b, 1);
 }
@@ -1141,23 +1142,13 @@ pub fn regularGlass(p: Palette, short_px: f32, scale: f32, tint: Color, clarity:
         .dispersion = dispersion,
     };
 }
-fn bezier(t: f32, a: f32, b: f32) f32 {
-    const u = 1 - t;
-    return 3 * u * u * t * a + 3 * u * t * t * b + t * t * t;
-}
+
 pub fn cubicBezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) f32 {
-    if (x <= 0) return 0;
-    if (x >= 1) return 1;
-    var lo: f32 = 0;
-    var hi: f32 = 1;
-    for (0..22) |_| {
-        const t = (lo + hi) * 0.5;
-        if (bezier(t, x1, x2) < x) lo = t else hi = t;
-    }
-    return bezier((lo + hi) * 0.5, y1, y2);
+    return @floatCast(motion.cubicBezier(x1, y1, x2, y2).sample(x));
 }
+
 pub fn themeWaveEase(x: f32) f32 {
-    return cubicBezier(x, 0.22, 0.85, 0.32, 1);
+    return @floatCast(motion.Easing.sample(.themeWaveEase, x));
 }
 
 fn linearizeChannel(v: f32) f32 {

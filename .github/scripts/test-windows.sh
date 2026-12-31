@@ -19,5 +19,5 @@ if [[ "$TEST_GUI" == true ]]; then
   KEPHAL_GHOSTTY_VT_LIB="$(winepath -w "$ghostty")"
   export KEPHAL_GHOSTTY_VT_LIB
   # CPU-only tests do not link the GUI text libraries.
-  (cd gui && ZUI_FREETYPE=unused zig build test-core test-rich test-app "${args[@]}")
+  (cd gui && zig build test-core test-rich test-app "${args[@]}")
 fi

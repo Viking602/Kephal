@@ -4,7 +4,7 @@ const models = @import("model_catalog.zig");
 const composer = @import("composer.zig");
 const w = b.w;
 const rect = b.rect;
-const placement = @import("kit_popover");
+const popover = b.core.popover;
 const effort = b.ui.effort_slider;
 const Str = []const u8;
 
@@ -253,18 +253,12 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     }
 }
 
-fn popupBounds(view: b.R, anchor: b.R, width: f32, height: f32, side: placement.Placement) b.R {
+fn popupBounds(view: b.R, anchor: b.R, width: f32, height: f32, side: popover.Placement) b.R {
     const margin = @min(4, @min(view.w, view.h) / 2);
     const size = [2]f32{ @min(width, view.w - 2 * margin), @min(height, view.h - 2 * margin) };
-    const x = if (side == .top_start) anchor.x + (anchor.w - size[0]) / 2 else anchor.x;
-    const placed = placement.placePopover(
-        .{ .x = x, .y = anchor.y, .w = anchor.w, .h = anchor.h },
-        size,
-        .{ .x = view.x, .y = view.y, .w = view.w, .h = view.h },
-        side,
-        margin,
-    ).rect;
-    return rect(placed.x, placed.y, placed.w, placed.h);
+    var aligned = anchor;
+    if (side == .top_start) aligned.x += (anchor.w - size[0]) / 2;
+    return popover.place(aligned, size, view, side, margin);
 }
 
 const PopupAnchor = struct { id: u64, bounds: b.R };
@@ -714,7 +708,7 @@ fn renderQuickConfig(
     opener: models.Row,
     anchor: b.R,
     base_w: f32,
-    side: placement.Placement,
+    side: popover.Placement,
     key: u64,
     anchors: []const PopupAnchor,
 ) !bool {
@@ -827,7 +821,7 @@ fn quickConfig(f: *b.Frame, opener: models.Row, picker_rect: b.R, badge: b.R) !v
     const base_w: f32 = if (opener.orchestrator != null) 300 else 262;
     const width = @min(base_w, @max(0, c.viewport.w - 8));
     // Prefer opening to the left of the model picker when space allows (Go/MyGo layout).
-    const side: placement.Placement = if (picker_rect.x - c.viewport.x >= width + 10) .left_start else .right_start;
+    const side: popover.Placement = if (picker_rect.x - c.viewport.x >= width + 10) .left_start else .right_start;
     const anchor = rect(picker_rect.x, badge.y, picker_rect.w, badge.h);
     const key = w.childId(composer.modelKey(opener.choice), b.id("effort.menu"));
     const keep_open = try renderQuickConfig(f, opener, anchor, base_w, side, key, &.{
@@ -1171,7 +1165,8 @@ fn content(c: *b.C, r: b.R) !void {
     if (input.changed) s.model_list.scrollTo(0);
     // Crisp 1px search-header bottom divider matching the Go/MyGo model picker.
     try c.divider(rect(right_x, r.y + 42, right_w, 1));
-    const query = std.mem.trim(u8, s.search.text(), " \t\n\r");
+    const search = try b.core.search.Query.init(c.temp(), s.search.text());
+    const query = search.literal;
     var items: std.ArrayList(Item) = .empty;
     const connected = p.catalog.?.groups.items.len > 0;
     var exact = false;
@@ -1184,7 +1179,7 @@ fn content(c: *b.C, r: b.R) !void {
         if (filter == g.key and !g.custom) custom_runtime = g.provider_id;
         const header = items.items.len;
         try items.append(c.temp(), .{ .header = .{ .group = g, .count = 0 } });
-        const by_provider = b.contains(g.name, query);
+        const by_provider = search.matches(g.name);
         const active_sel = composer.selection(f);
         var custom_seen: std.StringHashMapUnmanaged(usize) = .empty;
         for (g.rows.items) |row| {
@@ -1194,10 +1189,10 @@ fn content(c: *b.C, r: b.R) !void {
             if (fav and !s.favorites.contains(key)) continue;
             const row_provider_name = if (row.choice.provider.len > 0) models.providerDisplayName(f, row.choice.provider) else g.name;
             var matches_id = std.ascii.eqlIgnoreCase(row.choice.model, query) or (row.resolved.len > 0 and std.ascii.eqlIgnoreCase(row.resolved, query));
-            var matches_text = by_provider or b.contains(row.label, query) or b.contains(row.choice.model, query) or b.contains(row.resolved, query) or b.contains(row.choice.runtime, query) or b.contains(row.choice.provider, query) or b.contains(row_provider_name, query);
+            var matches_text = by_provider or search.matches(row.label) or search.matchesLiteral(row.choice.model) or search.matchesLiteral(row.resolved) or search.matchesLiteral(row.choice.runtime) or search.matchesLiteral(row.choice.provider) or search.matches(row_provider_name);
             for (row.aliases) |alias| {
                 matches_id = matches_id or std.ascii.eqlIgnoreCase(alias, query);
-                matches_text = matches_text or b.contains(alias, query);
+                matches_text = matches_text or search.matchesLiteral(alias);
             }
             if (!matches_text) continue;
             exact = exact or matches_id;

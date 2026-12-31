@@ -6,6 +6,7 @@ const m = @import("mod.zig");
 const l = @import("controls.zig");
 const g = @import("tabs_general.zig");
 const matches = @import("settings_modal.zig").matches;
+const Query = @import("core").search.Query;
 const pcol = m.protocol;
 const rect = w.rect;
 const id = m.id;
@@ -817,6 +818,7 @@ fn addProvider(f: *m.Frame, area: w.Rect) !void {
 }
 
 fn rail(p: *l.Pane, query: m.Str) !Provider {
+    const names = try Query.init(p.f.c.temp(), query);
     const f = p.f;
     const s = f.s;
     const c = f.c;
@@ -852,8 +854,8 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     for (g.runtime_ids, g.runtime_names, 0..) |rid, label, i| {
         const display = builtinDisplayName(rid, label);
         const attached = if (m.equal(rid, "opencode")) mergedOpenCodeGoConfig(&s.data) else null;
-        const attached_hit = if (attached) |ac| (matches(ac.name, query) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
-        if (matches(display, query) or matches(label, query) or matches(rid, query) or attached_hit) visible_builtins += 1;
+        const attached_hit = if (attached) |ac| (names.matches(ac.name) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
+        if (names.matches(display) or names.matches(label) or matches(rid, query) or attached_hit) visible_builtins += 1;
         const rt = g.runtime(&s.data, rid);
         const ready = if (rt) |info| (if (std.ascii.eqlIgnoreCase(rid, "pi")) info.Available else (runtimeLoggedIn(info) or info.Available)) else false;
         if (ready) {
@@ -891,8 +893,8 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
             .runtime = g.runtime(&s.data, rid),
             .attached_custom = attached,
         };
-        const attached_hit = if (attached) |ac| (matches(ac.name, query) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
-        const hit_query = matches(display, query) or matches(label, query) or matches(rid, query) or attached_hit;
+        const attached_hit = if (attached) |ac| (names.matches(ac.name) or matches(ac.id, query) or matches(ac.base_url, query)) else false;
+        const hit_query = names.matches(display) or names.matches(label) or matches(rid, query) or attached_hit;
         if (hit_query) try rows.append(c.temp(), try ProviderRow.init(p, prov, p.spacedRow(46, 3)));
         if (selected == null or prov.key == current) selected = prov;
     }
@@ -917,7 +919,7 @@ fn rail(p: *l.Pane, query: m.Str) !Provider {
     for (saved) |cfg| {
         if (isMergedIntoOpenCode(&s.data, cfg)) continue;
         const prov = custom(cfg);
-        const hit_query = matches(cfg.name, query) or matches(cfg.id, query) or matches(cfg.base_url, query);
+        const hit_query = names.matches(cfg.name) or matches(cfg.id, query) or matches(cfg.base_url, query);
         if (hit_query) try rows.append(c.temp(), try ProviderRow.init(p, prov, p.spacedRow(46, 3)));
         if (current == prov.key) selected = prov;
     }
@@ -1369,11 +1371,12 @@ fn presetCatalog(p: *l.Pane, key: u64) !void {
     const card_h: f32 = 94;
     var visible: usize = 0;
     var row: w.Rect = .{};
-    const query = std.mem.trim(u8, search.text(), " \t\r\n");
+    const names = try Query.init(c.temp(), search.text());
+    const query = names.literal;
     for (provider_presets, 0..) |base, i| {
         const pre = filteredPreset(base, category) orelse continue;
         const label = pre.label(s);
-        if (!matches(pre.name, query) and !matches(label, query) and !matches(pre.id, query) and !matches(pre.base_url, query)) continue;
+        if (!names.matches(pre.name) and !names.matches(label) and !matches(pre.id, query) and !matches(pre.base_url, query)) continue;
         const col = visible % cols;
         if (col == 0) row = p.spacedRow(card_h, gap);
         visible += 1;
@@ -2905,6 +2908,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
     }
 
     // Gather & filter visible models using the updated search query and capability filter
+    const names = try Query.init(c.temp(), query.text());
     const runtimes = if (prov.runtime) |rt| rt.Models orelse &.{} else &.{};
     const custom_models = if (custom_prov != null) s.provider_models_draft.items else &.{};
     const chosen = s.data.selected_model;
@@ -2928,7 +2932,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
             if (!runtimeModelVisible(builtin_target, builtin_rt, rt_model)) continue;
             total_count += 1;
             const model = try fromRuntime(c.temp(), rt_model);
-            if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
+            if (!names.matches(model.name) and !matches(model.key, query.text())) continue;
             const include = switch (s.capability_filter) {
                 1 => model.reasoning,
                 2 => model.vision,
@@ -2980,7 +2984,7 @@ fn catalog(p: *l.Pane, prov: Provider, draft_cfg: *pcol.ProviderConfig, fill_hei
         total_count += custom_models.len;
         for (custom_models, 0..) |cm, i| {
             const model = try fromProvider(c.temp(), cm);
-            if (!matches(model.name, query.text()) and !matches(model.key, query.text())) continue;
+            if (!names.matches(model.name) and !matches(model.key, query.text())) continue;
             const include = switch (s.capability_filter) {
                 1 => model.reasoning,
                 2 => model.vision,
@@ -3885,6 +3889,7 @@ fn compactProviders(p: *l.Pane) !void {
     if (try l.choice(f, id("provider.strip.filter"), filter, &agent_labels, s.provider_agent_filter)) |i| s.provider_agent_filter = i;
     if (providers.len >= 4 or query.text().len > 0) _ = try glassSearchInput(c, id("provider.search"), rect(filter.right() + 8, bar.y, bar.right() - filter.right() - 8, 28), query, s.local("Search providers…", "搜索供应商…"));
     const selected_agent = filter_ids[s.provider_agent_filter];
+    const names = try Query.init(c.temp(), query.text());
     var cards: std.ArrayList(Provider) = .empty;
     for (g.runtime_ids, g.runtime_names) |rid, name| {
         const rt = g.runtime(&s.data, rid) orelse continue;
@@ -3897,14 +3902,14 @@ fn compactProviders(p: *l.Pane) !void {
             const shared_go = if (attached) |ac| (!isAgyId(selected_agent) and hasAgent(ac.agents orelse protocolRuntimes(ac.api), selected_agent)) else false;
             if (!m.equal(rid, selected_agent) and !shared_codex and !shared_go) continue;
         }
-        const attached_hit = if (attached) |ac| (matches(ac.name, query.text()) or matches(ac.id, query.text()) or matches(ac.base_url, query.text())) else false;
-        if (!matches(name, query.text()) and !matches(rid, query.text()) and !attached_hit) continue;
+        const attached_hit = if (attached) |ac| (names.matches(ac.name) or matches(ac.id, query.text()) or matches(ac.base_url, query.text())) else false;
+        if (!names.matches(name) and !matches(rid, query.text()) and !attached_hit) continue;
         try cards.append(c.temp(), .{ .key = providerId(rid, true), .config = .{ .id = rid, .name = builtinDisplayName(rid, name) }, .runtime = rt, .builtin = true, .attached_custom = attached });
     }
     for (providers) |cfg| {
         if (isMergedIntoOpenCode(&s.data, cfg)) continue;
         if (selected_agent.len > 0 and (isAgyId(selected_agent) or !hasAgent(cfg.agents orelse protocolRuntimes(cfg.api), selected_agent))) continue;
-        if (matches(cfg.name, query.text()) or matches(cfg.id, query.text()) or matches(cfg.base_url, query.text())) try cards.append(c.temp(), custom(cfg));
+        if (names.matches(cfg.name) or matches(cfg.id, query.text()) or matches(cfg.base_url, query.text())) try cards.append(c.temp(), custom(cfg));
     }
     if (cards.items.len == 0) {
         try p.note(s.local("No matching providers", "没有匹配的供应商"));

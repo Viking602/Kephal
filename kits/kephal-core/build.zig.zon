@@ -1,0 +1,17 @@
+.{
+    .name = .kephal_core,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.18.0-dev.2038+a539e62dd",
+    .dependencies = .{
+        .zui_kit = .{
+            .url = "https://github.com/bintis/zui-kit/releases/download/v0.1.4/zui-kit-0.1.4.tar.gz",
+            .hash = "zui_kit-0.1.4-qw5VpOsnMwC0M5jGWdbBoIZMaXEphCk7IDKido1I4Cdd",
+        },
+        .zui = .{
+            .url = "https://github.com/bintis/zui/releases/download/v0.1.7/zui-0.1.7.tar.gz",
+            .hash = "zui-0.1.7-lz4cWqsNIQAicWmNBXhf0h4q_tfTqTtkb5pbUwnfSVqI",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .fingerprint = 0x7e6c9d4657b3dab7,
+}

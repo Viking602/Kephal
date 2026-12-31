@@ -10,6 +10,7 @@ pub const hud_dashboard = @import("hud_dashboard.zig");
 
 test {
     _ = dag_canvas;
+    _ = kanban_board;
 }
 
 pub fn tr(lang: Language, en: []const u8, zh: []const u8) []const u8 {

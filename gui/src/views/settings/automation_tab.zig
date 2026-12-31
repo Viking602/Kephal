@@ -98,7 +98,7 @@ fn driverLog(p: *Pane, job: pcol.ComputerInstallJob) !void {
     }
     var pane = try Pane.begin(p.f, inner, inner.w, id("cua.log.pane"), scroll);
     defer pane.restore();
-    const first = @min(layout.lines.items.len, @as(usize, @intFromFloat(@max(0, @floor((inner.y - pane.start) / line_h)))));
+    const first = @import("core").virtual_list.fixedRange(layout.lines.items.len, line_h, inner.y - pane.start, inner.bottom() - pane.start, 0, 0).first;
     var visible = layout;
     visible.lines.items = layout.lines.items[first..@min(layout.lines.items.len, first + 7)];
     try visible.emitGlyphs(c.scene, pane.body.x * c.scale, (pane.start + l.num(first) * line_h) * c.scale, c.palette.text_muted);

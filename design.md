@@ -23,7 +23,7 @@ Kephal is a local-first desktop workbench for managing several agents, their con
 4. **Make state changes legible.** Selection, focus, running, waiting and failure convey different information. Each has its own cue. A page change must never replay activity from the previous page.
 5. **Spend frames on visible work.** Reuse prepared backgrounds, glyphs and stable layout. Stop scheduling when a transition ends. A long idle gap must leave the next input responsive.
 
-Use Zig **0.17.1**. The shared [UI layer](gui/src/ui/) owns the color, material, text and interaction primitives. [Views](gui/src/views/) compose them without OS imports. [Desktop](gui/src/desktop/) owns window state and asynchronous data, [platform](gui/src/platform/) owns native integration, and [GPU](gui/src/gpu/) owns backend drawing. All layout measurements below use device-independent pixels (DIP) unless a physical pixel is specified.
+Use the [pinned Zig 0.18 toolchain](.zigversion). The shared [UI layer](gui/src/ui/) owns the color, material, text and interaction primitives. [Views](gui/src/views/) compose them without OS imports. [Desktop](gui/src/desktop/) owns window state and asynchronous data, [platform](gui/src/platform/) owns native integration, and [GPU](gui/src/gpu/) owns backend drawing. All layout measurements below use device-independent pixels (DIP) unless a physical pixel is specified.
 
 ## 2. Layout and window controls
 
@@ -292,7 +292,7 @@ A zero-duration transition means the first frame with destination data is alread
 
 ### 7.2 Motion that remains
 
-Use the shared [motion primitives](gui/src/core/motion.zig). Limit the first time step of a newly started interaction after idle to 1/60 second. Advance subsequent frames using real elapsed time. Reverse in progress from the current value and stop requesting frames once settled.
+Use the shared [motion primitives](kits/kephal-core/src/motion.zig). Limit the first time step of a newly started interaction after idle to 1/60 second. Advance subsequent frames using real elapsed time. Reverse in progress from the current value and stop requesting frames once settled.
 
 | Interaction | Normal timing | Behavior |
 | --- | --- | --- |
@@ -486,7 +486,7 @@ A change in data, scale, input or window exposure can trigger work at rest. Sepa
 3. Use analytic clips or native layer masks. Avoid CPU rasterization and upload of large animated masks. Keep scrolling content clipped separately from the floating material and translate it at native scale.
 4. Restrict live backdrop samples to bounded controls and overlays. Keep the Composer's 115 DIP minimum. Reuse prepared images where possible and limit nested full-window blur to one pass per frame.
 5. Clamp scroll offsets before painting. Route wheel input through `layer.wheel` over child rows. Virtualize long lists and reuse measured heights. A list with no scroll range must ignore wheel, trackpad and programmatic movement without changing bottom-follow mode or starting a gesture.
-6. Use [virtual list state](gui/src/core/virtual_list.zig) and stable keys to retain anchors when rows are prepended or remeasured. On macOS, move reusable pixels and repaint the newly exposed or dirty areas. Keep pointer hits and text selection aligned with that frame.
+6. Use [virtual list state](kits/kephal-core/src/virtual_list.zig) and stable keys to retain anchors when rows are prepended or remeasured. On macOS, move reusable pixels and repaint the newly exposed or dirty areas. Keep pointer hits and text selection aligned with that frame.
 7. Prepare expensive resources off the UI thread. Match the request before adopting a result and free obsolete resources. Avoid a second full repaint at the end of a wave or modal transition.
 
 Changes to shared GLSL require regenerated SPIR-V and Windows DXBC via [the shader compiler](scripts/compile-shaders.sh) and [the D3D11 compiler](scripts/compile-d3d11-shaders.py). Verify native behavior independently. A cross-compile checks types and platform boundaries but cannot measure presentation, font rendering or energy use.

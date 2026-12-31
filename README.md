@@ -10,7 +10,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
-  <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
+  <img src="https://img.shields.io/badge/Zig-0.18--dev-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.18-dev">
   <img src="https://img.shields.io/badge/Windows-0078D4.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTIgMmg5LjN2OS4zSDJWMnptMTAuNyAwSDIydjkuM2gtOS4zVjJ6TTIgMTIuN2g5LjNWMjJIMnYtOS4zem0xMC43IDBIMjJWMjJoLTkuM3YtOS4zeiIvPjwvc3ZnPg%3D%3D" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-2B2B2B.svg?logo=apple&logoColor=white" alt="macOS">
   <img src="https://img.shields.io/badge/Linux-3B4252.svg?logo=linux&logoColor=FCC624" alt="Linux">
@@ -79,7 +79,7 @@ Manual check reruns, other contributors, merge groups and memory benchmarks stay
 
 ### Prerequisites
 
-- **Zig 0.17.1**
+- **Zig `0.18.0-dev.2038+a539e62dd`** — Use the exact [Zig build pinned in this repository](.zigversion). The first GUI build fetches ZUI 0.1.7, ZUI Kit 0.1.4 and the required build tools from the URLs and hashes in the Zig package manifests.
 - **GUI build dependencies** — FreeType and HarfBuzz on all platforms (MSYS2 for Windows). Linux also requires fontconfig, Vulkan headers and the Vulkan loader. Use `nix develop` on NixOS.
 - **Git**
 - At least one supported agent CLI installed and authenticated (Codex, Claude Code, AGY, Pi, DimAgent, or OpenCode)
@@ -283,12 +283,13 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 │   ├── net/                 # Outbound HTTP, SSE, WebSocket adapters and proxy detection
 │   ├── mcp/                 # MCP stdio <-> IPC bridges (`mcp`, `browser-mcp`, `computer-mcp`)
 │   └── updater/             # GitHub release check, SHA-256 verification & atomic self-replace
+├── kits/kephal-core/        # Layout, virtual lists, motion, UTF-8 boundaries, search, editing, selection and popovers
+├── kits/kephal-content/     # Streaming Markdown, HTML, syntax highlighting and diff models
 ├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Direct3D 11 on Windows, AppKit + Core Animation on macOS, Vulkan 1.3 on Linux)
 │   ├── gpu/                 # Direct3D 11, Core Animation and Vulkan 1.3 renderers, shaders, scroll-blit & GPU resource management
 │   ├── ui/                  # Atelier Liquid Glass widgets, themes, Kubai motion icons, text shaping & scene compiler
 │   ├── views/               # workbench, workspace, studio (board & DAG canvas), and settings views
-│   ├── core/                # Layout engine, geometry, motion springs & virtual lists
-│   ├── rich/                # Kubai icons, pure-Zig SVG renderer, Markdown, syntax, images & `libghostty-vt` terminal
+│   ├── rich/                # Content exports, Kubai icons, SVG, images and `libghostty-vt` terminal
 │   ├── app/                 # Daemon IPC client, protocol types, preferences & async worker
 │   ├── desktop/             # Window shell, actions, OS file watcher (`fs_watch`), wallpapers & notifications
 │   └── platform/            # Windows (Win32 + WinRT Toast), macOS & Linux (Wayland) backends
@@ -309,12 +310,15 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 ```bash
 make build          # fast local hybrid build into bin/ (targets: build-daemon, build-gui, build-browser-engine, build-installer)
 make build-release  # full LLVM -O3 ReleaseFast build into bin/
+make test-kits      # standalone core and content tests
+(cd gui && zig build kit-bench -Doptimize=ReleaseFast)  # lists, filters, Markdown and undo history
 make test           # all test suites (targets: test-shared, test-daemon, test-browser-engine, test-installer, test-gui)
 ```
 
 Set `KEPHAL_VERSION=<semver>` (or build on an exact git tag) to stamp the release version; individual Zig components accept `zig build -Dversion=<semver>`.
 
 Additional technical documentation:
+- [ZUI integration and standalone Kephal packages (Chinese)](docs/zui-integration.zh-CN.md)
 - [UI Design System & Engineering Spec (`design.md`)](design.md)
 - [IPC & Wire Protocol Contract (`protocol/README.md`)](protocol/README.md)
 - [Headless DAG Orchestration (`docs/headless-dag-orchestration.md`)](docs/headless-dag-orchestration.md)

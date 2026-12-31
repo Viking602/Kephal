@@ -9,7 +9,6 @@ const ui = @import("mod.zig");
 const linux_notify = @import("linux_notify.zig");
 const linux_tray = @import("linux_tray.zig");
 const WaylandIme = @import("wayland_ime.zig").State;
-const appearance = @import("kit_appearance");
 const Rect = @import("core").geometry.Rect;
 
 pub fn now() i64 {
@@ -54,10 +53,6 @@ pub fn reclaimAllocatorMemory() void {
         malloc_trim_state.store(1, .release);
     }
     if (malloc_trim_fn) |trim| _ = trim(0);
-}
-
-pub fn systemPrefersDark() bool {
-    return appearance.detect().dark;
 }
 
 pub fn processEnviron() std.process.Environ {
@@ -159,7 +154,7 @@ fn captureOutputWithEnviron(
     defer threaded.deinit();
     const res = try std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env });
     defer a.free(res.stderr);
-    if (!res.term.success()) {
+    if (!res.term.eql(.success)) {
         a.free(res.stdout);
         return error.CommandFailed;
     }
@@ -194,7 +189,7 @@ fn writeClipboardBytesWithEnviron(
         child.stdin = null;
     }
     const term = child.wait(threaded.io()) catch return error.CommandFailed;
-    if (!term.success()) return error.CommandFailed;
+    if (!term.eql(.success)) return error.CommandFailed;
 }
 
 pub fn openUrl(a: std.mem.Allocator, url: []const u8) !void {
@@ -406,7 +401,7 @@ pub fn selectPath(a: std.mem.Allocator, _: ?*Window, kind: ui.PathKind) !?[]u8 {
     const zenity_argv: []const []const u8 = switch (kind) {
         .file => &.{ "zenity", "--file-selection" },
         .directory => &.{ "zenity", "--file-selection", "--directory" },
-        .new_directory => &.{ "zenity", "--file-selection", "--save", "--title=New project folder" },
+        .new_directory => |title| &.{ "zenity", "--file-selection", "--save", "--title", title },
     };
     if (spawnAndCapture(a, zenity_argv)) |raw| {
         defer a.free(raw);
@@ -418,7 +413,7 @@ pub fn selectPath(a: std.mem.Allocator, _: ?*Window, kind: ui.PathKind) !?[]u8 {
     const kdialog_argv: []const []const u8 = switch (kind) {
         .file => &.{ "kdialog", "--getopenfilename" },
         .directory => &.{ "kdialog", "--getexistingdirectory" },
-        .new_directory => &.{ "kdialog", "--getsavefilename" },
+        .new_directory => |title| &.{ "kdialog", "--getsavefilename", "--title", title },
     };
     if (spawnAndCapture(a, kdialog_argv)) |raw| {
         defer a.free(raw);
@@ -1474,7 +1469,7 @@ fn spawnNiriFocus(socket_path: []const u8, pid: u32, app_id: []const u8) void {
     th.detach();
 }
 
-// ── Wayland Window Backend (zui v0.1.2 VK_KHR_wayland_surface contract) ─────
+// ── Wayland Window Backend (ZUI VK_KHR_wayland_surface contract) ─────
 
 pub const Window = struct {
     wl: ?WlApi = null,

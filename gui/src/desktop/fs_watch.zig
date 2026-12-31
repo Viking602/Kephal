@@ -711,10 +711,7 @@ fn fingerprintRoots(st: *Shared) u64 {
         var dir = std.Io.Dir.cwd().openDir(io, t.path, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         var it = dir.walkSelectively(st.allocator) catch continue;
-        defer {
-            while (it.stack.items.len > 0) it.leave(io);
-            it.deinit();
-        }
+        defer it.deinit(io);
         var count: usize = 0;
         while (it.next(io) catch null) |ent| {
             if (st.stopping.load(.acquire)) return 0;

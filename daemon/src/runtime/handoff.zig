@@ -301,7 +301,8 @@ pub fn resolveTargetContextWindow(
     if (model.len > 0) {
         var low_buf: [256]u8 = undefined;
         const n = @min(model.len, low_buf.len);
-        const low = std.ascii.lowerString(low_buf[0..n], model[0..n]);
+        const low = low_buf[0..n];
+        std.ascii.lowerString(low, model[0..n]);
         const inferred = catalog.inferContextWindow(low);
         if (inferred > 0) return inferred;
     }
@@ -2037,7 +2038,7 @@ test "buildHandoffBundleAlloc uses opt-in Jev System One pruning when configured
 
     const JevPruneMock = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
             _ = req;

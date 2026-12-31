@@ -467,7 +467,10 @@ fn paintMiniArcSpinner(f: *b.Frame, cx: f32, cy: f32, radius: f32) !void {
         };
     }
     const time = b.live_shimmer.indicatorTime(f, c.workbench_time);
-    const base_angle: f32 = if (paused) 0 else @floatCast(@mod(time, 1.05) / 1.05 * (2.0 * std.math.pi));
+    const spinner = b.ui.widgets.Spinner{ .period_ms = 1050, .reduce_motion = paused };
+    // Limit f32 drift on long sessions without a second modulo per frame.
+    const elapsed_ms = time * 1000;
+    const base_angle = spinner.angle(@floatCast(elapsed_ms - @floor(elapsed_ms / 1050) * 1050));
     const sweep: f32 = 0.75 * std.math.pi;
     const steps: usize = 12;
     const ring_r = radius - stroke * 0.45;

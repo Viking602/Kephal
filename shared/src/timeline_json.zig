@@ -29,6 +29,14 @@ pub const Source = struct {
         self.scanner.deinit();
     }
 
+    pub fn enableDiagnostics(self: *Source, diagnostics: *json.Diagnostics) void {
+        self.scanner.enableDiagnostics(diagnostics);
+    }
+
+    pub fn saveDiagnostics(self: *const Source) void {
+        self.scanner.saveDiagnostics();
+    }
+
     pub fn next(self: *Source) NextError!json.Token {
         return self.scanner.next();
     }
@@ -53,6 +61,9 @@ pub const Source = struct {
     }
 
     pub fn nextAllocMax(self: *Source, a: Allocator, when: Scanner.AllocWhen, max_len: usize) AllocError!json.Token {
+        // The fast paths advance the cursor in bulk. Let the scanner track
+        // line starts and the exact offset of invalid escapes when requested.
+        if (self.scanner.diagnostics != null) return self.scanner.nextAllocMax(a, when, max_len);
         if (try self.stringValue()) |s| {
             if (s.len > max_len) return error.ValueTooLong;
             if (when == .alloc_if_needed and s.len == s.bytes.len) return .{ .string = s.bytes };
@@ -75,6 +86,8 @@ pub const Source = struct {
             .array_end, .object_end, .end_of_document => return error.SyntaxError,
             else => {},
         }
+        // Scanner.skipValue requires a value token even on malformed input.
+        if (s.diagnostics != null) return s.skipValue();
         if (s.state == .value) {
             if (try @import("timeline_json/skip.zig").length(s.input[s.cursor..])) |len| {
                 s.cursor += len;
@@ -116,7 +129,6 @@ fn resolve(opts: json.ParseOptions, len: usize) json.ParseOptions {
 /// releases the arena header through its child allocator last.
 const SmallPage = struct {
     arena: Arena,
-    backing: Allocator,
     size: usize,
     extra: std.heap.BufferFirstAllocator,
 
@@ -124,8 +136,8 @@ const SmallPage = struct {
     const table = Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
 
     // Wide records with arrays and dynamic values commonly need small
-    // lists and object maps too. Store the allocator itself with the result
-    // because json.Value.array keeps a copy of its allocator.
+    // lists and object maps too. Back the arena with the inline space so
+    // callers can grow parsed containers with Parsed.arena.allocator().
     fn extraSize(comptime T: type) usize {
         if (@sizeOf(T) < 512) return 0;
         inline for (@typeInfo(T).@"struct".field_types) |E| {
@@ -143,10 +155,8 @@ const SmallPage = struct {
         self.* = .{
             .arena = .init(.{ .ptr = self, .vtable = &table }),
             .size = capacity,
-            .backing = a,
-            .extra = undefined,
+            .extra = .init(mem[end..capacity], a),
         };
-        if (comptime extraSize(T) != 0) self.extra = .init(mem[end..capacity], self.arena.allocator());
         return self;
     }
 
@@ -156,24 +166,24 @@ const SmallPage = struct {
 
     fn alloc(ptr: *anyopaque, len: usize, alignment: Align, ra: usize) ?[*]u8 {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
-        return self.backing.rawAlloc(len, alignment, ra);
+        return self.extra.allocator().rawAlloc(len, alignment, ra);
     }
 
     fn resize(ptr: *anyopaque, buf: []u8, alignment: Align, len: usize, ra: usize) bool {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
-        return self.backing.rawResize(buf, alignment, len, ra);
+        return self.extra.allocator().rawResize(buf, alignment, len, ra);
     }
 
     fn remap(ptr: *anyopaque, buf: []u8, alignment: Align, len: usize, ra: usize) ?[*]u8 {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
-        return self.backing.rawRemap(buf, alignment, len, ra);
+        return self.extra.allocator().rawRemap(buf, alignment, len, ra);
     }
 
     fn free(ptr: *anyopaque, buf: []u8, alignment: Align, ra: usize) void {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
         if (@intFromPtr(buf.ptr) == @intFromPtr(&self.arena)) {
-            self.backing.rawFree(@as([*]u8, @ptrCast(self))[0..self.size], .of(SmallPage), ra);
-        } else self.backing.rawFree(buf, alignment, ra);
+            self.extra.fallback_allocator.rawFree(@as([*]u8, @ptrCast(self))[0..self.size], .of(SmallPage), ra);
+        } else self.extra.allocator().rawFree(buf, alignment, ra);
     }
 };
 
@@ -248,10 +258,9 @@ pub fn parse(comptime T: type, a: Allocator, bytes: []const u8, opts: json.Parse
     if (@typeInfo(T) == .@"struct" and decoder.compact(bytes.len) and opts.allocate == .alloc_always) {
         const page = try SmallPage.init(T, a, bytes.len);
         errdefer freeArena(&page.arena);
-        const result_alloc = if (comptime SmallPage.extraSize(T) != 0) page.extra.allocator() else page.arena.allocator();
         return .{
             .arena = &page.arena,
-            .value = try decoder.decodeBuffer(T, result_alloc, bytes, resolve(opts, bytes.len), true, {}, page.storage(T)),
+            .value = try decoder.decodeBuffer(T, page.arena.allocator(), bytes, resolve(opts, bytes.len), true, {}, page.storage(T)),
         };
     }
     const arena = try newArena(a);
@@ -275,6 +284,58 @@ pub fn parseRecordLeaky(comptime T: type, arena: Allocator, bytes: []const u8, o
 test {
     _ = Pages;
     _ = @import("timeline_json/tests.zig");
+}
+
+test "missing values cannot be skipped when diagnostics are enabled" {
+    const t = std.testing;
+    for ([_]struct { input: []const u8, expected: anyerror }{
+        .{ .input = "{\"extra\"", .expected = error.UnexpectedEndOfInput },
+        .{ .input = "{\"extra\":", .expected = error.UnexpectedEndOfInput },
+        .{ .input = "{\"extra\":}", .expected = error.SyntaxError },
+        .{ .input = "{\"extra\":]", .expected = error.SyntaxError },
+    }) |case| {
+        var source = Source.init(t.allocator, case.input);
+        defer source.deinit();
+        var diagnostics: json.Diagnostics = .{};
+        try t.expectError(case.expected, json.parseFromTokenSource(struct {}, t.allocator, &source, .{
+            .ignore_unknown_fields = true,
+            .diagnostics = &diagnostics,
+        }));
+    }
+    for ([_][]const u8{ "null", "[]", "{}" }) |input| {
+        var source = Source.init(t.allocator, input);
+        defer source.deinit();
+        var diagnostics: json.Diagnostics = .{};
+        source.enableDiagnostics(&diagnostics);
+        _ = try source.next();
+        try t.expectError(error.SyntaxError, source.skipValue());
+    }
+}
+
+test "std.json diagnostics follow skipped lines and malformed strings in a timeline source" {
+    const t = std.testing;
+    const Record = struct { text: []const u8 };
+    const input =
+        \\{"extra": [
+        \\  1,
+        \\  2
+        \\], "text":"bad\q"}
+    ;
+    var expected: json.Diagnostics = .{};
+    try t.expectError(error.SyntaxError, json.parseFromSlice(Record, t.allocator, input, .{
+        .ignore_unknown_fields = true,
+        .diagnostics = &expected,
+    }));
+    var source = Source.init(t.allocator, input);
+    defer source.deinit();
+    var actual: json.Diagnostics = .{};
+    try t.expectError(error.SyntaxError, json.parseFromTokenSource(Record, t.allocator, &source, .{
+        .ignore_unknown_fields = true,
+        .diagnostics = &actual,
+    }));
+    try t.expectEqual(expected.getLine(), actual.getLine());
+    try t.expectEqual(expected.getColumn(), actual.getColumn());
+    try t.expectEqual(expected.getByteOffset(), actual.getByteOffset());
 }
 
 test "fast timeline strings agree with std.json across vector edges, UTF-8 and UTF-16" {
@@ -342,7 +403,7 @@ test "randomized long strings and malformed escapes match std.json" {
         @memset(input[1..pivot], 'A');
         var pos = pivot;
         if (n % 4 == 3) {
-            const bad = malformed[n / 4 % malformed.len];
+            const bad = malformed[(n / 4) % malformed.len];
             @memcpy(input[pos..][0..bad.len], bad);
             pos += bad.len;
         }

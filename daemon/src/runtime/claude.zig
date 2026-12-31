@@ -692,7 +692,7 @@ test "Claude native stream-json + control_request protocol" {
 /// Test sink that stores tool rows the way the executor does: text appends, or replaces when `replace` is set.
 const ToolRows = struct {
     arena: std.mem.Allocator,
-    rows: std.StringArrayHashMapUnmanaged(Row) = .empty,
+    rows: std.array_hash_map.String(Row) = .empty,
 
     const Row = struct { title: []const u8 = "", text: std.ArrayList(u8) = .empty, status: []const u8 = "", ended: bool = false };
 

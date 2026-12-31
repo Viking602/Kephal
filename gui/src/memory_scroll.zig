@@ -47,7 +47,7 @@ pub const Replay = struct {
         }
         if (now < s.ready) return null;
         if (s.step == 0) s.start = now;
-        const up = s.step / 200 % 2 == 0;
+        const up = (s.step / 200) % 2 == 0;
         s.step += 1;
         return .{ .scroll = .{ .at = point, .dx = 0, .dy = if (up) 19.0 / 40.0 else -19.0 / 40.0, .precise = true, .ended = s.step == steps } };
     }

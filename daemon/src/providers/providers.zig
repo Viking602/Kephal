@@ -81,14 +81,14 @@ pub fn sanitizeModelProvidersSettingsAlloc(a: Allocator, raw_settings_json: []co
 fn stripAgyFromAgentsArray(ar: Allocator, obj: *std.json.ObjectMap) bool {
     const av = obj.getPtr("agents") orelse return false;
     if (av.* != .array) return false;
-    var out = std.json.Array.init(ar);
+    var out: std.json.Array = .empty;
     var removed = false;
     for (av.array.items) |it| {
         if (it == .string and std.ascii.eqlIgnoreCase(canonicalAgentId(it.string), "agy")) {
             removed = true;
             continue;
         }
-        out.append(it) catch return false;
+        out.append(ar, it) catch return false;
     }
     if (!removed) return false;
     const empty_after_strip = out.items.len == 0;
@@ -265,7 +265,7 @@ fn chatContent(ar: Allocator, content: std.json.Value, allow_images: bool) !?std
     if (content == .string) return content;
     if (content != .array) return null;
     var texts: std.ArrayList([]const u8) = .empty;
-    var parts = std.json.Array.init(ar);
+    var parts: std.json.Array = .empty;
     for (content.array.items) |part| {
         if (part != .object) continue;
         const kind = shared.fields.string(part.object, "type");
@@ -280,12 +280,12 @@ fn chatContent(ar: Allocator, content: std.json.Value, allow_images: bool) !?std
                 ref = url;
             } else continue;
             try image.object.put(ar, "image_url", ref);
-            try parts.append(image);
+            try parts.append(ar, image);
         } else if (kind.len == 0 or std.mem.eql(u8, kind, "input_text") or std.mem.eql(u8, kind, "output_text") or std.mem.eql(u8, kind, "text")) {
             const text = shared.fields.string(part.object, "text");
             if (text.len == 0) continue;
             try texts.append(ar, text);
-            try parts.append(part);
+            try parts.append(ar, part);
         }
     }
     if (parts.items.len == 0) return null;
@@ -695,7 +695,7 @@ pub const ProviderProxy = struct {
         return "";
     }
 
-    fn handleProxyRequest(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+    fn handleProxyRequest(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
         const self: *ProviderProxy = @ptrCast(@alignCast(ctx));
         const a = self.allocator;
         const tok = extractRequestToken(req);
@@ -967,11 +967,11 @@ fn fetchBufferedChat(a: Allocator, opts: http.RequestOptions) !http.Response {
 }
 
 /// Send translated events as they arrive. Only unfinished lines stay in the transport buffer.
-fn relayTranslatedStream(translation: anytype, a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+fn relayTranslatedStream(translation: anytype, a: Allocator, cfd: std.Io.net.Socket.Handle, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
     const Translation = @TypeOf(translation);
     const Relay = struct {
         a: Allocator,
-        cfd: std.c.fd_t,
+        cfd: std.Io.net.Socket.Handle,
         status: u16 = 0,
         started: bool = false,
         failed: bool = false,
@@ -1087,10 +1087,10 @@ fn relayTranslatedStream(translation: anytype, a: Allocator, cfd: std.c.fd_t, ur
     r.finish();
 }
 
-fn relayRawPassthroughStream(a: Allocator, cfd: std.c.fd_t, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
+fn relayRawPassthroughStream(a: Allocator, cfd: std.Io.net.Socket.Handle, url: []const u8, headers: []const http.HeaderKV, body: []const u8, cancel: ?*const std.atomic.Value(bool)) void {
     const Passthrough = struct {
         a: Allocator,
-        cfd: std.c.fd_t,
+        cfd: std.Io.net.Socket.Handle,
         status: u16 = 0,
         started: bool = false,
         failed: bool = false,
@@ -4819,7 +4819,7 @@ test "provider proxy streams Responses events before upstream finishes" {
         released: std.atomic.Value(bool) = .init(false),
         timed_out: std.atomic.Value(bool) = .init(false),
         requests: std.atomic.Value(usize) = .init(0),
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.requests.fetchAdd(1, .monotonic);
             if (std.mem.indexOf(u8, req.body, "\"prompt_cache_key\"") != null) {
@@ -4844,7 +4844,7 @@ test "provider proxy streams Responses events before upstream finishes" {
                 send(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"prompt_cache_hit_tokens\":700,\"completion_tokens\":32}}\n\n");
             send(cfd, "data: [DONE]\n\n");
         }
-        fn send(fd: std.c.fd_t, bytes: []const u8) void {
+        fn send(fd: std.Io.net.Socket.Handle, bytes: []const u8) void {
             var off: usize = 0;
             while (off < bytes.len) {
                 const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
@@ -4941,7 +4941,7 @@ test "provider proxy serves a second request during a long stream and completes 
         hold: std.atomic.Value(bool) = .init(true),
         first_sent: std.atomic.Value(bool) = .init(false),
         released: std.atomic.Value(bool) = .init(false),
-        fn handle(ctx: *anyopaque, _: http.HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, _: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (self.hold.load(.acquire)) {
                 send(cfd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
@@ -4959,7 +4959,7 @@ test "provider proxy serves a second request during a long stream and completes 
                 // No closing chunk: upstream fails after the first event.
             }
         }
-        fn send(fd: std.c.fd_t, bytes: []const u8) void {
+        fn send(fd: std.Io.net.Socket.Handle, bytes: []const u8) void {
             var off: usize = 0;
             while (off < bytes.len) {
                 const n = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
@@ -5044,7 +5044,7 @@ test "LoopbackServer drops a client that sends no request within the read timeou
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     const Noop = struct {
-        fn handle(_: *anyopaque, _: http.HttpRequest, _: std.c.fd_t) void {}
+        fn handle(_: *anyopaque, _: http.HttpRequest, _: std.Io.net.Socket.Handle) void {}
     };
     var dummy: u8 = 0;
     const srv = try http.LoopbackServer.startWith(std.testing.allocator, &dummy, Noop.handle, .{ .concurrent = true, .read_timeout_ms = 200 });
@@ -5104,7 +5104,7 @@ test "shutdown cancels an in-flight quota read before the provider replies" {
     const Mock = struct {
         stopping: std.atomic.Value(bool) = .init(false),
         released: std.Io.Event = .unset,
-        fn handle(ctx: *anyopaque, _: http.HttpRequest, _: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, _: http.HttpRequest, _: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.stopping.store(true, .release);
             self.released.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
@@ -5144,7 +5144,7 @@ test "Issue #23: OpenCode Go quota strips protocol path suffixes and reports dia
         fail_404: bool = false,
         last_target: [96]u8 = undefined,
         last_len: usize = 0,
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const n = @min(req.target.len, self.last_target.len);
             @memcpy(self.last_target[0..n], req.target[0..n]);
@@ -5639,7 +5639,7 @@ test "Issue #59: OpenCode Go routes inject x-opencode-session for Claude, Codex,
             last_session_len: usize = 0,
             last_org: [128]u8 = @splat(0),
             last_org_len: usize = 0,
-            fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+            fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 self.last_session_len = 0;
                 self.last_org_len = 0;
@@ -5749,7 +5749,7 @@ test "shared Codex routes use the configured profile, forward bare IDs and rejec
         \\{"codex":{"Models":[{"id":"gpt-6.3-astra","efforts":["high","xhigh","max","ultra","persistent"],"context_window":{"default":900000}}]}}
     , selected, "max");
     const upstream = struct {
-        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const ok = std.mem.eql(u8, req.target, "/codex/responses") and
                 std.mem.eql(u8, req.header("Authorization") orelse "", "Bearer refreshed") and
                 std.mem.eql(u8, req.header("ChatGPT-Account-Id") orelse "", "team-a") and

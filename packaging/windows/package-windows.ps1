@@ -173,6 +173,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $source 'README.md') -Destination $stage -Force
     $docs = Join-Path $stage 'docs'
     $null = New-Item -ItemType Directory -Path $docs -Force
+    Copy-Item -Path (Join-Path $source 'packaging\licenses\*.txt') -Destination $docs -Force
     Copy-Item -LiteralPath (Join-Path $source 'gui\src\rich\assets\kubai-line\LICENSE') -Destination (Join-Path $docs 'Kubai-Icons-LICENSE.txt') -Force
     if (Test-Path -LiteralPath (Join-Path $source 'docs\acceptance.md')) {
         Copy-Item -LiteralPath (Join-Path $source 'docs\acceptance.md') -Destination $docs -Force

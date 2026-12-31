@@ -447,10 +447,10 @@ pub fn edit(db: Db, base: git.Base, root: Str, changes: []const Change) !Str {
         var paths: std.ArrayList(Str) = .empty;
         var it = sensitive.keyIterator();
         while (it.next()) |path| {
-            const file = r.get(result, path.*) catch |err| switch (err) {
+            const file = (r.get(result, path.*) catch |err| switch (err) {
                 error.NotDir => continue,
                 else => return err,
-            } orelse continue;
+            }) orelse continue;
             if (file.mode == .directory) continue;
             try authorize(db, path.*);
             try paths.append(db.a, path.*);

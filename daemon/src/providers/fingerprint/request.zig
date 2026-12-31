@@ -270,13 +270,13 @@ pub fn buildRequestAlloc(ar: Allocator, o: Options, prompt: []const u8) !BuildRe
         if (o.api_key.len > 0) try putHeader(ar, &headers, "x-goog-api-key", o.api_key);
         var part = std.json.ObjectMap.empty;
         try part.put(ar, "text", jsonStringValue(prompt));
-        var parts = std.json.Array.init(ar);
-        try parts.append(.{ .object = part });
+        var parts: std.json.Array = .empty;
+        try parts.append(ar, .{ .object = part });
         var content = std.json.ObjectMap.empty;
         try content.put(ar, "role", jsonStringValue("user"));
         try content.put(ar, "parts", .{ .array = parts });
-        var contents = std.json.Array.init(ar);
-        try contents.append(.{ .object = content });
+        var contents: std.json.Array = .empty;
+        try contents.append(ar, .{ .object = content });
         try body_obj.put(ar, "contents", .{ .array = contents });
 
         const eff_low = try std.ascii.allocLowerString(ar, trim(o.effort));
@@ -333,14 +333,14 @@ pub fn buildRequestAlloc(ar: Allocator, o: Options, prompt: []const u8) !BuildRe
             var part = std.json.ObjectMap.empty;
             try part.put(ar, "type", jsonStringValue("input_text"));
             try part.put(ar, "text", jsonStringValue(prompt));
-            var content = std.json.Array.init(ar);
-            try content.append(.{ .object = part });
+            var content: std.json.Array = .empty;
+            try content.append(ar, .{ .object = part });
             try msg.put(ar, "content", .{ .array = content });
         } else {
             try msg.put(ar, "content", jsonStringValue(prompt));
         }
-        var messages = std.json.Array.init(ar);
-        try messages.append(.{ .object = msg });
+        var messages: std.json.Array = .empty;
+        try messages.append(ar, .{ .object = msg });
 
         switch (o.api) {
             .messages => {

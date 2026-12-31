@@ -332,21 +332,30 @@ pub const IconAtlas = struct {
     }
 };
 
-fn monogram(name: []const u8, buf: *[8]u8) []const u8 {
+pub fn monogram(name: []const u8, buf: *[8]u8) []const u8 {
     var words = std.mem.tokenizeAny(u8, name, "-_ ./");
     const first = words.next() orelse return "P";
     var len: usize = 0;
     const ascii_pair = first.len > 1 and std.ascii.isAscii(first[0]) and std.ascii.isAscii(first[1]);
     const second = words.next() orelse if (ascii_pair) first[1..] else "";
     for ([_][]const u8{ first, second }) |word| {
-        if (word.len == 0) continue;
-        const n = std.unicode.utf8ByteSequenceLength(word[0]) catch continue;
-        if (word.len < n or !std.unicode.utf8ValidateSlice(word[0..n])) continue;
-        @memcpy(buf[len..][0..n], word[0..n]);
-        if (n == 1) buf[len] = std.ascii.toUpper(buf[len]);
-        len += n;
+        const initial = @import("core").utf8.firstScalar(word) orelse continue;
+        @memcpy(buf[len..][0..initial.len], initial);
+        if (initial.len == 1) buf[len] = std.ascii.toUpper(buf[len]);
+        len += initial.len;
     }
     return if (len == 0) "P" else buf[0..len];
+}
+
+test "monograms share two initials across project and icon labels" {
+    const t = std.testing;
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("KE", monogram("kephal", &buf));
+    try t.expectEqualStrings("A中", monogram("api/中文", &buf));
+    try t.expectEqualStrings("中", monogram("中文", &buf));
+    try t.expectEqualStrings("🌿🌱", monogram("🌿-🌱", &buf));
+    try t.expectEqualStrings("P", monogram("\xe4\xb8", &buf));
+    try t.expectEqualStrings("P", monogram(" /", &buf));
 }
 
 test "prepared settings logos use the same atlas entries as on-demand draws" {

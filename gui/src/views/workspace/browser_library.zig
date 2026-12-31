@@ -128,16 +128,6 @@ pub fn formatDisplayUrl(a: std.mem.Allocator, url: []const u8) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}…", .{clean[0..80]});
 }
 
-fn matchesQuery(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
 fn dateDaysFromYmd(year: i64, month: i64, day: i64) i64 {
     const y = year - @as(i64, @intFromBool(month <= 2));
     const era = @divFloor(if (y >= 0) y else y - 399, 400);
@@ -867,7 +857,7 @@ const HistoryVisualRow = union(enum) {
     item: struct { entry_idx: usize, is_first: bool, is_last: bool },
 };
 
-fn paintHistoryContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, query: []const u8, sink: Sink) !void {
+fn paintHistoryContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, query: core.search.Query, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
     const today_days = referenceTodayDays(s);
@@ -882,12 +872,12 @@ fn paintHistoryContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, 
             .week => bkt == .today or bkt == .yesterday or bkt == .week,
         };
         if (!in_range) continue;
-        if (query.len > 0 and !matchesQuery(entry.title, query) and !matchesQuery(entry.url, query)) continue;
+        if (query.literal.len > 0 and !query.matches(entry.title) and !query.matchesLiteral(entry.url)) continue;
         try filtered.append(c.temp(), idx);
     }
 
     if (filtered.items.len == 0) {
-        const has_filter = query.len > 0 or s.history_range != .all;
+        const has_filter = query.literal.len > 0 or s.history_range != .all;
         const reset = try paintEmptyState(
             c,
             rect(col_x, body.y, col_w, body.h),
@@ -1093,7 +1083,7 @@ fn paintHistoryContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, 
     }
 }
 
-fn paintBookmarksContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, tab: Record, query: []const u8, sink: Sink) !void {
+fn paintBookmarksContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, tab: Record, query: core.search.Query, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
 
@@ -1103,12 +1093,12 @@ fn paintBookmarksContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State
             const hh = std.hash.Wyhash.hash(0x424d, extractHost(bm.url));
             if (hh != s.bookmark_host_filter) continue;
         }
-        if (query.len > 0 and !matchesQuery(bm.title, query) and !matchesQuery(bm.url, query)) continue;
+        if (query.literal.len > 0 and !query.matches(bm.title) and !query.matchesLiteral(bm.url)) continue;
         try filtered.append(c.temp(), idx);
     }
 
     if (filtered.items.len == 0) {
-        const has_filter = query.len > 0 or s.bookmark_host_filter != 0;
+        const has_filter = query.literal.len > 0 or s.bookmark_host_filter != 0;
         const can_save_cur = !has_filter and !bv.isNewTabUrl(tab.snapshot.url) and !isBookmarked(s, tab.snapshot.url);
         const clicked = try paintEmptyState(
             c,
@@ -1212,7 +1202,7 @@ fn paintBookmarksContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State
     }
 }
 
-fn paintDownloadsContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, tab: Record, downloads: []const shm.BrowserDownload, query: []const u8, sink: Sink) !void {
+fn paintDownloadsContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State, tab: Record, downloads: []const shm.BrowserDownload, query: core.search.Query, sink: Sink) !void {
     const p = c.palette;
     const lang = s.language;
 
@@ -1225,12 +1215,12 @@ fn paintDownloadsContent(c: *C, body: Rect, col_x: f32, col_w: f32, s: *bv.State
             .stopped => !isDownloadActive(dl.state) and !isDownloadCompleted(dl.state),
         };
         if (!match_state) continue;
-        if (query.len > 0 and !matchesQuery(dl.name, query) and !matchesQuery(dl.source_url, query) and !matchesQuery(dl.path, query)) continue;
+        if (query.literal.len > 0 and !query.matches(dl.name) and !query.matchesLiteral(dl.source_url) and !query.matchesLiteral(dl.path)) continue;
         try filtered.append(c.temp(), idx);
     }
 
     if (filtered.items.len == 0) {
-        const has_filter = query.len > 0 or s.download_filter != .all;
+        const has_filter = query.literal.len > 0 or s.download_filter != .all;
         const reset = try paintEmptyState(
             c,
             rect(col_x, body.y, col_w, body.h),
@@ -1486,7 +1476,7 @@ pub fn paintLibrary(c: *C, r: Rect, s: *bv.State, tab: Record, sink: Sink) !void
     const body = rect(main.x, content_top, main.w, @max(0, main.bottom() - content_top - 6));
     if (body.isEmpty() or col_w <= 20) return;
 
-    const query = std.mem.trim(u8, s.library_search.text(), " \t\r\n");
+    const query = try core.search.Query.init(c.temp(), s.library_search.text());
     switch (cur) {
         .history => try paintHistoryContent(c, body, col_x, col_w, s, query, sink),
         .bookmarks => try paintBookmarksContent(c, body, col_x, col_w, s, tab, query, sink),

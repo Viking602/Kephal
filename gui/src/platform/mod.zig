@@ -23,7 +23,7 @@ pub const InitialWindow = struct {
     defer_show: bool = false,
     dark: ?bool = null,
 };
-pub const PathKind = enum { file, directory, new_directory };
+pub const PathKind = union(enum) { file, directory, new_directory: []const u8 };
 pub const TitlebarInsets = struct {
     left: f32 = 0,
     right: f32 = 0,
@@ -171,6 +171,11 @@ pub fn now() i64 {
     return impl.now();
 }
 
+/// Frequency of now() even when no native window has been created.
+pub fn tickFrequency() i64 {
+    return if (builtin.os.tag == .windows) impl.tickFrequency() else std.time.ns_per_s;
+}
+
 pub fn tickMs() u64 {
     return switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.tickMs(),
@@ -231,26 +236,34 @@ pub fn reclaimBackgroundMemory() void {
 pub const Appearance = @import("kit_appearance").Appearance;
 
 pub fn systemAppearance() Appearance {
-    return if (builtin.os.tag == .macos) impl.systemAppearance() else @import("kit_appearance").detect();
+    return @import("kit_appearance").detect();
 }
 
 pub fn systemPrefersDark() bool {
     return switch (builtin.os.tag) {
-        .windows, .macos, .linux => impl.systemPrefersDark(),
+        .macos => impl.systemPrefersDark(), // Also queried before NSApplication is ready.
+        .windows, .linux => systemAppearance().dark,
         else => false,
     };
 }
 
+// Linux passes only the desktop environment to external helpers. Kit's
+// native AppKit and COM pickers return borrowed paths synchronously.
+const picker = switch (builtin.os.tag) {
+    .windows, .macos => @import("file_picker.zig"),
+    else => impl,
+};
+
 pub fn selectPath(a: std.mem.Allocator, window: ?*Window, kind: PathKind) !?[]u8 {
     return switch (builtin.os.tag) {
-        .windows, .macos, .linux => impl.selectPath(a, window, kind),
+        .windows, .macos, .linux => picker.selectPath(a, window, kind),
         else => error.UnsupportedPlatform,
     };
 }
 
 pub fn selectFiles(a: std.mem.Allocator, window: ?*Window) ![][]u8 {
     return switch (builtin.os.tag) {
-        .windows, .macos, .linux => impl.selectFiles(a, window),
+        .windows, .macos, .linux => picker.selectFiles(a, window),
         else => &.{},
     };
 }
@@ -682,6 +695,7 @@ test "macOS pasteboard reads file URLs, Finder file reference URLs, and legacy N
 test {
     if (builtin.os.tag == .macos) _ = @import("large_allocator.zig");
     if (builtin.os.tag == .windows or builtin.os.tag == .linux) _ = impl;
-    _ = @import("linux_tray.zig");
+    _ = picker;
+    if (builtin.os.tag == .linux) _ = @import("linux_tray.zig");
     _ = process_metrics;
 }

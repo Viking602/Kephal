@@ -3537,12 +3537,12 @@ pub const Daemon = struct {
                 const synced = try workspace_dirs.syncWorkspaceDir(a, self.data_dir, p.value.ProjectID, norm_folders);
                 defer synced.deinit(a);
                 try parsed.value.object.put(arena, "Path", .{ .string = try arena.dupe(u8, synced.root) });
-                var arr = std.json.Array.init(arena);
+                var arr: std.json.Array = .empty;
                 for (synced.folders) |fl| {
                     var obj: std.json.ObjectMap = .empty;
                     try obj.put(arena, "Alias", .{ .string = try arena.dupe(u8, fl.Alias) });
                     try obj.put(arena, "Path", .{ .string = try arena.dupe(u8, fl.Path) });
-                    try arr.append(.{ .object = obj });
+                    try arr.append(arena, .{ .object = obj });
                 }
                 try parsed.value.object.put(arena, "Folders", .{ .array = arr });
             }
@@ -3830,7 +3830,8 @@ pub const Daemon = struct {
                 if (model.len > 0 and rt.len > 0) {
                     var saved: std.json.ObjectMap = if (parsed.value.object.get("ModelEfforts")) |v| (if (v == .object) v.object else .empty) else .empty;
                     const key = try std.fmt.allocPrint(arena, "{s}/{s}", .{ rt, model });
-                    try saved.put(arena, std.ascii.lowerString(key, key), .{ .string = resolved });
+                    for (key) |*c| c.* = std.ascii.toLower(c.*);
+                    try saved.put(arena, key, .{ .string = resolved });
                     try parsed.value.object.put(arena, "ModelEfforts", .{ .object = saved });
                 }
             }
@@ -4139,7 +4140,7 @@ pub const Daemon = struct {
                 if (norm_atts.len == 0) {
                     _ = parsed.value.object.swapRemove("Attachments");
                 } else {
-                    var arr = std.json.Array.init(arena);
+                    var arr: std.json.Array = .empty;
                     for (norm_atts) |att| {
                         var obj: std.json.ObjectMap = .empty;
                         if (att.id.len > 0) try obj.put(arena, "id", .{ .string = try arena.dupe(u8, att.id) });
@@ -4147,7 +4148,7 @@ pub const Daemon = struct {
                         try obj.put(arena, "path", .{ .string = try arena.dupe(u8, att.path) });
                         if (att.mime_type.len > 0) try obj.put(arena, "mimeType", .{ .string = try arena.dupe(u8, att.mime_type) });
                         if (att.size_bytes > 0) try obj.put(arena, "sizeBytes", .{ .integer = att.size_bytes });
-                        try arr.append(.{ .object = obj });
+                        try arr.append(arena, .{ .object = obj });
                     }
                     try parsed.value.object.put(arena, "Attachments", .{ .array = arr });
                 }

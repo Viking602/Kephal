@@ -371,7 +371,7 @@ test "board.sync_github caches issues from gh, then from the REST API when gh fa
         hits: usize = 0,
         target: [256]u8 = undefined,
         target_len: usize = 0,
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.hits += 1;
             self.target_len = @min(req.target.len, self.target.len);

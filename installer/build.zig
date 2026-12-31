@@ -1,4 +1,5 @@
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -21,11 +22,22 @@ pub fn build(b: *std.Build) void {
     options.addOption([]const u8, "version", version);
     options.addOption(bool, "dev", b.option(bool, "dev", "Install Kephal Dev separately") orelse false);
     mod.addOptions("options", options);
-    addWindowsResource(b, mod, version, "Kephal Setup", "kephal-installer.exe");
     if (os_tag == .windows) {
-        const win = b.addTranslateC(.{ .root_source_file = b.path("src/win32.h"), .target = target, .optimize = optimize, .link_libc = true });
-        mod.addImport("win32", win.createModule());
-        mod.addWin32ResourceFile(.{ .file = b.path("src/setup.rc"), .include_paths = &.{b.path("src")} });
+        if (b.lazyDependency("windows_resources", .{
+            .target = target,
+            .optimize = optimize,
+            .version = version,
+            .description = "Kephal Setup",
+            .filename = "kephal-installer.exe",
+            .setup = b.path("src/setup.rc"),
+        })) |resources| mod.addObjectFile(resources.namedLazyPath("resources"));
+        const win = Translator.init(b, b.createNamespace().dependency("translate_c", .{}), .{
+            .c_source_file = b.path("src/win32.h"),
+            .target = target,
+            .optimize = optimize,
+            .default_init = true,
+        });
+        mod.addImport("win32", win.mod);
         for ([_][]const u8{ "user32", "kernel32", "comctl32", "shell32", "ole32", "advapi32", "uuid" }) |lib| {
             mod.linkSystemLibrary(lib, .{ .use_pkg_config = .no });
         }
@@ -45,27 +57,4 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .windows) run.has_side_effects = true;
     const step = b.step("test", "Run installer unit tests");
     step.dependOn(&run.step);
-}
-
-/// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
-fn addWindowsResource(b: *std.Build, mod: *std.Build.Module, version: []const u8, description: []const u8, file_name: []const u8) void {
-    var num = [4]u16{ 0, 0, 0, 0 };
-    var parts = std.mem.splitScalar(u8, version, '.');
-    for (&num) |*n| {
-        const part = parts.next() orelse break;
-        const end = std.mem.indexOfNone(u8, part, "0123456789") orelse part.len;
-        n.* = std.fmt.parseInt(u16, part[0..end], 10) catch 0;
-        if (end < part.len) break;
-    }
-    mod.addWin32ResourceFile(.{
-        .file = b.path("../packaging/windows/kephal.rc"),
-        .include_paths = &.{b.path("../packaging/windows")},
-        .flags = &.{
-            b.fmt("/dKEPHAL_VERSION_NUM={d},{d},{d},{d}", .{ num[0], num[1], num[2], num[3] }),
-            b.fmt("/dKEPHAL_FILE_VERSION_STR=\"{d}.{d}.{d}.{d}\"", .{ num[0], num[1], num[2], num[3] }),
-            b.fmt("/dKEPHAL_VERSION_STR=\"{s}\"", .{version}),
-            b.fmt("/dKEPHAL_FILE_DESCRIPTION=\"{s}\"", .{description}),
-            b.fmt("/dKEPHAL_ORIGINAL_FILENAME=\"{s}\"", .{file_name}),
-        },
-    });
 }

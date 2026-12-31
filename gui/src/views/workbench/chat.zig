@@ -2894,7 +2894,8 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
             try stream.paintWaitFigure(c, rect(r.x + 10, box_y + 6, 18, 18), motionAllowed(f));
             height += box_h;
         } else {
-            var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
+            const field_id = if (tool_live) out_key else null;
+            var layout_ref = try c.text.layoutField(c.temp(), field_id, display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
             defer layout_ref.deinit();
             const layout = layout_ref.get();
             const box_h = 16 + layout.metrics.height / c.scale;
@@ -3076,7 +3077,7 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
     const color = b.ui.theme.withAlpha(ink, ink[3] * progress);
     const in_r = if (progress < 1) rect(r.x, r.y + 4.0 * (1 - progress), r.w, r.h) else r;
     if (shimmer and moving) {
-        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), in_r, text, size, weight, color, c.palette.run_accent, true);
+        try b.live_shimmer.paintShimmerLabel(f, b.keyId(key, "shine"), in_r, text, size, weight, color, true);
     } else if (shimmer) {
         try b.composer.drawTnumLabel(c, in_r, text, size, weight, false, color);
     } else try c.labelWeight(in_r, text, size, weight, color, false);
@@ -3171,7 +3172,7 @@ fn compactionDivider(f: *b.Frame, area: b.R) !void {
     }
     const moving = !c.scheduler.reduce_motion and !b.ui.theme.system_high_contrast and b.isAnimatingRun(f, f.run);
     if (!moving) return c.labelWeight(area, text, 12.5, .medium, c.palette.text, true);
-    try b.live_shimmer.paintShimmerLabel(f, label, text, 12.5, .medium, c.palette.text, c.palette.run_accent, true);
+    try b.live_shimmer.paintShimmerLabel(f, b.keyId(b.id("compaction.shimmer"), f.thread.ID), label, text, 12.5, .medium, c.palette.text, true);
 }
 
 fn liveStatus(f: *b.Frame, head: b.R, standalone: bool, reply_key: ?u64) !void {
@@ -3372,7 +3373,7 @@ fn workTimeLabel(f: *b.Frame, seconds: i64, live: bool) ![]const u8 {
     const total: u64 = @intCast(@max(0, seconds));
     const prefix = f.s.tr(if (live) "Working for" else "Worked for", "已工作");
     const h = total / 3600;
-    const m = total / 60 % 60;
+    const m = (total / 60) % 60;
     const s = total % 60;
     if (h > 0) return std.fmt.allocPrint(f.c.temp(), "{s} {d}:{d:0>2}:{d:0>2}", .{ prefix, h, m, s });
     if (m > 0) return std.fmt.allocPrint(f.c.temp(), "{s} {d}:{d:0>2}", .{ prefix, m, s });
@@ -3528,7 +3529,12 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
     const bar = rect(r.x, r.y, @max(0, right_edge - r.x - 18), 26);
     const width = @min(@max(0, bar.w - 28), 2 + try b.tnumWidth(c, label, 12, b.weight(540)));
     const lead = rect(r.x + 28, r.y, width, 26);
-    if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12, b.weight(540), p.text_muted, p.run_accent, b.isAnimatingRun(f, f.run)) else try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
+    if (g.live) {
+        // Keep the animation and any truncated label attached to the turn across ticks.
+        try b.live_shimmer.paintShimmerLabel(f, b.keyId(g.key, "turn.shimmer"), lead, label, 12, b.weight(540), p.text_muted, b.isAnimatingRun(f, f.run));
+    } else {
+        try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
+    }
     var x = lead.right();
     if (!g.live or !timed) {
         if (timed and g.calls > 0) try meta(f, &x, bar, try countLabel(f, .tools, g.calls), p.text_muted);
@@ -3924,7 +3930,7 @@ const ToolLabel = struct {
             if (clip) try c.scene.pushClip(c.pixels(rect(area.x, y, @max(0, right - area.x), tile.h)), 0);
             defer if (clip) c.scene.popClip() catch unreachable;
             if (self.running and !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) {
-                try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "tool.shimmer"), area, self.verb, 12.5, self.weight, ink, c.palette.run_accent, true);
+                try b.live_shimmer.paintShimmerLabel(f, b.keyId(key, "tool.shimmer"), area, self.verb, 12.5, self.weight, ink, true);
             } else {
                 try b.composer.drawTnumLabel(c, area, self.verb, 12.5, self.weight, false, ink);
             }
@@ -4772,10 +4778,7 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
 }
 
 fn startsReasoningBody(text: []const u8) bool {
-    if (text.len == 0) return false;
-    const n = std.unicode.utf8ByteSequenceLength(text[0]) catch return false;
-    if (n > text.len) return false;
-    const cp = std.unicode.utf8Decode(text[0..n]) catch return false;
+    const cp = @import("unicode").nextScalar(text).cp;
     return switch (cp) {
         0x3041...0x3096, 0x30a1...0x30fa, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xac00...0xd7a3, 0xf900...0xfaff, 0x20000...0x323af => true,
         else => @import("unicode").lowercase(cp).buffer[0] != cp,
@@ -6759,7 +6762,7 @@ fn reasoningHeader(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interactio
     const thinking_moving = g.live and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty();
     try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, b.live_shimmer.indicatorTime(f, c.workbench_time), cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
-    try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
+    try b.live_shimmer.paintShimmerLabel(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, g.live and motionAllowed(f));
     const end = r.x + width + 28;
     const chevron = rect(end + 6, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);
@@ -10124,6 +10127,33 @@ fn estimateSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: 
 /// Keep VirtualList heights aligned with each row's semantic key when segments
 /// or status rows are inserted/removed above queued messages, preventing
 /// 1-frame height-slot mismatches and vertical flicker.
+const RowEstimates = struct {
+    f: *b.Frame,
+    width: f32,
+    total: usize,
+    recovery_end: usize,
+    now_end: usize,
+    tail: usize,
+
+    pub fn heightAt(rows: RowEstimates, idx: usize) f32 {
+        const f = rows.f;
+        const s = &f.s.timeline;
+        // Breathing room above the floating composer, inside the scroll range.
+        if (idx == rows.tail) return 20;
+        const row_top: f32 = if (idx == 0) s.top_pad else 0;
+        if (idx == 0 and s.history_slot) return row_top + @as(f32, if (showHistoryRetry(f)) 44 else 0);
+        if (s.row_heights.get(s.row_keys.items[idx])) |known| return known + row_top;
+        const i = idx - @intFromBool(s.history_slot);
+        const est: f32 = if (i < rows.total)
+            estimateSegmentContentHeight(f, rows.width, i, rows.total)
+        else if (s.show_now and i >= rows.recovery_end and i < rows.now_end)
+            nowRowHeight(f) + 14
+        else
+            44;
+        return snapHeight(f.c.scale, est) + row_top;
+    }
+};
+
 fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
     const s = &f.s.timeline;
     const sc = f.c.scale;
@@ -10136,31 +10166,22 @@ fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.
     // scroll frames still check row zero (padding/pager) and all status/queue
     // rows, which can change independently of the timeline revision.
     const stable_end = if (!force_estimate and !s.segment_keys_dirty and @min(old_len, s.list.itemCount()) >= status_start) status_start else 0;
-    try s.list.setItemCount(tail + 1);
+    const estimates = RowEstimates{ .f = f, .width = width, .total = total, .recovery_end = recovery_end, .now_end = now_end, .tail = tail };
+    // A new timeline has no anchor to preserve between estimates. Fill its
+    // keys first and build the height index once, including the status rows.
+    const initial = old_len == 0 and s.list.itemCount() == 0;
     try s.row_keys.ensureTotalCapacity(f.s.allocator, tail + 1);
+    if (!initial) try s.list.setItemCount(tail + 1);
     var idx: usize = 0;
     while (idx <= tail) : (idx = @max(idx + 1, stable_end)) {
         const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, async_end, recovery_end, now_end, queue_end);
         const row_top: f32 = if (idx == 0) top_pad else 0;
         const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
+        if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
+        if (initial) continue;
         const i = idx -| hist_off;
-        if (idx == tail) {
-            // Breathing room above the floating composer, inside the scroll range.
-            s.list.updateItemHeight(idx, 20);
-        } else if (s.history_slot and idx == 0) {
-            s.list.updateItemHeight(0, top_pad + @as(f32, if (showHistoryRetry(f)) 44 else 0));
-        } else if (slot_changed or force_estimate) {
-            if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, known + row_top);
-            } else {
-                const est: f32 = if (i < total)
-                    estimateSegmentContentHeight(f, width, i, total)
-                else if (s.show_now and i >= recovery_end and i < now_end)
-                    nowRowHeight(f) + 14
-                else
-                    44;
-                s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
-            }
+        if (idx == tail or (s.history_slot and idx == 0) or slot_changed or force_estimate) {
+            s.list.updateItemHeight(idx, estimates.heightAt(idx));
         } else if (idx == 0 and old_top_pad != top_pad) {
             if (s.row_heights.get(k)) |known| {
                 s.list.updateItemHeight(0, known + top_pad);
@@ -10188,7 +10209,10 @@ fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.
                 }
             }
         }
-        if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
+    }
+    if (initial) {
+        errdefer s.row_keys.clearRetainingCapacity();
+        try s.list.populate(tail + 1, estimates);
     }
     s.row_keys.shrinkRetainingCapacity(tail + 1);
     s.segment_keys_dirty = false;
@@ -11605,6 +11629,43 @@ test "fadeStreamingTail fades crossing bullet dots, code pills, and text as a wh
     try t.expectApproxEqAbs(pill_op, text_op, 0.001);
     // Line 3 is completely faded out while still past the fade band.
     try t.expectEqual(@as(f32, 0.0), scene.items.items[4].i.params[3]);
+}
+
+test "a live turn reuses timer state and label storage as seconds advance" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "timer");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const turn = Segment{ .kind = .turn, .start = 0, .end = 0, .key = 715, .live = true };
+    const Case = struct { width: f32, language: b.app.i18n.Language, reduce_motion: bool };
+    for ([_]Case{
+        .{ .width = 440, .language = .en, .reduce_motion = false },
+        .{ .width = 86, .language = .zh_CN, .reduce_motion = true },
+    }) |case| {
+        const c = try b.C.init(a, null);
+        defer c.deinit();
+        var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+        work.language = case.language;
+        c.scheduler.reduce_motion = case.reduce_motion;
+        var layout_bytes: usize = 0;
+        var controls: usize = 0;
+        for (10..40) |second| {
+            try c.beginFrame(800, 600, 1.25, @floatFromInt(second));
+            try turnLine(&f, turn, rect(8, 8, case.width, 32), "", @intCast(second), 1);
+            try t.expect(c.scene.items.items.len > 1);
+            if (case.reduce_motion) try t.expect(!c.scheduler.frameRequested());
+            _ = try c.finishFrame(false);
+            if (second == 10) {
+                layout_bytes = c.text.layouts.bytes;
+                controls = c.state.count();
+            } else {
+                try t.expectEqual(layout_bytes, c.text.layouts.bytes);
+                try t.expectEqual(controls, c.state.count());
+            }
+        }
+    }
 }
 
 test "hovering turn header shows right-aligned start time and hovering user bubble shows sent time" {

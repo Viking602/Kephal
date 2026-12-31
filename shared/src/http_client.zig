@@ -1243,7 +1243,7 @@ pub fn connect(self: *Client, route: Route, proxy: ?std.Uri, protocol: Protocol)
     const default_port: u16 = if (kind != null) socks5.default_port else if (proxy_tls) 443 else 80;
     const port = if (proxy) |p| p.port orelse default_port else route.port;
     if (proxy != null and host.eql(route.host) and port == route.port) return error.ProxyMisconfigured;
-    const address = route.address orelse Ip.parse(host.bytes, port) catch null;
+    const address = (route.address orelse Ip.parse(host.bytes, port)) catch null;
     const stream = if (address) |ip| try ip.connect(self.io, .{ .mode = .stream }) else try host.connect(self.io, port, .{ .mode = .stream });
     errdefer stream.close(self.io);
     try noDelay(self.io, stream);

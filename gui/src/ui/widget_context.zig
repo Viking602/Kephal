@@ -4,7 +4,7 @@ const std = @import("std");
 const core = @import("core");
 const draw = @import("scene.zig");
 const fonts = @import("text.zig");
-const selection_api = @import("selection.zig");
+const selection_api = core.selection;
 const icons = @import("icon_renderer.zig");
 pub const theme = @import("theme.zig");
 pub const platform = @import("platform");
@@ -1436,7 +1436,7 @@ pub const UiContext = struct {
         if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
         c.cache.tick_fn = if (c.profiler.enabled) &platform.now else null;
         if (c.profiler.enabled) {
-            const freq = if (c.window) |win| win.frequency else 1_000_000_000;
+            const freq = if (c.window) |win| win.frequency else platform.tickFrequency();
             c.profiler.beginFrame(platform.now(), freq);
             c.prof_text_shape_hits0 = c.text.shape_hits;
             c.prof_text_shape_misses0 = c.text.shape_misses;
@@ -1769,23 +1769,19 @@ pub const UiContext = struct {
     pub fn labelWeight(c: *UiContext, r: Rect, text: []const u8, px: f32, weight: FontWeight, color: Color, center: bool) !void {
         return c.labelStyled(r, text, .{ .px = px, .weight = weight, .color = color, .align_x = if (center) .center else .left });
     }
-    fn containsHardBreak(bytes: []const u8) bool {
-        var i: usize = 0;
-        while (i < bytes.len) : (i += 1) {
-            const b = bytes[i];
-            if (b >= 10 and b <= 13) return true;
-            if (b == 0xC2 and i + 1 < bytes.len and bytes[i + 1] == 0x85) return true;
-            if (b == 0xE2 and i + 2 < bytes.len and bytes[i + 1] == 0x80 and (bytes[i + 2] == 0xA8 or bytes[i + 2] == 0xA9)) return true;
-        }
-        return false;
-    }
     pub fn labelStyled(c: *UiContext, r: Rect, text: []const u8, opts: LabelOptions) !void {
-        if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
+        _ = try c.paintLabel(r, text, opts, null);
+    }
+
+    /// Paint once and return the glyph advance in pixels for effects on the emitted glyphs.
+    /// A changing field can replace its previous ellipsized layout by ID.
+    pub fn paintLabel(c: *UiContext, r: Rect, text: []const u8, opts: LabelOptions, field_id: ?u64) !f32 {
+        if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return 0;
         const q = c.pixels(r);
         const single_line = if (opts.ellipsis) text else text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
         const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono, .tnum = opts.tnum };
         const ink = opts.color orelse c.palette.text;
-        if (!containsHardBreak(single_line)) {
+        if (core.utf8.nextLineBreak(single_line, 0) == null) {
             var shaped = try c.text.shapeSingleLine(single_line, spec);
             defer shaped.deinit();
             if (!opts.ellipsis or shaped.width <= q[2] or q[2] <= 0) {
@@ -1799,10 +1795,10 @@ pub const UiContext = struct {
                 defer if (slack < 0) c.scene.popClip() catch unreachable;
                 const top = q[1] + (q[3] - shaped.line_height) / 2;
                 try shaped.emit(c.scene, q[0] + offset, top + shaped.ascent, ink);
-                return;
+                return shaped.width;
             }
         }
-        var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), single_line, spec, q[2], .none, opts.ellipsis);
+        var lines_ref = try c.text.layoutField(c.temp(), field_id, single_line, spec, q[2], .none, opts.ellipsis);
         defer lines_ref.deinit();
         const lines = lines_ref.get();
         const slack = q[2] - lines.metrics.width;
@@ -1814,6 +1810,7 @@ pub const UiContext = struct {
         if (slack < 0) try c.scene.pushClip(q, 0);
         defer if (slack < 0) c.scene.popClip() catch unreachable;
         try lines.emitGlyphs(c.scene, q[0] + offset, q[1] + (q[3] - lines.line_height) / 2, ink);
+        return lines.metrics.width;
     }
     pub fn icon(c: *UiContext, id: icons.IconId, r: Rect, ink: Color) !void {
         try c.icons.drawIcon(c.scene, null, id, r, ink, c.scale);
@@ -2156,6 +2153,34 @@ test "releaseFrameArenas detaches selection and preserves queued input events wi
     try t.expectEqual(@as(usize, 1), c.events.items.len);
 }
 
+test "tabular labels match the layout advance and glyphs at full width and with ellipsis" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(900, 600, 1.25, 1);
+    const opts = LabelOptions{ .px = 12, .weight = .medium, .tnum = true };
+    const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .tnum = true };
+    for ([_][]const u8{ "Working for 1:25", "已工作 55 秒", "Step 1\r\nStep 2" }) |label_text| {
+        for ([_]f32{ 400, 50 }) |width| {
+            const area = rect(15, 10, width, 26);
+            const q = c.pixels(area);
+            const first = c.scene.items.items.len;
+            const advance = try c.paintLabel(area, label_text, opts, 9);
+            const end = c.scene.items.items.len;
+            var expected = try c.text.wrapLines(c.temp(), label_text, spec, q[2], .none, true);
+            defer expected.deinit();
+            try t.expectEqual(expected.metrics.width, advance);
+            try expected.emitGlyphs(c.scene, q[0], q[1] + (q[3] - expected.line_height) / 2, c.palette.text);
+            try t.expect(end > first);
+            try t.expectEqual(end - first, c.scene.items.items.len - end);
+            for (c.scene.items.items[first..end], c.scene.items.items[end..]) |actual, reference| {
+                try t.expectEqual(reference.i, actual.i);
+            }
+        }
+    }
+    _ = try c.finishFrame(false);
+}
+
 test "Island Retained Display List replays stationary items and regions, keeps memory alive, and invalidates on pointer entry" {
     const t = std.testing;
     const c = try UiContext.init(t.allocator, null);
@@ -2167,6 +2192,8 @@ test "Island Retained Display List replays stationary items and regions, keeps m
 
     // Frame 1: cold record.
     try c.beginFrame(800, 600, 1, 1.0);
+    try t.expectEqual(platform.tickFrequency(), c.profiler.tick_freq);
+    try t.expectEqual(std.time.ns_per_s, c.profiler.ticksToNs(platform.tickFrequency()));
     if (!try c.tryReplayIsland(island_id, bounds, 42)) {
         const rec = c.beginIslandRecord(island_id, bounds, 42);
         paint_calls += 1;

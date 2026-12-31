@@ -168,7 +168,7 @@ Downloads use the configured browser download directory. `browser_status` provid
 
 ## Run the tests
 
-From `daemon/` with Zig 0.17.1, point the opt-in integration tests at the bundled engine executable.
+From `daemon/` with the [pinned Zig toolchain](../.zigversion), point the opt-in integration tests at the bundled engine executable.
 
 ```sh
 zig build test -Dtest-filter=browser -Dtest-browser-engine=/absolute/path/to/kephal-browser-engine --test-timeout 90s --summary all

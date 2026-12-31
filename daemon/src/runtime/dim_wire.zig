@@ -180,7 +180,8 @@ pub fn isPlanToolName(name: []const u8) bool {
     var buf: [128]u8 = undefined;
     const t = trim(name);
     if (t.len == 0 or t.len > buf.len) return false;
-    var low: []const u8 = std.ascii.lowerString(&buf, t);
+    std.ascii.lowerString(buf[0..t.len], t);
+    var low: []const u8 = buf[0..t.len];
     if (std.mem.lastIndexOf(u8, low, "__")) |i| {
         if (i + 2 < low.len) low = low[i + 2 ..];
     }
@@ -198,7 +199,8 @@ fn planStepStatus(raw: []const u8) []const u8 {
     var buf: [32]u8 = undefined;
     const t = trim(raw);
     if (t.len > buf.len) return "pending";
-    const low = std.ascii.lowerString(&buf, t);
+    const low = buf[0..t.len];
+    std.ascii.lowerString(low, t);
     const groups = [_]struct { out: []const u8, in: []const []const u8 }{
         .{ .out = "completed", .in = &.{ "completed", "done", "finished", "success" } },
         .{ .out = "inProgress", .in = &.{ "in_progress", "inprogress", "running", "active" } },

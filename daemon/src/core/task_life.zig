@@ -654,7 +654,7 @@ fn applyReviewLocked(d: *Daemon, a: Allocator, ar: Allocator, t: *ObjectMap, run
     }
     if (!eql(decision, "revision_requested")) return error.InvalidArtifact;
 
-    const findings = try std.json.Stringify.valueAlloc(ar, verdict.get("findings") orelse std.json.Value{ .array = std.json.Array.init(ar) }, .{});
+    const findings = try std.json.Stringify.valueAlloc(ar, verdict.get("findings") orelse std.json.Value{ .array = .empty }, .{});
     const hash = workspace.sha256Hex(findings);
     const created = isoSeconds(str(t.*, "CreatedAt")) orelse nowSeconds();
     if (int(t.*, "Attempt") >= max_revision_attempt or eql(&hash, str(t.*, "ReviewSignature")) or nowSeconds() - created > revision_window_s) {
@@ -1295,7 +1295,7 @@ fn verdictJson(ar: Allocator, structured: ?std.json.Value, err_text: *[]const u8
         return null;
     }
     const decision = str(v.object, "decision");
-    const raw_findings = v.object.get("findings") orelse std.json.Value{ .array = std.json.Array.init(ar) };
+    const raw_findings = v.object.get("findings") orelse std.json.Value{ .array = .empty };
     if (raw_findings != .array or raw_findings.array.items.len > max_findings) {
         err_text.* = invalid;
         return null;

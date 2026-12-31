@@ -323,6 +323,7 @@ fi
 
 cp -f "$ICNS_SRC" "$RES_DIR/kephal.icns"
 cp -f "$ROOT/LICENSE" "$RES_DIR/LICENSE"
+cp -f "$ROOT/packaging/licenses/"*.txt "$RES_DIR/"
 
 cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

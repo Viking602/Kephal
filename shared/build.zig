@@ -1,5 +1,12 @@
 const std = @import("std");
 
+/// On x86_64 glibc, Zig 0.18's native linker can leave a copy relocation
+/// for libc's environ pointing at null. PIE reads the live variable via the GOT.
+pub fn linkProcessEnvironment(exe: *std.Build.Step.Compile) void {
+    const target = exe.root_module.resolved_target.?.result;
+    if (target.cpu.arch == .x86_64 and target.isGnuLibC()) exe.pie = true;
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     // The GUI, daemon and browser engine all resolve this package for their target.
