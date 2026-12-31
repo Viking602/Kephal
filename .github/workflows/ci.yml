@@ -183,14 +183,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends libvulkan-dev desktop-file-utils
 
       # Platform tests exercise the tray protocol without a panel or display.
-      - name: GUI unit tests (core / rich / app / platform)
+      - name: GUI unit tests (core / rich / notes / app / platform)
         shell: bash
         run: |
           set -euo pipefail
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
           export KEPHAL_GHOSTTY_VT_LIB
           cd gui
-          ZUI_VULKAN_INCLUDE=/usr/include zig build test-core test-rich test-app test-platform --test-timeout 120s --summary all
+          ZUI_VULKAN_INCLUDE=/usr/include zig build test-core test-rich test-notes test-app test-platform --test-timeout 120s --summary all
 
       - name: Check Kit results and report CPU and allocation measurements
         working-directory: gui

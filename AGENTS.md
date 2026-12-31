@@ -28,7 +28,7 @@ make test                 # Run shared, daemon, browser-engine, installer, and G
 
 - **Targeted tests**:
   - Daemon (with pass/skip counts): `(cd daemon && zig build test --test-timeout 60s --summary all)`
-  - Single GUI module: `(cd gui && zig build test-<mod> -Ddaemon-exe="$(pwd)/../bin/kephal" --search-prefix "$(brew --prefix)")` where `<mod>` is `gpu | core | content | rich | app | platform | workbench | settings | workspace | studio | bot | ui | desktop` (Linux drops `--search-prefix`, Windows uses MSYS2 prefixes).
+  - Single GUI module: `(cd gui && zig build test-<mod> -Ddaemon-exe="$(pwd)/../bin/kephal" --search-prefix "$(brew --prefix)")` where `<mod>` is `gpu | core | content | rich | notes | app | platform | workbench | settings | workspace | studio | bot | ui | desktop` (Linux drops `--search-prefix`, Windows uses MSYS2 prefixes).
   - Single GUI view test: `(cd gui && zig build view-test -Dview-test=src/views/workbench/mod.zig --search-prefix "$(brew --prefix)")`
   - Compare Kit list, filter, Markdown and history costs with `(cd gui && zig build kit-bench -Doptimize=ReleaseFast)`.
   - Live GPU smoke test (macOS/Windows): `make smoke-gui`

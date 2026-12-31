@@ -243,7 +243,21 @@ pub fn build(b: *std.Build) void {
 
     // Preserve the CPU-only test entry points. The standalone core has no
     // Vulkan import, and test-rich also exercises the extracted content models.
-    const core_tests = moduleTestStep(b, "test-core", core_pkg.module("kephal_core"), lib_path, daemon_exe_opt);
+    const headless_core = core_pkg.module("kephal_core");
+    const headless_kit = headless_core.import_table.get("zui_kit").?;
+    // Exercise the same static document adapter in tests and benchmarks
+    // without linking the window, font libraries or graphics backend.
+    const notes = b.createModule(.{
+        .root_source_file = b.path("src/ui/static_markdown.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "zui_kit", .module = headless_kit },
+            .{ .name = "rich", .module = content },
+        },
+    });
+    _ = moduleTestStep(b, "test-notes", notes, null, null);
+    const core_tests = moduleTestStep(b, "test-core", headless_core, lib_path, daemon_exe_opt);
     const rich_tests = moduleTestStep(b, "test-rich", rich_mod, lib_path, daemon_exe_opt);
     const content_tests = moduleTestStep(b, "test-content", content, lib_path, daemon_exe_opt);
     const app_tests = moduleTestStep(b, "test-app", app_ipc_mod, lib_path, daemon_exe_opt);
@@ -480,7 +494,6 @@ pub fn build(b: *std.Build) void {
         desktop_solo.setEnvironmentVariable(key, private_home);
     }
 
-    const bench_core = core_pkg.module("kephal_core");
     const kit_bench = b.addExecutable(.{
         .name = "kephal-kit-bench",
         .root_module = b.createModule(.{
@@ -489,18 +502,10 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "core", .module = bench_core },
-                .{ .name = "notes", .module = b.createModule(.{
-                    .root_source_file = b.path("src/ui/static_markdown.zig"),
-                    .target = target,
-                    .optimize = optimize,
-                    .imports = &.{
-                        .{ .name = "zui_kit", .module = bench_core.import_table.get("zui_kit").? },
-                        .{ .name = "rich", .module = content },
-                    },
-                }) },
+                .{ .name = "core", .module = headless_core },
+                .{ .name = "notes", .module = notes },
                 .{ .name = "content", .module = content },
-                .{ .name = "zui_kit", .module = bench_core.import_table.get("zui_kit").? },
+                .{ .name = "zui_kit", .module = headless_kit },
             },
         }),
     });
