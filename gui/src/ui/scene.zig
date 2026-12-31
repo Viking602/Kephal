@@ -4215,7 +4215,12 @@ pub const Scene = struct {
                     occ_count = 0;
                     continue;
                 }
-                const vis = it.area.intersect(s.clipBounds(it.clip));
+                // Until the first opaque fill, glyphs and other non-fills
+                // can neither hide another item nor be occluded.
+                const fill = it.classes == 2 or it.classes == 4;
+                if (!fill and occ_count == 0) continue;
+                const clip_box = s.clipBounds(it.clip);
+                const vis = it.area.intersect(clip_box);
                 if (!vis.empty() and occ_count > 0) {
                     for (occluders[0..occ_count]) |occ| {
                         if (std.meta.eql(occ.intersect(vis), vis)) {
@@ -4224,8 +4229,8 @@ pub const Scene = struct {
                         }
                     }
                 }
-                if (!occluded[rev] and occ_count < occluders.len) {
-                    if (s.itemOpaqueCore(it, s.clipBounds(it.clip))) |core| {
+                if (fill and !occluded[rev] and occ_count < occluders.len) {
+                    if (s.itemOpaqueCore(it, clip_box)) |core| {
                         occluders[occ_count] = core;
                         occ_count += 1;
                     }
@@ -4236,7 +4241,8 @@ pub const Scene = struct {
         var prev_hollow = false;
         for (0..item_count) |item_idx| {
             if (occluded[item_idx]) continue;
-            const it = if (scroll_items) |src| src.at(items, item_idx) else items[item_idx];
+            const shifted = if (scroll_items) |src| src.at(items, item_idx) else undefined;
+            const it = if (scroll_items != null) &shifted else &items[item_idx];
             if (damage) |areas| {
                 if (it.area.intersect(enclosing).empty()) continue;
                 for (areas) |area| {
@@ -4338,7 +4344,7 @@ pub const Scene = struct {
                 b.scissor = b.scissor.intersect(b.bounds);
             }
             if (b.scissor.intersect(b.bounds).empty() or (cached and it.uniform_blur)) continue;
-            if (s.isOpaqueBlendNone(&it, i, &b)) b.flags |= 4;
+            if (s.isOpaqueBlendNone(it, i, &b)) b.flags |= 4;
             used += 1;
             if (it.stops_len > 0) {
                 i.color2 = .{ number(stops.items.len), number(it.stops_len), 0, 0 };
@@ -4359,7 +4365,7 @@ pub const Scene = struct {
                     try uniforms.append(a, s.waves.items[it.wave]);
                     b.shader_textures = .{ it.textures[0], it.textures[1], 0, 0 };
                 } else {
-                    const bk = if (screen_backdrop) |sbk| sbk.bk else backdrop(sampleRect(&it), b.scissor, it.blur);
+                    const bk = if (screen_backdrop) |sbk| sbk.bk else backdrop(sampleRect(it), b.scissor, it.blur);
                     if (it.effect == 1) i.resolveGlass(&bk);
                     if (cached) if (it.region_slot) |slot| {
                         b.flags |= gpu.retained_sample;
@@ -4382,7 +4388,7 @@ pub const Scene = struct {
                 }
             }
             const cur_hollow = blk: {
-                const hc = hollowCenter(&it);
+                const hc = hollowCenter(it);
                 break :blk !hc.empty() and areaSize(hc.intersect(b.scissor)) >= 20_000;
             };
             if (batches.items.len > 0 and b.effect_id == 0) {
@@ -5320,6 +5326,30 @@ test "rounded rows scroll through straight pane edges without rebuilding masks" 
         if (i < 5) try t.expectEqual(0, r.resources.canvases.count());
         try expectWholePixels(&s, r, reference);
     }
+}
+
+test "only glyphs fully covered by a later opaque fill are culled" {
+    const t = std.testing;
+    const r = try R.open(null, 320, 200, 1);
+    defer r.close();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var s = Scene.init(t.allocator, 320, 200, @splat(0));
+    defer s.deinit();
+    const uv: Vec4 = .{ 0, 0, 1, 1 };
+    const edge: Rect = .{ 15, 48, 14, 20 };
+    const cover: Rect = .{ 20, 16, 270, 168 };
+    const front: Rect = .{ 52, 48, 14, 20 };
+    try s.glyph(.{ 32, 48, 14, 20 }, uv, @splat(1), false);
+    try s.glyph(edge, uv, @splat(1), false);
+    try s.box(cover, 0, @splat(1));
+    try s.glyph(front, uv, @splat(1), true);
+    const list = try s.compile(r, arena.allocator(), s.items.items, true, null);
+    try t.expectEqual(3, list.instance_count);
+    const out: [*]align(1) const gpu.Instance = @ptrCast(list.instances.?);
+    try t.expectEqual(edge, out[0].rect);
+    try t.expectEqual(cover, out[1].rect);
+    try t.expectEqual(front, out[2].rect);
 }
 
 test "translated hairlines move their fill and gradient together while strokes keep local coverage" {
