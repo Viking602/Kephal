@@ -116,6 +116,11 @@ test "tweens sample their easing and converge at the exact endpoint" {
     try near(@as(f64, 0.875), curve.sample(0.125), 1e-9);
     try near(@as(f64, 0.125), motion.cubicBezier(1, 0, 1, 0).sample(0.875), 1e-9);
     try near(@as(f64, 1e-4), motion.cubicBezier(0, 1.0 / 3.0, 0, 2.0 / 3.0).sample(1e-12), 1e-12);
+    // With opposing x handles, x(0.505) = 0.5000005 even though the
+    // vertical position has already advanced almost 0.75%.
+    const flat = motion.cubicBezier(1, 0, 0, 1);
+    try near(@as(f64, 0.50749975), flat.sample(0.5000005), 1e-10);
+    try near(@as(f64, 0.49250025), flat.sample(0.4999995), 1e-10);
     try expect(motion.Easing.sample(.easeOutBack, 0.8) > 1);
     try equal(@as(f64, 0), curve.sample(-1));
     try equal(@as(f64, 1), curve.sample(3));

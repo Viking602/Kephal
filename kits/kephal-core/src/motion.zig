@@ -140,16 +140,20 @@ pub fn cubicBezier(x1: f64, y1: f64, x2: f64, y2: f64) Easing {
 fn bezierAtProgress(curve: Bezier, x: f64) f64 {
     const x1 = std.math.clamp(curve.x1, 0, 1);
     const x2 = std.math.clamp(curve.x2, 0, 1);
-    // At a triple root the x tolerance of an iterative solver loses
-    // precision near the endpoint. These two cases have exact inverses.
-    if (x1 == x2 and (x1 == 0 or x1 == 1)) {
-        const t = if (x1 == 0) std.math.cbrt(x) else 1 - std.math.cbrt(1 - x);
-        const u = 1 - t;
-        return 3 * u * t * (u * curve.y1 + t * curve.y2) + t * t * t;
-    }
-    return zui.sample(.{ .cubic = .{
-        @floatCast(x1), @floatCast(curve.y1), @floatCast(x2), @floatCast(curve.y2),
-    } }, 1, x, 0, 1, 0).value;
+    // At a triple root a small x error can mean a large error in time.
+    // The two endpoints and the flat midpoint have exact inverses.
+    const t = if (x1 == 0 and x2 == 0)
+        std.math.cbrt(x)
+    else if (x1 == 1 and x2 == 1)
+        1 - std.math.cbrt(1 - x)
+    else if (x1 == 1 and x2 == 0)
+        (1 + std.math.cbrt(2 * x - 1)) / 2
+    else
+        return zui.sample(.{ .cubic = .{
+            @floatCast(x1), @floatCast(curve.y1), @floatCast(x2), @floatCast(curve.y2),
+        } }, 1, x, 0, 1, 0).value;
+    const u = 1 - t;
+    return 3 * u * t * (u * curve.y1 + t * curve.y2) + t * t * t;
 }
 
 pub const Tween = struct {

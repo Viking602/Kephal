@@ -39,7 +39,21 @@ fn ranges(io: std.Io) !void {
     try list.setItemCount(rows);
     // Run the same non-boundary intervals for all three implementations.
     const runs = 50_000;
-    var reference: u64 = 0;
+    // The timed loops visit i + pass. Check each distinct interval up
+    // front, including both endpoints, so opposite errors cannot cancel.
+    for (0..runs + samples - 1) |i| {
+        const first = (i * 7919) % (rows - 32);
+        const last = first + 31;
+        const y: f32 = @floatFromInt(first * 24 + 1);
+        list.scrollTo(y);
+        const measured = list.visibleRange(720, 0);
+        const cached = cache.visible(y, y + 720);
+        const fixed = core.virtual_list.fixedRange(rows, 24, y, y + 720, 0, 0);
+        if (measured.first != first or measured.last != last or cached[0] != first or
+            cached[1] != last or fixed.first != first or fixed.last != last)
+            return error.DifferentVisibleRows;
+    }
+
     inline for (.{ "VirtualList", "HeightCache", "list.visible" }, 0..) |label, mode| {
         var elapsed: [samples]i96 = undefined;
         var sum: u64 = 0;
@@ -67,7 +81,6 @@ fn ranges(io: std.Io) !void {
             std.mem.doNotOptimizeAway(&sum);
             sample.* = now(io) - start;
         }
-        if (mode == 0) reference = sum else if (sum != reference) return error.DifferentVisibleRows;
         report("100k rows / " ++ label, &elapsed, runs);
     }
 }

@@ -25,7 +25,7 @@ pub const Query = struct {
                 if (scalar.cp >= 128 and needsCaseMapping(scalar.cp)) {
                     // Case mapping can change UTF-8 length or depend on context.
                     // Delegate the entire label in that case.
-                    q.folded = try unicode.lower(arena, text);
+                    q.folded = try foldAlloc(arena, text);
                     return q;
                 }
                 remaining = remaining[scalar.len..];
@@ -57,20 +57,37 @@ fn needsCaseMapping(cp: u21) bool {
     return false;
 }
 
+// Kit applies the contextual lowercase rule for Greek sigma. Substring
+// search has no word-boundary context, so both forms share a search key.
+fn unifySigma(lower: []u8) Str {
+    var rest = lower;
+    while (std.mem.find(u8, rest, "ς")) |i| {
+        @memcpy(rest[i..][0.."σ".len], "σ");
+        rest = rest[i + "σ".len ..];
+    }
+    return lower;
+}
+
+fn foldAlloc(arena: Allocator, text: Str) Allocator.Error!Str {
+    const lower = try unicode.lower(arena, text);
+    if (std.mem.find(u8, lower, "ς") == null) return lower;
+    return unifySigma(try arena.dupe(u8, lower));
+}
+
 fn matchesFolded(terms: Str, label: Str) bool {
     if (label.len == 0) return false;
     var bytes: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&bytes);
     unicode.writeLowercase(&writer, label) catch |err| switch (err) {
-        error.InvalidUtf8 => return false,
+        error.InvalidUtf8 => return unicode.allWords(terms, label),
         error.WriteFailed => {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
-            const lower = unicode.lower(arena.allocator(), label) catch return false;
+            const lower = foldAlloc(arena.allocator(), label) catch return false;
             return unicode.allWords(terms, lower);
         },
     };
-    return unicode.allWords(terms, writer.buffered());
+    return unicode.allWords(terms, unifySigma(writer.buffered()));
 }
 
 /// Literal matches also serve protocol diagnostics and provider IDs. Never
@@ -166,4 +183,21 @@ test "single ASCII terms are borrowed, including the empty filter" {
     try std.testing.expect(!q.matches("code"));
     try std.testing.expect(q.matchesLiteral("tools/codex.exe"));
     try std.testing.expect((try Query.init(std.testing.failing_allocator, "")).matches(""));
+}
+
+test "display filters match Greek sigma at word boundaries without changing literal search" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sigma = try Query.init(a, "Σ");
+    try std.testing.expect(sigma.matches("AΣ"));
+    try std.testing.expect(sigma.matches("ΣA"));
+    try std.testing.expect(sigma.matches("Ας"));
+    try std.testing.expect(!sigma.matchesLiteral("Ας"));
+    try std.testing.expect((try Query.init(a, "ος CODE")).matches("Code ΟΣΑ"));
+    const title = try a.alloc(u8, 1024);
+    @memset(title, 'a');
+    @memcpy(title[title.len - "Σ".len ..], "Σ");
+    try std.testing.expect(sigma.matches(title));
+    try std.testing.expect(!(try Query.init(a, "Ω")).matches(title));
 }
