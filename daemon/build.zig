@@ -1,6 +1,10 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    // Zig 0.18 snapshots the whole environment on setEnvironmentVariable.
+    // Refresh TMPDIR and PATH per invocation, keeping compiled artifacts cached.
+    b.graph.poisonCache();
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const os_tag = target.result.os.tag;

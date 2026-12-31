@@ -43,6 +43,10 @@ fn moduleTestStep(
 }
 
 pub fn build(b: *std.Build) void {
+    // Zig 0.18 caches the SDK and library paths plus the test environment.
+    // Reconfigure for the current host while reusing compiled artifacts.
+    b.graph.poisonCache();
+
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const fast_build = b.option(
