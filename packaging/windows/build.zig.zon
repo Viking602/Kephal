@@ -5,7 +5,7 @@
     .fingerprint = 0xc2eec5f4abe4d41,
     .dependencies = .{
         .rc = .{
-            .url = "git+https://codeberg.org/ziglang/rc#f71a274b4848f9dac14fe70489796bfe1c9af8a4",
+            .url = "https://codeberg.org/ziglang/rc/archive/f71a274b4848f9dac14fe70489796bfe1c9af8a4.tar.gz",
             .hash = "rc-2.0.0-dev.4-rMftL4KFAADVd8T9Rkg0bf-Q6VwJ2L4vyBUMscWFl2ae",
         },
     },
