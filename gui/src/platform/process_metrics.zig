@@ -1409,6 +1409,28 @@ test "Windows legacy counters only contribute to a full working set snapshot" {
     try t.expect(missing.bytes(.private_working_set) == null);
 }
 
+test "macOS GPU metadata is optional and the snapshot owns a reported device name" {
+    const t = std.testing;
+    var gpu = std.mem.zeroes(MacGpuDeviceInfo);
+    gpu.utilization_pct = -1;
+    var missing = try macSnapshot(t.allocator, &.{}, gpu, 1, null);
+    defer missing.deinit(t.allocator);
+    try t.expectEqualStrings("", missing.device_gpu_name);
+    try t.expect(missing.device_gpu_percent == null);
+    try t.expectEqual(0, missing.device_gpu_mem_bytes);
+
+    const model = "Apple GPU";
+    @memcpy(gpu.name[0..model.len], model);
+    gpu.utilization_pct = 0;
+    gpu.in_use_mem_bytes = 64 << 20;
+    var idle = try macSnapshot(t.allocator, &.{}, gpu, 1, null);
+    defer idle.deinit(t.allocator);
+    @memset(&gpu.name, 0);
+    try t.expectEqualStrings(model, idle.device_gpu_name);
+    try t.expectEqual(@as(?f32, 0), idle.device_gpu_percent);
+    try t.expectEqual(64 << 20, idle.device_gpu_mem_bytes);
+}
+
 test "Sampler collects live self process memory and computes CPU delta without leaking" {
     const a = std.testing.allocator;
     var sampler: Sampler = .{};
@@ -1442,9 +1464,9 @@ test "Sampler collects live self process memory and computes CPU delta without l
     }
     try std.testing.expect(found_self);
     try std.testing.expectEqual(total, first.total_memory_bytes.?);
-    if (builtin.os.tag == .macos) {
-        try std.testing.expect(first.device_gpu_name.len > 0);
-    }
+    // IOAccelerator may expose no model on a virtual Mac. Its absence
+    // must not suppress process memory or CPU sampling.
+    if (builtin.os.tag == .macos) try std.testing.expect(std.unicode.utf8ValidateSlice(first.device_gpu_name));
 
     // Do a brief burst of work so delta sample measures finite non-negative CPU%.
     var acc: u64 = 0;
@@ -1458,6 +1480,9 @@ test "Sampler collects live self process memory and computes CPU delta without l
     defer second.deinit(a);
     try std.testing.expect(second.has_rate_delta);
     try std.testing.expect(second.total_cpu_percent >= 0 and second.total_cpu_percent <= 100.0);
+    if (builtin.os.tag == .macos) {
+        try std.testing.expectEqualStrings(first.device_gpu_name, second.device_gpu_name);
+    }
     if (builtin.os.tag == .windows and first.device_gpu_name.len > 0) {
         try std.testing.expectEqualStrings(first.device_gpu_name, second.device_gpu_name);
         try std.testing.expect(second.device_gpu_percent != null);
