@@ -12,6 +12,8 @@ const p = app.protocol;
 const Counter = struct {
     bytes: usize = 0,
     peak: usize = 0,
+    allocations: usize = 0,
+    requested: u64 = 0,
     const parent = std.heap.c_allocator;
     const Alignment = std.mem.Alignment;
 
@@ -20,6 +22,8 @@ const Counter = struct {
     }
     fn record(ctx: *anyopaque, old: usize, new: usize) void {
         const c: *Counter = @ptrCast(@alignCast(ctx));
+        if (old == 0) c.allocations += 1;
+        c.requested += new -| old;
         c.bytes = c.bytes - old + new;
         c.peak = @max(c.peak, c.bytes);
     }
@@ -340,12 +344,52 @@ fn sampleProcess(sampler: *metrics.Sampler) !u64 {
 }
 
 fn runningWorkbench(c: *Counter) !void {
-    return toolFrames(c, .switches);
+    return toolFrames(c, .switches, null);
 }
 
 const ToolWorkload = enum { switches, soak, stream };
 
-fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
+// Replay the open tool with either a new header or a new sequence on every
+// line. Time beginFrame through finishFrame after snapshot adoption.
+const PreviewProfile = struct {
+    const frames = 1200;
+    const warmup = 176;
+    const Pattern = enum { header, lines };
+    io: std.Io,
+    pattern: Pattern,
+    times: [frames - warmup]u64 = undefined,
+    digest: std.hash.Wyhash = std.hash.Wyhash.init(0),
+
+    fn updateLines(output: []u8, frame: usize) !void {
+        const line = "test case 000000 was completed successfully with all tests passing: ok\n";
+        var pos: usize = 0;
+        while (pos < output.len) : (pos += line.len) {
+            const n = @min(output.len - pos, line.len);
+            if (frame == 1) @memcpy(output[pos..][0..n], line[0..n]);
+            if (n >= 16) _ = try std.fmt.bufPrint(output[pos + 10 ..][0..6], "{d:0>6}", .{frame + 10 + pos / line.len});
+        }
+    }
+
+    fn capture(self: *PreviewProfile, ctx: *ui.widgets.UiContext, i: usize) void {
+        if (i != 1 and i % 300 != 0) return;
+        for (ctx.scene.items.items) |*item| {
+            inline for (.{ "i", "clip", "flags", "classes", "area" }) |field| {
+                self.digest.update(std.mem.asBytes(&@field(item, field)));
+            }
+        }
+    }
+
+    fn reportFrames(self: *PreviewProfile, c: *const Counter, retained: usize) void {
+        std.mem.sort(u64, &self.times, {}, std.sort.asc(u64));
+        std.debug.print("Preview {s} | p50 {d} ns, p95 {d} ns, {d} allocations, {d} requested bytes, {d} live bytes, draw hash {d}\n", .{
+            @tagName(self.pattern), self.times[self.times.len / 2], self.times[self.times.len * 95 / 100],
+            c.allocations,          c.requested,                    retained,
+            self.digest.final(),
+        });
+    }
+};
+
+fn toolFrames(c: *Counter, comptime workload: ToolWorkload, profile: ?*PreviewProfile) !void {
     const soak = workload != .switches;
     const a = c.allocator();
     const renderer: ?*gpu.Renderer = if (soak) try gpu.Renderer.open(null, 1600, 1000, 1.25) else null;
@@ -384,12 +428,16 @@ fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
         try store.applySnapshot(try p.parse(p.Snapshot, a, snap), tid);
         const frames: usize = switch (workload) {
             .soak => 51_200,
-            .stream => 8_192,
+            .stream => if (profile != null) PreviewProfile.frames else 8_192,
             .switches => if (session == 0) 1024 else 8,
         };
         for (1..frames + 1) |i| {
             sequence += 1;
-            _ = try std.fmt.bufPrint(&output, "test {d:0>5} ", .{sequence});
+            if (profile != null and profile.?.pattern == .lines) {
+                try PreviewProfile.updateLines(&output, i);
+            } else {
+                _ = try std.fmt.bufPrint(&output, "test {d:0>5} ", .{sequence});
+            }
             const update = try std.json.Stringify.valueAlloc(a, .{.{
                 .ID = "command",
                 .Seq = 2,
@@ -408,9 +456,14 @@ fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
                 .timeline_delta = true,
                 .cutoff_seq = sequence,
             }, tid);
+            const start = if (profile) |pr| std.Io.Clock.awake.now(pr.io).nanoseconds else 0;
             try ctx.beginFrame(1600, 1000, 1.25, @as(f64, @floatFromInt(sequence)) / 30);
             _ = try wb.paintChecked(ctx, &work, &store, ctx.viewport);
+            if (profile) |pr| pr.capture(ctx, i);
             _ = try ctx.finishFrame(false);
+            if (profile) |pr| {
+                if (i > PreviewProfile.warmup) pr.times[i - PreviewProfile.warmup - 1] = @intCast(std.Io.Clock.awake.now(pr.io).nanoseconds - start);
+            }
             if (store.timeline.len != 3 or !std.mem.eql(u8, store.timeline[1].RunID, tid) or
                 !std.mem.eql(u8, store.timeline[1].OutputTail, &output) or work.timeline.rows_painted == 0)
                 return error.IncorrectLiveFrame;
@@ -440,6 +493,7 @@ fn toolFrames(c: *Counter, comptime workload: ToolWorkload) !void {
                 });
             }
         }
+        if (profile) |pr| pr.reportFrames(c, live(c) - snap.len);
         if (soak) return;
         if (session == 0) report("Workbench, after 1024 tool frames", live(c) - snap.len);
     }
@@ -693,9 +747,17 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[1], "gpu")) {
             try scroll4K(&c);
         } else if (std.mem.eql(u8, args[1], "soak")) {
-            try toolFrames(&c, .soak);
+            try toolFrames(&c, .soak, null);
         } else if (std.mem.eql(u8, args[1], "stream")) {
-            try toolFrames(&c, .stream);
+            try toolFrames(&c, .stream, null);
+        } else if (std.mem.eql(u8, args[1], "preview")) {
+            for ([_]PreviewProfile.Pattern{ .header, .lines }) |pattern| {
+                var profile = PreviewProfile{ .io = init.io, .pattern = pattern };
+                c = .{};
+                try toolFrames(&c, .stream, &profile);
+                if (live(&c) != 0) return error.AllocationLeak;
+            }
+            return;
         } else return error.InvalidArgument;
         if (live(&c) != 0) return error.AllocationLeak;
         return;
