@@ -210,9 +210,14 @@ pub fn isBase64ImageBlob(s: []const u8) bool {
 }
 
 /// Replace any large embedded base64 image strings in raw JSON/text so preview & original views
-/// never stall wrapping megabytes of base64 characters.
+/// never stall wrapping megabytes of base64 characters. Pass a frame arena.
+/// The result borrows either the input or storage from that arena.
 pub fn redactBase64Images(a: A, raw: []const u8) ![]const u8 {
-    if (raw.len < 96) return raw;
+    // Only quoted payloads can be replaced below. Plain tool output can
+    // skip the four full image marker searches, even for a very long line.
+    const min_blob = 96;
+    if (raw.len <= min_blob) return raw;
+    const first = std.mem.findScalar(u8, raw[0 .. raw.len - min_blob], '"') orelse return raw;
     if (std.mem.indexOf(u8, raw, "iVBORw0KGgo") == null and
         std.mem.indexOf(u8, raw, "data:image/") == null and
         std.mem.indexOf(u8, raw, "\"/9j/") == null and
@@ -221,7 +226,7 @@ pub fn redactBase64Images(a: A, raw: []const u8) ![]const u8 {
         return raw;
     }
     var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
+    var i = first;
     var copied: usize = 0;
     while (i < raw.len) {
         if (raw[i] == '"') {
@@ -239,7 +244,7 @@ pub fn redactBase64Images(a: A, raw: []const u8) ![]const u8 {
             if (j > i + 1) {
                 const closed = j < raw.len;
                 const inner = raw[i + 1 .. j];
-                if (inner.len >= 96 and isBase64ImageBlob(inner)) {
+                if (inner.len >= min_blob and isBase64ImageBlob(inner)) {
                     try out.appendSlice(a, raw[copied .. i + 1]);
                     const kb = (inner.len * 3 / 4) / 1024;
                     if (!closed) {
@@ -1887,6 +1892,19 @@ test "all built-in kephal_computer, kephal_browser, kephal MCP and runtime tools
         try testing.expect(!b.same(res.verb_zh, res.verb_en));
         try testing.expect(std.mem.indexOfScalar(u8, res.verb_en, '_') == null);
     }
+}
+
+test "tool previews skip plain text and still redact a truncated image at the last possible quote" {
+    const t = std.testing;
+    const prefix = "plain stdout with 你好, before an image fragment\n";
+    const png = "iVBORw0KGgo" ++ @as([85]u8, @splat('A'));
+    try t.expectEqual(96, png.len);
+    const plain = prefix ++ png;
+    try t.expectEqualStrings(plain, try redactBase64Images(t.failing_allocator, plain));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try redactBase64Images(arena.allocator(), prefix ++ "\"" ++ png);
+    try t.expectEqualStrings(prefix ++ "\"<truncated image base64 omitted>", result);
 }
 
 test "outputPreview and redactBase64Images never leak giant base64 image payloads" {
