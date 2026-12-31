@@ -89,10 +89,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Set up Wine for Windows installer verification
         run: bash .github/scripts/prepare-wine.sh
@@ -136,10 +133,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Install Linux GUI & packaging dependencies
         run: |
@@ -232,9 +226,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Check ARM64 host
         run: test "$(uname -m)" = arm64
@@ -444,10 +436,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
+      - uses: ./.github/actions/setup-zig
 
       - name: Install Linux GUI & packaging dependencies
         run: |

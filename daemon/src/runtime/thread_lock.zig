@@ -102,7 +102,7 @@ pub fn currentPid() u64 {
 
 /// Spawn option for runtime children. On POSIX the child leads a new process
 /// group whose id is its pid, so terminateChild reaches every descendant.
-pub const child_pgid: ?std.posix.pid_t = if (builtin.os.tag == .windows) null else 0;
+pub const child_pgid: ?std.process.Child.Id = if (builtin.os.tag == .windows) null else 0;
 
 /// Terminate a spawned runtime child and its descendants.
 /// POSIX: signal the process group of a child spawned with child_pgid, and fall

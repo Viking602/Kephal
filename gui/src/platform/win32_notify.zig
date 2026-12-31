@@ -1443,7 +1443,7 @@ pub fn setNotificationHandlers(
 pub fn registerNotificationIcon(rgba: []const u8, width: u32, height: u32) void {
     const expected: usize = @as(usize, width) * @as(usize, height) * 4;
     if (width == 0 or height == 0 or rgba.len < expected) return;
-    const h = std.hash.Wyhash.hash(@as(u64, width) << 32 | height, rgba[0..expected]);
+    const h = std.hash.Wyhash.hash((@as(u64, width) << 32) | height, rgba[0..expected]);
     queue_mu.lock();
     const same = (last_icon_hash == h and h != 0);
     if (!same) last_icon_hash = h;

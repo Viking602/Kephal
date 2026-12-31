@@ -56,7 +56,7 @@ fn appleGit(a: A) !Str {
         .stderr_limit = .limited(4096),
     });
     const exe = std.mem.trimEnd(u8, result.stdout, "\n\r");
-    if (!result.term.success() or !std.fs.path.isAbsolute(exe) or !std.mem.endsWith(u8, exe, "/bin/git")) return "git";
+    if (!result.term.eql(.success) or !std.fs.path.isAbsolute(exe) or !std.mem.endsWith(u8, exe, "/bin/git")) return "git";
     return exe;
 }
 

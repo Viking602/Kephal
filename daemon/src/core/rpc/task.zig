@@ -280,7 +280,8 @@ pub fn visible(name: []const u8) bool {
     var buf: [256]u8 = undefined;
     while (it.next()) |part_raw| {
         if (part_raw.len > buf.len) continue;
-        const p = std.ascii.lowerString(&buf, part_raw);
+        const p = buf[0..part_raw.len];
+        std.ascii.lowerString(p, part_raw);
         const hidden = [_][]const u8{ ".git", ".ssh", ".aws", ".gnupg", "node_modules", ".next", "dist", "coverage", "__pycache__" };
         for (hidden) |h| if (std.mem.eql(u8, p, h)) return false;
         if (std.mem.eql(u8, p, ".env") or (std.mem.startsWith(u8, p, ".env.") and !std.mem.eql(u8, p, ".env.example") and !std.mem.eql(u8, p, ".env.sample"))) return false;

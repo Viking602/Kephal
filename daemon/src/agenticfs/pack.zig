@@ -81,7 +81,7 @@ pub const Plan = struct {
             child.stdin = null;
         }
         for (children[0..started]) |*child| {
-            if (!(try child.wait(io())).success()) return error.AgenticGitFailed;
+            if (!(try child.wait(io())).eql(.success)) return error.AgenticGitFailed;
         }
     }
 };

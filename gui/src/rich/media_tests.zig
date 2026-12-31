@@ -311,7 +311,7 @@ fn makeJpegSize(storage: []u8, width: u16, height: u16) ![]const u8 {
     // Two zero bits per 8x8 block (zero DC delta and EOB).
     const blocks = ((@as(usize, width) + 7) / 8) * ((@as(usize, height) + 7) / 8);
     try w.splatByteAll(0, blocks / 4);
-    if (blocks % 4 != 0) try w.writeByte(@as(u8, 0xff) >> @intCast(blocks % 4 * 2));
+    if (blocks % 4 != 0) try w.writeByte(@as(u8, 0xff) >> @intCast((blocks % 4) * 2));
     try w.writeAll(&.{ 0xff, 0xd9 });
     return w.buffered();
 }

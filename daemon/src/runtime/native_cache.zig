@@ -331,7 +331,7 @@ fn scanSize(a: Allocator, root: []const u8, pass: ?Pass) ?i64 {
     var dir = std.Io.Dir.cwd().openDir(io(), root, .{ .iterate = true }) catch return 0;
     defer dir.close(io());
     var w = dir.walk(a) catch return 0;
-    defer w.deinit();
+    defer w.deinit(io());
     var total: i64 = 0;
     var count: usize = 0;
     while (w.next(io()) catch null) |e| {
@@ -361,7 +361,7 @@ fn reclaimWalk(a: Allocator, root: []const u8, ctx: anytype, comptime matchFn: f
     var dir = std.Io.Dir.cwd().openDir(io(), root, .{ .iterate = true }) catch return 0;
     defer dir.close(io());
     var w = dir.walk(a) catch return 0;
-    defer w.deinit();
+    defer w.deinit(io());
     var hits: std.ArrayList(struct { path: []u8, dir: bool }) = .empty;
     defer {
         for (hits.items) |h| a.free(h.path);

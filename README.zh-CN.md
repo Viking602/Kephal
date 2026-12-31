@@ -10,7 +10,7 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
-  <img src="https://img.shields.io/badge/Zig-0.17.1-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.17.1">
+  <img src="https://img.shields.io/badge/Zig-0.18--dev-F7A41D.svg?logo=zig&logoColor=white" alt="Zig 0.18-dev">
   <img src="https://img.shields.io/badge/Windows-0078D4.svg?logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZmZmZiI%2BPHBhdGggZD0iTTIgMmg5LjN2OS4zSDJWMnptMTAuNyAwSDIydjkuM2gtOS4zVjJ6TTIgMTIuN2g5LjNWMjJIMnYtOS4zem0xMC43IDBIMjJWMjJoLTkuM3YtOS4zeiIvPjwvc3ZnPg%3D%3D" alt="Windows">
   <img src="https://img.shields.io/badge/macOS-2B2B2B.svg?logo=apple&logoColor=white" alt="macOS">
   <img src="https://img.shields.io/badge/Linux-3B4252.svg?logo=linux&logoColor=FCC624" alt="Linux">
@@ -79,7 +79,7 @@ PR 和 `main` 常规 CI 优先申请 GitHub 托管的 `macos-15`，推送到 `ma
 
 ### 环境要求
 
-- **Zig 0.17.1**
+- **Zig `0.18.0-dev.2038+a539e62dd`** — 请使用 [仓库锁定的 Zig 版本](.zigversion)。首次构建 GUI 时，Zig 会按包清单中的地址和哈希下载 ZUI 0.1.7、ZUI Kit 0.1.4 和构建工具。
 - **GUI 构建依赖** — 三个平台均需 FreeType 和 HarfBuzz（Windows 使用 MSYS2）。Linux 还需要 fontconfig、Vulkan 头文件及加载器。NixOS 上请在 `nix develop` 中执行构建命令。
 - **Git**
 - 至少安装并登录一个受支持的 Agent CLI（Codex、Claude Code、AGY、Pi、DimAgent 或 OpenCode）
@@ -283,12 +283,13 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── net/                 # HTTP、SSE、WebSocket 业务适配与代理检测
 │   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
 │   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
+├── kits/kephal-core/        # 布局、虚拟列表、动效、编辑器、跨块选择与浮层定位
+├── kits/kephal-content/     # 流式 Markdown、HTML、语法高亮与 Diff 模型
 ├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS 为 AppKit + Core Animation，Linux 为 Vulkan 1.3）
 │   ├── gpu/                 # Direct3D 11、Core Animation 与 Vulkan 1.3 渲染器、着色器、滚动缓存与 GPU 资源管理
 │   ├── ui/                  # Atelier Liquid Glass 控件、主题、Kubai 动态图标、文本排版与场景编译
 │   ├── views/               # workbench、workspace、studio（看板与 DAG 画布）与设置页
-│   ├── core/                # 布局引擎、几何、动效弹簧与虚拟列表
-│   ├── rich/                # Kubai 图标、纯 Zig SVG 渲染器、Markdown、语法高亮、图像与 `libghostty-vt` 终端
+│   ├── rich/                # 内容包入口、Kubai 图标、SVG、图像与 `libghostty-vt` 终端
 │   ├── app/                 # Daemon IPC 客户端、协议类型、偏好设置与异步工作线程
 │   ├── desktop/             # 窗口壳层、动作分发、原生文件监听器（`fs_watch`）、壁纸与通知
 │   └── platform/            # Windows（Win32 + WinRT Toast）、macOS 与 Linux（Wayland）后端
@@ -309,12 +310,14 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 ```bash
 make build          # 本地快速混合构建到 bin/（支持单独执行 build-daemon、build-gui、build-browser-engine、build-installer）
 make build-release  # 完整 LLVM -O3 ReleaseFast 发布构建到 bin/
+make test-kits      # 独立运行核心包与内容包测试
 make test           # 全部测试套件（支持单独执行 test-shared、test-daemon、test-browser-engine、test-installer、test-gui）
 ```
 
 设置 `KEPHAL_VERSION=<semver>`（或在精确 git tag 上构建）即可写入发布版本号；单个组件可使用 `zig build -Dversion=<semver>`。
 
 更多工程文档：
+- [ZUI 接入范围与 Kephal 独立包](docs/zui-integration.zh-CN.md)
 - [Atelier UI 设计语言与工程规范（`design.md`）](design.md)
 - [IPC 与线协议契约（`protocol/README.md`）](protocol/README.md)
 - [无头 DAG 编排规范（`docs/headless-dag-orchestration.md`）](docs/headless-dag-orchestration.md)

@@ -174,8 +174,8 @@ pub const Manager = struct {
     /// Serializes refreshes and token writes (single-use refresh tokens).
     refresh_mu: std.Io.Mutex = .init,
     store_path: []u8,
-    tokens: std.StringArrayHashMapUnmanaged(Token) = .empty,
-    jobs: std.StringArrayHashMapUnmanaged(*Job) = .empty,
+    tokens: std.array_hash_map.String(Token) = .empty,
+    jobs: std.array_hash_map.String(*Job) = .empty,
     next_job_id: u64 = 0,
     /// Lower bound of the poll interval. Tests lower it.
     min_poll_ms: i64 = 1000,
@@ -772,7 +772,7 @@ pub const Manager = struct {
 
 /// One manager per data dir for the process lifetime. Poll threads hold it, so it is never freed.
 var g_mu: std.Io.Mutex = .init;
-var g_managers: std.StringArrayHashMapUnmanaged(*Manager) = .empty;
+var g_managers: std.array_hash_map.String(*Manager) = .empty;
 
 pub fn forDataDir(data_dir: []const u8) !*Manager {
     const a = std.heap.c_allocator;
@@ -803,7 +803,7 @@ const FakeConsole = struct {
     refreshes: std.atomic.Value(u32) = .init(0),
     deny: bool = false,
 
-    fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+    fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
         const self: *FakeConsole = @ptrCast(@alignCast(ctx));
         const a = std.heap.c_allocator;
         const json = "application/json";

@@ -5,7 +5,7 @@ const rect = b.rect;
 const models = @import("model_catalog.zig");
 const picker = @import("model_picker.zig");
 const marquee = @import("composer_marquee.zig");
-const placement = @import("kit_popover");
+const popover = b.core.popover;
 const Editor = b.core.editor_core.EditorCore;
 const A = std.mem.Allocator;
 
@@ -2152,14 +2152,7 @@ fn paintRichMenu(
     const row_h: f32 = 42;
     const pop_w = @min(width, @max(120, c.viewport.w - 12));
     const pop_h = @min(12 + row_h * b.num(items.len), @max(60, c.viewport.h - 12));
-    const placed = placement.placePopover(
-        .{ .x = anchor.x, .y = anchor.y, .w = anchor.w, .h = anchor.h },
-        .{ pop_w, pop_h },
-        .{ .x = c.viewport.x, .y = c.viewport.y, .w = c.viewport.w, .h = c.viewport.h },
-        .top_start,
-        10,
-    ).rect;
-    const pop = rect(placed.x, placed.y, placed.w, placed.h);
+    const pop = popover.place(anchor, .{ pop_w, pop_h }, c.viewport, .top_start, 10);
     const dir: f32 = if (pop.y + pop.h * 0.5 < anchor.y + anchor.h * 0.5) -1 else 1;
     w.CornerTransition.recordStretchDir(c, menu_id, dir);
     const events = c.events;

@@ -268,14 +268,13 @@ fn placePanel(view: Rect, anchor: Rect, width: f32, height: f32, align_end: bool
 
 fn placePanelGap(view: Rect, anchor: Rect, width: f32, height: f32, align_end: bool, gap: f32) Rect {
     const margin = @min(gap, @min(view.w, view.h) / 4);
-    const placed = @import("kit_popover").placePopover(
-        .{ .x = anchor.x, .y = anchor.y, .w = anchor.w, .h = anchor.h },
+    return core.popover.place(
+        anchor,
         .{ @min(width, view.w - 2 * margin), @min(height, view.h - 2 * margin) },
-        .{ .x = view.x, .y = view.y, .w = view.w, .h = view.h },
+        view,
         if (align_end) .bottom_end else .bottom_start,
         margin,
-    ).rect;
-    return rect(placed.x, placed.y, placed.w, placed.h);
+    );
 }
 
 fn smoothRange(lo: f32, hi: f32, x: f32) f32 {

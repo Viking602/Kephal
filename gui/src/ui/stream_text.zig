@@ -1231,7 +1231,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) f32 {
 }
 
 fn glyphHash(seed: usize, step: u32) u32 {
-    var x: u32 = @truncate(seed *% 2654435761 ^ (@as(usize, step) *% 2246822519));
+    var x: u32 = @truncate((seed *% 2654435761) ^ (@as(usize, step) *% 2246822519));
     x ^= x >> 16;
     x *%= 0x7feb352d;
     x ^= x >> 15;

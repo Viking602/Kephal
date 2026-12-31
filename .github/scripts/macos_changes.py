@@ -9,6 +9,7 @@ import subprocess
 
 # Shared build inputs and ABI boundaries consumed by the Mac app and its helpers.
 MAC_INPUTS = {
+    ".zigversion", ".github/actions/setup-zig/action.yml",
     "scripts/fetch-ghostty-vt.sh", "scripts/ghostty-vt.pin",
     "gui/src/platform/mod.zig", "gui/src/platform/large_allocator.zig",
     "gui/src/gpu/draw_types.zig", "gui/src/gpu/renderer_common.zig",

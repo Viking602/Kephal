@@ -1210,7 +1210,7 @@ const FakeRelease = struct {
         self.name_len = (std.fmt.bufPrint(&self.name_buf, "kephal-{s}{s}", .{ platformTag(), ext }) catch unreachable).len;
     }
 
-    fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.c.fd_t) void {
+    fn handle(ctx: *anyopaque, req: http.HttpRequest, cfd: std.Io.net.Socket.Handle) void {
         const self: *FakeRelease = @ptrCast(@alignCast(ctx));
         const pa = std.heap.page_allocator;
         const releases = "/repos/" ++ default_repo ++ "/releases";

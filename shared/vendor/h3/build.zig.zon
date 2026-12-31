@@ -2,7 +2,7 @@
     .name = .h3,
     .version = "0.0.0",
     .fingerprint = 0x532d9246f2291944,
-    .minimum_zig_version = "0.17.1",
+    .minimum_zig_version = "0.18.0-dev.2038+a539e62dd",
     .dependencies = .{
         .hpack = .{
             .url = "git+https://github.com/zoxy-io/hpack#2fd3820c199de0399f3b829eecc933f8b818d2dd",

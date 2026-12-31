@@ -240,17 +240,17 @@ pub fn routeWithCodexAlloc(
 
                 var caps_obj: ObjectMap = .empty;
                 try caps_obj.put(ar, "tools", .{ .bool = selection.model.tool_calling });
-                var in_modal = std.json.Array.init(ar);
-                try in_modal.append(.{ .string = "text" });
-                if (selection.model.input_images) try in_modal.append(.{ .string = "image" });
+                var in_modal: std.json.Array = .empty;
+                try in_modal.append(ar, .{ .string = "text" });
+                if (selection.model.input_images) try in_modal.append(ar, .{ .string = "image" });
                 try caps_obj.put(ar, "input", .{ .array = in_modal });
-                var out_modal = std.json.Array.init(ar);
-                try out_modal.append(.{ .string = "text" });
+                var out_modal: std.json.Array = .empty;
+                try out_modal.append(ar, .{ .string = "text" });
                 try caps_obj.put(ar, "output", .{ .array = out_modal });
                 var r_obj: ObjectMap = .empty;
                 try r_obj.put(ar, "supported", .{ .bool = selection.model.reasoning });
-                var levels = std.json.Array.init(ar);
-                for (try selection.levels(ar, explicit_variant)) |level| try levels.append(.{ .string = level });
+                var levels: std.json.Array = .empty;
+                for (try selection.levels(ar, explicit_variant)) |level| try levels.append(ar, .{ .string = level });
                 if (levels.items.len > 0) try r_obj.put(ar, "effort", .{ .array = levels });
                 try caps_obj.put(ar, "reasoning", .{ .object = r_obj });
 
@@ -382,19 +382,19 @@ pub fn routeWithCodexAlloc(
 
     var caps_obj: ObjectMap = .empty;
     try caps_obj.put(ar, "tools", .{ .bool = getBool(hit.m, "tool_calling", true) });
-    var in_modal = std.json.Array.init(ar);
-    try in_modal.append(.{ .string = "text" });
-    if (getBool(hit.m, "input_images", false)) try in_modal.append(.{ .string = "image" });
+    var in_modal: std.json.Array = .empty;
+    try in_modal.append(ar, .{ .string = "text" });
+    if (getBool(hit.m, "input_images", false)) try in_modal.append(ar, .{ .string = "image" });
     try caps_obj.put(ar, "input", .{ .array = in_modal });
-    var out_modal = std.json.Array.init(ar);
-    try out_modal.append(.{ .string = "text" });
+    var out_modal: std.json.Array = .empty;
+    try out_modal.append(ar, .{ .string = "text" });
     try caps_obj.put(ar, "output", .{ .array = out_modal });
 
-    var efforts_arr = std.json.Array.init(ar);
+    var efforts_arr: std.json.Array = .empty;
     if (hit.m.get("efforts")) |ev| if (ev == .array) {
         for (ev.array.items) |it| if (it == .string) {
             const e = trim(it.string);
-            if (e.len > 0) try efforts_arr.append(.{ .string = e });
+            if (e.len > 0) try efforts_arr.append(ar, .{ .string = e });
         };
     };
     const reasoning = getBool(hit.m, "reasoning", false) or efforts_arr.items.len > 0;
@@ -516,7 +516,7 @@ pub fn migrateSettingsOpenCodeAgentsAlloc(a: Allocator, raw_settings_json: []con
             }
         }
         if (has_all_legacy) {
-            try agents_ptr.array.append(.{ .string = "opencode" });
+            try agents_ptr.array.append(ar, .{ .string = "opencode" });
             upgraded_any = true;
         }
     }

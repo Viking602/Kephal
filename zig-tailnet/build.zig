@@ -23,6 +23,7 @@ pub fn build(b: *std.Build) void {
     lab.addOption([]const u8, "tls_ca", b.option([]const u8, "lab-tls-ca", "Absolute test CA PEM path for the local TLS fixtures") orelse "");
     mod.addOptions("lab", lab);
     const tests = b.addTest(.{ .root_module = mod, .filters = if (b.option([]const u8, "test-filter", "Filter by name")) |name| &.{name} else &.{} });
+    @import("shared").linkProcessEnvironment(tests);
     b.step("check", "Compile the tailnet test binary for the selected target").dependOn(&tests.step);
     const run = b.addRunArtifact(tests);
     b.step("test", "Run isolated tailnet tests").dependOn(&run.step);

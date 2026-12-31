@@ -214,7 +214,7 @@ pub const Cursor = struct {
     wide_tail: bool,
     shape: CursorShape,
 };
-pub const Attributes = packed struct {
+pub const Attributes = bitpack struct {
     bold: bool = false,
     italic: bool = false,
     dim: bool = false,

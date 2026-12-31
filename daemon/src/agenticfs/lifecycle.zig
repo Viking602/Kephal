@@ -63,7 +63,7 @@ pub fn inventory(db: afs.Db, base: Base, stage: Str) !void {
     var dir = try Dir.cwd().openDir(io(), stage, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io());
     var walker = try dir.walkSelectively(db.a);
-    defer walker.deinit();
+    defer walker.deinit(io());
     while (try walker.next(io())) |item| {
         const path = try db.a.dupe(u8, item.path);
         if (fs.windows) std.mem.replaceScalar(u8, path, '\\', '/');
@@ -75,7 +75,7 @@ pub fn inventory(db: afs.Db, base: Base, stage: Str) !void {
         } else try fileDigest(db.a, item.dir, item.basename, st);
         try entries.append(db.a, .{ .path = path, .inode = @intCast(st.inode), .digest = digest });
     }
-    if (!(try check.wait(io())).success()) return error.AgenticGitFailed;
+    if (!(try check.wait(io())).eql(.success)) return error.AgenticGitFailed;
     try db.put("base_inventory", base.id, Inventory{ .inode = try fs.inode(stage), .entries = entries.items });
 }
 
@@ -99,7 +99,7 @@ fn checkCopy(db: afs.Db, base: Base, removing: bool) !void {
     var dir = try Dir.cwd().openDir(io(), root, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io());
     var walker = try dir.walkSelectively(db.a);
-    defer walker.deinit();
+    defer walker.deinit(io());
     var present: std.ArrayList(Member) = .empty;
     while (try walker.next(io())) |item| {
         const path = try db.a.dupe(u8, item.path);

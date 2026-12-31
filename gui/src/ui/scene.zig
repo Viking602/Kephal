@@ -5133,7 +5133,7 @@ pub fn expectGlassPixels(expected: []const u8, pixels: []const u8, stride: usize
     var rounded: usize = 0;
     for (expected, pixels, 0..) |want, got, i| {
         if (want == got) continue;
-        const x = i % stride / 4;
+        const x = (i % stride) / 4;
         const y = i / stride;
         const inside = x >= lens[0] and x < lens[0] + lens[2] and y >= lens[1] and y < lens[1] + lens[3];
         if (!inside or i % 4 == 3 or @abs(@as(i16, want) - got) > 1) {

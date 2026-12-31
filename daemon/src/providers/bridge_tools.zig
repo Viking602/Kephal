@@ -57,11 +57,11 @@ pub const Names = struct {
                 if (std.mem.indexOf(u8, name, "__") != null) try self.reserved.put(a, try a.dupe(u8, name), {});
             }
             if (grouped) {
-                var flat = std.json.Array.init(ar);
+                var flat: std.json.Array = .empty;
                 for (tools.array.items) |tool| {
                     if (tool != .object) continue;
                     if (!std.mem.eql(u8, str(tool.object, "type"), "namespace")) {
-                        try flat.append(tool);
+                        try flat.append(ar, tool);
                         continue;
                     }
                     const ns = str(tool.object, "name");
@@ -76,7 +76,7 @@ pub const Names = struct {
                         try self.aliases.put(a, try a.dupe(u8, alias), .{ .namespace = try a.dupe(u8, ns), .name = try a.dupe(u8, name) });
                         var f = member;
                         try f.object.put(ar, "name", .{ .string = alias });
-                        try flat.append(f);
+                        try flat.append(ar, f);
                     }
                 }
                 tools.* = .{ .array = flat };

@@ -147,7 +147,7 @@ TLS 和 QUIC 共用 AES-GCM 实现。通用 x86-64 构建将加速代码放在�
 
 ## 回归和复测
 
-使用 Zig 0.17.1。先在 `shared` 目录运行 `zig build test` 拉取锁定的依赖。以下命令从仓库根目录运行。互通与加密基准用独立的 Python 环境，本次使用 Python 3.14、aioquic 1.10.0、h2 4.4.1、websockets 17.4、cryptography 51.0.1。脚本生成临时 CA 和证书，只监听回环地址，不写入系统信任库。
+使用[仓库锁定的 Zig 版本](../.zigversion)。先在 `shared` 目录运行 `zig build test` 拉取锁定的依赖。以下命令从仓库根目录运行。互通与加密基准用独立的 Python 环境，本次使用 Python 3.14、aioquic 1.10.0、h2 4.4.1、websockets 17.4、cryptography 51.0.1。脚本生成临时 CA 和证书，只监听回环地址，不写入系统信任库。
 
 ```sh
 python -m pip install aioquic==1.10.0 h2==4.4.1 websockets==17.4 cryptography==51.0.1

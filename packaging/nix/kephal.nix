@@ -55,22 +55,18 @@
 let
   system = stdenv.hostPlatform.system;
 
-  # Kephal strictly requires Zig 0.17.1 (see AGENTS.md).
-  zigSources = {
-    x86_64-linux = {
-      url = "https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz";
-      sha256 = "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a";
-    };
-    aarch64-linux = {
-      url = "https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz";
-      sha256 = "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795";
-    };
+  zigVersion = builtins.replaceStrings [ "\r" "\n" ] [ "" "" ] (builtins.readFile ../../.zigversion);
+  zigHashes = {
+    x86_64-linux = "9e2fa13d06ae1b3d8b96bbd35fdb56b9bcac554d3b0dfaa82c5305ede2e09e4e";
+    aarch64-linux = "af11e504c8c70c8bf03b3da2c3a4719e0d410d6e2d22b1f9ee70a6984baedb9b";
   };
-  zigSrc =
-    zigSources.${system} or (throw "Unsupported Linux system for Kephal Zig 0.17.1: ${system}");
+  zigSrc = {
+    url = "https://ziglang.org/builds/zig-${system}-${zigVersion}.tar.xz";
+    sha256 = zigHashes.${system} or (throw "Unsupported Linux system for Kephal Zig: ${system}");
+  };
 
-  zig017 =
-    runCommand "zig-0.17.1-${system}"
+  zig018 =
+    runCommand "zig-${zigVersion}-${system}"
       {
         nativeBuildInputs = [
           gnutar
@@ -98,10 +94,31 @@ let
     sha256 = "635879a7a09ceddf60f8a8b7a780f0fd9b6c7e600014d797f8d573f1bf8d8d73";
   };
 
-  zuiHash = "zui-0.1.2-lz4cWg_xBgDAeL_AJpaTCToS5zYT9FDR2eWo7lykMZAq";
+  zuiHash = "zui-0.1.7-lz4cWqsNIQAicWmNBXhf0h4q_tfTqTtkb5pbUwnfSVqI";
   zuiTarball = fetchurl {
-    url = "https://github.com/bintis/zui/releases/download/v0.1.2/zui-0.1.2.tar.gz";
-    sha256 = "15b53bd41b9eae2302f291d91e337882031a550065ff437b84c4673d52321727";
+    url = "https://github.com/bintis/zui/releases/download/v0.1.7/zui-0.1.7.tar.gz";
+    sha256 = "7bdad2f43cd82c1adab9fab3cf1279784a2f7f8b0e298d49b159de784e259000";
+  };
+  zuiKitHash = "zui_kit-0.1.4-qw5VpOsnMwC0M5jGWdbBoIZMaXEphCk7IDKido1I4Cdd";
+  zuiKitTarball = fetchurl {
+    url = "https://github.com/bintis/zui-kit/releases/download/v0.1.4/zui-kit-0.1.4.tar.gz";
+    sha256 = "1ffdaf851883690d1bc41b24f9d6b916b486218db0d66eecad41f77a6e57b3e3";
+  };
+  translateCHash = "translate_c-3.0.0-dev.5-Q_BUWt6oBwCRoMpKmusPDPUAY9lyMykScprByh3xK_wU";
+  translateCTarball = fetchurl {
+    url = "https://codeberg.org/ziglang/translate-c/archive/126a4b3c96c4657cbb877ed0425c2d2190c06827.tar.gz";
+    sha256 = "83d3b6b7a7badb9b0485c9fa257aaec45ad7c789fcaa9fa53db9a0466afddc10";
+  };
+  aroHash = "aro-0.2.0-dev-zsf.4-JSD1QsgdOgAYvUz-i2TCcRdpSrjnIaSx6q5vyDN-RQMj";
+  aroTarball = fetchurl {
+    url = "https://codeberg.org/ziglang/arocc/archive/d5b615daea17bc3b5cd4e1e6dc4702aabbf5aa10.tar.gz";
+    sha256 = "11a91a9001b3fb1ac11adffa314676e0e975d07c479ed3aafd1a3657211d6f6c";
+  };
+
+  rcHash = "rc-2.0.0-dev.4-rMftL4KFAADVd8T9Rkg0bf-Q6VwJ2L4vyBUMscWFl2ae";
+  rcTarball = fetchurl {
+    url = "https://codeberg.org/ziglang/rc/archive/f71a274b4848f9dac14fe70489796bfe1c9af8a4.tar.gz";
+    sha256 = "b3a70781ee244b174ef889ac78898843da8e38165c9e002784ff448bb73c85d6";
   };
 
   zigDeps =
@@ -113,10 +130,20 @@ let
         ];
       }
       ''
-        mkdir -p "$out/${h2Hash}" "$out/${hpackHash}" "$out/${zuiHash}"
+        mkdir -p "$out/${h2Hash}"
         tar -xzf ${h2Tarball} --strip-components=1 -C "$out/${h2Hash}"
+        mkdir -p "$out/${hpackHash}"
         tar -xzf ${hpackTarball} --strip-components=1 -C "$out/${hpackHash}"
-        tar -xzf ${zuiTarball} --strip-components=1 -C "$out/${zuiHash}"
+        mkdir -p "$out/${zuiHash}"
+        tar -xzf ${zuiTarball} -C "$out/${zuiHash}"
+        mkdir -p "$out/${zuiKitHash}"
+        tar -xzf ${zuiKitTarball} -C "$out/${zuiKitHash}"
+        mkdir -p "$out/${translateCHash}"
+        tar -xzf ${translateCTarball} --strip-components=1 -C "$out/${translateCHash}"
+        mkdir -p "$out/${rcHash}"
+        tar -xzf ${rcTarball} --strip-components=1 -C "$out/${rcHash}"
+        mkdir -p "$out/${aroHash}"
+        tar -xzf ${aroTarball} --strip-components=1 -C "$out/${aroHash}"
       '';
 
   # Pinned libghostty-vt.so (scripts/ghostty-vt.pin).
@@ -164,6 +191,7 @@ let
       !(builtins.elem base [
         ".git"
         ".zig-cache"
+        "zig-pkg"
         "zig-out"
         "bin"
         "dist"
@@ -174,6 +202,7 @@ let
           [
             "daemon"
             "gui"
+            "kits"
             "shared"
             "zig-tailnet"
             "third_party"
@@ -246,7 +275,7 @@ stdenv.mkDerivation {
   src = filteredSrc;
 
   nativeBuildInputs = [
-    zig017
+    zig018
     pkg-config
     makeWrapper
     autoPatchelfHook
@@ -371,6 +400,7 @@ EOF
     install -Dm644 assets/brand/mark-color-ondark.svg "$out/share/icons/hicolor/scalable/apps/kephal.svg"
     rsvg-convert -w 256 -h 256 assets/brand/mark-color-ondark.svg -o "$out/share/icons/hicolor/256x256/apps/kephal.png"
     install -Dm644 LICENSE "$out/share/licenses/kephal/LICENSE"
+    install -m644 packaging/licenses/*.txt "$out/share/licenses/kephal/"
 
     # Keep real binaries together under $out/libexec/kephal so /proc/self/exe
     # sibling discovery finds kephal-gui, libghostty-vt.so, and CEF 158.
@@ -391,7 +421,7 @@ EOF
   '';
 
   passthru = {
-    zig = zig017;
+    zig = zig018;
     inherit zigDeps;
   };
 

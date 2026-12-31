@@ -395,7 +395,7 @@ pub const BrowserManager = struct {
     control: @import("handoff.zig").Control = .{},
     /// The tabs that the GUI shows (browser.visible), or null before the
     /// first report: then every tab is visible.
-    visible_tabs: ?std.AutoArrayHashMapUnmanaged(u64, void) = null,
+    visible_tabs: ?std.array_hash_map.Auto(u64, void) = null,
     /// The desktop has one foreground conversation and one active page.
     /// Only tool workers take reveal_mu, never the actor or engine reader.
     watch_thread_id: []u8 = &.{},
@@ -417,7 +417,7 @@ pub const BrowserManager = struct {
     history: std.ArrayList(HistoryEntry) = .empty,
     /// "media|<origin>|<kind>" -> allow. A prompt whose kinds all have a decision
     /// gets that answer without the GUI.
-    remembered: std.StringArrayHashMapUnmanaged(bool) = .empty,
+    remembered: std.array_hash_map.String(bool) = .empty,
     /// Recently closed tabs, oldest first, for browser.reopen_tab. Kept in memory only.
     closed_tabs: std.ArrayList(ClosedTab) = .empty,
     notify_ctx: ?*anyopaque = null,
@@ -805,7 +805,7 @@ pub const BrowserManager = struct {
         var lr = shared.local_stream.LineReader.init(a, conn, 32 << 20);
         defer lr.deinit();
         while (!self.reader_stop.load(.acquire)) {
-            const raw = lr.nextLine() catch |err| {
+            const raw = (lr.nextLine() catch |err| {
                 if (err != error.StreamTooLong) break;
                 // emitCdpResponse writes the request id before the result.
                 const prefix = lr.buf.items[0..@min(lr.buf.items.len, 256)];
@@ -821,7 +821,7 @@ pub const BrowserManager = struct {
                 }
                 lr.discardLongLine() catch break;
                 continue;
-            } orelse break;
+            }) orelse break;
             const line = std.mem.trim(u8, raw, " \t\r");
             if (line.len > 0) self.applyControlEvent(line);
         }
@@ -1259,7 +1259,7 @@ pub const BrowserManager = struct {
     /// visible becomes hidden. Hibernated tabs keep their phase.
     pub fn setVisibleTabs(self: *BrowserManager, report: shared.protocol.BrowserVisibleParams) !void {
         const a = self.allocator;
-        var next: std.AutoArrayHashMapUnmanaged(u64, void) = .empty;
+        var next: std.array_hash_map.Auto(u64, void) = .empty;
         errdefer next.deinit(a);
         for (report.tab_ids orelse &.{}) |id| try next.put(a, id, {});
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -2129,7 +2129,7 @@ pub const BrowserManager = struct {
         const cp = std.json.parseFromSlice(Cookies, a, cookies.result, .{ .ignore_unknown_fields = true }) catch return error.SiteDataFailed;
         defer cp.deinit();
 
-        var perms: std.StringArrayHashMapUnmanaged(bool) = .empty;
+        var perms: std.array_hash_map.String(bool) = .empty;
         defer perms.deinit(a);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();

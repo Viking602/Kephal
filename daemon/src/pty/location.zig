@@ -1473,7 +1473,7 @@ const win_probe = if (builtin.os.tag == .windows) struct {
             depth: u8 = 0,
         };
         const a = std.heap.page_allocator;
-        var procs: std.ArrayListUnmanaged(Proc) = .empty;
+        var procs: std.ArrayList(Proc) = .empty;
         defer procs.deinit(a);
 
         var pe: PROCESSENTRY32W = std.mem.zeroes(PROCESSENTRY32W);

@@ -228,10 +228,10 @@ pub const HookConfig = struct {
 };
 
 const ProjectExtensionOverride = struct {
-    skills: std.StringArrayHashMapUnmanaged(bool) = .empty,
-    mcps: std.StringArrayHashMapUnmanaged(bool) = .empty,
-    plugins: std.StringArrayHashMapUnmanaged(bool) = .empty,
-    hooks: std.StringArrayHashMapUnmanaged(bool) = .empty,
+    skills: std.array_hash_map.String(bool) = .empty,
+    mcps: std.array_hash_map.String(bool) = .empty,
+    plugins: std.array_hash_map.String(bool) = .empty,
+    hooks: std.array_hash_map.String(bool) = .empty,
 };
 
 pub const ExtensionSettings = struct {
@@ -239,15 +239,15 @@ pub const ExtensionSettings = struct {
     clean_startup: bool = true,
     project_native_hooks: bool = true,
     host_live: bool = true,
-    shared_skill_overrides: std.StringArrayHashMapUnmanaged(ExtensionOverride) = .empty,
+    shared_skill_overrides: std.array_hash_map.String(ExtensionOverride) = .empty,
     managed_skills: std.ArrayList(ManagedSkill) = .empty,
-    shared_mcp_overrides: std.StringArrayHashMapUnmanaged(ExtensionOverride) = .empty,
+    shared_mcp_overrides: std.array_hash_map.String(ExtensionOverride) = .empty,
     mcp_servers: std.ArrayList(MCPServerConfig) = .empty,
-    shared_plugin_overrides: std.StringArrayHashMapUnmanaged(ExtensionOverride) = .empty,
+    shared_plugin_overrides: std.array_hash_map.String(ExtensionOverride) = .empty,
     managed_plugins: std.ArrayList(ManagedPlugin) = .empty,
-    shared_hook_overrides: std.StringArrayHashMapUnmanaged(ExtensionOverride) = .empty,
+    shared_hook_overrides: std.array_hash_map.String(ExtensionOverride) = .empty,
     hooks: std.ArrayList(HookConfig) = .empty,
-    project_overrides: std.StringArrayHashMapUnmanaged(ProjectExtensionOverride) = .empty,
+    project_overrides: std.array_hash_map.String(ProjectExtensionOverride) = .empty,
 };
 
 pub const SkillItem = struct {
@@ -390,7 +390,7 @@ const HostLive = struct {
     hooks: std.ArrayList(HookItem) = .empty,
     mcps: std.ArrayList(MCPItem) = .empty,
     plugins: std.ArrayList(UnpackedPlugin) = .empty,
-    decisions: std.StringArrayHashMapUnmanaged(HostDecision) = .empty,
+    decisions: std.array_hash_map.String(HostDecision) = .empty,
     missing_plugins: std.ArrayList(HostPluginCandidate) = .empty,
 };
 
@@ -807,8 +807,8 @@ fn jsonStringMap(a: Allocator, v_opt: ?std.json.Value) ![]const KV {
     return out.items;
 }
 
-fn parseOverrideMap(a: Allocator, v_opt: ?std.json.Value) !std.StringArrayHashMapUnmanaged(ExtensionOverride) {
-    var out: std.StringArrayHashMapUnmanaged(ExtensionOverride) = .empty;
+fn parseOverrideMap(a: Allocator, v_opt: ?std.json.Value) !std.array_hash_map.String(ExtensionOverride) {
+    var out: std.array_hash_map.String(ExtensionOverride) = .empty;
     const v = v_opt orelse return out;
     if (v != .object) return out;
     var it = v.object.iterator();
@@ -824,8 +824,8 @@ fn parseOverrideMap(a: Allocator, v_opt: ?std.json.Value) !std.StringArrayHashMa
     return out;
 }
 
-fn parseBoolMap(a: Allocator, v_opt: ?std.json.Value) !std.StringArrayHashMapUnmanaged(bool) {
-    var out: std.StringArrayHashMapUnmanaged(bool) = .empty;
+fn parseBoolMap(a: Allocator, v_opt: ?std.json.Value) !std.array_hash_map.String(bool) {
+    var out: std.array_hash_map.String(bool) = .empty;
     const v = v_opt orelse return out;
     if (v != .object) return out;
     var it = v.object.iterator();
@@ -1383,7 +1383,7 @@ fn parseCodexTomlMcps(a: Allocator, path: []const u8, origin: []const u8) ![]MCP
         env: std.ArrayList(KV) = .empty,
         headers: std.ArrayList(KV) = .empty,
     };
-    var map: std.StringArrayHashMapUnmanaged(Builder) = .empty;
+    var map: std.array_hash_map.String(Builder) = .empty;
 
     var cur_id: []const u8 = "";
     var cur_sub: []const u8 = "";
@@ -2138,8 +2138,8 @@ fn scanHostHookConfigs(a: Allocator, home: []const u8) !struct { items: []HostHo
     return .{ .items = out.items, .disabled_files = disabled_files };
 }
 
-fn claudeInstalledPlugins(a: Allocator, home: []const u8) !std.StringArrayHashMapUnmanaged([]const u8) {
-    var out: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+fn claudeInstalledPlugins(a: Allocator, home: []const u8) !std.array_hash_map.String([]const u8) {
+    var out: std.array_hash_map.String([]const u8) = .empty;
     if (home.len == 0) return out;
     const path = try std.fs.path.join(a, &.{ home, ".claude", "plugins", "installed_plugins.json" });
     const raw = readFileOpt(a, path, max_config_bytes) orelse return out;
@@ -2166,7 +2166,7 @@ fn claudeInstalledPlugins(a: Allocator, home: []const u8) !std.StringArrayHashMa
     return out;
 }
 
-fn claudeEnabledPlugins(a: Allocator, home: []const u8, installed: *const std.StringArrayHashMapUnmanaged([]const u8)) !struct { enabled: std.StringHashMapUnmanaged([]const u8), missing: [][]const u8 } {
+fn claudeEnabledPlugins(a: Allocator, home: []const u8, installed: *const std.array_hash_map.String([]const u8)) !struct { enabled: std.StringHashMapUnmanaged([]const u8), missing: [][]const u8 } {
     var enabled: std.StringHashMapUnmanaged([]const u8) = .empty;
     var missing: std.ArrayList([]const u8) = .empty;
     if (home.len == 0) return .{ .enabled = enabled, .missing = &.{} };
@@ -2638,7 +2638,7 @@ pub fn effectiveProjectOverride(a: Allocator, settings: *const ExtensionSettings
     return null;
 }
 
-pub fn applyBoolOverride(global_enabled: bool, map_opt: ?std.StringArrayHashMapUnmanaged(bool), key: []const u8) bool {
+pub fn applyBoolOverride(global_enabled: bool, map_opt: ?std.array_hash_map.String(bool), key: []const u8) bool {
     const m = map_opt orelse return global_enabled;
     if (m.get(key)) |forced| return forced;
     return global_enabled;
@@ -2651,7 +2651,7 @@ pub fn skillEnabled(sk: SkillItem, project: ?ProjectExtensionOverride, rt: []con
 /// The runtime can discover shared skills independently of our command menu.
 /// Resolve the same keys without loading any skill bodies on the turn path.
 pub const DisabledSkills = struct {
-    files: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+    files: std.array_hash_map.String([]const u8) = .empty,
     names: std.StringHashMapUnmanaged(void) = .empty,
 
     pub fn add(self: *DisabledSkills, a: Allocator, path: []const u8) !void {
@@ -2809,7 +2809,7 @@ fn writeKvMap(rb: *shared.json_raw.RawBuilder, a: Allocator, kvs: []const KV) !v
     try rb.endObject(a);
 }
 
-fn writeOverrideMap(rb: *shared.json_raw.RawBuilder, a: Allocator, m: *const std.StringArrayHashMapUnmanaged(ExtensionOverride)) !void {
+fn writeOverrideMap(rb: *shared.json_raw.RawBuilder, a: Allocator, m: *const std.array_hash_map.String(ExtensionOverride)) !void {
     try rb.beginObject(a);
     var first = true;
     var it = m.iterator();
@@ -2827,7 +2827,7 @@ fn writeOverrideMap(rb: *shared.json_raw.RawBuilder, a: Allocator, m: *const std
     try rb.endObject(a);
 }
 
-fn writeBoolMap(rb: *shared.json_raw.RawBuilder, a: Allocator, m: *const std.StringArrayHashMapUnmanaged(bool)) !void {
+fn writeBoolMap(rb: *shared.json_raw.RawBuilder, a: Allocator, m: *const std.array_hash_map.String(bool)) !void {
     try rb.beginObject(a);
     var first = true;
     var it = m.iterator();

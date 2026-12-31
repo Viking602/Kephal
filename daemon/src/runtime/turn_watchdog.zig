@@ -189,7 +189,7 @@ fn observeProcesses(baseline: *ProcTreeSample, sample: ProcTreeSample) bool {
 }
 
 fn mixPidHash(acc: u64, pid: u64, start_tag: u64) u64 {
-    var x = pid *% 0x9e3779b97f4a7c15 ^ (start_tag *% 0xbf58476d1ce4e5b9);
+    var x = (pid *% 0x9e3779b97f4a7c15) ^ (start_tag *% 0xbf58476d1ce4e5b9);
     x ^= x >> 30;
     x *%= 0x94d049bb133111eb;
     x ^= x >> 31;
@@ -282,7 +282,7 @@ fn sampleWindowsDescendants(child_handle: std.process.Child.Id) ProcTreeSample {
 
     const Proc = struct { pid: u32, ppid: u32, depth: u8 = 0 };
     const a = std.heap.page_allocator;
-    var procs: std.ArrayListUnmanaged(Proc) = .empty;
+    var procs: std.ArrayList(Proc) = .empty;
     defer procs.deinit(a);
 
     var pe: WinProcApi.PROCESSENTRY32W = std.mem.zeroes(WinProcApi.PROCESSENTRY32W);
@@ -347,7 +347,7 @@ fn sampleLinuxDescendants(child_pid: std.process.Child.Id) ProcTreeSample {
 
     const Proc = struct { pid: i32, ppid: i32, cpu: u64, start: u64, depth: u8 = 0 };
     const a = std.heap.page_allocator;
-    var procs: std.ArrayListUnmanaged(Proc) = .empty;
+    var procs: std.ArrayList(Proc) = .empty;
     defer procs.deinit(a);
 
     var it = proc_dir.iterate();
@@ -435,7 +435,7 @@ fn sampleMacosDescendants(child_pid: std.process.Child.Id) ProcTreeSample {
     if (child_pid <= 0) return .{};
 
     const a = std.heap.page_allocator;
-    var queue: std.ArrayListUnmanaged(c_int) = .empty;
+    var queue: std.ArrayList(c_int) = .empty;
     defer queue.deinit(a);
     var seen: std.AutoHashMapUnmanaged(c_int, void) = .empty;
     defer seen.deinit(a);

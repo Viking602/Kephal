@@ -1,8 +1,9 @@
 //! Rich content engines used by the chat, code, diff and terminal views.
-pub const html = @import("html.zig");
-pub const markdown = @import("markdown.zig");
-pub const syntax = @import("syntax.zig");
-pub const diff = @import("diff.zig");
+const content = @import("kephal_content");
+pub const html = content.html;
+pub const markdown = content.markdown;
+pub const syntax = content.syntax;
+pub const diff = content.diff;
 pub const terminal_vt = @import("terminal_vt.zig");
 pub const svg = @import("svg.zig");
 pub const kubai = @import("kubai.zig");
@@ -14,7 +15,6 @@ pub const browser_shm = @import("browser_shm.zig");
 pub const image_decode = @import("image_decode.zig");
 
 test {
-    _ = html;
     _ = @import("rich_tests.zig");
     _ = @import("media_tests.zig");
 }

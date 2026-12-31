@@ -394,6 +394,7 @@ fn openDevice() !*Device {
             .memory = undefined,
             .present_regions = false,
             .compressed = false,
+            .indirect = {},
             .max_image_dim = props.limits.maxImageDimension2D,
             .tick = props.limits.timestampPeriod,
             .s = undefined,

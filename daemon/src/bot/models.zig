@@ -502,7 +502,7 @@ test "bot models: direct shared Codex OAuth uses only isolated fixture and binds
 test "bot models: Zig OAuth refresh rotates OpenCode Go credentials and rejects a changed server" {
     const http = @import("../net/http.zig");
     const Fixture = struct {
-        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+        fn handle(_: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const ok = std.mem.eql(u8, req.target, "/console/auth/device/token") and
                 std.mem.indexOf(u8, req.body, "fixture-refresh") != null;
             http.LoopbackServer.writeResponse(std.heap.c_allocator, fd, if (ok) 200 else 400, "application/json",

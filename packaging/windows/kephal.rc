@@ -1,5 +1,5 @@
 // Windows version and icon resource for the Kephal executables.
-// Each build.zig adds this file with addWin32ResourceFile and defines:
+// The Windows resource build defines these macros:
 //   KEPHAL_VERSION_NUM        four numbers, e.g. 0,2,0,0 (from -Dversion)
 //   KEPHAL_FILE_VERSION_STR   the same four numbers with dots, e.g. "0.2.0.0"
 //   KEPHAL_VERSION_STR        the -Dversion string, e.g. "0.2.0-rc.1"

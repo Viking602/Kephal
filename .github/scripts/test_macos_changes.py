@@ -12,7 +12,8 @@ from macos_changes import macos_required, native_input, required_for
 
 class MacChangesTest(unittest.TestCase):
     def test_mac_inputs(self):
-        for path in ("packaging/macos/package-macos.sh", "scripts/build-gui-macos.sh",
+        for path in (".zigversion", ".github/actions/setup-zig/action.yml",
+                     "packaging/macos/package-macos.sh", "scripts/build-gui-macos.sh",
                      ".github/workflows/macos-queue.yml", "gui/src/gpu/ca_surface.zig",
                      "gui/src/platform/macos.m", "daemon/src/cua/mac_install.zig",
                      "shared/build.zig.zon", "gui/build.zig", "scripts/ghostty-vt.pin",

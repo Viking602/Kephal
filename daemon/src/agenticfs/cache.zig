@@ -33,7 +33,7 @@ pub fn usage(a: std.mem.Allocator, path: Str) !u64 {
     var dir = try Dir.cwd().openDir(io(), path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io());
     var walk = try dir.walk(a);
-    defer walk.deinit();
+    defer walk.deinit(io());
     var total: u64 = 0;
     while (try walk.next(io())) |entry| {
         if (entry.kind == .file) total +|= (try entry.dir.statFile(io(), entry.basename, .{ .follow_symlinks = false })).size;

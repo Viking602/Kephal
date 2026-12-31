@@ -145,13 +145,13 @@ pub fn catalogue(ar: Allocator, wire: Wire) ![]const Raw {
             var spec: std.json.Value = .{ .object = .empty };
             try spec.object.put(ar, "type", .{ .string = "string" });
             if (eq(u8, field, "agent")) {
-                var valid = std.json.Array.init(ar);
-                for (agents) |agent| try valid.append(.{ .string = agent });
+                var valid: std.json.Array = .empty;
+                for (agents) |agent| try valid.append(ar, .{ .string = agent });
                 try spec.object.put(ar, "enum", .{ .array = valid });
             } else if (eq(u8, field, "final")) {
-                var valid = std.json.Array.init(ar);
-                try valid.append(.{ .string = "true" });
-                try valid.append(.{ .string = "false" });
+                var valid: std.json.Array = .empty;
+                try valid.append(ar, .{ .string = "true" });
+                try valid.append(ar, .{ .string = "false" });
                 try spec.object.put(ar, "enum", .{ .array = valid });
             }
             try props.object.put(ar, field, spec);

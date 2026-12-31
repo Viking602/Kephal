@@ -159,7 +159,7 @@ fn captureOutputWithEnviron(
     defer threaded.deinit();
     const res = try std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env });
     defer a.free(res.stderr);
-    if (!res.term.success()) {
+    if (!res.term.eql(.success)) {
         a.free(res.stdout);
         return error.CommandFailed;
     }
@@ -194,7 +194,7 @@ fn writeClipboardBytesWithEnviron(
         child.stdin = null;
     }
     const term = child.wait(threaded.io()) catch return error.CommandFailed;
-    if (!term.success()) return error.CommandFailed;
+    if (!term.eql(.success)) return error.CommandFailed;
 }
 
 pub fn openUrl(a: std.mem.Allocator, url: []const u8) !void {
@@ -1474,7 +1474,7 @@ fn spawnNiriFocus(socket_path: []const u8, pid: u32, app_id: []const u8) void {
     th.detach();
 }
 
-// ── Wayland Window Backend (zui v0.1.2 VK_KHR_wayland_surface contract) ─────
+// ── Wayland Window Backend (ZUI VK_KHR_wayland_surface contract) ─────
 
 pub const Window = struct {
     wl: ?WlApi = null,

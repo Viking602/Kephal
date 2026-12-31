@@ -693,7 +693,7 @@ test "bot Jev approval respects opt-in gate, auto-approves safe actions, and blo
 
     const JevBotMock = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
             const body = req.body;

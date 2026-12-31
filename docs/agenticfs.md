@@ -81,13 +81,13 @@ kephal workspace configure '{"chunk_large_files":true}' --project-id "$P"
 使用项目已有的构建与测试命令。Agent 根据工具、版本、编译目标、模式、锁文件和参数决定能否复用。Kephal 给运行时提供工作区独占的 `KEPHAL_BUILD_CACHE`，也可通过 `workspace_cache` 申请更细粒度的目录。工具需要实际使用该目录才会受 Kephal 的缓存预算管理。工具原有的下载缓存和全局设置保持原样。
 
 ```sh
-kephal workspace cache '{"profile":{"tool":"zig","version":"0.17.1","target":"aarch64-macos","mode":"Debug","inputs":"example-v1"}}' --thread-id "$T"
+kephal workspace cache '{"profile":{"tool":"zig","version":"0.18.0-dev.2038+a539e62dd","target":"aarch64-macos","mode":"Debug","inputs":"example-v1"}}' --thread-id "$T"
 kephal workspace maintain --project-id "$P"
 ```
 
 将示例的 `inputs` 替换为构建相关输入的非敏感指纹。返回的 `path` 是已分配的私有目录。`existing` 只表示目录已经存在。需要干净对照时可在同一 profile 传入 `"fresh":true`。实际命中以工具输出、新程序与测试结果为准。
 
-- Zig 0.17.1 可以按项目情况传 `--cache-dir "$CACHE/compile" --pkg-dir "$CACHE/packages" --prefix "$OUTPUT"`。Cargo 可以对单次命令设置 `CARGO_TARGET_DIR="$CACHE/target"`。CMake 项目可通过 `-B "$CACHE/build"` 使用独立构建目录。这里的 `CACHE` 是上一步的路径，`OUTPUT` 是独立输出目录。其他工具遵从各自的规则，尤其要分别处理下载缓存、增量产物和最终输出。
+- [Zig 0.18-dev](../.zigversion) 可以按项目情况传 `--cache-dir "$CACHE/compile" --pkg-dir "$CACHE/packages" --prefix "$OUTPUT"`。Cargo 可以对单次命令设置 `CARGO_TARGET_DIR="$CACHE/target"`。CMake 项目可通过 `-B "$CACHE/build"` 使用独立构建目录。这里的 `CACHE` 是上一步的路径，`OUTPUT` 是独立输出目录。其他工具遵从各自的规则，尤其要分别处理下载缓存、增量产物和最终输出。
 - 各工作区的可写构建目录分开。切回原工作区可复用原路径。跨工作区、换工具链、改目标、重建文件或更换依赖后都可能重新编译。不要强行回填旧时间戳。
 - 工作树里的 `.zig-cache`、`target`、`zig-out` 或其他未知输出不会因为名称像缓存就被自动删除。若需要回收这些空间，请预先使用受管的目录或显式保留产物。
 
@@ -181,7 +181,7 @@ kephal workspace maintain '{"release":{"kind":"workspace","id":"工作区ID","pr
 
 - 总开关和操作回执保存在 `<dataDir>/agenticfs/control/agenticfs.sqlite`。只查询默认状态不会创建数据库。变更总开关时不遍历项目目录，也不需要打开源码仓库。
 - 项目数据保存在 `<dataDir>/agenticfs/projects/<项目 ID 的 SHA-256>/` 下。每个项目以独立文件锁串行协调，`agenticfs.sqlite` 记录分支、目录树、摘要、定位信息、绑定、日志和恢复清单。每个新文件对象或分块的定位值为 76 字节，包括格式、对象文件名、偏移和长度，不含 SQLite 的键和页开销。先同步对象文件和父目录，再提交引用。失败时未引用的对象可由 `maintain` 核对和回收。只要对象文件内还有一个被引用的帧，就会保留整个文件。旧库中的内联正文继续兼容读取。备份须包含完整项目存储，不能单独复制数据库。关键事务使用 WAL、FULL 和外键检查，macOS 另检查 fullfsync。原对话数据库的同步配置保持不变。内置 SQLite 的补丁来源见 [SQLite 说明](../third_party/sqlite3/KEPHAL.md)。
-- 使用 Zig 0.17.1。纯文件夹的原生操作可在无 Git 环境中完成。导入和写回 Git 项目仍需本机 Git 核对版本、检出身份及索引。可用 `configure '{"native_clone":false}'` 禁用克隆。macOS 与 Linux 支持在文件系统允许时使用写时复制，其他情况回退到压缩对象和独立副本。
+- 使用 [Zig 0.18-dev](../.zigversion)。纯文件夹的原生操作可在无 Git 环境中完成。导入和写回 Git 项目仍需本机 Git 核对版本、检出身份及索引。可用 `configure '{"native_clone":false}'` 禁用克隆。macOS 与 Linux 支持在文件系统允许时使用写时复制，其他情况回退到压缩对象和独立副本。
 - `export` 导出原生工作区时返回 `path`。导入过 Git 仓库且暂存版本不同于工作版时，另返回 `index_path`，两份目录均无 `.git`。释放工作区前会重新核对导出的版本。
 - 单个文件内容最多 64 MiB，普通文本读取接口最多 4 MiB。拒绝越界链接、保留路径、部分不明确的 Unicode 名称、特殊索引状态、Git 子模块和会改变检出内容的过滤器。任意外部写入、平台 ACL 与链接语义仍需按平台验证。
 - 本版不跨工作区转交使用过的可写目录，不挂载 LayerFS、FSKit、OverlayFS 或 ProjFS。挂载、跨分支构建缓存移交、冷缓存压缩和细粒度差量编码仍按[设计计划](agenticfs-plan.zh-CN.md)独立评估。
@@ -206,7 +206,7 @@ python3 -B scripts/bench-agenticfs.py --kephal "$kephal_bin" --count 100 --build
 (cd daemon && zig build test-agenticfs --test-timeout 120s --summary all)
 ```
 
-[脚本](../scripts/bench-agenticfs.py)支持 macOS 和 Linux。每次用 Git 归档当前 **已提交的 HEAD** 到隔离目录，创建新的 Git 仓库、HOME、数据目录和 daemon。不读取本地未提交工作，不需要模型服务。按行输出 JSON。默认只测创建，`--edits` 做独立修改和读回，`--build` 需要 Zig 0.17.1 和额外的临时编译空间。脚本会清理它的临时目录。示例中自行创建的 `prefix` 会保留编译好的测试程序。
+[脚本](../scripts/bench-agenticfs.py)支持 macOS 和 Linux。每次用 Git 归档当前 **已提交的 HEAD** 到隔离目录，创建新的 Git 仓库、HOME、数据目录和 daemon。不读取本地未提交工作，不需要模型服务。按行输出 JSON。默认只测创建，`--edits` 做独立修改和读回，`--build` 需要 [Zig 0.18-dev](../.zigversion) 和额外的临时编译空间。脚本会清理它的临时目录。示例中自行创建的 `prefix` 会保留编译好的测试程序。
 
 `--native-first-runs` 每轮重建样本、存储和 daemon，测已连接 MCP 的首次创建与进入。`--native-runs` 在同一项目内重复分叉、预览和已明确关闭验证的写回，另测激活。`--folder` 在样本准备后移除 `.git` 并清空可执行路径。`--no-clone` 可复测禁用克隆的开销。[原生分支实测与边界](agenticfs-native-branches.zh-CN.md)单独记录新实现数据。
 

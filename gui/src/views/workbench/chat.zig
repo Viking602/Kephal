@@ -3372,7 +3372,7 @@ fn workTimeLabel(f: *b.Frame, seconds: i64, live: bool) ![]const u8 {
     const total: u64 = @intCast(@max(0, seconds));
     const prefix = f.s.tr(if (live) "Working for" else "Worked for", "已工作");
     const h = total / 3600;
-    const m = total / 60 % 60;
+    const m = (total / 60) % 60;
     const s = total % 60;
     if (h > 0) return std.fmt.allocPrint(f.c.temp(), "{s} {d}:{d:0>2}:{d:0>2}", .{ prefix, h, m, s });
     if (m > 0) return std.fmt.allocPrint(f.c.temp(), "{s} {d}:{d:0>2}", .{ prefix, m, s });

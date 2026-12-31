@@ -259,9 +259,9 @@ pub const Models = struct {
     status_caps: CliCapabilities = .{},
     config_caps: CliCapabilities = .{},
     prefer_config_caps: bool = false,
-    diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    diffs: std.array_hash_map.String([]u8) = .empty,
     commit_hash: ?[]u8 = null,
-    commit_diffs: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    commit_diffs: std.array_hash_map.String([]u8) = .empty,
     subagent_timeline_thread: []u8 = &.{},
     subagent_timeline_dirty: bool = false,
     subagent_ticket: ?u64 = null,
@@ -2638,13 +2638,13 @@ fn projectCliStatus(d: *D, a: std.mem.Allocator, bytes: Str) !void {
 pub fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, response: std.json.Value, wizard_defaults: ?[]const p.CustomModelEntry) !std.json.Value {
     if (response != .object) return error.InvalidModels;
     var models = response.object.get("models") orelse .null;
-    if (models == .null) models = .{ .array = std.json.Array.init(a) };
+    if (models == .null) models = .{ .array = .empty };
     if (models != .array) return error.InvalidModels;
     if (models.array.items.len == 0) return models;
     const saved = try parse(struct { settings: struct { model_providers: ?[]const struct { id: Str, models: ?[]const std.json.Value = null } = null } }, a, json orelse return models);
     for (saved.settings.model_providers orelse &.{}) |provider| {
         if (!same(id, provider.id)) continue;
-        var original: std.StringArrayHashMapUnmanaged(std.json.Value) = .empty;
+        var original: std.array_hash_map.String(std.json.Value) = .empty;
         for (provider.models orelse &.{}) |configured| {
             if (configured != .object) continue;
             const key = configured.object.get("id") orelse continue;
@@ -2664,13 +2664,13 @@ pub fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, respon
                 const name = kv.key_ptr.*;
                 const value = kv.value_ptr.*;
                 if (same(name, "agents") and value == .array and value.array.items.len > 0) {
-                    var clean = std.json.Array.init(a);
+                    var clean: std.json.Array = .empty;
                     for (value.array.items) |it| {
                         if (it == .string and same(p.canonicalRuntimeId(it.string), "agy")) continue;
-                        try clean.append(it);
+                        try clean.append(a, it);
                     }
                     if (clean.items.len > 0) try row.object.put(a, name, .{ .array = clean });
-                } else if (same(name, "enabled") or !row.object.contains(name) and !isModelField(name)) {
+                } else if (same(name, "enabled") or (!row.object.contains(name) and !isModelField(name))) {
                     try row.object.put(a, name, value);
                 }
             }
@@ -2684,7 +2684,7 @@ pub fn discoveredModels(a: std.mem.Allocator, json: ?[]const u8, id: Str, respon
                 if (seen.contains(key)) continue;
                 for (defaults) |preset| {
                     if (same(key, preset.id)) break;
-                } else try models.array.append(entry);
+                } else try models.array.append(a, entry);
             }
         }
         break;

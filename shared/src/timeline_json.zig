@@ -29,6 +29,10 @@ pub const Source = struct {
         self.scanner.deinit();
     }
 
+    pub fn saveDiagnostics(self: *const Source) void {
+        self.scanner.saveDiagnostics();
+    }
+
     pub fn next(self: *Source) NextError!json.Token {
         return self.scanner.next();
     }
@@ -116,7 +120,6 @@ fn resolve(opts: json.ParseOptions, len: usize) json.ParseOptions {
 /// releases the arena header through its child allocator last.
 const SmallPage = struct {
     arena: Arena,
-    backing: Allocator,
     size: usize,
     extra: std.heap.BufferFirstAllocator,
 
@@ -124,8 +127,8 @@ const SmallPage = struct {
     const table = Allocator.VTable{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
 
     // Wide records with arrays and dynamic values commonly need small
-    // lists and object maps too. Store the allocator itself with the result
-    // because json.Value.array keeps a copy of its allocator.
+    // lists and object maps too. Back the arena with the inline space so
+    // callers can grow parsed containers with Parsed.arena.allocator().
     fn extraSize(comptime T: type) usize {
         if (@sizeOf(T) < 512) return 0;
         inline for (@typeInfo(T).@"struct".field_types) |E| {
@@ -143,10 +146,8 @@ const SmallPage = struct {
         self.* = .{
             .arena = .init(.{ .ptr = self, .vtable = &table }),
             .size = capacity,
-            .backing = a,
-            .extra = undefined,
+            .extra = .init(mem[end..capacity], a),
         };
-        if (comptime extraSize(T) != 0) self.extra = .init(mem[end..capacity], self.arena.allocator());
         return self;
     }
 
@@ -156,24 +157,24 @@ const SmallPage = struct {
 
     fn alloc(ptr: *anyopaque, len: usize, alignment: Align, ra: usize) ?[*]u8 {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
-        return self.backing.rawAlloc(len, alignment, ra);
+        return self.extra.allocator().rawAlloc(len, alignment, ra);
     }
 
     fn resize(ptr: *anyopaque, buf: []u8, alignment: Align, len: usize, ra: usize) bool {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
-        return self.backing.rawResize(buf, alignment, len, ra);
+        return self.extra.allocator().rawResize(buf, alignment, len, ra);
     }
 
     fn remap(ptr: *anyopaque, buf: []u8, alignment: Align, len: usize, ra: usize) ?[*]u8 {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
-        return self.backing.rawRemap(buf, alignment, len, ra);
+        return self.extra.allocator().rawRemap(buf, alignment, len, ra);
     }
 
     fn free(ptr: *anyopaque, buf: []u8, alignment: Align, ra: usize) void {
         const self: *SmallPage = @ptrCast(@alignCast(ptr));
         if (@intFromPtr(buf.ptr) == @intFromPtr(&self.arena)) {
-            self.backing.rawFree(@as([*]u8, @ptrCast(self))[0..self.size], .of(SmallPage), ra);
-        } else self.backing.rawFree(buf, alignment, ra);
+            self.extra.fallback_allocator.rawFree(@as([*]u8, @ptrCast(self))[0..self.size], .of(SmallPage), ra);
+        } else self.extra.allocator().rawFree(buf, alignment, ra);
     }
 };
 
@@ -248,10 +249,9 @@ pub fn parse(comptime T: type, a: Allocator, bytes: []const u8, opts: json.Parse
     if (@typeInfo(T) == .@"struct" and decoder.compact(bytes.len) and opts.allocate == .alloc_always) {
         const page = try SmallPage.init(T, a, bytes.len);
         errdefer freeArena(&page.arena);
-        const result_alloc = if (comptime SmallPage.extraSize(T) != 0) page.extra.allocator() else page.arena.allocator();
         return .{
             .arena = &page.arena,
-            .value = try decoder.decodeBuffer(T, result_alloc, bytes, resolve(opts, bytes.len), true, {}, page.storage(T)),
+            .value = try decoder.decodeBuffer(T, page.arena.allocator(), bytes, resolve(opts, bytes.len), true, {}, page.storage(T)),
         };
     }
     const arena = try newArena(a);
@@ -342,7 +342,7 @@ test "randomized long strings and malformed escapes match std.json" {
         @memset(input[1..pivot], 'A');
         var pos = pivot;
         if (n % 4 == 3) {
-            const bad = malformed[n / 4 % malformed.len];
+            const bad = malformed[(n / 4) % malformed.len];
             @memcpy(input[pos..][0..bad.len], bad);
             pos += bad.len;
         }

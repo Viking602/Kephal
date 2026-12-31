@@ -688,10 +688,10 @@ const Handoff = struct {
             s.mutex.unlock(io);
             const data = driver.receive(until);
             s.mutex.lockUncancelable(io);
-            const packet = data catch |err| switch (err) {
+            const packet = (data catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 else => return s.stop(err),
-            } orelse break;
+            }) orelse break;
             if (s.failure != null) return;
             driver.processInput(s, packet) catch |err| return s.stop(err);
             if (Io.Clock.awake.now(io).compare(.gte, until)) break;

@@ -490,7 +490,8 @@ pub fn callerAgentOf(name: []const u8) []const u8 {
     const t = std.mem.trim(u8, name, " \t\r\n");
     var buf: [256]u8 = undefined;
     const n = @min(t.len, buf.len);
-    const low = std.ascii.lowerString(buf[0..n], t[0..n]);
+    const low = buf[0..n];
+    std.ascii.lowerString(low, t[0..n]);
     if (std.mem.indexOf(u8, low, "claude") != null) return "claude";
     if (std.mem.indexOf(u8, low, "codex") != null) return "codex";
     if (std.mem.indexOf(u8, low, "antigravity") != null or std.mem.eql(u8, low, "agy")) return "agy";
@@ -717,7 +718,8 @@ fn inferKind(c: *Call, target: []const u8, cwd: []const u8) []const u8 {
 fn isNotFound(msg: []const u8) bool {
     var buf: [256]u8 = undefined;
     const n = @min(msg.len, buf.len);
-    const low = std.ascii.lowerString(buf[0..n], msg[0..n]);
+    const low = buf[0..n];
+    std.ascii.lowerString(low, msg[0..n]);
     return std.mem.indexOf(u8, low, "not found") != null or std.mem.indexOf(u8, low, "notfound") != null;
 }
 
@@ -1210,7 +1212,7 @@ fn markdownSummary(a: Allocator, body: []const u8) ![]const u8 {
 /// Go buildDynamicToolInputSchema: goal (required), cwd, props, and one field
 /// per declared property. Keys are sorted, as Go marshals a map.
 fn dynamicSchema(a: Allocator, properties: ?Value, keys: *std.ArrayList([]const u8)) ![]const u8 {
-    var entries: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    var entries: std.array_hash_map.String([]const u8) = .empty;
     try entries.put(a, "goal", "{\"description\":\"Goal or task description\",\"type\":\"string\"}");
     try entries.put(a, "cwd", "{\"description\":\"Optional working directory (defaults to MCP server cwd)\",\"type\":\"string\"}");
     try entries.put(a, "props", "{\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Optional additional workflow or node properties\",\"type\":\"object\"}");

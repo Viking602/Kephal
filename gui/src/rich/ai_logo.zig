@@ -97,7 +97,7 @@ fn entryIndex(slug: []const u8, variant: Variant) ?usize {
     const suffix = variant.suffix();
     if (id.len == 0 or id.len > max_entry_name - suffix.len - 4) return null;
     var buffer: [max_entry_name]u8 = undefined;
-    _ = std.ascii.lowerString(buffer[0..id.len], id);
+    std.ascii.lowerString(buffer[0..id.len], id);
     @memcpy(buffer[id.len..][0..suffix.len], suffix);
     @memcpy(buffer[id.len + suffix.len ..][0..4], ".svg");
     const name = buffer[0 .. id.len + suffix.len + 4];

@@ -4,7 +4,7 @@
 
 ## 准备程序
 
-使用 Python 3.10 以上、Git、Zig 0.17.1 和 Go 1.27.4。Go 仅用于在临时目录编译对照程序。准备脚本关闭 Go 模块代理，请提前在本机准备好工具链和依赖。
+使用 Python 3.10 以上、Git、[仓库锁定的 Zig 版本](../../.zigversion) 和 Go 1.27.4。Go 仅用于在临时目录编译对照程序。准备脚本关闭 Go 模块代理，请提前在本机准备好工具链和依赖。
 
 仓库内的[基准夹具](fixtures/adapter/)包含三个 Go 对照程序输入和[旧版解码器](https://github.com/Viking602/Kephal/blob/874075f1f485d740a72412a4b5fe3b2e3aad8888/shared/src/timeline_json.zig)。`prepare.py` 统一换行后按 [corpus.json](corpus.json) 中的 SHA-256 校验四个文件，仅在工作目录中去掉 `.in` 后缀。持有旧复测包的用户也可以用 `--adapter <目录>` 指向解压后的 `adapter` 目录，其中的文件应使用原名并通过同一组校验。
 

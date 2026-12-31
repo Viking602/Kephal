@@ -2,7 +2,7 @@
     .name = .kephal_shared,
     .version = "0.1.0",
     .fingerprint = 0xd122c2459a032ab8,
-    .minimum_zig_version = "0.17.1",
+    .minimum_zig_version = "0.18.0-dev.2038+a539e62dd",
     // Sans-I/O codecs and QUIC. Both use the same transitive HPACK package.
     .dependencies = .{
         .h2 = .{

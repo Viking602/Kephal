@@ -53,7 +53,7 @@ const nowMs = @import("shared").time.awakeMs;
 /// One bidirectional byte stream to the Dim daemon.
 pub const Conn = struct {
     /// POSIX socket fd, or a Windows pipe HANDLE.
-    fd: std.c.fd_t,
+    fd: if (is_windows) win.HANDLE else std.c.fd_t,
 
     pub fn close(self: Conn) void {
         if (comptime is_windows) {

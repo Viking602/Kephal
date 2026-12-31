@@ -39,7 +39,7 @@ fn unclassified(p: Project, root: Str, entries: []const afs.tree.Entry, selected
     var dir = try Dir.cwd().openDir(io(), root, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io());
     var walker = try dir.walkSelectively(p.a);
-    defer walker.deinit();
+    defer walker.deinit(io());
     while (try walker.next(io())) |item| {
         if (eq(item.path, ".git") and item.kind == .directory) continue;
         if (item.kind == .directory) {

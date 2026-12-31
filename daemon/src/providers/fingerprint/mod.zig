@@ -274,8 +274,8 @@ pub fn resolveProviderConfigAlloc(ar: Allocator, data_dir: []const u8, p: Provid
     var model_obj = std.json.ObjectMap.empty;
     try model_obj.put(ar, "id", .{ .string = model });
     if (p.native_endpoints) |eps| {
-        var arr = std.json.Array.init(ar);
-        for (eps) |ep| try arr.append(.{ .string = ep });
+        var arr: std.json.Array = .empty;
+        for (eps) |ep| try arr.append(ar, .{ .string = ep });
         try model_obj.put(ar, "native_endpoints", .{ .array = arr });
     }
 

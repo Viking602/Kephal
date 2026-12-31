@@ -238,7 +238,7 @@ pub fn privateLoose(db: afs.Db, base: afs.git.Base, root: Str) !bool {
     try @import("pack.zig").installTip(db.a, dest, commit, "refs/kephal/base");
     var check = try afs.git.verifyObjects(db.a, root, commit);
     defer check.kill(io());
-    if (!(try check.wait(io())).success()) return error.AgenticGitFailed;
+    if (!(try check.wait(io())).eql(.success)) return error.AgenticGitFailed;
     return true;
 }
 

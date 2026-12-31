@@ -327,8 +327,8 @@ pub fn mergeQuotaJsonAlloc(a: Allocator, existing: ?std.json.Value, incoming: st
     const has_cards = reset_cards == .array and reset_cards.array.items.len > 0;
     if (buckets.items.len == 0 and credits.len == 0 and !unlimited and !reset_known and reset_credits == 0) return null;
 
-    var arr = std.json.Array.init(t);
-    for (buckets.items) |b| try arr.append(.{ .object = b });
+    var arr: std.json.Array = .empty;
+    for (buckets.items) |b| try arr.append(t, .{ .object = b });
     if (arr.items.len > 0) try out.put(t, "buckets", .{ .array = arr });
     if (credits.len > 0) try out.put(t, "credits", .{ .string = credits });
     if (unlimited) try out.put(t, "unlimited", .{ .bool = true });
@@ -370,7 +370,8 @@ fn bucketKeyAlloc(t: Allocator, b: std.json.ObjectMap) ![]u8 {
         std.mem.trim(u8, objStr(b, "group"), " \t\r\n"),
         std.mem.trim(u8, objStr(b, "label"), " \t\r\n"),
     });
-    return std.ascii.lowerString(raw, raw);
+    for (raw) |*c| c.* = std.ascii.toLower(c.*);
+    return raw;
 }
 
 fn bucketLess(x: std.json.ObjectMap, y: std.json.ObjectMap) bool {

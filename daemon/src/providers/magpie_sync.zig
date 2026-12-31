@@ -146,7 +146,7 @@ pub fn applyProvider(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.St
     const root = catalog.magpieRoot(st.base_url);
     if (root.len == 0) return null;
 
-    var providers: std.json.Array = if (settings.get("model_providers")) |v| (if (v == .array) v.array else .init(ar)) else .init(ar);
+    var providers: std.json.Array = if (settings.get("model_providers")) |v| (if (v == .array) v.array else .empty) else .empty;
     for (providers.items) |*p| {
         if (p.* != .object) continue;
         if (!catalog.isMagpieProvider(str(p.object, "id"), str(p.object, "api"))) continue;
@@ -173,7 +173,7 @@ pub fn applyProvider(ar: Allocator, settings: *std.json.ObjectMap, st: magpie.St
         .agents = magpie_agents,
         .models = models,
     });
-    try providers.append(prov);
+    try providers.append(ar, prov);
     try settings.put(ar, "model_providers", .{ .array = providers });
     return prov;
 }

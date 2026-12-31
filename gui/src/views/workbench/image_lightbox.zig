@@ -128,7 +128,7 @@ fn svgSize(bytes: []const u8) [2]u32 {
     }
     const ratio = intrinsic[0] / intrinsic[1];
     const w = width orelse if (height) |h| h * ratio else intrinsic[0];
-    const h = height orelse w / ratio;
+    const h = height orelse (w / ratio);
     return .{ @intFromFloat(std.math.clamp(@round(w), 1, std.math.maxInt(u32))), @intFromFloat(std.math.clamp(@round(h), 1, std.math.maxInt(u32))) };
 }
 
@@ -605,7 +605,7 @@ pub const ImageCache = struct {
                 entry.retry_after = c.now + 2;
                 continue;
             };
-            const handle = preview_id orelse r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4) catch {
+            const handle = (preview_id orelse r.uploadImage(0, item.width, item.height, 2, .{ .x = 0, .y = 0, .w = item.width, .h = item.height }, item.pixels, @as(usize, item.width) * 4)) catch {
                 entry.retry_after = c.now + 5;
                 continue;
             };
@@ -987,7 +987,7 @@ pub fn attachmentThumbnail(f: *b.Frame, key: u64, r: b.R, file: b.p.Attachment) 
 }
 
 fn videoTime(a: std.mem.Allocator, seconds: u32) ![]const u8 {
-    if (seconds >= 3600) return std.fmt.allocPrint(a, "{d}:{d:0>2}:{d:0>2}", .{ seconds / 3600, seconds / 60 % 60, seconds % 60 });
+    if (seconds >= 3600) return std.fmt.allocPrint(a, "{d}:{d:0>2}:{d:0>2}", .{ seconds / 3600, (seconds / 60) % 60, seconds % 60 });
     return std.fmt.allocPrint(a, "{d}:{d:0>2}", .{ seconds / 60, seconds % 60 });
 }
 

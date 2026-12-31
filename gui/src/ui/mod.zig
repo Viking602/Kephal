@@ -1,4 +1,4 @@
-pub const selection = @import("selection.zig");
+pub const selection = @import("core").selection;
 pub const wallpaper_art = @import("wallpaper_art.zig");
 pub const wallpaper = @import("wallpaper.zig");
 pub const theme = @import("theme.zig");

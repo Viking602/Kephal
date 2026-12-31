@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux x64, Zig 0.17.1, PowerShell Core and a 64-bit Wine prefix.
+# Linux x64, Zig from .zigversion, PowerShell Core and a 64-bit Wine prefix.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 work="$(mktemp -d)"

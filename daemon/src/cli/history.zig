@@ -95,8 +95,8 @@ fn cmdHistory(c: *args.Call) anyerror!u8 {
     try v.build();
 
     if (p.has("--json")) {
-        var markers = std.json.Array.init(arena);
-        for (v.markers.items) |m| try markers.append(try m.toValue(arena));
+        var markers: std.json.Array = .empty;
+        for (v.markers.items) |m| try markers.append(arena, try m.toValue(arena));
         var obj: std.json.ObjectMap = .empty;
         try obj.put(arena, "thread", thread_value);
         try obj.put(arena, "has_older", .{ .bool = hist.has_older });
@@ -184,8 +184,8 @@ fn renderThreadList(arena: Allocator, out: *std.Io.Writer, threads: []Value, as_
     const ordered = try arena.dupe(Value, threads);
     std.mem.sort(Value, ordered, {}, newerFirst);
     if (as_json) {
-        var arr = std.json.Array.init(arena);
-        try arr.appendSlice(ordered);
+        var arr: std.json.Array = .empty;
+        try arr.appendSlice(arena, ordered);
         try std.json.Stringify.value(Value{ .array = arr }, .{ .whitespace = .indent_2 }, out);
         try out.writeAll("\n");
         return;
@@ -259,8 +259,8 @@ const History = struct {
 fn loadHistory(ctx: *const cli.Ctx, arena: Allocator, thread_id: []const u8, limit: usize) !History {
     const params = try std.json.Stringify.valueAlloc(arena, .{ .ThreadID = thread_id, .Limit = @min(limit, page_limit), .SkipExtras = true }, .{});
     const snap = try callJson(ctx, arena, "snapshot", params);
-    var entries = std.json.Array.init(arena);
-    try entries.appendSlice(arrayField(snap, "Timeline"));
+    var entries: std.json.Array = .empty;
+    try entries.appendSlice(arena, arrayField(snap, "Timeline"));
     var has_older = boolField(snap, "HasOlder");
     if (entries.items.len > limit) {
         const drop = entries.items.len - limit;
@@ -279,7 +279,7 @@ fn loadHistory(ctx: *const cli.Ctx, arena: Allocator, thread_id: []const u8, lim
             has_older = false;
             break;
         }
-        try entries.insertSlice(0, older);
+        try entries.insertSlice(arena, 0, older);
         has_older = boolField(page, "HasOlder");
     }
     return .{ .snapshot = snap, .entries = entries, .has_older = has_older };
@@ -295,8 +295,8 @@ fn filterApprovals(arena: Allocator, approvals: []Value, thread_id: []const u8) 
 }
 
 fn approvalsArray(arena: Allocator, approvals: []Value) std.json.Array {
-    var arr = std.json.Array.init(arena);
-    arr.appendSlice(approvals) catch {};
+    var arr: std.json.Array = .empty;
+    arr.appendSlice(arena, approvals) catch {};
     return arr;
 }
 

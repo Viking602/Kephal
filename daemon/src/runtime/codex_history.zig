@@ -29,7 +29,7 @@ fn openRollout(a: A, io: std.Io, data_dir: Str, id: Str) !?std.Io.File {
     var sessions = try home.openDir(io, "sessions", .{ .iterate = true, .follow_symlinks = false });
     defer sessions.close(io);
     var walker = try sessions.walk(a);
-    defer walker.deinit();
+    defer walker.deinit(io);
     var buf: [43]u8 = undefined;
     const suffix = try std.fmt.bufPrint(&buf, "-{s}.jsonl", .{id});
     while (try walker.next(io)) |e| {
@@ -165,10 +165,10 @@ fn read(a: A, io: std.Io, file: std.Io.File, parent: Str, params: wire.HistoryPa
 
 pub fn history(a: A, io: std.Io, data_dir: Str, parent: Str, params: wire.HistoryParams) !wire.History {
     if (!validId(params.ThreadID) or !native.validPair(parent, params.ThreadID)) return .{};
-    const file = openRollout(a, io, data_dir, params.ThreadID) catch |err| switch (err) {
+    const file = (openRollout(a, io, data_dir, params.ThreadID) catch |err| switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => return .{},
         else => return err,
-    } orelse return .{};
+    }) orelse return .{};
     defer file.close(io);
     return read(a, io, file, parent, params) catch |err| switch (err) {
         error.EndOfStream, error.StreamTooLong => return .{},

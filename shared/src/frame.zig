@@ -37,7 +37,7 @@ pub const Codec = enum(u8) {
     raw_bytes = 4,
 };
 
-pub const Flags = packed struct(u8) {
+pub const Flags = bitpack struct(u8) {
     end_stream: bool = false,
     compressed_zstd: bool = false,
     resync_required: bool = false,
@@ -45,7 +45,7 @@ pub const Flags = packed struct(u8) {
 };
 
 /// Domain bitmask for 6-domain Snapshot SegmentCache + Timeline delta notifications.
-pub const DomainMask = packed struct(u16) {
+pub const DomainMask = bitpack struct(u16) {
     projects: bool = false,
     threads: bool = false,
     runs: bool = false,
@@ -317,7 +317,7 @@ pub const ShmAck = struct {
 /// 6-Domain Snapshot Segment package (`Codec.raw_segments`):
 ///   Header (20B): [cutoff_seq:i64][browser_rev:u64][domain_mask:u16][segment_count:u16]
 ///   Each Segment: [domain_id:u8][seg_flags:u8][rsv:u16][rev:u64][len:u32][raw_bytes...]
-pub const SegmentFlags = packed struct(u8) {
+pub const SegmentFlags = bitpack struct(u8) {
     delta: bool = false,
     has_older: bool = false,
     _reserved: u6 = 0,

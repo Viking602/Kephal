@@ -1,6 +1,6 @@
 # kephal 实施验收记录
 
-2026-11-19 · 代码库现为纯 Zig：Zig 0.17.1 · zui v0.1.2 · CEF 158
+当前构建使用 [Zig 0.18-dev](../.zigversion) · ZUI v0.1.7 · ZUI Kit v0.1.4 · CEF 158
 
 《纯 Zig 多 Agent 开发工作台》V1 方案中的单会话链路已可在 Windows 使用。协作、审查和浏览器功能已进入同一原生工作台。
 

@@ -928,7 +928,7 @@ pub const Service = struct {
         }
 
         const term = child.wait(io) catch return reported_ok;
-        if (!term.success()) return reported_ok;
+        if (!term.eql(.success)) return reported_ok;
         if (!reported_ok) self.reportOutcome(job.tag, .ok);
         if (isOpenAction(stdout_buf.items)) {
             self.reportClick(job.notif_id, null);
@@ -1079,7 +1079,7 @@ fn runCommandSuccess(a: std.mem.Allocator, argv: []const []const u8, env: *const
     const res = std.process.run(a, threaded.io(), .{ .argv = argv, .environ_map = env }) catch return false;
     a.free(res.stdout);
     a.free(res.stderr);
-    return res.term.success();
+    return res.term.eql(.success);
 }
 
 var default_service: Service = .{};

@@ -138,8 +138,9 @@ def main():
     if work.is_relative_to(repo) or work.is_relative_to(moego):
         raise ValueError("use a new scratch directory outside both repositories")
     zig = shutil.which(args.zig)
-    if not zig or read(zig, "version") != "0.17.1":
-        raise RuntimeError("Zig 0.17.1 required")
+    zig_version = (repo / ".zigversion").read_text().strip()
+    if not zig or read(zig, "version") != zig_version:
+        raise RuntimeError(f"Zig {zig_version} required")
     os.environ.update(GOWORK="off", GOTOOLCHAIN="go1.27.4", GOAMD64=args.goamd64, CGO_ENABLED="0",
                       GOFLAGS="", GOEXPERIMENT="", GOPROXY="off")
     if read("go", "env", "GOVERSION") != "go1.27.4":

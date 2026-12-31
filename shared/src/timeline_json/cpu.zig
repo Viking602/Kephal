@@ -47,11 +47,14 @@ var selected = std.atomic.Value(?*const Kernels).init(null);
 /// for saving vector registers. If detection fails, keep using the baseline.
 pub fn enable(io: std.Io) void {
     if (comptime !generic(builtin.target, builtin.mode)) return;
-    const actual = std.zig.system.resolveTargetQuery(io, .{
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var diags: std.zig.system.ResolveTargetDiagnostics = .none;
+    const actual = std.zig.system.resolveTargetQuery(io, arena.allocator(), .{
         .cpu_model = .native,
         .os_tag = builtin.os.tag,
         .abi = builtin.abi,
-    }) catch return;
+    }, &diags) catch return;
     if (supports(actual.cpu, .vbmi)) {
         selected.store(&kephal_json_vbmi, .release);
     } else if (supports(actual.cpu, .avx2)) {

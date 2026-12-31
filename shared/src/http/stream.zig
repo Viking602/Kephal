@@ -48,7 +48,8 @@ pub const Fields = struct {
             try self.add("content-length", w.buffered()[at..], false);
         }
         for (req.headers) |header| {
-            const name = std.ascii.lowerString(w.writableSlice(header.name.len) catch return error.HttpHeadersOversize, header.name);
+            const name = w.writableSlice(header.name.len) catch return error.HttpHeadersOversize;
+            std.ascii.lowerString(name, header.name);
             if (std.mem.eql(u8, name, "keep-alive") or std.mem.eql(u8, name, "http2-settings")) return error.InvalidHeader;
             const index = std.mem.eql(u8, name, "accept") or std.mem.eql(u8, name, "content-type") or std.mem.eql(u8, name, "user-agent");
             try self.add(name, std.mem.trim(u8, header.value, " \t"), !index);

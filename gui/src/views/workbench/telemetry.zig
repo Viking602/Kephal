@@ -322,10 +322,10 @@ pub fn compactionLabel(f: *const b.Frame) []const u8 {
 
 fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs: []const b.p.Run, active: ?b.p.Run, now: i64, window: i64, supplied: SessionTelemetry) !SessionTelemetry {
     var st = SessionTelemetry{ .records = timeline.len, .running = active != null };
-    var usage_by_run = std.StringHashMap(Usage).init(a);
-    defer usage_by_run.deinit();
-    var tools_by_run = std.StringHashMap(usize).init(a);
-    defer tools_by_run.deinit();
+    var usage_by_run: std.StringHashMap(Usage) = .empty;
+    defer usage_by_run.deinit(a);
+    var tools_by_run: std.StringHashMap(usize) = .empty;
+    defer tools_by_run.deinit(a);
     var latest_run: []const u8 = "";
     var live_tokens: i64 = 0;
     var live_stream_ms: i64 = 0;
@@ -345,7 +345,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
             st.steps += 1;
             st.tool_calls += 1;
             if (e.RunID.len > 0) {
-                const count = try tools_by_run.getOrPutValue(e.RunID, 0);
+                const count = try tools_by_run.getOrPutValue(a, e.RunID, 0);
                 count.value_ptr.* += 1;
             }
         } else if (b.same(e.Kind, "reasoning")) {
@@ -411,7 +411,7 @@ fn buildSessionStats(a: A, thread: b.p.Thread, timeline: []const b.p.Entry, runs
             has_usage = true;
             if (e.RunID.len > 0) {
                 if (!is_carry_usage or !usage_by_run.contains(e.RunID)) {
-                    try usage_by_run.put(e.RunID, m);
+                    try usage_by_run.put(a, e.RunID, m);
                 }
             } else {
                 m.accumulate(&st);

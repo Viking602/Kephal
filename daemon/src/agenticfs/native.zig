@@ -141,10 +141,10 @@ const Work = struct {
             if (i >= self.items.len) return;
             const item = &self.items[i];
             defer _ = scratch.reset(.retain_capacity);
-            const file = afs.files.read(temp, self.root, item.path) catch |err| switch (err) {
+            const file = (afs.files.read(temp, self.root, item.path) catch |err| switch (err) {
                 error.UnsafeAgenticLink, error.UnsupportedAgenticFile, error.NotDir, error.SymLinkLoop, error.AgenticObjectTooLarge => if (item.oid.len > 0) continue else return err,
                 else => return err,
-            } orelse {
+            }) orelse {
                 if (item.oid.len != 0) continue;
                 return error.ConcurrentWorkspaceChange;
             };

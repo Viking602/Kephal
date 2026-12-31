@@ -1,0 +1,11 @@
+name: Set up Zig
+description: Install the exact Zig toolchain pinned by Kephal
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: echo "version=$(tr -d '\r\n' < .zigversion)" >> "$GITHUB_OUTPUT"
+    - uses: mlugg/setup-zig@v2
+      with:
+        version: ${{ steps.pin.outputs.version }}

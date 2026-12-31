@@ -456,8 +456,8 @@ const Sampler = struct {
                     if (self.sample.raw_text.len == 0) {
                         if (data.get("item")) |item_v| {
                             var wrap = std.json.ObjectMap.empty;
-                            var arr = std.json.Array.init(self.ar);
-                            try arr.append(item_v);
+                            var arr: std.json.Array = .empty;
+                            try arr.append(self.ar, item_v);
                             try wrap.put(self.ar, "output", .{ .array = arr });
                             const txt = try responseTextAlloc(self.ar, wrap);
                             try self.acceptText(txt, true);

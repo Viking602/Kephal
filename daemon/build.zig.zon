@@ -2,8 +2,9 @@
     .name = .kephal_daemon,
     .version = "0.2.0",
     .fingerprint = 0x40c3e09954ef851c,
-    .minimum_zig_version = "0.17.1",
+    .minimum_zig_version = "0.18.0-dev.2038+a539e62dd",
     .dependencies = .{
+        .windows_resources = .{ .path = "../packaging/windows", .lazy = true },
         .shared = .{ .path = "../shared" },
         .tailnet = .{ .path = "../zig-tailnet" },
         .third_party = .{ .path = "../third_party" },

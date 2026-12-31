@@ -663,7 +663,7 @@ fn collectSourceFiles(a: Allocator, root: []const u8, out: *std.ArrayList([]cons
     var d = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch return;
     defer d.close(io);
     var walker = try d.walk(a);
-    defer walker.deinit();
+    defer walker.deinit(io);
     while (walker.next(io) catch null) |e| {
         if (out.items.len >= max_scan_files) return;
         if (e.kind == .directory) {
@@ -688,7 +688,7 @@ pub fn analyzeLocal(a: Allocator, path_raw: []const u8) !?Report {
     const clean = trim(path_raw);
     if (clean.len == 0) return null;
     var acc: Acc = .{ .a = a };
-    var caps = std.StringArrayHashMapUnmanaged(void).empty;
+    var caps = std.array_hash_map.String(void).empty;
     var required_os: []const []const u8 = &.{};
     var required_node: []const u8 = "";
     var has_postinstall = false;

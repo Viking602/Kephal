@@ -550,11 +550,12 @@ fn compactDynamic(a: std.mem.Allocator) !void {
     const second = try tl.parse(R, a, &input, .{ .allocate = .alloc_always });
     defer second.deinit();
     @memset(&input, 0);
-    // Managed lists must still be able to grow after the parser returned.
+    // Parsed lists must still be able to grow after the parser returned.
     // Exercise both the inline space and overflow into the owning arena.
+    const allocator = first.arena.allocator();
     var data = first.value.data.array;
-    try data.items[2].array.append(.{ .integer = 44 });
-    for (0..256) |i| try data.append(.{ .integer = @intCast(i) });
+    try data.items[2].array.append(allocator, .{ .integer = 44 });
+    for (0..256) |i| try data.append(allocator, .{ .integer = @intCast(i) });
     try t.expectEqualStrings("old", data.items[0].object.get("key").?.string);
     try t.expectEqualStrings("owned", data.items[1].string);
     try t.expectEqual(44, data.items[2].array.items[0].integer);

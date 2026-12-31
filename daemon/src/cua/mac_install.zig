@@ -36,7 +36,7 @@ fn command(a: Allocator, env: *const discover.Env, argv: []const Str) !Str {
         .stderr_limit = .limited(32 << 10),
         .timeout = timeout.toDeadline(io),
     });
-    if (!result.term.success()) return error.DriverCheckFailed;
+    if (!result.term.eql(.success)) return error.DriverCheckFailed;
     return std.mem.trim(u8, result.stdout, " \t\n\r");
 }
 

@@ -1150,9 +1150,10 @@ pub const Window = struct {
     pub fn monitorRefreshRate(self: *const Window) u32 {
         var hz: u32 = 0;
         var primary = false;
-        var mon = w.MONITORINFOEXW{ .unnamed_0 = .{ .cbSize = @sizeOf(w.MONITORINFOEXW) } };
+        var mon: w.MONITORINFOEXW = .{};
+        mon.cbSize().* = @sizeOf(w.MONITORINFOEXW);
         if (w.GetMonitorInfoW(w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST), @ptrCast(&mon)) != 0) {
-            primary = (mon.unnamed_0.dwFlags & w.MONITORINFOF_PRIMARY) != 0;
+            primary = (mon.dwFlags().* & w.MONITORINFOF_PRIMARY) != 0;
             var mode = w.DEVMODEW{ .dmSize = @sizeOf(w.DEVMODEW) };
             if (w.EnumDisplaySettingsW(&mon.szDevice, w.ENUM_CURRENT_SETTINGS, &mode) != 0 and mode.dmDisplayFrequency > 1 and mode.dmDisplayFrequency <= 1000)
                 hz = mode.dmDisplayFrequency;

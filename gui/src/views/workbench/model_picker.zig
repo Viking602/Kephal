@@ -4,7 +4,7 @@ const models = @import("model_catalog.zig");
 const composer = @import("composer.zig");
 const w = b.w;
 const rect = b.rect;
-const placement = @import("kit_popover");
+const popover = b.core.popover;
 const effort = b.ui.effort_slider;
 const Str = []const u8;
 
@@ -253,18 +253,12 @@ fn providerRail(f: *b.Frame, r: b.R) !void {
     }
 }
 
-fn popupBounds(view: b.R, anchor: b.R, width: f32, height: f32, side: placement.Placement) b.R {
+fn popupBounds(view: b.R, anchor: b.R, width: f32, height: f32, side: popover.Placement) b.R {
     const margin = @min(4, @min(view.w, view.h) / 2);
     const size = [2]f32{ @min(width, view.w - 2 * margin), @min(height, view.h - 2 * margin) };
-    const x = if (side == .top_start) anchor.x + (anchor.w - size[0]) / 2 else anchor.x;
-    const placed = placement.placePopover(
-        .{ .x = x, .y = anchor.y, .w = anchor.w, .h = anchor.h },
-        size,
-        .{ .x = view.x, .y = view.y, .w = view.w, .h = view.h },
-        side,
-        margin,
-    ).rect;
-    return rect(placed.x, placed.y, placed.w, placed.h);
+    var aligned = anchor;
+    if (side == .top_start) aligned.x += (anchor.w - size[0]) / 2;
+    return popover.place(aligned, size, view, side, margin);
 }
 
 const PopupAnchor = struct { id: u64, bounds: b.R };
@@ -714,7 +708,7 @@ fn renderQuickConfig(
     opener: models.Row,
     anchor: b.R,
     base_w: f32,
-    side: placement.Placement,
+    side: popover.Placement,
     key: u64,
     anchors: []const PopupAnchor,
 ) !bool {
@@ -827,7 +821,7 @@ fn quickConfig(f: *b.Frame, opener: models.Row, picker_rect: b.R, badge: b.R) !v
     const base_w: f32 = if (opener.orchestrator != null) 300 else 262;
     const width = @min(base_w, @max(0, c.viewport.w - 8));
     // Prefer opening to the left of the model picker when space allows (Go/MyGo layout).
-    const side: placement.Placement = if (picker_rect.x - c.viewport.x >= width + 10) .left_start else .right_start;
+    const side: popover.Placement = if (picker_rect.x - c.viewport.x >= width + 10) .left_start else .right_start;
     const anchor = rect(picker_rect.x, badge.y, picker_rect.w, badge.h);
     const key = w.childId(composer.modelKey(opener.choice), b.id("effort.menu"));
     const keep_open = try renderQuickConfig(f, opener, anchor, base_w, side, key, &.{

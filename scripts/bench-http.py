@@ -1,4 +1,4 @@
-"""Run the HTTP/1.1 loopback comparison with Zig 0.17.1 and Git."""
+"""Run the HTTP/1.1 loopback comparison with the pinned Zig compiler and Git."""
 import argparse
 import asyncio
 import csv
@@ -17,10 +17,15 @@ def original(ref, path):
 
 
 def opencode(source):
-    begin = source.index(b"fn opencodeHttpReq(")
-    end = source.index(b"\n}", begin) + 2
+    def function(name):
+        begin = source.index(b"fn " + name + b"(")
+        return source[begin:source.index(b"\n}", begin) + 2]
+
+    code = function(b"opencodeHttpReq")
+    if b"opencodeHttpReqTimeout(" in code:
+        code += b"\n\n" + function(b"opencodeHttpReqTimeout")
     return (b'const std = @import("std");\nconst shared = @import("shared");\n'
-            b'const Allocator = std.mem.Allocator;\npub ' + source[begin:end])
+            b'const Allocator = std.mem.Allocator;\npub ' + code)
 
 
 async def compare_https(folder, exe, context):
@@ -113,8 +118,9 @@ def run(folder, baseline, https):
     # Only the temporary benchmark tree links the native HTTP stacks.
     (src / "net/http.zig").write_bytes(original(baseline, "net/http.zig"))
     (src / "net/socks5.zig").write_bytes(original(baseline, "net/socks5.zig"))
-    subprocess.run(["git", "apply", "-p2", ROOT / "scripts/bench-http-pooled.patch"],
-                   cwd=folder, check=True)
+    # Match the LF blobs returned by git show even with core.autocrlf enabled.
+    patch = (ROOT / "scripts/bench-http-pooled.patch").read_bytes().replace(b"\r\n", b"\n")
+    subprocess.run(["git", "apply", "-p2"], input=patch, cwd=folder, check=True)
     (src / "bot/llm/baseline.zig").write_bytes(original(baseline, "bot/llm/transport.zig"))
     (src / "before.zig").write_bytes(opencode(original(baseline, "runtime/executor.zig")))
     (src / "after.zig").write_bytes(opencode((src / "runtime/executor.zig").read_bytes()))

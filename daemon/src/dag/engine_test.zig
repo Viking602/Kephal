@@ -1177,7 +1177,7 @@ test "DAG Jev judge node requires configured provider + opt-in toggle and routes
     const JevMock = struct {
         calls: std.atomic.Value(usize) = .init(0),
         hold: std.atomic.Value(bool) = .init(false),
-        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.c.fd_t) void {
+        fn handle(ctx: *anyopaque, req: http.HttpRequest, fd: std.Io.net.Socket.Handle) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
             while (self.hold.load(.acquire)) io().sleep(.fromMilliseconds(10), .awake) catch {};

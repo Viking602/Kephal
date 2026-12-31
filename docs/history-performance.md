@@ -52,7 +52,7 @@ fn countEntries(a: std.mem.Allocator, io: std.Io, file: std.Io.File) !usize {
 
 ## 复现
 
-在仓库根目录使用 Zig 0.17.1。基准只在显式运行时创建隔离的临时 SQLite 数据库、300 MiB JSONL 和压缩归档，测试结束后清理。编译缓存和构造样本会发生写入。
+在仓库根目录使用 [Zig 0.18-dev](../.zigversion)。基准只在显式运行时创建隔离的临时 SQLite 数据库、300 MiB JSONL 和压缩归档，测试结束后清理。编译缓存和构造样本会发生写入。
 
 ```sh
 zig version

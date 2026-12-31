@@ -215,10 +215,10 @@ fn readClientLoop(ctx: *ReaderCtx) void {
     var reader = local_stream.LineReader.init(ctx.a, &ctx.ch.conn, 1 << 20);
     defer reader.deinit();
     while (true) {
-        const line = reader.nextLine() catch |err| {
+        const line = (reader.nextLine() catch |err| {
             platform.debugLog(ctx.a, "client read error cid={d} err={s}", .{ ctx.client_id, @errorName(err) });
             return;
-        } orelse return;
+        }) orelse return;
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (trimmed.len == 0) continue;
         const parsed = std.json.parseFromSlice(wire.HostMsg, ctx.a, trimmed, .{

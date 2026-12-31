@@ -1,5 +1,5 @@
 const std = @import("std");
-const KitFeatures = @import("third_party/zui_kit/features.zig").Features;
+const Translator = @import("translate_c").Translator;
 
 fn liveTests(
     b: *std.Build,
@@ -9,7 +9,9 @@ fn liveTests(
     daemon_exe: ?[]const u8,
 ) *std.Build.Step.Run {
     const run = std.Build.Step.Run.create(b, name);
-    run.addArtifactArg(b.addTest(.{ .root_module = module }));
+    const tests = b.addTest(.{ .root_module = module });
+    @import("shared").linkProcessEnvironment(tests);
+    run.addArtifactArg(tests);
     run.setCwd(b.path("."));
     run.stdio = .inherit;
     if (lib_path) |path| {
@@ -53,51 +55,31 @@ pub fn build(b: *std.Build) void {
     const os_tag = target.result.os.tag;
     const macos_sdk = resolveMacOsSdk(b, target);
 
-    const dep = b.dependency("zui", .{ .target = target, .optimize = hot_opt });
-    // Only the Vulkan backend needs Vulkan headers and translate-C step.
-    const zui = if (os_tag == .macos or os_tag == .windows)
-        b.createModule(.{ .root_source_file = dep.path("src/root.zig"), .target = target, .optimize = hot_opt })
-    else
-        dep.module("zui");
+    const translate_c = b.createNamespace().dependency("translate_c", .{});
+    // Match the kit's dependency options. Both consumers use the same sources.
+    const dep = b.dependency("zui", .{});
+    // Share one ZUI module with the core package and the renderer. Only
+    // the Linux renderer needs the Vulkan bindings added below.
+    const zui = b.createModule(.{
+        .root_source_file = dep.path("src/root.zig"),
+        .target = target,
+        .optimize = hot_opt,
+    });
 
-    const unicode = b.createModule(.{
-        .root_source_file = b.path("third_party/zui_kit/unicode/unicode.zig"),
-        .target = target,
-        .optimize = hot_opt,
-    });
-    const kit_selection = b.createModule(.{
-        .root_source_file = b.path("third_party/zui_kit/interact/selection.zig"),
-        .target = target,
-        .optimize = hot_opt,
-        .imports = &.{
-            .{ .name = "unicode", .module = unicode },
-            .{ .name = "../units.zig", .module = zui },
-        },
-    });
-    const kit_popover = b.createModule(.{
-        .root_source_file = b.path("third_party/zui_kit/overlays/popover.zig"),
-        .target = target,
-        .optimize = hot_opt,
-        .imports = &.{
-            .{ .name = "../units.zig", .module = zui },
-        },
-    });
-    // Kit feature flags: every Features field, at its kit default.
-    const kit_options = b.addOptions();
-    const kit_defaults: KitFeatures = .{};
-    inline for (@typeInfo(KitFeatures).@"struct".field_names) |name| {
-        kit_options.addOption(@FieldType(KitFeatures, name), name, @field(kit_defaults, name));
-    }
+    // Import only the kit components used by Kephal. The full window and
+    // renderer stack would pull in a second ZUI module and image decoders.
+    const kit = b.dependency("zui_kit", .{ .target = target, .optimize = hot_opt });
+    const unicode = kit.module("unicode");
     const kit_features = b.createModule(.{
-        .root_source_file = b.path("third_party/zui_kit/features.zig"),
+        .root_source_file = kit.path("src/features.zig"),
         .target = target,
         .optimize = hot_opt,
         .imports = &.{
-            .{ .name = "kit_options", .module = kit_options.createModule() },
+            .{ .name = "kit_options", .module = kit.module("zui_kit").import_table.get("kit_options").? },
         },
     });
     const kit_appearance = b.createModule(.{
-        .root_source_file = b.path("third_party/zui_kit/window/appearance.zig"),
+        .root_source_file = kit.path("src/window/appearance.zig"),
         .target = target,
         .optimize = hot_opt,
         .link_libc = true,
@@ -106,9 +88,11 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    if (os_tag == .macos) kit_appearance.addImport("objc", kit.module("objc"));
+
     const ft_lib = b.option([]const u8, "freetype-import-lib", "Windows FreeType import library");
     const hb_lib = b.option([]const u8, "harfbuzz-import-lib", "Windows HarfBuzz import library");
-    const daemon_exe_opt = b.option([]const u8, "daemon-exe", "Path to kephal Go daemon binary for live IPC/desktop tests");
+    const daemon_exe_opt = b.option([]const u8, "daemon-exe", "Path to kephal daemon binary for live IPC/desktop tests");
     const ghostty_vt_dir = b.option([]const u8, "ghostty-vt-dir", "Directory containing libghostty-vt shared library");
 
     const static_ft = b.graph.environ_map.get("ZUI_FREETYPE") orelse b.graph.environ_map.get("RYN_FREETYPE");
@@ -141,7 +125,7 @@ pub fn build(b: *std.Build) void {
     // Runtime search paths for test execution.
     // IMPORTANT on macOS: never add /opt/homebrew/lib to DYLD_LIBRARY_PATH because
     // Homebrew libJPEG/libTIFF/libPNG conflict with Apple's system ImageIO framework.
-    const repo_bin = b.root.joinString(b.allocator, "../bin") catch @panic("OOM");
+    const repo_bin = b.root().joinString(b.allocator, "../bin") catch @panic("OOM");
     const lib_path: ?[]const u8 = switch (os_tag) {
         .windows => blk: {
             var path = b.fmt("{s};{s}", .{ repo_bin, b.graph.environ_map.get("PATH") orelse "" });
@@ -197,7 +181,16 @@ pub fn build(b: *std.Build) void {
         gpu_mod.linkFramework("QuartzCore", .{});
         gpu_mod.linkFramework("Accelerate", .{});
     } else if (os_tag == .linux) {
-        gpu_mod.addImport("vulkan", zui.import_table.get("vulkan").?);
+        const vk = Translator.init(b, translate_c, .{
+            .c_source_file = dep.path("src/gpu/vulkan.h"),
+            .target = target,
+            .optimize = hot_opt,
+            .default_init = true,
+        });
+        if (b.graph.environ_map.get("ZUI_VULKAN_INCLUDE")) |dir| vk.addIncludePath(.{ .cwd_relative = dir });
+        zui.link_libc = true;
+        zui.addImport("vulkan", vk.mod);
+        gpu_mod.addImport("vulkan", vk.mod);
         gpu_mod.linkSystemLibrary("freetype", .{});
     }
     const gpu_tests = moduleTestStep(b, "test-gpu", gpu_mod, lib_path, daemon_exe_opt);
@@ -217,33 +210,45 @@ pub fn build(b: *std.Build) void {
     scroll_options.addOption(u32, "steps", scroll_steps);
     app_mod.addOptions("scroll_options", scroll_options);
 
-    var core_mod: *std.Build.Module = undefined;
-    var rich_mod: *std.Build.Module = undefined;
-    var app_ipc_mod: *std.Build.Module = undefined;
-
-    for ([_][]const u8{ "core", "rich", "app" }) |name| {
-        const mod_opt = if (std.mem.eql(u8, name, "app")) view_opt else hot_opt;
-        const module = b.addModule(name, .{
-            .root_source_file = b.path(b.fmt("src/{s}/mod.zig", .{name})),
-            .target = target,
-            .optimize = mod_opt,
-            .link_libc = true,
-        });
-        if (os_tag == .macos and std.mem.eql(u8, name, "rich")) {
-            addMacOsSdk(b, module, macos_sdk);
-            module.linkFramework("ImageIO", .{});
-            module.linkFramework("CoreGraphics", .{});
-            module.linkFramework("CoreFoundation", .{});
-        }
-        module.addImport("unicode", unicode);
-        app_mod.addImport(name, module);
-        if (std.mem.eql(u8, name, "core")) core_mod = module;
-        if (std.mem.eql(u8, name, "rich")) rich_mod = module;
-        if (std.mem.eql(u8, name, "app")) app_ipc_mod = module;
-        const suite = liveTests(b, module, b.fmt("run {s} tests", .{name}), lib_path, daemon_exe_opt);
-        verify.dependOn(&suite.step);
-        _ = moduleTestStep(b, b.fmt("test-{s}", .{name}), module, lib_path, daemon_exe_opt);
+    const kit_args = .{ .target = target, .optimize = hot_opt };
+    const core_pkg = b.dependency("kephal_core", kit_args);
+    const core_mod = @import("kephal_core").addModule(b, "core", core_pkg, zui, kit);
+    const content = b.dependency("kephal_content", kit_args).module("kephal_content");
+    const rich_mod = b.addModule("rich", .{
+        .root_source_file = b.path("src/rich/mod.zig"),
+        .target = target,
+        .optimize = hot_opt,
+        .link_libc = true,
+    });
+    rich_mod.addImport("kephal_content", content);
+    rich_mod.addImport("unicode", unicode);
+    if (os_tag == .macos) {
+        addMacOsSdk(b, rich_mod, macos_sdk);
+        rich_mod.linkFramework("ImageIO", .{});
+        rich_mod.linkFramework("CoreGraphics", .{});
+        rich_mod.linkFramework("CoreFoundation", .{});
     }
+    const app_ipc_mod = b.addModule("app", .{
+        .root_source_file = b.path("src/app/mod.zig"),
+        .target = target,
+        .optimize = view_opt,
+        .link_libc = true,
+    });
+    app_ipc_mod.addImport("unicode", unicode);
+    app_mod.addImport("core", core_mod);
+    app_mod.addImport("rich", rich_mod);
+    app_mod.addImport("app", app_ipc_mod);
+
+    // Preserve the CPU-only test entry points. The standalone core has no
+    // Vulkan import, and test-rich also exercises the extracted content models.
+    const core_tests = moduleTestStep(b, "test-core", core_pkg.module("kephal_core"), lib_path, daemon_exe_opt);
+    const rich_tests = moduleTestStep(b, "test-rich", rich_mod, lib_path, daemon_exe_opt);
+    const content_tests = moduleTestStep(b, "test-content", content, lib_path, daemon_exe_opt);
+    const app_tests = moduleTestStep(b, "test-app", app_ipc_mod, lib_path, daemon_exe_opt);
+    rich_tests.step.dependOn(&content_tests.step);
+    for ([_]*std.Build.Step.Run{ core_tests, rich_tests, app_tests }) |suite|
+        verify.dependOn(&suite.step);
+
     const shared = b.dependency("shared", .{ .target = target, .optimize = view_opt });
     app_ipc_mod.addImport("shared", shared.module("shared"));
     rich_mod.addImport("shared", shared.module("shared"));
@@ -264,13 +269,13 @@ pub fn build(b: *std.Build) void {
 
     if (os_tag == .windows) {
         platform.addImport("shared", shared.module("shared"));
-        const win = b.addTranslateC(.{
-            .root_source_file = b.path("src/platform/win32.h"),
+        const win = Translator.init(b, translate_c, .{
+            .c_source_file = b.path("src/platform/win32.h"),
             .target = target,
             .optimize = view_opt,
-            .link_libc = true,
+            .default_init = true,
         });
-        platform.addImport("win32", win.createModule());
+        platform.addImport("win32", win.mod);
         for ([_][]const u8{
             "user32", "gdi32", "dwmapi", "imm32", "shell32", "comdlg32", "ole32", "advapi32", "ws2_32",
         }) |lib_name| {
@@ -316,46 +321,38 @@ pub fn build(b: *std.Build) void {
     ui.addImport("core", core_mod);
     ui.addImport("rich", rich_mod);
     ui.addImport("unicode", unicode);
-    ui.addImport("kit_selection", kit_selection);
-    ui.addImport("kit_popover", kit_popover);
     ui.addImport("kit_appearance", kit_appearance);
 
-    const ft = b.addTranslateC(.{
-        .root_source_file = b.path("src/ui/freetype.h"),
-        .target = target,
-        .optimize = hot_opt,
-        .link_libc = true,
-    });
-    // Without a prefix, Linux asks pkg-config: header dirs differ per distro (NixOS has no /usr/include).
-    if (ft_prefix) |dir| ft.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "freetype2" }) }) else if (os_tag == .linux) ft.linkSystemLibrary("freetype2", .{ .use_pkg_config = .force });
-    const freetype = ft.createModule();
-    ui.addImport("freetype", freetype);
-    app_mod.addImport("freetype", freetype);
-
-    const hb = b.addTranslateC(.{
-        .root_source_file = b.path("src/ui/harfbuzz.h"),
-        .target = target,
-        .optimize = hot_opt,
-        .link_libc = true,
-    });
-    if (hb_prefix) |dir| hb.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", "harfbuzz" }) }) else if (os_tag == .linux) hb.linkSystemLibrary("harfbuzz", .{ .use_pkg_config = .force });
-    const harfbuzz = hb.createModule();
-    ui.addImport("harfbuzz", harfbuzz);
-    app_mod.addImport("harfbuzz", harfbuzz);
+    // Without a prefix, Linux discovers the include paths via pkg-config.
+    inline for (.{ "freetype", "harfbuzz" }, .{ "freetype2", "harfbuzz" }, .{ ft_prefix, hb_prefix }) |name, lib, prefix| {
+        const header = Translator.init(b, translate_c, .{
+            .c_source_file = b.path("src/ui/" ++ name ++ ".h"),
+            .target = target,
+            .optimize = hot_opt,
+            .default_init = true,
+            .link_system_libs = if (prefix == null and os_tag == .linux)
+                &.{.{ .name = lib, .options = .{ .use_pkg_config = .force } }}
+            else
+                &.{},
+        });
+        if (prefix) |dir| header.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", lib }) });
+        ui.addImport(name, header.mod);
+        app_mod.addImport(name, header.mod);
+    }
 
     if (os_tag == .windows) {
-        const kit_win = b.addTranslateC(.{
-            .root_source_file = b.path("third_party/zui_kit/window/win.h"),
+        const kit_win = Translator.init(b, translate_c, .{
+            .c_source_file = kit.path("src/window/win.h"),
             .target = target,
             .optimize = hot_opt,
-            .link_libc = true,
-        }).createModule();
+            .default_init = true,
+        });
         const kit_com = b.createModule(.{
-            .root_source_file = b.path("third_party/zui_kit/platform/com.zig"),
+            .root_source_file = kit.path("src/platform/com.zig"),
             .target = target,
             .optimize = hot_opt,
             .link_libc = true,
-            .imports = &.{.{ .name = "win", .module = kit_win }},
+            .imports = &.{.{ .name = "win", .module = kit_win.mod }},
         });
         platform.addImport("kit_com", kit_com);
         app_mod.addImport("kit_com", kit_com);
@@ -371,8 +368,6 @@ pub fn build(b: *std.Build) void {
     app_mod.addImport("zui", zui);
     app_mod.addImport("ui", ui);
     app_mod.addImport("unicode", unicode);
-    app_mod.addImport("kit_selection", kit_selection);
-    app_mod.addImport("kit_popover", kit_popover);
     app_mod.addImport("kit_appearance", kit_appearance);
 
     // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
@@ -383,7 +378,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = if (std.mem.eql(u8, name, "workbench")) hot_opt else view_opt,
         });
-        inline for (.{ "ui", "core", "rich", "app", "unicode", "kit_selection", "kit_popover" }) |module_name| {
+        inline for (.{ "ui", "core", "rich", "app", "unicode" }) |module_name| {
             view.addImport(module_name, app_mod.import_table.get(module_name).?);
         }
         app_mod.addImport(name, view);
@@ -420,9 +415,18 @@ pub fn build(b: *std.Build) void {
     if (os_tag == .macos) app_mod.addRPathSpecial("@executable_path");
     if (os_tag == .linux) app_mod.addRPathSpecial("$ORIGIN");
     const version = b.option([]const u8, "version", "Application version for the Windows version resource") orelse "0.2.0";
-    addWindowsResource(b, app_mod, version, "Kephal", "kephal-gui.exe");
+    if (os_tag == .windows) {
+        if (b.lazyDependency("windows_resources", .{
+            .target = target,
+            .optimize = view_opt,
+            .version = version,
+            .description = "Kephal",
+            .filename = "kephal-gui.exe",
+        })) |resources| app_mod.addObjectFile(resources.namedLazyPath("resources"));
+    }
 
     const exe = b.addExecutable(.{ .name = "kephal-gui", .root_module = app_mod });
+    @import("shared").linkProcessEnvironment(exe);
     if (os_tag == .windows) exe.subsystem = .windows;
     const install = b.addInstallArtifact(exe, .{});
     b.getInstallStep().dependOn(&install.step);
@@ -430,6 +434,7 @@ pub fn build(b: *std.Build) void {
     gui_step.dependOn(&install.step);
 
     const exe_dev = b.addExecutable(.{ .name = "kephal-gui-dev", .root_module = app_mod });
+    @import("shared").linkProcessEnvironment(exe_dev);
     if (os_tag == .windows) exe_dev.subsystem = .windows;
     const install_dev = b.addInstallArtifact(exe_dev, .{});
     const gui_dev_step = b.step("gui-dev", "Build the isolated dev native desktop application");
@@ -449,7 +454,7 @@ pub fn build(b: *std.Build) void {
     _ = moduleTestStep(b, "test-platform", platform, lib_path, daemon_exe_opt);
 
     const desktop_solo = moduleTestStep(b, "test-desktop", app_mod, lib_path, daemon_exe_opt);
-    const private_home = b.root.joinString(b.allocator, ".zig-cache/desktop-test-home") catch @panic("OOM");
+    const private_home = b.root().joinString(b.allocator, ".zig-cache/desktop-test-home") catch @panic("OOM");
     for ([_][]const u8{
         "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
     }) |key| {
@@ -470,6 +475,7 @@ pub fn build(b: *std.Build) void {
     bench_mod.addImport("shared", shared.module("shared"));
     bench_mod.addImport("gpu", gpu_mod);
     const bench_exe = b.addExecutable(.{ .name = "kephal-perf-bench", .root_module = bench_mod });
+    @import("shared").linkProcessEnvironment(bench_exe);
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.stdio = .inherit;
     if (lib_path) |path| {
@@ -487,6 +493,7 @@ pub fn build(b: *std.Build) void {
     snapshot_mod.addImport("app", app_mod.import_table.get("app").?);
     snapshot_mod.addImport("shared", shared.module("shared"));
     const snapshot_exe = b.addExecutable(.{ .name = "kephal-snapshot-bench", .root_module = snapshot_mod });
+    @import("shared").linkProcessEnvironment(snapshot_exe);
     const snapshot_run = b.addRunArtifact(snapshot_exe);
     snapshot_run.stdio = .inherit;
     if (b.option([]const u8, "history-snapshot-dir", "Directory of synthetic frames from daemon bench-history")) |dir|
@@ -506,6 +513,7 @@ pub fn build(b: *std.Build) void {
     mem_mod.addImport("platform", platform);
     mem_mod.addImport("gpu", gpu_mod);
     const mem_exe = b.addExecutable(.{ .name = "kephal-memory-bench", .root_module = mem_mod });
+    @import("shared").linkProcessEnvironment(mem_exe);
     const mem_bench = b.addRunArtifact(mem_exe);
     const mem_gpu = b.addRunArtifact(mem_exe);
     mem_gpu.addArg("gpu");
@@ -572,27 +580,4 @@ fn addMacOsSdk(b: *std.Build, mod: *std.Build.Module, macos_sdk: ?[]const u8) vo
     mod.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
     mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "lib" }) });
     mod.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System", "Library", "Frameworks" }) });
-}
-
-/// Adds packaging/windows/kephal.rc (version info and icon). Non-Windows targets ignore it.
-fn addWindowsResource(b: *std.Build, mod: *std.Build.Module, version: []const u8, description: []const u8, file_name: []const u8) void {
-    var num = [4]u16{ 0, 0, 0, 0 };
-    var parts = std.mem.splitScalar(u8, version, '.');
-    for (&num) |*n| {
-        const part = parts.next() orelse break;
-        const end = std.mem.indexOfNone(u8, part, "0123456789") orelse part.len;
-        n.* = std.fmt.parseInt(u16, part[0..end], 10) catch 0;
-        if (end < part.len) break;
-    }
-    mod.addWin32ResourceFile(.{
-        .file = b.path("../packaging/windows/kephal.rc"),
-        .include_paths = &.{b.path("../packaging/windows")},
-        .flags = &.{
-            b.fmt("/dKEPHAL_VERSION_NUM={d},{d},{d},{d}", .{ num[0], num[1], num[2], num[3] }),
-            b.fmt("/dKEPHAL_FILE_VERSION_STR=\"{d}.{d}.{d}.{d}\"", .{ num[0], num[1], num[2], num[3] }),
-            b.fmt("/dKEPHAL_VERSION_STR=\"{s}\"", .{version}),
-            b.fmt("/dKEPHAL_FILE_DESCRIPTION=\"{s}\"", .{description}),
-            b.fmt("/dKEPHAL_ORIGINAL_FILENAME=\"{s}\"", .{file_name}),
-        },
-    });
 }

@@ -1,7 +1,7 @@
 .{
     .name = .zig_tailnet,
     .version = "0.1.0",
-    .minimum_zig_version = "0.17.1",
+    .minimum_zig_version = "0.18.0-dev.2038+a539e62dd",
     .fingerprint = 0xdd0a208b225a0f35,
     .dependencies = .{
         .shared = .{ .path = "../shared" },

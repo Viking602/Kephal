@@ -1,6 +1,6 @@
 # zig-tailnet
 
-Kephal 进程内的局域网和 Tailscale 应用节点库。用 Zig 0.17.1 实现，同一进程可以同时使用局域网、系统 Tailscale 和独立登录。应用只收发自己的 UDP 数据包。独立模式没有 Go、tsnet 运行时、系统网卡或路由表依赖。系统模式读取已安装的 Tailscale CLI 的状态。
+Kephal 进程内的局域网和 Tailscale 应用节点库。用 [Zig 0.18-dev](../.zigversion) 实现，同一进程可以同时使用局域网、系统 Tailscale 和独立登录。应用只收发自己的 UDP 数据包。独立模式没有 Go、tsnet 运行时、系统网卡或路由表依赖。系统模式读取已安装的 Tailscale CLI 的状态。
 
 接入 Kephal 的用户可以直接阅读[远程连接和消息同步](../docs/tailnet.md)。下面的内容面向使用[库接口](src/root.zig)的开发者。
 

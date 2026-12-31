@@ -321,6 +321,7 @@ INSTSH
 chmod 0755 "$APPDIR/install.sh"
 
 cp -f "$ROOT/LICENSE" "$LICENSES_DIR/LICENSE"
+cp -f "$ROOT/packaging/licenses/"*.txt "$LICENSES_DIR/"
 cp -f "$ROOT/LICENSE" "$APPDIR/LICENSE"
 cp -f "$ROOT/README.md" "$DOCS_DIR/README.md"
 cp -f "$ROOT/README.md" "$APPDIR/README.md"

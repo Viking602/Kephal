@@ -339,7 +339,9 @@ pub const Client = struct {
         self.mu.unlock(io());
 
         var method_buf: [32]u8 = undefined;
-        const method = if (method_in.len == 0) "GET" else std.ascii.upperString(method_buf[0..@min(method_in.len, 32)], method_in[0..@min(method_in.len, 32)]);
+        const method_len = @min(method_in.len, method_buf.len);
+        std.ascii.upperString(method_buf[0..method_len], method_in[0..method_len]);
+        const method = if (method_len == 0) "GET" else method_buf[0..method_len];
         const path = if (path_in.len == 0) "/" else path_in;
         const is_get_head = std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD");
         const with_body = has_body and !is_get_head;

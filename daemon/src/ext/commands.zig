@@ -554,7 +554,7 @@ fn firstNonEmpty(x: []const u8, y: []const u8) []const u8 {
 fn enabledSkills(a: Allocator, settings: *const ext.ExtensionSettings, rt: []const u8, req: Request, disabled: *ext.DisabledSkills) ![]const ext.SkillItem {
     const work_root = firstNonEmpty(req.worktree, req.project_path);
     const proj_ov = ext.effectiveProjectOverride(a, settings, req.project_path, req.worktree);
-    const plugin_ov: ?std.StringArrayHashMapUnmanaged(bool) = if (proj_ov) |po| po.plugins else null;
+    const plugin_ov: ?std.array_hash_map.String(bool) = if (proj_ov) |po| po.plugins else null;
     var out: std.ArrayList(ext.SkillItem) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (try ext.discoverVisibleSkills(a, settings, req.home, work_root)) |sk| {

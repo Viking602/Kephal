@@ -1342,7 +1342,7 @@ fn runInstaller(args: *const WorkerArgs, detail: *FixedStr) !void {
         setDetailAlloc(a, detail, "Failed to launch driver installer ({s}): {s}", .{ argv[0], @errorName(err) });
         return err;
     };
-    if (!proc_res.term.success()) {
+    if (!proc_res.term.eql(.success)) {
         var diag_buf: FixedStr = .{};
         const diag = args.flushAndLastDiagnostic(&diag_buf);
         const term_str = try formatExitTermAlloc(a, proc_res.term);

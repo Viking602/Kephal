@@ -1990,7 +1990,7 @@ fn directive(a: std.mem.Allocator, src: []const u8, streaming: bool) !?Directive
     if (colons == 3) {
         var lines = std.mem.splitScalar(u8, src[i..], '\n');
         if (std.mem.trim(u8, lines.next().?, " \t\r").len == 0) {
-            const begin = lines.index orelse src.len - i;
+            const begin = lines.index orelse (src.len - i);
             while (lines.next()) |line| {
                 const end = (lines.index orelse (src.len - i + 1)) - 1;
                 if (end - begin > 1024) break;
