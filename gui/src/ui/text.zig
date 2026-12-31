@@ -1309,14 +1309,7 @@ pub const Engine = struct {
     fn lookupOrInsertLayout(e: *Engine, field_id: ?u64, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !*CachedLayout {
         const sans, const mono = e.fontKeys();
         const key = LayoutKey{ .spec = spec, .width = max_width, .wrap = wrap, .ellipsis = ellipsis, .sans = sans, .mono = mono };
-        var digest = std.hash.Wyhash.init(@intFromBool(field_id != null));
-        // Route revisions of one live field to the same slot. Hashes only
-        // choose replacement candidates. A hit still requires byte equality.
-        if (field_id) |id| digest.update(std.mem.asBytes(&id)) else digest.update(bytes);
-        digest.update(std.mem.asBytes(&[2]f32{ spec.px, max_width }));
-        digest.update(std.mem.asBytes(&[2]u16{ key.sans, key.mono }));
-        digest.update(&.{ @backingInt(spec.weight), @intFromBool(spec.mono), @intFromBool(spec.italic), @intFromBool(spec.tnum), @intFromBool(spec.liga), @backingInt(wrap), @intFromBool(ellipsis) });
-        const h = digest.final();
+        const h = key.hash(field_id, bytes);
         const bucket = &e.layouts.buckets[h % e.layouts.buckets.len];
         e.layout_clock +%= 1;
         var replace = &bucket[0];
@@ -1994,7 +1987,31 @@ pub const Line = struct {
     stop_first: usize = 0,
     stop_end: usize = 0,
 };
-const LayoutKey = struct { spec: FontSpec, width: f32, wrap: Wrap, ellipsis: bool, sans: u16, mono: u16 };
+const LayoutKey = struct {
+    spec: FontSpec,
+    width: f32,
+    wrap: Wrap,
+    ellipsis: bool,
+    sans: u16,
+    mono: u16,
+
+    fn hash(key: LayoutKey, field_id: ?u64, bytes: []const u8) u64 {
+        // Seed a single pass over the text with the layout options. Only
+        // hash initialized fields, never the padding in FontSpec.
+        const style = std.mem.toBytes([2]u16{ key.sans, key.mono }) ++ [_]u8{
+            @backingInt(key.spec.weight), @intFromBool(key.spec.mono),    @intFromBool(key.spec.italic),
+            @intFromBool(key.spec.tnum),  @intFromBool(key.spec.liga),    @backingInt(key.wrap),
+            @intFromBool(key.ellipsis),   @intFromBool(field_id != null),
+        };
+        const seed = std.hash.Wyhash.hash(@bitCast([2]f32{ key.spec.px, key.width }), &style);
+        // Route revisions of a live field to the same slot. A hit still
+        // requires both key and text equality.
+        return if (field_id) |id|
+            std.hash.Wyhash.hash(seed, std.mem.asBytes(&id))
+        else
+            std.hash.Wyhash.hash(seed, bytes);
+    }
+};
 const CachedLayout = struct {
     key: LayoutKey,
     hash: u64,
@@ -2884,6 +2901,26 @@ test "color-only span changes share ShapeData without re-shaping" {
     try light.emit(&out, 0, 20, .{ 1, 1, 1, 1 });
     try std.testing.expect(out.items.items.len > 0);
     try std.testing.expectApproxEqAbs(blue[2], out.items.items[0].i.color[2], 0.01);
+}
+
+test "plain text and live fields retain independent layouts across width changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const bytes = "one two three four five";
+    var plain = try e.layoutLinesReadOnly(a, bytes, .{}, 800, .word, false);
+    defer plain.deinit();
+    var narrow = try e.layoutField(a, 10, bytes, .{}, 36, .word, false);
+    defer narrow.deinit();
+    var wide = try e.layoutField(a, 10, "first\nsecond", .{}, 800, .word, false);
+    defer wide.deinit();
+    try t.expectEqual(1, plain.get().lines.items.len);
+    try t.expect(narrow.get().lines.items.len > 1);
+    try t.expectEqual(2, wide.get().lines.items.len);
+    var again = try e.layoutField(a, 10, bytes, .{}, 36, .word, false);
+    defer again.deinit();
+    try t.expect(again.get() == narrow.get());
 }
 
 test "replacing a live field preserves borrowed selection and survives trim" {
