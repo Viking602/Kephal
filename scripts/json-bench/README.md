@@ -78,7 +78,7 @@ git -C $suite -c core.autocrlf=false checkout --detach 1ef36fa01286573e846ac449e
 zig run -fllvm -lc -O ReleaseSafe -mcpu=native --dep timeline_json "-Mroot=scripts/json-bench/conformance.zig" -O ReleaseSafe -mcpu=native "-Mtimeline_json=shared/src/timeline_json.zig" -- "$suite"
 ```
 
-其中 95 份 `y_` 必须接受，188 份 `n_` 必须拒绝。35 份 `i_` 允许实现自行决定，另有 22 份转换样本。对所有文档都核对完整输入校验、跳过单个值后是否到达文末、独立复制与借用模式的结果，并按 Zig 0.17.1 标准库对照键顺序、值类型、字符串、数字原文和浮点位模式。重复键分别测试取第一个值和取最后一个值。对复制模式先改写输入再比较。此组只检查正确性。
+其中 95 份 `y_` 必须接受，188 份 `n_` 必须拒绝。35 份 `i_` 允许实现自行决定，另有 22 份转换样本。对所有文档都核对完整输入校验、跳过单个值后是否到达文末、独立复制与借用模式的结果，并按[仓库锁定的 Zig 版本](../../.zigversion)的标准库对照键顺序、值类型、字符串、数字原文和浮点位模式。重复键分别测试取第一个值和取最后一个值。对复制模式先改写输入再比较。此组只检查正确性。
 
 ## 只复核原始记录
 

@@ -8,7 +8,7 @@ Guidelines for coding agents working in **Kephal** — a pure-Zig, local-first, 
 - **Packages**:
   - `daemon/` (`kephal`): Persistent background daemon, CLI, and stdio MCP bridges (`mcp`, `browser-mcp`, `computer-mcp`). Single-thread Core Actor hub (`daemon/src/core/actor.zig`, `router.zig`, `core/rpc/`), SQLite WAL + `.karc` store (`store/`), 6 agent runtimes (`runtime/`: Codex `app-server`, Claude `stream-json`, AGY ACP/`stream-json`, OpenCode `opencode serve`, Pi RPC, DimAgent `dim-app-server`), DAG workflow engine (`dag/`), CUA driver pool (`cua/`), PTY host (`pty/`), Git worktree/diff (`workspace/`), provider loopback bridges (`providers/`), OS sandboxing (`sandbox/`), E2EE relay (`relay/`), updater (`updater/`).
   - `gui/` (`kephal-gui`, `kephal-gui-dev`): Native GPU desktop app. Renderers in `gui/src/gpu/` (**AppKit + Core Animation** on macOS, **Direct3D 11** on Windows, **Vulkan 1.3** on Linux); Atelier Liquid Glass UI in `gui/src/ui/`; platform-agnostic views in `gui/src/views/` (`workbench`, `workspace`, `studio`, `settings`); `libghostty-vt` terminal, SVG, Kubai icons and content re-exports in `rich/`; IPC client/protocol in `app/`; window shell, actions & OS `fs_watch` in `desktop/`; OS boundary in `platform/`.
-  - `kits/kephal-core/` and `kits/kephal-content/` are standalone Zig packages consumed by `gui/build.zig.zon`. Core owns layout, editing, selection, popovers, motion and virtual lists. Content owns Markdown, HTML, syntax and diff models. Both run without a window, GPU, daemon or terminal library.
+  - `kits/kephal-core/` and `kits/kephal-content/` are standalone Zig packages consumed by `gui/build.zig.zon`. Core binds ZUI and ZUI Kit to layout, editing, search, selection, popovers, motion and virtual lists. Content owns streaming Markdown, HTML, syntax and diff models. The GUI uses Kit directly for native dialogs, the Linux tray, controls, charts and static release notes. Both run without a window, GPU, daemon or terminal library.
   - `browser-engine/` (`kephal-browser-engine` + helper): Pure-Zig out-of-process CEF 158 runtime (`dlopen` / `LoadLibraryExW`) streaming zero-copy SHM frames.
   - `shared/`: IPC v1/v2 framing (4-byte BE length + UTF-8 JSON over Unix socket / Named Pipe), protocol structs, model display-name resolver, SHM ring buffer.
   - `installer/`: Pure-Zig single-file Windows installer.
@@ -30,6 +30,7 @@ make test                 # Run shared, daemon, browser-engine, installer, and G
   - Daemon (with pass/skip counts): `(cd daemon && zig build test --test-timeout 60s --summary all)`
   - Single GUI module: `(cd gui && zig build test-<mod> -Ddaemon-exe="$(pwd)/../bin/kephal" --search-prefix "$(brew --prefix)")` where `<mod>` is `gpu | core | content | rich | app | platform | workbench | settings | workspace | studio | bot | ui | desktop` (Linux drops `--search-prefix`, Windows uses MSYS2 prefixes).
   - Single GUI view test: `(cd gui && zig build view-test -Dview-test=src/views/workbench/mod.zig --search-prefix "$(brew --prefix)")`
+  - Compare Kit list, filter, Markdown and history costs with `(cd gui && zig build kit-bench -Doptimize=ReleaseFast)`.
   - Live GPU smoke test (macOS/Windows): `make smoke-gui`
   - Formatting & syntax: `zig fmt --check <files>` and `zig ast-check <file>`
 - **Windows GUI**: `pwsh scripts/build-gui-windows.ps1` (requires MSYS2 FreeType + HarfBuzz).

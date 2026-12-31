@@ -283,7 +283,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── net/                 # HTTP、SSE、WebSocket 业务适配与代理检测
 │   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
 │   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
-├── kits/kephal-core/        # 布局、虚拟列表、动效、编辑器、跨块选择与浮层定位
+├── kits/kephal-core/        # 布局、虚拟列表、动效、搜索、编辑器、跨块选择与浮层定位
 ├── kits/kephal-content/     # 流式 Markdown、HTML、语法高亮与 Diff 模型
 ├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS 为 AppKit + Core Animation，Linux 为 Vulkan 1.3）
 │   ├── gpu/                 # Direct3D 11、Core Animation 与 Vulkan 1.3 渲染器、着色器、滚动缓存与 GPU 资源管理
@@ -311,6 +311,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 make build          # 本地快速混合构建到 bin/（支持单独执行 build-daemon、build-gui、build-browser-engine、build-installer）
 make build-release  # 完整 LLVM -O3 ReleaseFast 发布构建到 bin/
 make test-kits      # 独立运行核心包与内容包测试
+(cd gui && zig build kit-bench -Doptimize=ReleaseFast)  # 列表、搜索、Markdown 与撤销历史基准
 make test           # 全部测试套件（支持单独执行 test-shared、test-daemon、test-browser-engine、test-installer、test-gui）
 ```
 
