@@ -31,14 +31,44 @@ fn Picker(comptime many: bool) type {
             // Neither native dialog schedules timers or registers sources.
             var loop = try events.Loop.init(a, .{ .max_sources = 0, .max_timers = 0 });
             defer loop.deinit();
-            var picker = dialog.Dialog.init(a, .from(&loop));
+            var picker = dialog.Dialog.init(selection.nativeAllocator(), .from(&loop));
             defer picker.deinit();
             picker.open(window, request, .{ .context = &selection, .done = receive });
             return selection.result;
         }
 
+        // Kit 0.1.4 drops failed path conversions and list appends. A
+        // partial selection must never be mistaken for the user's choice.
+        fn nativeAllocator(self: *Self) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocate,
+                .resize = resize,
+                .remap = Allocator.noRemap,
+                .free = free,
+            } };
+        }
+
+        fn allocate(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.allocator.rawAlloc(len, alignment, ra) orelse {
+                self.result = error.OutOfMemory;
+                return null;
+            };
+        }
+
+        fn resize(ptr: *anyopaque, buf: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.allocator.rawResize(buf, alignment, len, ra);
+        }
+
+        fn free(ptr: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.allocator.rawFree(buf, alignment, ra);
+        }
+
         fn receive(ptr: *anyopaque, paths: []const []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            _ = self.result catch return;
             self.result = self.copy(paths);
         }
 
@@ -82,4 +112,17 @@ test "file picker copies each path before the dialog releases its storage" {
     const owned = (try selection.result).?;
     defer std.testing.allocator.free(owned);
     try std.testing.expectEqualStrings("folder", owned);
+}
+
+test "native picker allocation failures survive empty and partial callbacks" {
+    const t = std.testing;
+    inline for (.{ false, true }) |many| {
+        var picker: Picker(many) = .{ .allocator = t.failing_allocator };
+        var native = std.heap.ArenaAllocator.init(picker.nativeAllocator());
+        defer native.deinit();
+        try t.expectError(error.OutOfMemory, native.allocator().alloc(u8, 25));
+        picker.allocator = t.allocator;
+        Picker(many).receive(&picker, if (many) &.{"only-first.txt"} else &.{});
+        try t.expectError(error.OutOfMemory, picker.result);
+    }
 }
