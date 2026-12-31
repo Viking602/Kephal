@@ -2,15 +2,20 @@
 const std = @import("std");
 const unicode = @import("unicode");
 
-// Only decode potential separators. Kit supplies the whitespace data and
-// mandatory-break rules. Continuation bytes can never start a separator.
+// Kit supplies both the candidate set and mandatory-break classification.
+// Encode the matching separators at compile time so most text can skip decoding.
+const whitespace = @import("unicode_tables").white_space;
+
+fn encoded(comptime cp: u21) [std.unicode.utf8CodepointSequenceLength(cp) catch unreachable]u8 {
+    var buf: [4]u8 = undefined;
+    const len = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+    return buf[0..len].*;
+}
+
 const break_leads = blk: {
     var leads: [256]bool = @splat(false);
-    for (@import("unicode_tables").white_space) |cp| {
-        if (!unicode.line.breaks(cp)) continue;
-        var buf: [4]u8 = undefined;
-        _ = std.unicode.utf8Encode(cp, &buf) catch unreachable;
-        leads[buf[0]] = true;
+    for (whitespace) |cp| {
+        if (unicode.line.breaks(cp)) leads[encoded(cp)[0]] = true;
     }
     break :blk leads;
 };
@@ -21,17 +26,19 @@ pub const LineBreak = struct { start: usize, end: usize };
 /// CRLF separates paragraphs once, including when it crosses a style boundary.
 pub fn nextLineBreak(bytes: []const u8, from: usize) ?LineBreak {
     var pos = from;
-    while (pos < bytes.len) {
-        if (!break_leads[bytes[pos]]) {
-            pos += 1;
-            continue;
+    while (pos < bytes.len) : (pos += 1) {
+        const lead = bytes[pos];
+        if (!break_leads[lead]) continue;
+        if (lead < 0x80) {
+            const crlf = lead == '\r' and pos + 1 < bytes.len and bytes[pos + 1] == '\n';
+            return .{ .start = pos, .end = pos + 1 + @as(usize, @intFromBool(crlf)) };
         }
-        const step = unicode.nextScalar(bytes[pos..]);
-        const start = pos;
-        pos += step.len;
-        if (!unicode.line.breaks(step.cp)) continue;
-        if (step.cp == '\r' and pos < bytes.len and bytes[pos] == '\n') pos += 1;
-        return .{ .start = start, .end = pos };
+        inline for (whitespace) |cp| {
+            if (comptime cp >= 0x80 and unicode.line.breaks(cp)) {
+                const seq = comptime encoded(cp);
+                if (std.mem.startsWith(u8, bytes[pos..], &seq)) return .{ .start = pos, .end = pos + seq.len };
+            }
+        }
     }
     return null;
 }
@@ -77,6 +84,7 @@ test "hard breaks keep byte offsets including CRLF, malformed bytes and consecut
     }
     try t.expect(nextLineBreak(text, pos) == null);
     try t.expect(nextLineBreak(text, text.len) == null);
+    try t.expect(nextLineBreak("…\u{a0}·\u{200b}\xe2\x80", 0) == null);
 }
 
 test "sanitizing appends intact spans including NUL and encoded replacement characters" {

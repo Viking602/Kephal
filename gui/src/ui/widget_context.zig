@@ -1769,23 +1769,13 @@ pub const UiContext = struct {
     pub fn labelWeight(c: *UiContext, r: Rect, text: []const u8, px: f32, weight: FontWeight, color: Color, center: bool) !void {
         return c.labelStyled(r, text, .{ .px = px, .weight = weight, .color = color, .align_x = if (center) .center else .left });
     }
-    fn containsHardBreak(bytes: []const u8) bool {
-        var i: usize = 0;
-        while (i < bytes.len) : (i += 1) {
-            const b = bytes[i];
-            if (b >= 10 and b <= 13) return true;
-            if (b == 0xC2 and i + 1 < bytes.len and bytes[i + 1] == 0x85) return true;
-            if (b == 0xE2 and i + 2 < bytes.len and bytes[i + 1] == 0x80 and (bytes[i + 2] == 0xA8 or bytes[i + 2] == 0xA9)) return true;
-        }
-        return false;
-    }
     pub fn labelStyled(c: *UiContext, r: Rect, text: []const u8, opts: LabelOptions) !void {
         if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
         const q = c.pixels(r);
         const single_line = if (opts.ellipsis) text else text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
         const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono, .tnum = opts.tnum };
         const ink = opts.color orelse c.palette.text;
-        if (!containsHardBreak(single_line)) {
+        if (core.utf8.nextLineBreak(single_line, 0) == null) {
             var shaped = try c.text.shapeSingleLine(single_line, spec);
             defer shaped.deinit();
             if (!opts.ellipsis or shaped.width <= q[2] or q[2] <= 0) {
