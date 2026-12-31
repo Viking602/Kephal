@@ -77,7 +77,6 @@ pub const Source = struct {
     }
 
     pub fn skipValue(self: *Source) SkipError!void {
-        if (self.scanner.diagnostics != null) return self.scanner.skipValue();
         const s = &self.scanner;
         const ty = s.peekNextTokenType() catch |err| switch (err) {
             error.BufferUnderrun => unreachable,
@@ -87,6 +86,8 @@ pub const Source = struct {
             .array_end, .object_end, .end_of_document => return error.SyntaxError,
             else => {},
         }
+        // Scanner.skipValue requires a value token even on malformed input.
+        if (s.diagnostics != null) return s.skipValue();
         if (s.state == .value) {
             if (try @import("timeline_json/skip.zig").length(s.input[s.cursor..])) |len| {
                 s.cursor += len;
@@ -283,6 +284,32 @@ pub fn parseRecordLeaky(comptime T: type, arena: Allocator, bytes: []const u8, o
 test {
     _ = Pages;
     _ = @import("timeline_json/tests.zig");
+}
+
+test "missing values cannot be skipped when diagnostics are enabled" {
+    const t = std.testing;
+    for ([_]struct { input: []const u8, expected: anyerror }{
+        .{ .input = "{\"extra\"", .expected = error.UnexpectedEndOfInput },
+        .{ .input = "{\"extra\":", .expected = error.UnexpectedEndOfInput },
+        .{ .input = "{\"extra\":}", .expected = error.SyntaxError },
+        .{ .input = "{\"extra\":]", .expected = error.SyntaxError },
+    }) |case| {
+        var source = Source.init(t.allocator, case.input);
+        defer source.deinit();
+        var diagnostics: json.Diagnostics = .{};
+        try t.expectError(case.expected, json.parseFromTokenSource(struct {}, t.allocator, &source, .{
+            .ignore_unknown_fields = true,
+            .diagnostics = &diagnostics,
+        }));
+    }
+    for ([_][]const u8{ "null", "[]", "{}" }) |input| {
+        var source = Source.init(t.allocator, input);
+        defer source.deinit();
+        var diagnostics: json.Diagnostics = .{};
+        source.enableDiagnostics(&diagnostics);
+        _ = try source.next();
+        try t.expectError(error.SyntaxError, source.skipValue());
+    }
 }
 
 test "std.json diagnostics follow skipped lines and malformed strings in a timeline source" {
