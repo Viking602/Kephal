@@ -101,7 +101,15 @@ fn search(io: std.Io) !void {
     defer arena.deinit();
     inline for (.{ "zig", "渲染", "渲染 zig" }) |term| {
         const filter = try core.search.Query.init(arena.allocator(), term);
-        var literal_hits: usize = 0;
+        // Compare each label outside the timed loop. Two mismatches can
+        // yield the same hit count. The two-word query allows either order.
+        for (titles) |title| {
+            var words = std.mem.tokenizeScalar(u8, term, ' ');
+            const expected = while (words.next()) |word| {
+                if (std.ascii.findIgnoreCase(title, word) == null) break false;
+            } else true;
+            if (filter.matches(title) != expected) return error.DifferentSearchResults;
+        }
         inline for (.{ "literal", "display" }, 0..) |label, mode| {
             var elapsed: [samples]i96 = undefined;
             var matches: usize = 0;
@@ -117,7 +125,6 @@ fn search(io: std.Io) !void {
                 std.mem.doNotOptimizeAway(&matches);
                 sample.* = now(io) - start;
             }
-            if (mode == 0) literal_hits = matches else if (filter.rest.len == 0 and matches != literal_hits) return error.DifferentSearchResults;
             report("filter / " ++ label ++ " / " ++ term, &elapsed, runs);
         }
     }
