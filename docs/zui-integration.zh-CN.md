@@ -71,10 +71,15 @@ app.addImport("core", @import("kephal_core").withZui(b, core_pkg, zui, kit).core
 
 ```bash
 make test-kits
+(cd gui && zig build test-notes)
 (cd gui && zig build kit-bench -Doptimize=ReleaseFast)
 # 下面两项需要按 README 配置本机 GUI 构建依赖
 (cd gui && zig build perf-bench -Doptimize=ReleaseFast)
 (cd gui && zig build memory-bench -Doptimize=ReleaseFast)
+# 离屏 GPU 测试逐个执行，避免多个进程同时争用显卡
+(cd gui && zig build memory-gpu -Doptimize=ReleaseFast)
+(cd gui && zig build memory-stream -Doptimize=ReleaseFast)
+(cd gui && zig build memory-soak -Doptimize=ReleaseFast)
 ```
 
 复测时，分别检出上述版本，使用对应的 Zig。Windows 的分段计时使用系统计数器频率，整帧计时使用 Zig 单调时钟。前两版需要补齐以下测试入口，业务代码和渲染实现保持原样。
@@ -83,7 +88,9 @@ make test-kits
 2. 复制接入版的 `gui/src/perf_bench.zig` 和 `gui/src/bench_notes.zig`。给 `perf-bench` 的导入列表补上 `settings`，在 `gui/src/views/settings/mod.zig` 导出 `pub const release_notes = @import("release_notes.zig");`。
 3. 对齐字体、构建参数和预热次数。原有 `memory-bench` 无需替换。
 
-[kit-bench](../gui/src/kit_bench.zig) 可以无窗口运行。它在计时区间外逐一校验 50,012 个定高区间的首尾边界和每个标题的匹配结果，另检查输入的最终文本与文档原文。CI 检查结果正确性并记录耗时，不用共享机器上的绝对时间判定成败。
+`test-notes` 在无窗口环境下验证[发布说明](../gui/src/ui/static_markdown.zig)的链接、代码、空格、转义与内存生命周期。Linux 和 macOS CI 都运行这组测试。
+
+[kit-bench](../gui/src/kit_bench.zig) 也可以无窗口运行。它在计时区间外逐一校验 50,012 个定高区间的首尾边界和每个标题的匹配结果，另检查输入的最终文本与文档原文。CI 检查结果正确性并记录耗时，不用共享机器上的绝对时间判定成败。
 
 ### 计算和分配
 
@@ -125,6 +132,18 @@ Windows x64、Ryzen 7 9800X3D。单项基准每次取 13 个批次的中位数�
 
 三个版本都显示了 2,799 / 31,880 字节，绘制项和 GPU 实例计数一致。每轮静态侧栏命中 120/120 帧，流式滚动复用 60/60 帧。对比迁移基线，接入后的 39 项内存读数逐项相同。对比主分支，31 项相同，8 项各少 16 字节。各项是独立的采样点，不能相加。
 
+### Windows 离屏渲染内存
+
+使用同一组 ReleaseFast 构建，分别运行 GUI 的 `memory-gpu`、`memory-stream` 和 `memory-soak`。三个版本各跑六轮，每轮变换执行顺序。下表单位为 MiB，依次为主分支 → 迁移基线 → 接入版。三者取两位小数后相同时只列一个值。
+
+| 场景 | 进程工作集 | 工作集采样峰值 | 末帧存活分配 | 专用显存 |
+| --- | ---: | ---: | ---: | ---: |
+| 4K 滚动，97 帧 | 74.60 → 74.48 → 74.59 | 76.14 → 76.29 → 76.07 | 12.58 | 100.98 |
+| 工具输出，8,192 次 × 128 KiB | 69.64 → 69.51 → 69.33 | 69.64 → 69.51 → 69.33 | 5.42 | 38.52 |
+| 工具输出，51,200 次 × 16 KiB | 70.28 → 69.88 → 70.04 | 70.28 → 69.88 → 70.04 | 5.09 | 38.53 |
+
+4K 滚动每 8 帧记录一次工作集，取 13 次采样的中位数。两项工具输出测试记录最后一次更新后的工作集。存活分配由基准分配器统计，所有进程在结束时均通过分配释放检查。专用显存单独采样，按基准进程 PID 汇总 Windows `Win32_PerfRawData_GPUPerformanceCounters_GPUProcessMemory` 的 `DedicatedUsage`，取各次运行的中位数。三项测试的采样等待间隔依次为 15、180、500 ms。各列最终取六轮中位数，采样峰值可能低于瞬时峰值。三个版本在 4K 滚动六轮里采到的最高专用显存均为 114.73 MiB。
+
 ### 发布说明
 
 发布说明只在设置面板创建一次显示模型。下表单独测量解析、构建和销毁，用时以微秒计。原版保存完整的内容模型，新版只保存显示所需数据。常驻字节数在释放临时内存后记录。
@@ -164,6 +183,8 @@ Windows 清缓存列另测 48 对。仅运行 `benchReleaseNotes`，每次将 `s
 ### 桌面行为
 
 Linux 另用独立会话总线与模拟的 StatusNotifierWatcher 检查注册、中英文菜单、图标、激活、退出、宿主失联与重新注册。预热后多轮读取菜单布局，每次调用约从 203 µs 降至 183 µs，空闲采样期间 CPU 计数未增长。Windows 通过原生对话框验证取消目录选择和多选中英文文件。macOS 通过发布流水线进行原生编译和自动化测试。上述本地性能数据不覆盖 macOS、所有图形驱动或全部 Linux 桌面环境。
+
+macOS 的桌面内存可用 [CI 的 `run_macos_memory_benchmark` 选项](../.github/workflows/ci.yml) 单独复测。它在同一台 ARM64 运行器上使用各自的 Zig 编译主分支与待测分支，先跑离屏工作台，再用两个隔离的 ReleaseSafe 窗口各回放 8,192 次更新。比较时使用 [`physical_footprint` 的末 12 次采样中位数](gui-memory.md)，不要和 Windows 的工作集直接换算。
 
 ## 升级时复核
 
