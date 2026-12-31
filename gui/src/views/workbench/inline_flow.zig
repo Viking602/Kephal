@@ -1620,16 +1620,10 @@ pub const Flow = struct {
         flow.runs = .empty;
         while (logical.len != 0 and logical[0].end <= start_byte) logical = logical[1..];
         var start: usize = start_byte;
-        var it = (try std.unicode.Utf8View.init(buf[start_byte..])).iterator();
-        while (it.nextCodepointSlice()) |cp| {
-            switch (try std.unicode.utf8Decode(cp)) {
-                10...13, 0x85, 0x2028, 0x2029 => {},
-                else => continue,
-            }
-            const abs_end = start_byte + it.i - cp.len;
-            try flow.paragraph(logical, start, abs_end);
-            if (cp[0] == '\r' and start_byte + it.i < buf.len and buf[start_byte + it.i] == '\n') it.i += 1;
-            start = start_byte + it.i;
+        if (!std.unicode.utf8ValidateSlice(buf[start_byte..])) return error.InvalidUtf8;
+        while (b.core.utf8.nextLineBreak(buf, start)) |br| {
+            try flow.paragraph(logical, start, br.start);
+            start = br.end;
             while (logical.len != 0 and logical[0].end <= start) logical = logical[1..];
         }
         if (start < buf.len or start == 0 or !omit_terminal_line) try flow.paragraph(logical, start, buf.len);
@@ -2053,10 +2047,7 @@ fn visualOrder(fragments: []Fragment, left: f32) void {
 
 fn whitespaceAt(buf: []const u8, at: usize) bool {
     if (at >= buf.len) return false;
-    const len = std.unicode.utf8ByteSequenceLength(buf[at]) catch return false;
-    if (at + len > buf.len) return false;
-    const cp = std.unicode.utf8Decode(buf[at..][0..len]) catch return false;
-    return unicode.isWhitespace(cp);
+    return unicode.isWhitespace(unicode.nextScalar(buf[at..]).cp);
 }
 
 fn whitespaceBefore(buf: []const u8, end: usize) bool {
@@ -2067,11 +2058,7 @@ fn whitespaceBefore(buf: []const u8, end: usize) bool {
 }
 
 fn gluedToPrevious(bytes: []const u8) bool {
-    if (bytes.len == 0) return false;
-    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return false;
-    if (len > bytes.len) return false;
-    const cp = std.unicode.utf8Decode(bytes[0..len]) catch return false;
-    return switch (cp) {
+    return switch (unicode.nextScalar(bytes).cp) {
         '，', '。', '：', '；', '！', '？', '）', '》', '】', '、', '」', '』', '〉', '〕', '］', '｝', '．' => true,
         else => false,
     };

@@ -8,6 +8,7 @@ const num = scene.number;
 const catalog = @import("font_catalog.zig");
 const hb = @import("harfbuzz");
 const unicode = @import("unicode");
+const utf8 = @import("core").utf8;
 const Family = catalog.Family;
 pub const FontWeight = catalog.Weight;
 pub const FontSpec = struct {
@@ -1042,12 +1043,12 @@ pub const Engine = struct {
             var prev: usize = 0;
             for (styles, clean_styles) |st, *dst| {
                 const seg_end = @min(st.end, bytes.len);
-                if (seg_end > prev) try appendSanitizedUtf8(ta, &clean_buf, bytes[prev..seg_end]);
+                if (seg_end > prev) try utf8.appendSanitized(ta, &clean_buf, bytes[prev..seg_end]);
                 dst.* = st;
                 dst.end = clean_buf.items.len;
                 prev = @max(prev, seg_end);
             }
-            if (prev < bytes.len) try appendSanitizedUtf8(ta, &clean_buf, bytes[prev..]);
+            if (prev < bytes.len) try utf8.appendSanitized(ta, &clean_buf, bytes[prev..]);
             if (clean_styles.len > 0) clean_styles[clean_styles.len - 1].end = clean_buf.items.len;
             return e.shaped(clean_buf.items, clean_styles, null);
         };
@@ -1396,24 +1397,16 @@ pub const Engine = struct {
     }
 
     fn wrapInto(e: *Engine, out: *Layout, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !void {
-        const view = std.unicode.Utf8View.init(bytes) catch {
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
             const clean = try sanitizeUtf8Alloc(e.a, bytes);
             defer e.a.free(clean);
             return e.wrapInto(out, clean, spec, max_width, wrap, ellipsis);
-        };
+        }
         const limit = if (max_width > 0) max_width else std.math.inf(f32);
         var start: usize = 0;
-        var iter = view.iterator();
         while (true) {
-            var end = bytes.len;
-            var next: ?usize = null;
-            while (iter.nextCodepointSlice()) |part| {
-                if (!hardBreak(scalar(part))) continue;
-                end = iter.i - part.len;
-                if (part[0] == '\r' and iter.i < bytes.len and bytes[iter.i] == '\n') iter.i += 1;
-                next = iter.i;
-                break;
-            }
+            const br = utf8.nextLineBreak(bytes, start);
+            const end = if (br) |sep| sep.start else bytes.len;
             var para = try e.shapeSingleLine(bytes[start..end], spec);
             defer para.deinit();
             const stops = para.data.stops;
@@ -1421,7 +1414,7 @@ pub const Engine = struct {
             while (true) {
                 var last = stops.len;
                 var dots: ?Glyph = null;
-                const truncated = ellipsis and (para.width > limit or next != null);
+                const truncated = ellipsis and (para.width > limit or br != null);
                 if (truncated) {
                     var dot = try e.shapeSingleLine("…", spec);
                     defer dot.deinit();
@@ -1448,8 +1441,8 @@ pub const Engine = struct {
                 if (truncated or last == stops.len) break;
                 first = last;
             }
-            if (ellipsis or next == null) break;
-            start = next.?;
+            if (ellipsis) break;
+            start = (br orelse break).end;
         }
         out.metrics.line_count = out.lines.items.len;
         out.line_height = @max(out.line_height, out.metrics.ascent + out.metrics.descent);
@@ -1554,21 +1547,9 @@ pub const Engine = struct {
         errdefer out.deinit();
         const limit = if (max_width > 0) max_width else std.math.inf(f32);
         var start: usize = 0;
-        var pos: usize = 0;
         while (true) {
-            var end = bytes.len;
-            var next: ?usize = null;
-            while (pos < bytes.len) {
-                const seq_len = std.unicode.utf8ByteSequenceLength(bytes[pos]) catch 1;
-                const step = if (pos + seq_len <= bytes.len) seq_len else 1;
-                const cp = scalar(bytes[pos..][0..step]);
-                pos += step;
-                if (!hardBreak(cp)) continue;
-                end = pos - step;
-                if (cp == '\r' and pos < bytes.len and bytes[pos] == '\n') pos += 1;
-                next = pos;
-                break;
-            }
+            const br = utf8.nextLineBreak(bytes, start);
+            const end = if (br) |sep| sep.start else bytes.len;
             const para_styles = try sliceStyles(ta, styles, start, end, base_spec);
             var para = try e.shaped(bytes[start..end], para_styles, null);
             defer para.deinit();
@@ -1601,8 +1582,7 @@ pub const Engine = struct {
                 if (last == stops.len) break;
                 first = last;
             }
-            if (next == null) break;
-            start = next.?;
+            start = (br orelse break).end;
         }
         out.metrics.line_count = out.lines.items.len;
         out.line_height = @max(out.line_height, out.metrics.ascent + out.metrics.descent);
@@ -1610,16 +1590,12 @@ pub const Engine = struct {
         return out;
     }
     pub fn measure(e: *Engine, bytes: []const u8, spec: FontSpec, max_width: f32) !Metrics {
-        const view = std.unicode.Utf8View.init(bytes) catch {
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
             const clean = try sanitizeUtf8Alloc(e.a, bytes);
             defer e.a.free(clean);
             return e.measure(clean, spec, max_width);
-        };
-        var it = view.iterator();
-        const multiline = while (it.nextCodepoint()) |cp| {
-            if (hardBreak(cp)) break true;
-        } else false;
-        if (!multiline) {
+        }
+        if (utf8.nextLineBreak(bytes, 0) == null) {
             var line = try e.shapeSingleLine(bytes, spec);
             defer line.deinit();
             if (max_width <= 0 or line.width <= max_width) return .{
@@ -1818,43 +1794,14 @@ fn reorder(runs: []Run) void {
         }
     }
 }
-fn appendSanitizedUtf8(a: A, out: *std.ArrayList(u8), bytes: []const u8) !void {
-    try out.ensureUnusedCapacity(a, bytes.len);
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const seq_len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
-            try out.appendSlice(a, "\xEF\xBF\xBD");
-            i += 1;
-            continue;
-        };
-        if (i + seq_len <= bytes.len) {
-            if (std.unicode.utf8Decode(bytes[i..][0..seq_len])) |_| {
-                try out.appendSlice(a, bytes[i..][0..seq_len]);
-                i += seq_len;
-                continue;
-            } else |_| {}
-        }
-        try out.appendSlice(a, "\xEF\xBF\xBD");
-        i += 1;
-    }
-}
 fn sanitizeUtf8Alloc(a: A, bytes: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try appendSanitizedUtf8(a, &out, bytes);
+    try utf8.appendSanitized(a, &out, bytes);
     return out.toOwnedSlice(a);
 }
 fn scalar(s: []const u8) u21 {
-    if (s.len == 0) return 0xFFFD;
-    const len = std.unicode.utf8ByteSequenceLength(s[0]) catch return 0xFFFD;
-    if (len > s.len) return 0xFFFD;
-    return std.unicode.utf8Decode(s[0..len]) catch 0xFFFD;
-}
-fn hardBreak(cp: u21) bool {
-    return switch (cp) {
-        10...13, 0x85, 0x2028, 0x2029 => true,
-        else => false,
-    };
+    return if (s.len == 0) 0xfffd else unicode.nextScalar(s).cp;
 }
 const shape_align = @max(@alignOf(ShapeStyle), @max(@alignOf(Cell), @alignOf(Stop)));
 
@@ -2731,6 +2678,32 @@ test "byte eviction preserves a mutable lease and its independent read-only layo
     try t.expectEqual(origin + 9, edited.cells.items[0].x);
     e.trimIdle();
     try t.expect(e.layouts.bytes <= Engine.layout_budget / 4);
+}
+
+test "plain and styled paragraphs share mandatory breaks and byte offsets" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    const part1 = "a\r";
+    const part2 = "\n中\u{85}\u{2028}🌿\u{2029}";
+    const bytes = part1 ++ part2;
+    var plain = try e.wrapLines(a, bytes, .{}, 500, .word, false);
+    defer plain.deinit();
+    var styled = try e.layoutInlineLines(a, &.{
+        .{ .text = part1, .spec = .{} },
+        .{ .text = part2, .spec = .{ .weight = .bold } },
+    }, .{}, 500, .word);
+    defer styled.deinit();
+    const parts = [_][]const u8{ "a", "中", "", "🌿", "" };
+    try t.expectEqual(parts.len, (try e.measure(bytes, .{}, 500)).line_count);
+    try t.expectEqual(parts.len, plain.lines.items.len);
+    try t.expectEqual(parts.len, styled.lines.items.len);
+    for (parts, plain.lines.items, styled.lines.items) |expected, line, span| {
+        try t.expectEqualStrings(expected, bytes[line.from..line.to]);
+        try t.expectEqual(line.from, span.from);
+        try t.expectEqual(line.to, span.to);
+    }
 }
 
 test "invalid and truncated UTF-8 bytes sanitize gracefully without failing shaping or wrapping" {

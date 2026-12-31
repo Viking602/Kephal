@@ -167,24 +167,8 @@ pub fn sanitizeDbusStringZ(a: std.mem.Allocator, raw: []const u8) ![:0]u8 {
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    var i: usize = 0;
-    while (i < raw.len) {
-        if (raw[i] == 0) {
-            try out.append(a, ' ');
-            i += 1;
-            continue;
-        }
-        const seq_len = std.unicode.utf8ByteSequenceLength(raw[i]) catch 0;
-        if (seq_len > 0 and i + seq_len <= raw.len) {
-            if (std.unicode.utf8Decode(raw[i .. i + seq_len])) |_| {
-                try out.appendSlice(a, raw[i .. i + seq_len]);
-                i += seq_len;
-                continue;
-            } else |_| {}
-        }
-        try out.appendSlice(a, "\xef\xbf\xbd");
-        i += 1;
-    }
+    try @import("core").utf8.appendSanitized(a, &out, raw);
+    std.mem.replaceScalar(u8, out.items, 0, ' ');
     return try out.toOwnedSliceSentinel(a, 0);
 }
 

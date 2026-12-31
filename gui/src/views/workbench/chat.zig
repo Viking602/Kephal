@@ -4773,10 +4773,7 @@ fn agentProse(f: *b.Frame, key: u64, r: b.R, text: []const u8, live: bool, final
 }
 
 fn startsReasoningBody(text: []const u8) bool {
-    if (text.len == 0) return false;
-    const n = std.unicode.utf8ByteSequenceLength(text[0]) catch return false;
-    if (n > text.len) return false;
-    const cp = std.unicode.utf8Decode(text[0..n]) catch return false;
+    const cp = @import("unicode").nextScalar(text).cp;
     return switch (cp) {
         0x3041...0x3096, 0x30a1...0x30fa, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xac00...0xd7a3, 0xf900...0xfaff, 0x20000...0x323af => true,
         else => @import("unicode").lowercase(cp).buffer[0] != cp,

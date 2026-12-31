@@ -2354,8 +2354,7 @@ fn paintAvatarPill(c: *C, s: *State, x: f32, y: f32, size: f32, author: str) !vo
         try c.icon(.users, r.inset(.all(size * 0.23)), colors[1]);
     } else {
         var ascii = [_]u8{std.ascii.toUpper(login[0])};
-        const len = std.unicode.utf8ByteSequenceLength(login[0]) catch 0;
-        const text = if (login[0] < 128) ascii[0..] else if (len > 0 and len <= login.len and std.unicode.utf8ValidateSlice(login[0..len])) login[0..len] else "?";
+        const text = if (login[0] < 128) ascii[0..] else core.utf8.firstScalar(login) orelse "?";
         try c.labelWeight(r, text, std.math.clamp(size * 0.44, 9, 14), w.numericWeight(650), colors[1], true);
     }
     try c.border(r, size / 2, .{ 0, 0, 0, 0 }, ui.theme.withAlpha(c.palette.border, 0.7), 1);

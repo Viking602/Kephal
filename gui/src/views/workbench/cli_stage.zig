@@ -259,20 +259,6 @@ fn shortName(s: *const b.WorkbenchState, kind: []const u8) []const u8 {
     return displayName(s, kind);
 }
 
-fn projectLetters(c: *b.C, name: []const u8) ![]const u8 {
-    var words = std.mem.tokenizeAny(u8, name, "-_ ./");
-    const first = words.next() orelse return "P";
-    const first_len = std.unicode.utf8ByteSequenceLength(first[0]) catch return "P";
-    if (first_len > first.len) return "P";
-    if (words.next()) |second| {
-        const second_len = std.unicode.utf8ByteSequenceLength(second[0]) catch return "P";
-        if (second_len > second.len) return "P";
-        return std.ascii.allocUpperString(c.temp(), try std.mem.concat(c.temp(), u8, &.{ first[0..first_len], second[0..second_len] }));
-    }
-    const len = if (first.len >= 2 and first[0] < 128 and first[1] < 128) 2 else first_len;
-    return std.ascii.allocUpperString(c.temp(), first[0..len]);
-}
-
 pub fn projectBadge(c: *b.C, r: b.R, project: b.p.Project) !void {
     const ic = project.Icon orelse b.p.ProjectIcon{};
     const swatches = [_][4]u24{
@@ -299,7 +285,8 @@ pub fn projectBadge(c: *b.C, r: b.R, project: b.p.Project) !void {
         const icon = std.meta.stringToEnum(w.IconId, ic.name) orelse .folder;
         try c.icon(icon, r.inset(.all(r.h * 0.21)), fg);
     } else {
-        const letters = if (ic.text.len != 0) try std.ascii.allocUpperString(c.temp(), ic.text) else try projectLetters(c, label);
+        var initials: [8]u8 = undefined;
+        const letters = if (ic.text.len != 0) try std.ascii.allocUpperString(c.temp(), ic.text) else b.ui.icon_renderer.monogram(label, &initials);
         try c.labelWeight(r, letters, r.h * 0.48, .bold, fg, true);
     }
 }

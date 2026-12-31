@@ -457,17 +457,9 @@ pub const EditorCore = struct {
                 i += 1;
                 continue;
             }
-            if (std.unicode.utf8ByteSequenceLength(c)) |seq_len| {
-                if (i + seq_len <= input.len) {
-                    if (std.unicode.utf8Decode(input[i..][0..seq_len])) |_| {
-                        try out.appendSlice(self.allocator, input[i..][0..seq_len]);
-                        i += seq_len;
-                        continue;
-                    } else |_| {}
-                }
-            } else |_| {}
-            try out.appendSlice(self.allocator, "\xEF\xBF\xBD");
-            i += 1;
+            const step = unicode.nextScalar(input[i..]);
+            try out.appendSlice(self.allocator, if (step.len == 1) "\u{fffd}" else input[i..][0..step.len]);
+            i += step.len;
         }
         const bytes = try out.toOwnedSlice(self.allocator);
         const final_caret = if (caret_raw != null)
