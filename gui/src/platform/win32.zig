@@ -26,6 +26,11 @@ pub fn now() i64 {
     _ = w.QueryPerformanceCounter(&t);
     return t.QuadPart;
 }
+pub fn tickFrequency() i64 {
+    var freq: w.LARGE_INTEGER = undefined;
+    _ = w.QueryPerformanceFrequency(&freq);
+    return freq.QuadPart;
+}
 pub fn tickMs() u64 {
     return w.GetTickCount64();
 }
@@ -768,9 +773,7 @@ pub const Window = struct {
         _ = w.DwmExtendFrameIntoClientArea(self.hwnd, &.{ .cyTopHeight = 1 });
         _ = w.SetWindowPos(self.hwnd, null, 0, 0, 0, 0, w.SWP_NOMOVE | w.SWP_NOSIZE | w.SWP_NOZORDER | w.SWP_FRAMECHANGED | w.SWP_NOACTIVATE);
         w.DragAcceptFiles(self.hwnd, 1);
-        var freq: w.LARGE_INTEGER = undefined;
-        _ = w.QueryPerformanceFrequency(&freq);
-        self.frequency = freq.QuadPart;
+        self.frequency = tickFrequency();
         self.timer = w.CreateWaitableTimerExW(null, null, w.CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, w.TIMER_ALL_ACCESS);
         if (self.timer == null) self.timer = w.CreateWaitableTimerExW(null, null, 0, w.TIMER_ALL_ACCESS);
         self.monitor = w.MonitorFromWindow(self.hwnd, w.MONITOR_DEFAULTTONEAREST);

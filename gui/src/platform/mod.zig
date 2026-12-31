@@ -171,6 +171,11 @@ pub fn now() i64 {
     return impl.now();
 }
 
+/// Frequency of now() even when no native window has been created.
+pub fn tickFrequency() i64 {
+    return if (builtin.os.tag == .windows) impl.tickFrequency() else std.time.ns_per_s;
+}
+
 pub fn tickMs() u64 {
     return switch (builtin.os.tag) {
         .windows, .macos, .linux => impl.tickMs(),

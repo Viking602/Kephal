@@ -1436,7 +1436,7 @@ pub const UiContext = struct {
         if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
         c.cache.tick_fn = if (c.profiler.enabled) &platform.now else null;
         if (c.profiler.enabled) {
-            const freq = if (c.window) |win| win.frequency else 1_000_000_000;
+            const freq = if (c.window) |win| win.frequency else platform.tickFrequency();
             c.profiler.beginFrame(platform.now(), freq);
             c.prof_text_shape_hits0 = c.text.shape_hits;
             c.prof_text_shape_misses0 = c.text.shape_misses;
@@ -2167,6 +2167,8 @@ test "Island Retained Display List replays stationary items and regions, keeps m
 
     // Frame 1: cold record.
     try c.beginFrame(800, 600, 1, 1.0);
+    try t.expectEqual(platform.tickFrequency(), c.profiler.tick_freq);
+    try t.expectEqual(std.time.ns_per_s, c.profiler.ticksToNs(platform.tickFrequency()));
     if (!try c.tryReplayIsland(island_id, bounds, 42)) {
         const rec = c.beginIslandRecord(island_id, bounds, 42);
         paint_calls += 1;

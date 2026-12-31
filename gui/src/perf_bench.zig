@@ -1062,8 +1062,8 @@ fn benchHeavyStreamingText(a: std.mem.Allocator, io: std.Io) !void {
         const n_f: f64 = @floatFromInt(sample_count);
         std.debug.print(
             "[10b] Full Workbench Heavy Streaming ({s}, {d:.1} KiB, {d} tail frames, renderer={s})\n" ++
-                "      CPU total:  p50={d:.2} ms  p95={d:.2} ms  max={d:.2} ms  (flow hits={d:.1}/miss={d:.1})\n" ++
-                "      Phases p50: sidebar={d:.2}ms  chat={d:.2}ms  diff={d:.2}ms  compile={d:.2}ms  submit={d:.2}ms\n" ++
+                "      CPU total:  p50={d:.4} ms  p95={d:.4} ms  max={d:.4} ms  (flow hits={d:.1}/miss={d:.1})\n" ++
+                "      Phases p50: sidebar={d:.4}ms  chat={d:.4}ms  diff={d:.4}ms  compile={d:.4}ms  submit={d:.4}ms\n" ++
                 "      Render time p50={d:.1} us  p95={d:.1} us  max={d:.1} us  | instances avg={d:.0} max={d} | draws={d:.1} | blur_passes={d:.2}/f\n" ++
                 "      Scene:      items avg={d:.0} max={d} | scroll_blit={d}/{d} frames\n",
             .{
