@@ -691,15 +691,22 @@ pub const Scene = struct {
         }
     }
     fn item(s: *Scene, q: Rect, radius: f32, color: Vec4, classes: u32) !*Item {
-        var i = std.mem.zeroes(gpu.Instance);
-        i.rect = q;
-        i.radii = @splat(std.math.sign(radius) * @min(@abs(radius), @max(0, @min(q[2], q[3]) * 0.5)));
-        i.color = color;
-        i.params[3] = 1;
-        i.transform0[0] = 1;
-        i.transform1 = .{ 0, 1, 0, 3 };
-        try s.items.append(s.a, .{ .i = i, .classes = classes, .flags = @intFromBool(radius < 0), .clip = s.active_clip, .area = bounds(q, 1) });
-        return &s.items.items[s.items.items.len - 1];
+        // Initialize the full instance in place, including slots reused after reset.
+        const it = try s.items.addOne(s.a);
+        it.* = .{
+            .i = std.mem.zeroes(gpu.Instance),
+            .classes = classes,
+            .flags = @intFromBool(radius < 0),
+            .clip = s.active_clip,
+            .area = bounds(q, 1),
+        };
+        it.i.rect = q;
+        it.i.radii = @splat(std.math.sign(radius) * @min(@abs(radius), @max(0, @min(q[2], q[3]) * 0.5)));
+        it.i.color = color;
+        it.i.params[3] = 1;
+        it.i.transform0[0] = 1;
+        it.i.transform1 = .{ 0, 1, 0, 3 };
+        return it;
     }
     pub fn box(s: *Scene, q: Rect, radius: f32, color: Vec4) !void {
         _ = try s.item(q, radius, color, 2);
@@ -4802,6 +4809,36 @@ fn backdrop(q: Rect, clip: Box, blur: f32) gpu.Backdrop {
     b.blur_v.dir = .{ 0, 1 };
     b.has_blur = @intFromBool(radius > 0);
     return b;
+}
+
+test "glyphs in a reused scene keep their own mask, color and clip" {
+    const t = std.testing;
+    const q: Rect = .{ 4.25, 8.5, 12, 13 };
+    const uv: Vec4 = .{ 16, 32, 28, 45 };
+    const ink: Vec4 = .{ 0.25, 0.5, 0.75, 1 };
+    var s = Scene.init(t.allocator, 80, 80, @splat(0));
+    defer s.deinit();
+    try s.pushClip(.{ 1, 2, 60, 60 }, 3);
+    try s.glyph(q, uv, ink, false);
+    try s.popClip();
+    const mask = s.items.items[0];
+    try t.expect(mask.clip != none);
+    try t.expectEqual(16, mask.classes);
+    try t.expectEqual(2, mask.i.params[0]);
+    try t.expectEqual(1, mask.i.inner[0]);
+    try t.expectEqualDeep(uv, mask.i.uv);
+
+    s.reset(80, 80, @splat(0));
+    try s.glyph(q, uv, ink, true);
+    const color = s.items.items[0];
+    try t.expectEqual(none, color.clip);
+    try t.expectEqual(64, color.classes);
+    try t.expectEqual(3, color.i.params[0]);
+    try t.expectEqualDeep(@as(Vec4, @splat(0)), color.i.radii);
+    try t.expectEqualDeep(@as(Vec4, @splat(0)), color.i.inner);
+    try t.expectEqualDeep(ink, color.i.color);
+    try t.expectEqualDeep(q, color.i.rect);
+    try t.expectEqualDeep(mask.area, color.area);
 }
 
 test "scroll header can share the ring only with a disjoint padded input" {
