@@ -283,7 +283,7 @@ Kephal 为活跃回合自动签发限定作用域的会话通行证，并注册�
 │   ├── net/                 # HTTP、SSE、WebSocket 业务适配与代理检测
 │   ├── mcp/                 # MCP stdio 与本地 IPC 之间的桥（`mcp`、`browser-mcp`、`computer-mcp`）
 │   └── updater/             # GitHub 发布检查、SHA-256 校验与原子自替换
-├── kits/kephal-core/        # 布局、虚拟列表、动效、搜索、编辑器、跨块选择与浮层定位
+├── kits/kephal-core/        # 布局、虚拟列表、动效、UTF-8 字符边界、搜索、编辑、跨块选择与浮层定位
 ├── kits/kephal-content/     # 流式 Markdown、HTML、语法高亮与 Diff 模型
 ├── gui/src/                 # 纯 Zig `kephal-gui` 桌面应用（Windows 为 Direct3D 11，macOS 为 AppKit + Core Animation，Linux 为 Vulkan 1.3）
 │   ├── gpu/                 # Direct3D 11、Core Animation 与 Vulkan 1.3 渲染器、着色器、滚动缓存与 GPU 资源管理

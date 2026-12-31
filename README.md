@@ -283,7 +283,7 @@ Kephal registers three grant-scoped stdio MCP servers bound to the active turn:
 │   ├── net/                 # Outbound HTTP, SSE, WebSocket adapters and proxy detection
 │   ├── mcp/                 # MCP stdio <-> IPC bridges (`mcp`, `browser-mcp`, `computer-mcp`)
 │   └── updater/             # GitHub release check, SHA-256 verification & atomic self-replace
-├── kits/kephal-core/        # Layout, virtual lists, motion, search, editing, selection and popover placement
+├── kits/kephal-core/        # Layout, virtual lists, motion, UTF-8 boundaries, search, editing, selection and popovers
 ├── kits/kephal-content/     # Streaming Markdown, HTML, syntax highlighting and diff models
 ├── gui/src/                 # Pure-Zig `kephal-gui` desktop app (Direct3D 11 on Windows, AppKit + Core Animation on macOS, Vulkan 1.3 on Linux)
 │   ├── gpu/                 # Direct3D 11, Core Animation and Vulkan 1.3 renderers, shaders, scroll-blit & GPU resource management
