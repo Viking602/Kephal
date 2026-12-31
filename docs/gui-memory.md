@@ -65,17 +65,17 @@ Linux 去掉 `--search-prefix`，Windows 使用与 GUI 构建相同的 FreeType 
 
 上表的 Windows 对照使用相同基线，只叠加内存改动。用完整构建的 ReleaseFast 再跑一次，工作集从第 1,024 次的 88.9 MiB 增长到第 8,192 次的 92.0 MiB。末尾中位数为 92.04 MiB，相对旧版改善 12.6 倍，进程生命周期峰值为 96.7 MiB。合入表格和图片缓存调整后，在提交 `73c73e7` 上重测，末尾中位数为 95.74 MiB，改善 12.1 倍，峰值为 98.0 MiB。
 
-通过 GitHub Actions 手动触发 `CI` 工作流并开启 `run_macos_memory_benchmark` 时，还会在 macOS 运行器上比较两个 ReleaseSafe 桌面窗口。测试分别检查每个窗口的启动绘制日志和回放进度，并验证回放服务正常退出。基线 `4e9518c` 的 SVG 滤镜在 ReleaseSafe 图标预热期间会崩溃，因此桌面对照的两端都包含相同的 SVG 模糊修复。两个版本各自使用对应的构建脚本和离屏测试，负载均为 8,192 次更新。
+通过 GitHub Actions 手动触发 `CI` 工作流并开启 `run_macos_memory_benchmark` 时，还会在 macOS 运行器上比较两个 ReleaseSafe 桌面窗口。测试分别检查每个窗口的启动绘制日志和回放进度，并验证回放服务正常退出。基线 `4e9518c` 的 SVG 滤镜在 ReleaseSafe 图标预热期间会崩溃，因此桌面对照的两端都包含相同的 SVG 模糊修复。跨工具链版本对照时，工作流从 `origin/main` 的 GUI 清单读取基线 Zig 版本，当前分支使用 `.zigversion`。两个版本各自使用对应的构建脚本和离屏测试，负载均为 8,192 次更新。
 
 Linux 在首次启动后持续忙碌时，还会利用一次没有输入和滚动的既有帧归还分配器的空闲页。关闭这一项时，优化后的同一场景稳定在约 524 MiB。开启后，进程生命周期峰值为 505.6 MiB，最终稳定在约 415 MiB。启动后若已进入空闲状态，则不会重复触发这次回收。独立复跑旧版的最终 RSS 为 1,754.7 MiB。
 
-从仓库根目录执行以下命令。示例使用 macOS 原生构建。Windows 和 Linux 使用相应的 GUI 构建命令，回放工具只依赖 Zig 0.18-dev 和仓库中的 `shared`。
+从仓库根目录执行以下命令。示例使用 macOS 原生构建。Windows 和 Linux 使用相应的 GUI 构建命令，回放工具使用[仓库固定的 Zig](../.zigversion) 和 `shared`、`network` 两个模块。
 
 ```sh
 OUT=$(mktemp -d)
 sh scripts/build-gui-macos.sh --gui-only "$OUT"
 zig build-exe -OReleaseFast -lc --dep shared \
-  -Mroot=scripts/gui-memory-replay.zig -Mshared=shared/src/mod.zig \
+  -Mroot=scripts/gui-memory-replay.zig --dep network -Mshared=shared/src/mod.zig -Mnetwork=shared/src/network.zig \
   -femit-bin="$OUT/replay"
 DATA=$(python3 scripts/gui-memory.py fixture live)
 "$OUT/replay" "$DATA" &
