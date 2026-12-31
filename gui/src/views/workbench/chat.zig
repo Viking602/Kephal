@@ -3077,7 +3077,7 @@ fn traceText(f: *b.Frame, key: u64, r: b.R, text: []const u8, size: f32, weight:
     const color = b.ui.theme.withAlpha(ink, ink[3] * progress);
     const in_r = if (progress < 1) rect(r.x, r.y + 4.0 * (1 - progress), r.w, r.h) else r;
     if (shimmer and moving) {
-        try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "shine"), in_r, text, size, weight, color, c.palette.run_accent, true);
+        try b.live_shimmer.paintShimmerLabel(f, b.keyId(key, "shine"), in_r, text, size, weight, color, true);
     } else if (shimmer) {
         try b.composer.drawTnumLabel(c, in_r, text, size, weight, false, color);
     } else try c.labelWeight(in_r, text, size, weight, color, false);
@@ -3172,7 +3172,7 @@ fn compactionDivider(f: *b.Frame, area: b.R) !void {
     }
     const moving = !c.scheduler.reduce_motion and !b.ui.theme.system_high_contrast and b.isAnimatingRun(f, f.run);
     if (!moving) return c.labelWeight(area, text, 12.5, .medium, c.palette.text, true);
-    try b.live_shimmer.paintShimmerLabel(f, label, text, 12.5, .medium, c.palette.text, c.palette.run_accent, true);
+    try b.live_shimmer.paintShimmerLabel(f, b.keyId(b.id("compaction.shimmer"), f.thread.ID), label, text, 12.5, .medium, c.palette.text, true);
 }
 
 fn liveStatus(f: *b.Frame, head: b.R, standalone: bool, reply_key: ?u64) !void {
@@ -3529,7 +3529,12 @@ fn turnLine(f: *b.Frame, g: Segment, r: b.R, rt: []const u8, seconds: ?i64, prog
     const bar = rect(r.x, r.y, @max(0, right_edge - r.x - 18), 26);
     const width = @min(@max(0, bar.w - 28), 2 + try b.tnumWidth(c, label, 12, b.weight(540)));
     const lead = rect(r.x + 28, r.y, width, 26);
-    if (g.live) try b.live_shimmer.paintShimmerLabel(f, lead, label, 12, b.weight(540), p.text_muted, p.run_accent, b.isAnimatingRun(f, f.run)) else try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
+    if (g.live) {
+        // Keep the animation and any truncated label attached to the turn across ticks.
+        try b.live_shimmer.paintShimmerLabel(f, b.keyId(g.key, "turn.shimmer"), lead, label, 12, b.weight(540), p.text_muted, b.isAnimatingRun(f, f.run));
+    } else {
+        try b.composer.drawTnumLabel(c, lead, label, 12, b.weight(540), false, p.text_muted);
+    }
     var x = lead.right();
     if (!g.live or !timed) {
         if (timed and g.calls > 0) try meta(f, &x, bar, try countLabel(f, .tools, g.calls), p.text_muted);
@@ -3925,7 +3930,7 @@ const ToolLabel = struct {
             if (clip) try c.scene.pushClip(c.pixels(rect(area.x, y, @max(0, right - area.x), tile.h)), 0);
             defer if (clip) c.scene.popClip() catch unreachable;
             if (self.running and !c.scheduler.reduce_motion and b.isAnimatingRun(f, f.run)) {
-                try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(key, "tool.shimmer"), area, self.verb, 12.5, self.weight, ink, c.palette.run_accent, true);
+                try b.live_shimmer.paintShimmerLabel(f, b.keyId(key, "tool.shimmer"), area, self.verb, 12.5, self.weight, ink, true);
             } else {
                 try b.composer.drawTnumLabel(c, area, self.verb, 12.5, self.weight, false, ink);
             }
@@ -6757,7 +6762,7 @@ fn reasoningHeader(f: *b.Frame, g: Segment, r: b.R, head: b.R, hit: w.Interactio
     const thinking_moving = g.live and motionAllowed(f) and !head.intersect(c.layer.clip).isEmpty();
     try b.ui.kubai_motion.paintIcon(c, .kephal_spin, emblem_r, b.live_shimmer.indicatorTime(f, c.workbench_time), cols, 1.0, thinking_moving);
     const width = @min(@max(0, head.w - 46), try b.tnumWidth(c, caption, 12, b.weight(540)));
-    try b.live_shimmer.paintShimmerLabelKeyed(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, c.palette.run_accent, g.live and motionAllowed(f));
+    try b.live_shimmer.paintShimmerLabel(f, b.keyId(g.key, "reason.label"), rect(r.x + 28, r.y, width, 24), caption, 12, b.weight(540), if (g.live) c.palette.text_muted else c.palette.text_subtle, g.live and motionAllowed(f));
     const end = r.x + width + 28;
     const chevron = rect(end + 6, r.y + 6.25, 11.5, 11.5);
     try b.live_shimmer.paintChevron(c, chevron, progress);
@@ -11624,6 +11629,43 @@ test "fadeStreamingTail fades crossing bullet dots, code pills, and text as a wh
     try t.expectApproxEqAbs(pill_op, text_op, 0.001);
     // Line 3 is completely faded out while still past the fade band.
     try t.expectEqual(@as(f32, 0.0), scene.items.items[4].i.params[3]);
+}
+
+test "a live turn reuses timer state and label storage as seconds advance" {
+    const t = std.testing;
+    const a = t.allocator;
+    var store = try b.Store.init(a, "timer");
+    defer store.deinit();
+    var work = try b.WorkbenchState.init(a);
+    defer work.deinit();
+    const turn = Segment{ .kind = .turn, .start = 0, .end = 0, .key = 715, .live = true };
+    const Case = struct { width: f32, language: b.app.i18n.Language, reduce_motion: bool };
+    for ([_]Case{
+        .{ .width = 440, .language = .en, .reduce_motion = false },
+        .{ .width = 86, .language = .zh_CN, .reduce_motion = true },
+    }) |case| {
+        const c = try b.C.init(a, null);
+        defer c.deinit();
+        var f = b.Frame{ .c = c, .s = &work, .store = &store, .snap = .{} };
+        work.language = case.language;
+        c.scheduler.reduce_motion = case.reduce_motion;
+        var layout_bytes: usize = 0;
+        var controls: usize = 0;
+        for (10..40) |second| {
+            try c.beginFrame(800, 600, 1.25, @floatFromInt(second));
+            try turnLine(&f, turn, rect(8, 8, case.width, 32), "", @intCast(second), 1);
+            try t.expect(c.scene.items.items.len > 1);
+            if (case.reduce_motion) try t.expect(!c.scheduler.frameRequested());
+            _ = try c.finishFrame(false);
+            if (second == 10) {
+                layout_bytes = c.text.layouts.bytes;
+                controls = c.state.count();
+            } else {
+                try t.expectEqual(layout_bytes, c.text.layouts.bytes);
+                try t.expectEqual(controls, c.state.count());
+            }
+        }
+    }
 }
 
 test "hovering turn header shows right-aligned start time and hovering user bubble shows sent time" {

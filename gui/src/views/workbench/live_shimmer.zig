@@ -47,53 +47,42 @@ fn maskSample(stops: *const [17]f32, x: f32) f32 {
     return stops[i] + (stops[i + 1] - stops[i]) * (pos - b.num(i));
 }
 
-pub fn paintShimmerLabel(f: *b.Frame, r: b.R, text: []const u8, px: f32, weight: b.w.FontWeight, base_ink: b.w.Color, highlight_ink: b.w.Color, active: bool) !void {
-    const key = b.keyId(b.keyId(b.id("shimmer.fade"), f.thread.ID), text);
-    return paintShimmerLabelKeyed(f, key, r, text, px, weight, base_ink, highlight_ink, active);
-}
-
-pub fn paintShimmerLabelKeyed(f: *b.Frame, key: u64, r: b.R, text: []const u8, px: f32, weight: b.w.FontWeight, base_ink: b.w.Color, highlight_ink: b.w.Color, active: bool) !void {
+pub fn paintShimmerLabel(f: *b.Frame, key: u64, r: b.R, text: []const u8, px: f32, weight: b.w.FontWeight, base_ink: b.w.Color, active: bool) !void {
     const c = f.c;
     const clip = r.intersect(c.layer.clip);
     if (clip.isEmpty() or text.len == 0 or px <= 0) return;
     try c.scene.pushClip(c.pixels(clip), 0);
     defer c.scene.popClip() catch unreachable;
 
-    const paused = c.paused() or c.instant_transition;
-    if (paused) {
-        return b.composer.drawTnumLabel(c, r, text, px, weight, false, base_ink);
-    }
-    _ = highlight_ink;
+    const first = c.scene.items.items.len;
+    const advance = try c.paintLabel(r, text, .{ .px = px, .weight = weight, .tnum = true, .color = base_ink }, key);
+    if (c.paused() or c.instant_transition) return;
+
     const target: f64 = if (active) 1.0 else 0.0;
     const mem = try c.memory(key);
     if (mem.tween == null) mem.tween = .init(target, target, 0, .easeInOut);
     const tw = &mem.tween.?;
     if (tw.to != target) tw.retarget(target, settle_duration, .easeInOut);
-    if (c.instant_transition or (tw.active and !active and !b.isAnimatingRun(f, f.run))) tw.snap() else _ = tw.step(c.dt);
+    if (tw.active and !active and !b.isAnimatingRun(f, f.run)) tw.snap() else _ = tw.step(c.dt);
     const amount: f32 = @floatCast(tw.value);
-
     if (amount <= 0.002) {
-        if (tw.active and !c.paused()) c.animateSubtle();
-        return b.composer.drawTnumLabel(c, r, text, px, weight, false, base_ink);
+        if (tw.active) c.animateSubtle();
+        return;
     }
 
-    const q = c.pixels(r);
-    var layout = try c.text.layoutLines(c.temp(), text, .{ .px = px * c.scale, .weight = weight, .tnum = true }, q[2], .none, true);
-    defer layout.deinit();
-    const first = c.scene.items.items.len;
-    try layout.emitGlyphs(c.scene, q[0], q[1] + (q[3] - layout.line_height) / 2, base_ink);
     const last = c.scene.items.items.len;
     if (first == last) return;
+    const q = c.pixels(r);
     const phase = shimmerPhaseAt(indicatorTime(f, c.workbench_time));
     const center = shimmerCenter(phase);
-    if (!c.paused()) c.animateSubtle();
+    c.animateSubtle();
     var stops: [17]f32 = undefined;
     for (&stops, 0..) |*stop, i| stop.* = shimmerAlpha(b.num(i) / 16, center, amount);
     if (std.mem.allEqual(f32, &stops, stops[0])) {
         for (c.scene.items.items[first..last]) |*item| item.i.color[3] *= stops[0];
         return;
     }
-    const width = @max(1, layout.metrics.width);
+    const width = @max(1, advance);
     const max_strip = @max(@as(f32, 6), width / 16);
     // Keep normal glyphs as a single quad sampled at their center (avoiding 1px
     // vertical slicing and 2x2 pixel-quad helper-lane waste); split only wide

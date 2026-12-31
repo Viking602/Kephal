@@ -1770,7 +1770,13 @@ pub const UiContext = struct {
         return c.labelStyled(r, text, .{ .px = px, .weight = weight, .color = color, .align_x = if (center) .center else .left });
     }
     pub fn labelStyled(c: *UiContext, r: Rect, text: []const u8, opts: LabelOptions) !void {
-        if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return;
+        _ = try c.paintLabel(r, text, opts, null);
+    }
+
+    /// Paint once and return the glyph advance in pixels for effects on the emitted glyphs.
+    /// A changing field can replace its previous ellipsized layout by ID.
+    pub fn paintLabel(c: *UiContext, r: Rect, text: []const u8, opts: LabelOptions, field_id: ?u64) !f32 {
+        if (text.len == 0 or r.isEmpty() or r.intersect(c.layer.clip).isEmpty()) return 0;
         const q = c.pixels(r);
         const single_line = if (opts.ellipsis) text else text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
         const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .mono = opts.mono, .tnum = opts.tnum };
@@ -1789,10 +1795,10 @@ pub const UiContext = struct {
                 defer if (slack < 0) c.scene.popClip() catch unreachable;
                 const top = q[1] + (q[3] - shaped.line_height) / 2;
                 try shaped.emit(c.scene, q[0] + offset, top + shaped.ascent, ink);
-                return;
+                return shaped.width;
             }
         }
-        var lines_ref = try c.text.layoutLinesReadOnly(c.temp(), single_line, spec, q[2], .none, opts.ellipsis);
+        var lines_ref = try c.text.layoutField(c.temp(), field_id, single_line, spec, q[2], .none, opts.ellipsis);
         defer lines_ref.deinit();
         const lines = lines_ref.get();
         const slack = q[2] - lines.metrics.width;
@@ -1804,6 +1810,7 @@ pub const UiContext = struct {
         if (slack < 0) try c.scene.pushClip(q, 0);
         defer if (slack < 0) c.scene.popClip() catch unreachable;
         try lines.emitGlyphs(c.scene, q[0] + offset, q[1] + (q[3] - lines.line_height) / 2, ink);
+        return lines.metrics.width;
     }
     pub fn icon(c: *UiContext, id: icons.IconId, r: Rect, ink: Color) !void {
         try c.icons.drawIcon(c.scene, null, id, r, ink, c.scale);
@@ -2144,6 +2151,34 @@ test "releaseFrameArenas detaches selection and preserves queued input events wi
     try t.expectEqual(@as(usize, 0), c.events.capacity);
     try c.platformEvent(.{ .pointer_move = .{ .x = 125, .y = 12 } });
     try t.expectEqual(@as(usize, 1), c.events.items.len);
+}
+
+test "tabular labels match the layout advance and glyphs at full width and with ellipsis" {
+    const t = std.testing;
+    const c = try UiContext.init(t.allocator, null);
+    defer c.deinit();
+    try c.beginFrame(900, 600, 1.25, 1);
+    const opts = LabelOptions{ .px = 12, .weight = .medium, .tnum = true };
+    const spec = fonts.FontSpec{ .px = opts.px * c.scale, .weight = opts.weight, .tnum = true };
+    for ([_][]const u8{ "Working for 1:25", "已工作 55 秒", "Step 1\r\nStep 2" }) |label_text| {
+        for ([_]f32{ 400, 50 }) |width| {
+            const area = rect(15, 10, width, 26);
+            const q = c.pixels(area);
+            const first = c.scene.items.items.len;
+            const advance = try c.paintLabel(area, label_text, opts, 9);
+            const end = c.scene.items.items.len;
+            var expected = try c.text.wrapLines(c.temp(), label_text, spec, q[2], .none, true);
+            defer expected.deinit();
+            try t.expectEqual(expected.metrics.width, advance);
+            try expected.emitGlyphs(c.scene, q[0], q[1] + (q[3] - expected.line_height) / 2, c.palette.text);
+            try t.expect(end > first);
+            try t.expectEqual(end - first, c.scene.items.items.len - end);
+            for (c.scene.items.items[first..end], c.scene.items.items[end..]) |actual, reference| {
+                try t.expectEqual(reference.i, actual.i);
+            }
+        }
+    }
+    _ = try c.finishFrame(false);
 }
 
 test "Island Retained Display List replays stationary items and regions, keeps memory alive, and invalidates on pointer entry" {
