@@ -1972,7 +1972,11 @@ pub fn settingsAction(d: *D, action: st.SettingsAction) anyerror!void {
             return d.rpc("codex.quota.reset", .{ .email = account.email, .workspace = account.workspace, .credit_id = v.credit_id, .idempotency_key = key });
         },
         .project_import, .project_create, .project_clone => {
-            const path = try platform.selectPath(d.a, d.window, if (action == .project_create) .new_directory else .directory) orelse return;
+            const kind: platform.PathKind = if (action == .project_create)
+                .{ .new_directory = d.work.tr("New project folder", "新建项目文件夹") }
+            else
+                .directory;
+            const path = try platform.selectPath(d.a, d.window, kind) orelse return;
             defer d.a.free(path);
             switch (action) {
                 .project_import => try d.rpc("project.import", .{ .Path = path }),

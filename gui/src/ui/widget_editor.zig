@@ -904,8 +904,14 @@ fn editor(c: *C, id: u64, r: ctx.Rect, e: *Editor, o: Options, multi: bool) !Res
         else
             @max(0, content_h - q[3] / c.scale);
         if (!wheel_scrolled and (had_interaction or result.changed)) {
-            e.scroll_y = std.math.clamp(e.scroll_y, @max(0, (cy - @max(0, q[3] - l.line_height)) / c.scale), cy / c.scale);
-            e.scroll_y = std.math.clamp(e.scroll_y, 0, max_scroll);
+            const view_h = q[3] / c.scale;
+            e.scroll_y = if (max_scroll == 0) 0 else @import("core").virtual_list.reveal(
+                e.scroll_y,
+                cy / c.scale,
+                @min(view_h, l.line_height / c.scale),
+                view_h,
+                content_h,
+            );
         }
         const sres = try c.smoothScroll(id, &e.scroll_y, max_scroll, .{});
         painted_scroll_y = sres.snapped;

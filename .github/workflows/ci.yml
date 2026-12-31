@@ -177,22 +177,29 @@ jobs:
       - name: Test standalone Kephal kits
         run: make test-kits TEST_TIMEOUT=120s
 
-      # Fast, deterministic CPU-only GUI unit test modules (full release GUI binaries are built in release.yml).
-      - name: GUI unit tests (core / rich / app)
+      - name: Install platform test headers and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan-dev desktop-file-utils
+
+      # Platform tests exercise the tray protocol without a panel or display.
+      - name: GUI unit tests (core / rich / app / platform)
         shell: bash
         run: |
           set -euo pipefail
           KEPHAL_GHOSTTY_VT_LIB="$(sh scripts/fetch-ghostty-vt.sh)"
           export KEPHAL_GHOSTTY_VT_LIB
           cd gui
-          zig build test-core test-rich test-app --test-timeout 120s --summary all
+          ZUI_VULKAN_INCLUDE=/usr/include zig build test-core test-rich test-app test-platform --test-timeout 120s --summary all
+
+      - name: Check Kit results and report CPU and allocation measurements
+        working-directory: gui
+        run: zig build kit-bench -Doptimize=ReleaseFast --summary all
 
       - name: Check Linux packaging scripts
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends desktop-file-utils
           bash -n packaging/linux/package-linux.sh
           bash -n packaging/linux/package-linux-arch.sh
           bash -n packaging/linux/package-linux-nix.sh

@@ -965,8 +965,7 @@ pub const EditorCore = struct {
         const h = @max(0, line_height);
         const height = h * @as(f32, @floatFromInt(visible));
         const top = h * @as(f32, @floatFromInt(caret_row));
-        const max_scroll = h * @as(f32, @floatFromInt(lines -| visible));
-        self.scroll_y = @min(max_scroll, @min(top, @max(self.scroll_y, top + h - height)));
+        self.scroll_y = @import("virtual_list.zig").reveal(self.scroll_y, top, h, height, h * @as(f32, @floatFromInt(lines)));
         return .{ .visual_lines = lines, .visible_lines = visible, .caret_row = caret_row, .height = height, .scroll_y = self.scroll_y };
     }
 };

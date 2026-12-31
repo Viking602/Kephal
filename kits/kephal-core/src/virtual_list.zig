@@ -2,12 +2,36 @@
 //! so fractional positioning survives long timelines. Viewport rectangles use
 //! local coordinates; subtract scroll_y before converting a row's Y to f32.
 const std = @import("std");
+const list_geometry = @import("zui_kit").list;
 const Rect = @import("geometry.zig").Rect;
 
 /// Half-open row interval [first, last). first_y is a document coordinate.
 pub const VisibleWindow = struct { first: usize, last: usize, first_y: f64, total_height: f64 };
 pub const Scrollbar = struct { track: Rect, thumb: Rect };
 pub const ScrollInput = enum { wheel, trackpad };
+/// Scroll just enough to reveal a caret or keyboard-selected row in a DIP viewport.
+pub const reveal = @import("zui_kit").controls.caretScrollY;
+
+/// Stateless culling for uniform rows in local DIP coordinates. Unlike the
+/// measured timeline this needs neither a height array nor an index tree.
+pub const RowRange = struct { first: usize, last: usize };
+pub fn fixedRange(count: usize, pitch: f32, from: f32, to: f32, before: usize, after: usize) RowRange {
+    if (!(pitch > 0) or count == 0 or !(to > from)) return .{ .first = 0, .last = 0 };
+    const bounds = list_geometry.visible(.{ .pitch = pitch, .total = count }, from, to);
+    return .{
+        .first = @as(usize, @intCast(bounds[0])) -| before,
+        .last = @min(count, @as(usize, @intCast(bounds[1])) +| after),
+    };
+}
+
+test "fixed lists use half-open bounds with independent leading and trailing guard rows" {
+    try std.testing.expectEqual(RowRange{ .first = 2, .last = 4 }, fixedRange(8, 10.5, 21, 42, 0, 0));
+    try std.testing.expectEqual(RowRange{ .first = 1, .last = 6 }, fixedRange(8, 10.5, 21.25, 42.25, 1, 1));
+    try std.testing.expectEqual(RowRange{ .first = 0, .last = 8 }, fixedRange(8, 10, -8, 90, 1, 1));
+    try std.testing.expectEqual(RowRange{ .first = 0, .last = 0 }, fixedRange(0, 10, -8, 90, 1, 1));
+    try std.testing.expectEqual(RowRange{ .first = 2, .last = 5 }, fixedRange(8, 10, 20, 40, 0, 1));
+    try std.testing.expectEqual(RowRange{ .first = 0, .last = 0 }, fixedRange(8, 10, 21, 21, 1, 1));
+}
 
 pub const VirtualList = struct {
     const Row = struct {
@@ -25,6 +49,9 @@ pub const VirtualList = struct {
     allocator: std.mem.Allocator,
     rows: std.ArrayList(Row) = .empty,
     estimated_height: f64 = 32,
+    // Zero routes variable or non-representable estimates to the f64 index.
+    fixed_pitch: f32 = 32,
+    total_height: f64 = 0,
     scroll_y: f64 = 0,
     viewport_h: f64 = 0,
     preserve_anchor: bool = true,
@@ -53,6 +80,11 @@ pub const VirtualList = struct {
         return self.rows.items.len;
     }
 
+    fn resetPitch(self: *VirtualList) void {
+        const pitch: f32 = @floatCast(self.estimated_height);
+        self.fixed_pitch = if (pitch == self.estimated_height) pitch else 0;
+    }
+
     /// Reset the scroll state as well as the measurements. A short list can
     /// reuse its storage on the next bind without pinning a long list's tree.
     pub fn clear(self: *VirtualList, max_retained_rows: usize) void {
@@ -60,6 +92,7 @@ pub const VirtualList = struct {
             self.rows.clearAndFree(self.allocator)
         else
             self.rows.clearRetainingCapacity();
+        self.resetPitch();
         self.adjustAfterMutation(0);
     }
 
@@ -90,7 +123,7 @@ pub const VirtualList = struct {
     }
 
     pub fn totalHeight(self: *const VirtualList) f64 {
-        return self.rowOffset(self.itemCount());
+        return self.total_height;
     }
 
     pub fn maxScroll(self: *const VirtualList) f64 {
@@ -104,6 +137,7 @@ pub const VirtualList = struct {
         if (count == old) return;
         const old_total = self.totalHeight();
         try self.rows.resize(self.allocator, count);
+        if (count == 0) self.resetPitch();
         if (count > old) {
             for (old..count) |index| {
                 const end = index + 1;
@@ -131,7 +165,11 @@ pub const VirtualList = struct {
     }
 
     fn rebuild(self: *VirtualList) void {
-        for (self.rows.items, 0..) |*row, i| row.sum = self.rowHeight(i);
+        self.resetPitch();
+        for (self.rows.items, 0..) |*row, i| {
+            row.sum = self.rowHeight(i);
+            if (row.sum != self.estimated_height) self.fixed_pitch = 0;
+        }
         for (self.rows.items, 1..) |row, i| {
             const parent = i + lowBit(i);
             if (parent <= self.itemCount()) self.rows.items[parent - 1].sum += row.sum;
@@ -142,10 +180,9 @@ pub const VirtualList = struct {
     pub fn setEstimatedHeight(self: *VirtualList, height: f64) void {
         if (!std.math.isFinite(height) or height <= 0 or height == self.estimated_height) return;
         const anchor = self.prefixBound(self.scroll_y, true);
-        const before = self.rowOffset(anchor);
         self.estimated_height = height;
         self.rebuild();
-        self.adjustAfterMutation(self.rowOffset(anchor) - before);
+        self.adjustAfterMutation(self.rowOffset(anchor.index) - anchor.y);
     }
 
     /// O(log N). A zero measurement collapses the row. Stale indices and
@@ -171,6 +208,7 @@ pub const VirtualList = struct {
         const difference = height - self.rowHeight(index);
         self.rows.items[index].measured = height;
         if (difference == 0 and shift_above == 0) return;
+        if (difference != 0) self.fixed_pitch = 0;
         const above = self.rowOffset(index + 1) <= self.scroll_y;
         var i = index + 1;
         while (i <= self.itemCount()) : (i += lowBit(i)) self.rows.items[i - 1].sum += difference;
@@ -179,6 +217,9 @@ pub const VirtualList = struct {
     }
 
     fn adjustAfterMutation(self: *VirtualList, anchor_shift: f64) void {
+        // Use the exact prefix order once per mutation. Scrolling, culling and
+        // painting the scrollbar all consume this same total until the next edit.
+        self.total_height = self.rowOffset(self.itemCount());
         const limit = self.maxScroll();
         if (self.stick_to_bottom and self.following_bottom) {
             // Remeasurement may move the destination while scrolling to the tail.
@@ -200,9 +241,9 @@ pub const VirtualList = struct {
     }
 
     /// Returns largest count with prefix <= y (inclusive) or < y (exclusive).
-    fn prefixBound(self: *const VirtualList, y: f64, inclusive: bool) usize {
+    fn prefixBound(self: *const VirtualList, y: f64, inclusive: bool) struct { index: usize, y: f64 } {
         const n = self.itemCount();
-        if (n == 0) return 0;
+        if (n == 0) return .{ .index = 0, .y = 0 };
         var step = std.math.floorPowerOfTwo(usize, n);
         var count: usize = 0;
         var sum: f64 = 0;
@@ -215,7 +256,7 @@ pub const VirtualList = struct {
                 sum = next_sum;
             }
         }
-        return count;
+        return .{ .index = count, .y = sum };
     }
 
     pub fn setViewportHeight(self: *VirtualList, height: f64) void {
@@ -227,20 +268,31 @@ pub const VirtualList = struct {
         }
     }
 
-    /// Two Fenwick descents find both viewport edges in O(log N). Rendering
-    /// can then advance by rowHeight(i) without another tree lookup.
+    /// Uniform rows use Kit geometry. Measured rows and edges that would
+    /// round across a boundary in f32 use the double-precision index.
     pub fn visibleRange(self: *VirtualList, viewport_h: f64, overscan_px: f64) VisibleWindow {
         self.setViewportHeight(viewport_h);
         const total = self.totalHeight();
         const overscan = if (std.math.isFinite(overscan_px)) @max(0, overscan_px) else 0;
         const start = @max(0, self.scroll_y - overscan);
         const end = @min(total, self.scroll_y + self.viewport_h + overscan);
+        if (self.fixed_pitch != 0 and self.itemCount() <= 1 << 24 and self.viewport_h > 0 and end > start) {
+            const rows = fixedRange(self.itemCount(), self.fixed_pitch, @floatCast(start), @floatCast(end), 0, 0);
+            // A product of two 24-bit significands is exact in f64. Check
+            // both original edges before accepting the rounded Kit indices.
+            const pitch = self.estimated_height;
+            const y0 = @as(f64, @floatFromInt(rows.first)) * pitch;
+            const y1 = @as(f64, @floatFromInt(rows.last)) * pitch;
+            if (y0 <= start and start < y0 + pitch and y1 - pitch < end and end <= y1) {
+                return .{ .first = rows.first, .last = rows.last, .first_y = y0, .total_height = total };
+            }
+        }
         const first = self.prefixBound(start, true);
         const last = if (self.viewport_h > 0 and end > start)
-            @min(self.itemCount(), self.prefixBound(end, false) + 1)
+            @min(self.itemCount(), self.prefixBound(end, false).index + 1)
         else
-            first;
-        return .{ .first = first, .last = last, .first_y = self.rowOffset(first), .total_height = total };
+            first.index;
+        return .{ .first = first.index, .last = last, .first_y = first.y, .total_height = total };
     }
 
     /// Enabling follow explicitly jumps to the tail. Upward input disengages
@@ -486,6 +538,30 @@ test "decimal row origins round-trip and subpixel positions survive long timelin
     const window = list.visibleRange(90, 0);
     try std.testing.expectEqual(@as(usize, 965), window.first);
     try std.testing.expectEqual(@as(f64, 0.125), list.scroll_y - window.first_y);
+}
+
+test "fixed pitch never rounds over a timeline edge and measurements invalidate it" {
+    var list = VirtualList.init(std.testing.allocator);
+    defer list.deinit();
+    list.setEstimatedHeight(64_000);
+    try list.setItemCount(1000);
+    list.setViewportHeight(64_000);
+    list.scrollTo(64_000 * 964 - 0.125);
+    const before = list.visibleRange(64_000, 0);
+    try std.testing.expectEqual(963, before.first);
+    try std.testing.expectEqual(965, before.last);
+    list.scrollTo(64_000 * 964 + 0.125);
+    const after = list.visibleRange(64_000, 0);
+    try std.testing.expectEqual(964, after.first);
+    try std.testing.expectEqual(966, after.last);
+    list.updateItemHeight(964, 0);
+    try std.testing.expectEqual(965, list.visibleRange(64_000, 0).first);
+    list.clear(1000);
+    list.setEstimatedHeight(24);
+    try list.setItemCount(1000);
+    list.setViewportHeight(48);
+    list.scrollTo(72);
+    try std.testing.expectEqual(3, list.visibleRange(48, 0).first);
 }
 
 test "measured heights survive estimate changes, append, truncate and prepend" {

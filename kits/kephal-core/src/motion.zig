@@ -42,29 +42,48 @@ pub const Spring = struct {
         s.active = false;
     }
 
-    /// ZUI takes milliseconds and a velocity per second. Scale both axes
-    /// of the spring state so even its largest rest threshold (2 units/s)
-    /// cannot end a motion before the caller's position and speed tolerance.
+    /// Exact damped oscillator solution for a constant target across dt.
+    /// Nonpositive physical parameters select their default positive values.
     pub fn step(s: *Spring, dt: f64) bool {
         if (!s.active or !(dt > 0) or !std.math.isFinite(dt)) return s.active;
-        const elapsed_ms = dt * std.time.ms_per_s;
-        if (!std.math.isFinite(elapsed_ms)) {
-            s.snap();
-            return false;
+        const mass = positive(s.mass, 1);
+        const k = positive(s.stiffness, 240) / mass;
+        const a = positive(s.damping, 28) / (2 * mass);
+        const disc = a * a - k;
+        const critical_tolerance = 1e-12 * @max(a * a, k);
+        const x = s.value - s.target;
+        const v = s.velocity;
+        var displacement: f64 = undefined;
+        if (disc > critical_tolerance) {
+            const fast = -a - @sqrt(disc);
+            const slow = k / fast;
+            const gap = slow - fast;
+            const slow_part = (v - fast * x) / gap * @exp(slow * dt);
+            const fast_part = (slow * x - v) / gap * @exp(fast * dt);
+            displacement = slow_part + fast_part;
+            s.velocity = slow * slow_part + fast * fast_part;
+        } else {
+            const decay = @exp(-a * dt);
+            if (decay == 0) {
+                s.snap();
+                return false;
+            }
+            if (disc >= -critical_tolerance) {
+                const c = v + a * x;
+                displacement = decay * (x + c * dt);
+                s.velocity = decay * (v - a * c * dt);
+            } else {
+                const frequency = @sqrt(-disc);
+                const cosine = @cos(frequency * dt);
+                const sine = @sin(frequency * dt) / frequency;
+                displacement = decay * (x * cosine + (v + a * x) * sine);
+                s.velocity = decay * (v * cosine - (a * v + k * x) * sine);
+            }
         }
-        const scale = 2 / positive(s.epsilon, 0.001);
-        const state = zui.sample(.{ .spring = .{
-            .mass = @floatCast(positive(s.mass, 1)),
-            .stiffness = @floatCast(positive(s.stiffness, 240)),
-            .damping = @floatCast(positive(s.damping, 28)),
-        } }, 0, elapsed_ms, (s.value - s.target) * scale, 0, s.velocity * scale);
-        if (state.done or (@abs(state.value) <= 2 and @abs(state.velocity) <= 2)) {
-            s.snap();
-            return false;
-        }
-        s.value = s.target + state.value / scale;
-        s.velocity = state.velocity / scale;
-        return true;
+        s.value = s.target + displacement;
+        const threshold = positive(s.epsilon, 0.001);
+        if (@abs(displacement) <= threshold and @abs(s.velocity) <= threshold) s.snap();
+        return s.active;
     }
 
     fn positive(value: f64, fallback: f64) f64 {

@@ -65,7 +65,8 @@ fn archived(p: *Pane) !void {
     if (!search.intersect(p.view).isEmpty()) {
         if (try studio.glassSearchInput(c, search_key, search, editor, s.local("Search archived titles or projects…", "搜索已归档会话标题或项目…"))) s.confirm_delete = null;
     }
-    const query = std.mem.trim(u8, editor.text(), " \t\r\n");
+    const filter = try @import("core").search.Query.init(c.temp(), editor.text());
+    const query = filter.literal;
     const projects = s.data.projects;
     // The final bucket retains sessions from missing or deleted projects.
     const groups = try c.temp().alloc(ThreadList, projects.len + 1);
@@ -77,8 +78,8 @@ fn archived(p: *Pane) !void {
     for (s.data.threads) |*thread| {
         if (!thread.Archived) continue;
         const i = project_index.get(thread.ProjectID) orelse projects.len;
-        if (query.len > 0 and !matches(thread.Title, query) and !matches(thread.ID, query) and !matches(thread.Branch, query)) {
-            if (i == projects.len or !(matches(projects[i].Name, query) or matches(projects[i].Path, query))) continue;
+        if (query.len > 0 and !filter.matches(thread.Title) and !matches(thread.ID, query) and !matches(thread.Branch, query)) {
+            if (i == projects.len or !(filter.matches(projects[i].Name) or matches(projects[i].Path, query))) continue;
         }
         try groups[i].append(c.temp(), thread);
     }
@@ -87,7 +88,7 @@ fn archived(p: *Pane) !void {
         // Archiving a project leaves its sessions intact. Keep a restore action
         // available even when there are no independently archived sessions.
         if (group.items.len == 0 and (i == projects.len or !projects[i].Archived or
-            !(matches(projects[i].Name, query) or matches(projects[i].Path, query)))) continue;
+            !(filter.matches(projects[i].Name) or matches(projects[i].Path, query)))) continue;
         any = true;
         try archiveGroup(p, if (i < projects.len) projects[i] else null, group.items, query.len > 0);
     }

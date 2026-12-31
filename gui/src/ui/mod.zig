@@ -13,6 +13,7 @@ pub const stream_text = @import("stream_text.zig");
 pub const effort_slider = @import("effort_slider.zig");
 pub const mermaid = @import("mermaid.zig");
 pub const widgets = @import("widgets.zig");
+pub const static_markdown = @import("static_markdown.zig");
 pub const tester = @import("tester.zig");
 pub const gpu = @import("gpu");
 
@@ -20,6 +21,7 @@ test {
     _ = wallpaper_art;
     _ = wallpaper;
     _ = widgets;
+    _ = static_markdown;
     _ = liquid;
     _ = @import("widget_overlays.zig");
     _ = @import("toast.zig");

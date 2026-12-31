@@ -1,6 +1,6 @@
 //! Positions use logical pixels. The caller decides the panel size and
 //! preferred side. ZUI Kit flips and constrains the panel to the viewport.
-const kit = @import("kit_popover");
+const kit = @import("zui_kit").overlays_extra.popover;
 const Rect = @import("geometry.zig").Rect;
 
 pub const Placement = kit.Placement;

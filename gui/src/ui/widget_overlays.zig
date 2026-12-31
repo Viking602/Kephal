@@ -944,13 +944,15 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
         m.scroll_x = 0;
         scroll_y = 0;
     }
-    var vis_first: usize = if (scrollable) @min(options.len - 1, @as(usize, @intFromFloat(@max(0, @floor(scroll_y / step_h))))) else 0;
-    var vis_end: usize = if (scrollable) @min(options.len, @as(usize, @intFromFloat(@ceil((scroll_y + visible_h) / step_h))) + 1) else options.len;
+    var visible_rows = if (scrollable)
+        core.virtual_list.fixedRange(options.len, step_h, scroll_y, scroll_y + visible_h, 0, 1)
+    else
+        core.virtual_list.RowRange{ .first = 0, .last = options.len };
     for (c.events.items) |e| {
         if (!open.* or c.layout.focus_trap != trap) break;
         switch (e.input) {
             .key => |k| switch (k.code) {
-                .tab => for (vis_first..vis_end) |i| {
+                .tab => for (visible_rows.first..visible_rows.last) |i| {
                     if (e.target == w.childId(id, i)) {
                         m.index = i;
                         break;
@@ -965,21 +967,14 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                     };
                     if (scrollable) {
                         const row_top = num(m.index) * step_h;
-                        const row_bot = row_top + row_h;
-                        if (row_top < scroll_y) {
-                            scroll_y = row_top;
-                        } else if (row_bot > scroll_y + visible_h) {
-                            scroll_y = row_bot - visible_h;
-                        }
-                        scroll_y = std.math.clamp(scroll_y, 0, max_scroll);
+                        scroll_y = core.virtual_list.reveal(scroll_y, row_top, row_h, visible_h, total_h);
                         m.scroll_x = scroll_y;
                         if (c.smooth_scrolls.getPtr(scroll_id)) |ss| {
                             ss.target_y = scroll_y;
                             ss.velocity = 0;
                             ss.motion = .idle;
                         }
-                        vis_first = @min(options.len - 1, @as(usize, @intFromFloat(@max(0, @floor(scroll_y / step_h)))));
-                        vis_end = @min(options.len, @as(usize, @intFromFloat(@ceil((scroll_y + visible_h) / step_h))) + 1);
+                        visible_rows = core.virtual_list.fixedRange(options.len, step_h, scroll_y, scroll_y + visible_h, 0, 1);
                     }
                     _ = c.layout.setFocus(w.childId(id, m.index));
                 },
@@ -995,7 +990,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             },
             else => {},
         }
-        if (e.clicked) for (vis_first..vis_end) |i| {
+        if (e.clicked) for (visible_rows.first..visible_rows.last) |i| {
             if (e.target == w.childId(id, i)) {
                 open.* = false;
                 result = .{ .index = i, .changed = i != selected };
@@ -1003,7 +998,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             }
         };
     }
-    m.first = vis_first;
+    m.first = visible_rows.first;
     const index = m.index;
     const mode: liquid.OverlayMode = if (is_select) .stretch else .grow;
     const t = try CornerTransition.sampleMode(c, id, open.*, mode) orelse return result;
@@ -1025,7 +1020,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     const first_item = c.scene.items.items.len;
     const first_clip = c.scene.clips.items.len;
     const row_w = @max(0, r.w - pad * 2 - sb_pad);
-    const vis_count = @max(@as(usize, 1), @min(rows, vis_end - vis_first));
+    const vis_count = @max(@as(usize, 1), @min(rows, visible_rows.last - visible_rows.first));
 
     if (mode == .stretch) {
         const geom = t.stretchGeometry(c, anchor, r, panel_r);
@@ -1071,7 +1066,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                 c.layer.wheel = prev_wheel;
                 c.layer.hit_clip = prev_hit_clip;
             }
-            for (vis_first..vis_end) |i| {
+            for (visible_rows.first..visible_rows.last) |i| {
                 const tile = rect(r.x + pad, list_clip_r.y + num(i) * step_h - scroll_y, row_w, row_h);
                 try c.region(w.childId(id, i), tile, true, .pointer);
             }
@@ -1086,7 +1081,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                 defer if (need_panel_clip) c.scene.popClip() catch unreachable;
 
                 if (scrollable) try c.scene.pushClip(c.pixels(list_clip_r), row_rad * c.scale);
-                const active_tile: ?Rect = if ((c.focus_visible or list_clip_r.contains(c.pointer)) and index >= vis_first and index < vis_end)
+                const active_tile: ?Rect = if ((c.focus_visible or list_clip_r.contains(c.pointer)) and index >= visible_rows.first and index < visible_rows.last)
                     rect(pad, pad + num(index) * step_h, row_w, row_h)
                 else
                     null;
@@ -1104,8 +1099,8 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
                 }
                 const has_sel_stretch = selected < options.len;
                 const stretch_right_reserve: f32 = if (has_sel_stretch) menu_row_px + 20 else menu_row_px;
-                for (vis_first..vis_end) |i| {
-                    const vis_idx = @min(vis_count - 1, i - vis_first);
+                for (visible_rows.first..visible_rows.last) |i| {
+                    const vis_idx = @min(vis_count - 1, i - visible_rows.first);
                     const tile = rect(r.x + pad, list_clip_r.y + num(i) * step_h - scroll_y, row_w, row_h);
                     const row_first = c.scene.items.items.len;
                     const row_clip = c.scene.clips.items.len;
@@ -1143,7 +1138,7 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
     if (menu_light.active()) try glass.paintPressLight(c, r, panel_r, menu_light);
     if (scrollable) try c.scene.pushClip(c.pixels(list_clip_r), row_rad * c.scale);
     // Borderless sliding neutral pill highlight (`GlassMenu` `data-[highlighted]:bg-current/10`).
-    const active_tile: ?Rect = if ((c.focus_visible or list_clip_r.contains(c.pointer)) and index >= vis_first and index < vis_end)
+    const active_tile: ?Rect = if ((c.focus_visible or list_clip_r.contains(c.pointer)) and index >= visible_rows.first and index < visible_rows.last)
         rect(pad, pad + num(index) * step_h, row_w, row_h)
     else
         null;
@@ -1171,8 +1166,8 @@ fn menu(c: *C, id: u64, anchor: Rect, options: []const []const u8, selected: usi
             c.layer.wheel = prev_wheel;
             c.layer.hit_clip = prev_hit_clip;
         }
-        for (vis_first..vis_end) |i| {
-            const vis_idx = @min(vis_count - 1, i - vis_first);
+        for (visible_rows.first..visible_rows.last) |i| {
+            const vis_idx = @min(vis_count - 1, i - visible_rows.first);
             const tile = rect(r.x + pad, list_clip_r.y + num(i) * step_h - scroll_y, row_w, row_h);
             const row_id = w.childId(id, i);
             if (open.*) try c.region(row_id, tile, true, .pointer);

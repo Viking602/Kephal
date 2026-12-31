@@ -17,7 +17,7 @@ const Entry = struct {
     detail: m.Str,
     icon: w.IconId,
     action: m.SettingsAction,
-    score: usize,
+    score: i64,
     order: usize,
 };
 
@@ -134,31 +134,7 @@ fn paintSubmitKeyButton(c: *w.UiContext, key: u64, r: w.Rect, label: m.Str, shor
 // Fuzzy Matching & Command Palette Entries
 // ============================================================================
 
-fn fold(cp: u21) u21 {
-    return if (cp < 128) std.ascii.toLower(@intCast(cp)) else cp;
-}
-
-/// Match whole codepoints. Prefer word starts, contiguous runs and earlier hits.
-fn score(text: m.Str, query: m.Str) ?usize {
-    if (query.len == 0) return 0;
-    const hay = std.unicode.Utf8View.init(text) catch return null;
-    const needle = std.unicode.Utf8View.init(query) catch return null;
-    var src = hay.iterator();
-    var pat = needle.iterator();
-    var wanted = pat.nextCodepoint() orelse return 0;
-    var cost: usize = 0;
-    var gap: usize = 0;
-    var boundary = true;
-    while (src.nextCodepoint()) |cp| {
-        if (fold(cp) == fold(wanted)) {
-            cost += gap + @as(usize, if (gap > 0 and !boundary) 12 else 0);
-            gap = 0;
-            wanted = pat.nextCodepoint() orelse return cost;
-        } else gap += 1;
-        boundary = cp == ' ' or cp == '/' or cp == '_' or cp == '-';
-    }
-    return null;
-}
+const score = @import("core").search.commandCost;
 
 fn append(f: *m.Frame, rows: *std.ArrayList(Entry), key: u64, label: m.Str, aliases: m.Str, detail: m.Str, icon: w.IconId, query: m.Str, action: m.SettingsAction) !void {
     const rank = score(label, query) orelse if (score(aliases, query)) |v| v + 32 else return;
@@ -964,12 +940,13 @@ fn pickerLocalView(f: *m.Frame, r: w.Rect) !void {
     if (keyboard and s.picker_dir_index >= 0) {
         const idx_u: usize = @intCast(s.picker_dir_index);
         const item_top = l.num(idx_u) * 34;
-        const item_bot = item_top + 34;
-        if (item_top < s.picker_dir_scroll.offset) {
-            s.picker_dir_scroll.offset = item_top;
-        } else if (item_bot > s.picker_dir_scroll.offset + list_r.h) {
-            s.picker_dir_scroll.offset = item_bot - list_r.h;
-        }
+        s.picker_dir_scroll.offset = @import("core").virtual_list.reveal(
+            s.picker_dir_scroll.offset,
+            item_top,
+            34,
+            list_r.h,
+            s.picker_dir_scroll.height,
+        );
     }
 
     const has_scroll = s.picker_dir_scroll.height > list_r.h;
@@ -1275,10 +1252,9 @@ fn sources(f: *m.Frame, q: m.Str) ![]const Source {
         for (all) |src| try list.append(f.c.temp(), src);
         return list.items;
     }
+    const query = try @import("core").search.Query.init(f.c.temp(), q);
     for (all) |src| {
-        if (std.ascii.findIgnoreCase(src.title, q) != null or
-            std.ascii.findIgnoreCase(src.detail, q) != null or
-            std.ascii.findIgnoreCase(src.keywords, q) != null or
+        if (query.matches(src.title) or query.matches(src.detail) or query.matches(src.keywords) or
             score(src.title, q) != null or
             score(src.detail, q) != null)
         {

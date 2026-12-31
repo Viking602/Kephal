@@ -1,6 +1,6 @@
 //! Read-only document order follows block registration order. Coordinates are DIPs.
 const std = @import("std");
-const kit = @import("kit_selection");
+const kit = @import("zui_kit").selection;
 const geo = @import("geometry.zig");
 const A = std.mem.Allocator;
 pub const Callbacks = kit.Callbacks;

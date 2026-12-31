@@ -85,6 +85,12 @@ pub const Rect = struct {
         return point.x >= r.x and point.y >= r.y and point.x < r.right() and point.y < r.bottom();
     }
 
+    /// Culling only needs the predicate. A zero-area selection or viewport
+    /// inside a larger box must still be invisible.
+    pub fn intersects(a: Rect, b: Rect) bool {
+        return !a.isEmpty() and !b.isEmpty() and a.toZui().meets(b.toZui());
+    }
+
     pub fn intersect(a: Rect, b: Rect) Rect {
         return fromZui(a.toZui().overlap(b.toZui()));
     }
@@ -128,3 +134,18 @@ pub const Color = struct {
         return .{ .r = c.r * c.a, .g = c.g * c.a, .b = c.b * c.a, .a = c.a };
     }
 };
+
+test "the ZUI visibility predicate agrees with clipping at empty and touching edges" {
+    const viewport: Rect = .{ .x = 2, .y = 3, .w = 8, .h = 9 };
+    const boxes = [_]Rect{
+        .{},                                        .{ .x = 5, .y = 4, .w = 0, .h = 5 },
+        .{ .x = 3, .y = 5, .w = 5, .h = -1 },       .{ .x = 10, .y = 5, .w = 2, .h = 2 },
+        .{ .x = 9.75, .y = 11.75, .w = 2, .h = 2 }, .{ .x = -5, .y = -3, .w = 12, .h = 6 },
+        viewport,
+    };
+    for (boxes) |box| {
+        const visible = !box.intersect(viewport).isEmpty();
+        try @import("std").testing.expectEqual(visible, box.intersects(viewport));
+        try @import("std").testing.expectEqual(visible, viewport.intersects(box));
+    }
+}

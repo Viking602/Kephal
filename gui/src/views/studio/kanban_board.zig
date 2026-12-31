@@ -316,18 +316,19 @@ pub const State = struct {
     }
 };
 
-fn matches(card: Card, search: []const u8, b: *const State) bool {
+fn matches(card: Card, search: *const core.search.Query, b: *const State) bool {
     const item = card.item;
     if (b.agent_filter != 0 and !std.ascii.eqlIgnoreCase(g.fallback(std.mem.trim(u8, item.assigned_agent, " \t"), "claude"), agents[b.agent_filter - 1])) return false;
     if (b.source_filter != 0 and !std.ascii.eqlIgnoreCase(g.fallback(std.mem.trim(u8, item.source, " \t"), "manual"), sources[b.source_filter])) return false;
-    if (search.len == 0) return true;
+    if (search.literal.len == 0) return true;
     if (item.issue_number > 0) {
         var buf: [24]u8 = undefined;
         const issue = std.fmt.bufPrint(&buf, "#{d}", .{item.issue_number}) catch unreachable;
-        if (std.mem.find(u8, issue, search) != null) return true;
+        if (search.matchesLiteral(issue)) return true;
     }
-    for ([_][]const u8{ item.title, item.description, item.workflow, item.assigned_agent, card.pr, item.id }) |value| if (std.ascii.findIgnoreCase(value, search) != null) return true;
-    for (item.labels orelse &.{}) |tag| if (std.ascii.findIgnoreCase(tag, search) != null) return true;
+    if (search.matches(item.title) or search.matches(item.description)) return true;
+    for ([_][]const u8{ item.workflow, item.assigned_agent, card.pr, item.id }) |value| if (search.matchesLiteral(value)) return true;
+    for (item.labels orelse &.{}) |tag| if (search.matches(tag)) return true;
     return false;
 }
 
@@ -667,10 +668,32 @@ fn paintCardInspector(c: *g.C, r: Rect, s: *studio.StudioState, idx: usize) !boo
     return false;
 }
 
+fn issueMatches(iss: p.GitHubIssue, query: *const core.search.Query) bool {
+    if (query.matches(iss.title) or query.matchesLiteral(iss.body)) return true;
+    for (iss.labels orelse &.{}) |label| if (query.matches(label)) return true;
+    if (query.literal.len == 0 or (query.literal[0] != '#' and !std.ascii.isDigit(query.literal[0]))) return false;
+    var buf: [24]u8 = undefined;
+    const number = std.fmt.bufPrint(&buf, "#{d}", .{iss.number}) catch unreachable;
+    return query.matchesLiteral(number);
+}
+
+test "the issue list counts label and number hits even when the text does not match" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const issue: p.GitHubIssue = .{ .number = 42, .title = "Zig 编辑器", .labels = &.{"École"} };
+    for ([_][]const u8{ "#42", "42", "école", "编辑 Zig" }) |q| {
+        const query = try core.search.Query.init(arena.allocator(), q);
+        try t.expect(issueMatches(issue, &query));
+    }
+    const miss = try core.search.Query.init(arena.allocator(), "#24");
+    try t.expect(!issueMatches(issue, &miss));
+}
+
 fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     const b = &s.board;
     const lang = s.language;
-    const search = std.mem.trim(u8, b.filter.text(), " \t\r\n");
+    const search = try core.search.Query.init(c.temp(), b.filter.text());
     const issues = b.board_issues orelse {
         _ = try g.w.emptyState(c, body, .inbox, tr(lang, "No GitHub issues synced", "暂无同步的 GitHub 议题"), tr(lang, "Click Sync GitHub to fetch open repository issues.", "点击「同步 GitHub」拉取仓库议题。"), "");
         return;
@@ -686,26 +709,21 @@ fn paintIssuesTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
     defer clip.end(c);
     try c.region(owner, body, false, .default);
     const stride: f32 = 96;
-    var matched: usize = 0;
-    for (issues) |iss| {
-        if (search.len == 0 or std.ascii.findIgnoreCase(iss.title, search) != null or std.ascii.findIgnoreCase(iss.body, search) != null) matched += 1;
-    }
+    // Count and paint the same matches, including labels and issue numbers.
+    // Keep source indices for stable controls and skip off-screen cards.
+    var indices: std.ArrayList(usize) = .empty;
+    const filtering = search.literal.len > 0;
+    if (filtering) for (issues, 0..) |iss, i| {
+        if (issueMatches(iss, &search)) try indices.append(c.temp(), i);
+    };
+    const matched = if (filtering) indices.items.len else issues.len;
     g.wheelOffset(c, owner, &b.issues_scroll, g.num(matched) * stride, body.h);
-    var y = body.y - b.issues_scroll;
-    for (issues, 0..) |iss, i| {
-        if (search.len > 0) {
-            var num_buf: [24]u8 = undefined;
-            const num_s = std.fmt.bufPrint(&num_buf, "#{d}", .{iss.number}) catch "";
-            var hit_s = std.ascii.findIgnoreCase(iss.title, search) != null or std.ascii.findIgnoreCase(iss.body, search) != null or std.mem.find(u8, num_s, search) != null;
-            if (!hit_s) for (iss.labels orelse &.{}) |lbl| if (std.ascii.findIgnoreCase(lbl, search) != null) {
-                hit_s = true;
-                break;
-            };
-            if (!hit_s) continue;
-        }
-        const card = rect(body.x, y, body.w, 88);
-        y += stride;
-        if (card.intersect(body).isEmpty()) continue;
+    const rows = core.virtual_list.fixedRange(matched, stride, b.issues_scroll, b.issues_scroll + body.h, 0, 0);
+    for (rows.first..rows.last) |row| {
+        const i = if (filtering) indices.items[row] else row;
+        const iss = issues[i];
+        const card = rect(body.x, body.y + g.num(row) * stride - b.issues_scroll, body.w, 88);
+        if (!card.intersects(body)) continue;
         try g.panel(c, card);
         const is_open = std.ascii.eqlIgnoreCase(iss.state, "OPEN");
         try g.w.badge(c, rect(card.x + 12, card.y + 12, 58, 20), if (is_open) tr(lang, "Open", "开放") else tr(lang, "Closed", "关闭"), if (is_open) .success else .danger);
@@ -791,7 +809,7 @@ fn paintHandoffsTab(c: *g.C, body: Rect, s: *studio.StudioState) !void {
         const card_h: f32 = 174 + (if (shown_findings > 0) 26 + g.num(shown_findings) * 26 else 0);
         const card = rect(body.x, y, body.w, card_h);
         y += card_h + 12;
-        if (card.intersect(body).isEmpty()) continue;
+        if (!card.intersects(body)) continue;
 
         const stage = taskPipelineStage(task.State);
         const is_blocked = std.ascii.eqlIgnoreCase(task.State, "blocked") or std.ascii.eqlIgnoreCase(task.State, "reconcile");
@@ -1068,7 +1086,9 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
     const FlyingCard = struct { index: usize, card: Card, col: Column, r: Rect, owner: u64, flight: FlightOffset };
     var flying: std.ArrayList(FlyingCard) = .empty;
     var pending: ?struct { index: usize, edit: Edit } = null;
-    const search = std.mem.trim(u8, b.filter.text(), " \t\n");
+    const search = try core.search.Query.init(c.temp(), b.filter.text());
+    const Match = struct { index: usize, height: f32 };
+    var matched_cards: std.ArrayList(Match) = .empty;
     for (columns, b.bounds, 0..) |col, q, ix| {
         const tint = colInk(c, col);
         const highlight = if (b.drag) |drag| drag.moving and q.contains(c.pointer) else false;
@@ -1077,10 +1097,16 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         try c.box(rect(q.x + 12, q.y + 1, @max(0, q.w - 24), 2), 1, g.theme.withAlpha(tint, 0.65));
         try g.dot(c, .{ .x = q.x + 15, .y = q.y + 19 }, 4, tint);
         try c.labelWeight(rect(q.x + 26, q.y, q.w - 94, 38), colName(lang, col), 12.5, g.w.numericWeight(630), c.palette.text, false);
-        var count: usize = 0;
-        for (b.cards.items) |card| if (card.column() == col and matches(card, search, b)) {
-            count += 1;
-        };
+        const list = rect(q.x + 2, q.y + 38, q.w - 4, @max(0, q.h - 42));
+        matched_cards.clearRetainingCapacity();
+        var content_h: f32 = 0;
+        for (b.cards.items, 0..) |card, index| {
+            if (card.column() != col or !matches(card, &search, b)) continue;
+            const height = try cardHeight(c, card, list.w - 10);
+            try matched_cards.append(c.temp(), .{ .index = index, .height = height });
+            content_h += height + 7;
+        }
+        const count = matched_cards.items.len;
         const caption = try std.fmt.allocPrint(c.temp(), "{d}", .{count});
         const cw = @max(20, 10 + (try c.text.measure(caption, .{ .px = 10.5 * c.scale, .weight = .medium }, 0)).width / c.scale);
         const add_col_r = rect(q.right() - 29, q.y + 8, 22, 22);
@@ -1094,21 +1120,17 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
         const counter = rect(add_col_r.x - 6 - cw, q.y + 10, cw, 18);
         try c.border(counter, 9, g.theme.withAlpha(tint, 0.13), g.theme.withAlpha(tint, 0.28), 1);
         try c.labelStyled(counter, caption, .{ .px = 10.5, .weight = .medium, .align_x = .center, .color = tint, .tnum = true });
-        const list = rect(q.x + 2, q.y + 38, q.w - 4, @max(0, q.h - 42));
         const owner = g.w.childId(g.id("board.list"), ix);
         const clip = try g.Clip.begin(c, list, owner);
         defer clip.end(c);
         try c.region(owner, list, false, .default);
-        var content_h: f32 = 0;
-        for (b.cards.items) |card| if (card.column() == col and matches(card, search, b)) {
-            content_h += 7 + try cardHeight(c, card, list.w - 10);
-        };
         g.wheelOffset(c, owner, &b.scroll[ix], content_h, list.h);
         const scroll_delta = b.scroll[ix] - b.prev_scroll[ix];
         var y = list.y + 2 - b.scroll[ix];
-        for (b.cards.items, 0..) |card, index| {
-            if (card.column() != col or !matches(card, search, b)) continue;
-            const cr = rect(list.x + 5, y, list.w - 10, try cardHeight(c, card, list.w - 10));
+        for (matched_cards.items) |match| {
+            const index = match.index;
+            const card = b.cards.items[index];
+            const cr = rect(list.x + 5, y, list.w - 10, match.height);
             y += cr.h + 7;
             if (cr.intersect(list).isEmpty()) continue;
             b.cards.items[index].last_draw = cr;
@@ -1127,7 +1149,7 @@ pub fn paint(c: *g.C, r: Rect, s: *studio.StudioState) !void {
             const top_offset = b.scroll[ix] / (content_h - list.h) * (list.h - thumb);
             try c.box(rect(list.right() - 2, list.y + top_offset, 2, thumb), 1, c.palette.text_subtle);
         }
-        if (count == 0) try c.label(rect(list.x, list.y + 13, list.w, 24), if (search.len != 0 or b.agent_filter != 0 or b.source_filter != 0) tr(lang, "No matches", "无匹配结果") else tr(lang, "No cards", "暂无卡片"), 12, c.palette.text_subtle, true);
+        if (count == 0) try c.label(rect(list.x, list.y + 13, list.w, 24), if (search.literal.len != 0 or b.agent_filter != 0 or b.source_filter != 0) tr(lang, "No matches", "无匹配结果") else tr(lang, "No cards", "暂无卡片"), 12, c.palette.text_subtle, true);
     }
     if (flying.items.len > 0) {
         const fly_clip = try g.Clip.begin(c, body, null);

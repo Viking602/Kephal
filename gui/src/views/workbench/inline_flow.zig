@@ -126,18 +126,22 @@ fn visibleFragmentRange(rows: []const Row, bounds: b.R, line_h: f32, clip: b.R) 
     const vis_top = @max(bounds.y, clip.y);
     const vis_bot = @min(bounds.bottom(), clip.bottom());
     if (vis_bot <= vis_top) return .{ .first = 0, .end = 0 };
-    const raw_first: usize = if (vis_top > bounds.y)
-        @min(rows.len, @as(usize, @intFromFloat(@floor((vis_top - bounds.y) / line_h))))
-    else
-        0;
-    const raw_last: usize = if (vis_bot > bounds.y)
-        @min(rows.len, @as(usize, @intFromFloat(@ceil((vis_bot - bounds.y) / line_h))))
-    else
-        0;
-    const first_row = raw_first -| 1;
-    const last_row = @min(rows.len, raw_last + 1);
-    if (first_row >= last_row) return .{ .first = 0, .end = 0 };
-    return .{ .first = rows[first_row].first, .end = rows[last_row - 1].end };
+    if (vis_top == bounds.y and vis_bot == bounds.bottom()) {
+        return .{ .first = rows[0].first, .end = rows[rows.len - 1].end };
+    }
+    const visible = b.core.virtual_list.fixedRange(rows.len, line_h, vis_top - bounds.y, vis_bot - bounds.y, 1, 1);
+    if (visible.first >= visible.last) return .{ .first = 0, .end = 0 };
+    return .{ .first = rows[visible.first].first, .end = rows[visible.last - 1].end };
+}
+
+fn needsClip(fragments: []const Fragment, bounds: b.R, dx: f32, dy: f32) bool {
+    for (fragments) |frag| {
+        const x = frag.box.x + dx;
+        const y = frag.box.y + dy;
+        if (x < bounds.x - 0.5 or x + frag.box.w > bounds.right() + 0.5 or
+            y < bounds.y - 0.5 or y + frag.box.h > bounds.bottom() + 0.5) return true;
+    }
+    return false;
 }
 
 fn sameFileRun(a: Fragment, b_frag: Fragment) bool {
@@ -225,7 +229,7 @@ pub const CachedFlow = struct {
         const c = f.c;
         const bounds = b.rect(area.x, area.y, area.w, self.height);
         if (bounds.isEmpty() or self.rows.len == 0 or self.bytes.len == 0) return self.height;
-        const offscreen = bounds.intersect(c.layer.clip).isEmpty();
+        const offscreen = !bounds.intersects(c.layer.clip);
         const sel_active = c.selection.needsOffscreenBlocks();
         if (offscreen and !sel_active) return self.height;
         // A reflow (resize, font or scale change) can invalidate all cached
@@ -260,17 +264,7 @@ pub const CachedFlow = struct {
             return self.height;
         }
         const visible_frags = self.fragments[vis.first..vis.end];
-        var needs_clip = false;
-        for (visible_frags) |frag| {
-            const bx = frag.box.x + area.x;
-            const by = frag.box.y + area.y;
-            if (bx < bounds.x - 0.5 or bx + frag.box.w > bounds.right() + 0.5 or
-                by < bounds.y - 0.5 or by + frag.box.h > bounds.bottom() + 0.5)
-            {
-                needs_clip = true;
-                break;
-            }
-        }
+        const needs_clip = needsClip(visible_frags, bounds, area.x, area.y);
         if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
         defer if (needs_clip) c.scene.popClip() catch unreachable;
         const text_context = c.contextClick(selection_id);
@@ -283,7 +277,7 @@ pub const CachedFlow = struct {
                 // Render one unified pill + single control for a wrapped file link.
                 if (gi > grp.first and gi > vis.first) continue;
                 const pill_box = grp.box;
-                if (pill_box.intersect(c.layer.clip).isEmpty()) continue;
+                if (!pill_box.intersects(c.layer.clip)) continue;
                 var hit: b.w.Interaction = .{};
                 if (s.url) |url| {
                     const link_id = b.w.childId(s.control, 0);
@@ -300,8 +294,9 @@ pub const CachedFlow = struct {
                 try c.border(pill_box, 5, if (hit.hovered) c.palette.surface_hover else c.palette.surface, if (hit.focused and c.focus_visible) c.palette.focus else c.palette.border_subtle, 0.8);
                 continue;
             }
+            if (s.url == null and !s.code) continue;
             const box = b.rect(frag.box.x + area.x, frag.box.y + area.y, frag.box.w, frag.box.h);
-            if (box.intersect(c.layer.clip).isEmpty()) continue;
+            if (!box.intersects(c.layer.clip)) continue;
             var hit: b.w.Interaction = .{};
             if (s.url) |url| {
                 const link_id = b.w.childId(s.control, byte_base + frag.start - frag.run.control_start);
@@ -330,7 +325,7 @@ pub const CachedFlow = struct {
         try c.paintSelectionFor(selection_id, c.palette.selection_bg);
         for (visible_frags) |frag| {
             const box = b.rect(frag.box.x + area.x, frag.box.y + area.y, frag.box.w, frag.box.h);
-            if (box.intersect(c.layer.clip).isEmpty()) continue;
+            if (!box.intersects(c.layer.clip)) continue;
             const s = frag.run.style;
             const fx = frag.x + area.x;
             const fbase = frag.baseline + area.y;
@@ -436,6 +431,9 @@ pub const StreamingFlow = struct {
     height: f32 = 0,
     first_baseline: f32 = 0,
     line: f32 = 19,
+    // In layout coordinates. Appending one line updates the aggregate once,
+    // so painting a settled prefix usually needs no second fragment walk.
+    extent: b.R = .{},
 
     pub fn create(allocator: A, line: f32) !*StreamingFlow {
         const self = try allocator.create(StreamingFlow);
@@ -477,6 +475,7 @@ pub const StreamingFlow = struct {
         _ = self.layout_arena.reset(.retain_capacity);
         self.layout_key = key;
         self.laid_lines = 0;
+        self.extent = .{};
         self.height = 0;
         self.first_baseline = 0;
         self.line = line;
@@ -500,6 +499,7 @@ pub const StreamingFlow = struct {
             dst.baseline = (dst.baseline - line_flow.area.y) + self.height;
             if (src.tabbed) |tb| dst.tabbed = try arena_a.dupe(u8, tb);
             dst.line = src.line.retain();
+            self.extent = self.extent.united(dst.box);
             self.fragments.appendAssumeCapacity(dst);
         }
         try self.rows.ensureUnusedCapacity(self.allocator, line_flow.rows.items.len);
@@ -660,7 +660,7 @@ pub const StreamingFlow = struct {
     ) !void {
         const c = f.c;
         const box = b.rect(frag.box.x + area.x, frag.box.y + area.y, frag.box.w, frag.box.h);
-        if (box.intersect(c.layer.clip).isEmpty()) return;
+        if (!box.intersects(c.layer.clip)) return;
         const fx = frag.x + area.x;
         const fbase = frag.baseline + area.y;
         const first_glyph = c.scene.items.items.len;
@@ -715,7 +715,7 @@ pub const StreamingFlow = struct {
         const tail_frags = if (tail_flow) |tf| tf.fragments.items else &.{};
         if (self.rows.items.len + tail_rows.len == 0) return;
 
-        const offscreen = bounds.intersect(c.layer.clip).isEmpty();
+        const offscreen = !bounds.intersects(c.layer.clip);
         const sel_active = c.selection.needsOffscreenBlocks();
         if (offscreen and !sel_active) return;
         if (offscreen and (bounds.bottom() < c.layer.clip.y - 48 or bounds.y > c.layer.clip.bottom() + 48)) {
@@ -753,37 +753,22 @@ pub const StreamingFlow = struct {
         const tail_bounds = b.rect(area.x, area.y + self.height, area.w, tail_h);
         const tail_vis = visibleFragmentRange(tail_rows, tail_bounds, self.line, c.layer.clip);
 
-        var needs_clip = false;
-        for (self.fragments.items[settled_vis.first..settled_vis.end]) |frag| {
-            const bx = frag.box.x + area.x;
-            const by = frag.box.y + area.y;
-            if (bx < bounds.x - 0.5 or bx + frag.box.w > bounds.right() + 0.5 or
-                by < bounds.y - 0.5 or by + frag.box.h > bounds.bottom() + 0.5)
-            {
-                needs_clip = true;
-                break;
-            }
-        }
-        if (!needs_clip) {
-            for (tail_frags[tail_vis.first..tail_vis.end]) |frag| {
-                const bx = frag.box.x + area.x;
-                const by = frag.box.y + area.y;
-                if (bx < bounds.x - 0.5 or bx + frag.box.w > bounds.right() + 0.5 or
-                    by < bounds.y - 0.5 or by + frag.box.h > bounds.bottom() + 0.5)
-                {
-                    needs_clip = true;
-                    break;
-                }
-            }
-        }
+        const settled = self.fragments.items[settled_vis.first..settled_vis.end];
+        const tail = tail_frags[tail_vis.first..tail_vis.end];
+        // If a different line overflows, still check only the visible slice
+        // before pushing a clip. Offscreen code cannot change the draw list.
+        const fits = self.extent.x >= 0 and self.extent.y >= 0 and
+            self.extent.right() <= area.w and self.extent.bottom() <= total_h;
+        const needs_clip = (!fits and needsClip(settled, bounds, area.x, area.y)) or
+            needsClip(tail, bounds, area.x, area.y);
         if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
         defer if (needs_clip) c.scene.popClip() catch unreachable;
 
         try c.paintSelectionFor(selection_id, c.palette.selection_bg);
-        for (self.fragments.items[settled_vis.first..settled_vis.end]) |frag| {
+        for (settled) |frag| {
             try emitCodeFragment(f, frag, area, source_base, reveal, projection);
         }
-        for (tail_frags[tail_vis.first..tail_vis.end]) |frag| {
+        for (tail) |frag| {
             try emitCodeFragment(f, frag, area, source_base + tail_byte_offset, reveal, projection);
         }
     }
@@ -797,16 +782,9 @@ fn hasRtlBytes(bytes: []const u8) bool {
             i += 1;
             continue;
         }
-        const n = std.unicode.utf8ByteSequenceLength(c0) catch {
-            i += 1;
-            continue;
-        };
-        if (i + n > bytes.len) break;
-        const cp = std.unicode.utf8Decode(bytes[i..][0..n]) catch {
-            i += 1;
-            continue;
-        };
-        switch (cp) {
+        const scalar = unicode.nextScalar(bytes[i..]);
+        i += scalar.len;
+        switch (scalar.cp) {
             0x0590...0x08FF,
             0x200E...0x200F,
             0x202A...0x202E,
@@ -818,7 +796,6 @@ fn hasRtlBytes(bytes: []const u8) bool {
             => return true,
             else => {},
         }
-        i += n;
     }
     return false;
 }
@@ -1781,7 +1758,7 @@ pub const Flow = struct {
         const new_rows = flow.rows.items;
         const new_frags = flow.fragments.items;
         var promote: usize = 0;
-        if (!hasRtlBytes(buf[start_byte..]) and (start_byte > 0 or !hasRtlBytes(buf))) {
+        if (can_resume_frozen or !hasRtlBytes(buf)) {
             promote = findSafeSplitRow(new_rows, new_frags, buf);
         }
 
@@ -1937,22 +1914,14 @@ pub const Flow = struct {
         const geom = try c.temp().create(Geometry);
         geom.* = .{ .fragments = flow.fragments.items, .rows = flow.rows.items, .bounds = bounds, .scale = c.scale, .height = flow.line };
         try geom.register(c, flow.selection_id, flow.bytes.items, window);
-        if (bounds.intersect(c.layer.clip).isEmpty()) return;
+        if (!bounds.intersects(c.layer.clip)) return;
         const vis = visibleFragmentRange(flow.rows.items, bounds, flow.line, c.layer.clip);
         if (vis.first >= vis.end) {
             try c.paintSelectionFor(flow.selection_id, c.palette.selection_bg);
             return;
         }
         const visible_frags = flow.fragments.items[vis.first..vis.end];
-        var needs_clip = false;
-        for (visible_frags) |frag| {
-            if (frag.box.x < bounds.x - 0.5 or frag.box.right() > bounds.right() + 0.5 or
-                frag.box.y < bounds.y - 0.5 or frag.box.bottom() > bounds.bottom() + 0.5)
-            {
-                needs_clip = true;
-                break;
-            }
-        }
+        const needs_clip = needsClip(visible_frags, bounds, 0, 0);
         if (needs_clip) try c.scene.pushClip(c.pixels(bounds), 0);
         defer if (needs_clip) c.scene.popClip() catch unreachable;
         const text_context = c.contextClick(flow.selection_id);
@@ -1963,7 +1932,7 @@ pub const Flow = struct {
                 // Render one unified pill + single control for a wrapped file link.
                 if (gi > grp.first and gi > vis.first) continue;
                 const pill_box = grp.box;
-                if (pill_box.intersect(c.layer.clip).isEmpty()) continue;
+                if (!pill_box.intersects(c.layer.clip)) continue;
                 var hit: b.w.Interaction = .{};
                 if (s.url) |url| {
                     const link_id = b.w.childId(s.control, 0);
@@ -1982,8 +1951,9 @@ pub const Flow = struct {
                 flow.fadeDecoration(flow.fragments.items[grp.first], first);
                 continue;
             }
+            if (s.url == null and !s.code) continue;
             const box = frag.box;
-            if (box.intersect(c.layer.clip).isEmpty()) continue;
+            if (!box.intersects(c.layer.clip)) continue;
             var hit: b.w.Interaction = .{};
             if (s.url) |url| {
                 const link_id = b.w.childId(s.control, frag.start - frag.run.control_start);
@@ -2011,7 +1981,7 @@ pub const Flow = struct {
         }
         try c.paintSelectionFor(flow.selection_id, c.palette.selection_bg);
         for (visible_frags) |frag| {
-            if (frag.box.intersect(c.layer.clip).isEmpty()) continue;
+            if (!frag.box.intersects(c.layer.clip)) continue;
             const s = frag.run.style;
             if (s.file) |path| {
                 // Draw the file icon once on the first line of the pill, never on wrapped continuation lines.

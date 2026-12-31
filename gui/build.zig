@@ -116,11 +116,7 @@ pub fn build(b: *std.Build) void {
         b.graph.environ_map.get("ZUI_HARFBUZZ") orelse
         ft_prefix;
 
-    const dynamic_ft = os_tag == .windows and static_ft == null;
-    const import_lib = if (dynamic_ft)
-        ft_lib orelse b.pathJoin(&.{ ft_prefix orelse @panic("supply a FreeType search prefix or KEPHAL_FREETYPE_PREFIX"), "lib", "libfreetype.dll.a" })
-    else
-        "";
+    const dynamic_ft = os_tag == .windows and static_ft == null and ft_prefix != null;
 
     // Runtime search paths for test execution.
     // IMPORTANT on macOS: never add /opt/homebrew/lib to DYLD_LIBRARY_PATH because
@@ -212,7 +208,12 @@ pub fn build(b: *std.Build) void {
 
     const kit_args = .{ .target = target, .optimize = hot_opt };
     const core_pkg = b.dependency("kephal_core", kit_args);
-    const core_mod = @import("kephal_core").addModule(b, "core", core_pkg, zui, kit);
+    const modules = @import("kephal_core").withZui(b, core_pkg, zui, kit);
+    const core_mod = modules.core;
+    // The native appearance detector is also compiled as a standalone module.
+    // Zig requires its shared features file to have one module identity.
+    modules.kit.addImport("features.zig", kit_features);
+    modules.kit.addImport("../features.zig", kit_features);
     const content = b.dependency("kephal_content", kit_args).module("kephal_content");
     const rich_mod = b.addModule("rich", .{
         .root_source_file = b.path("src/rich/mod.zig"),
@@ -222,6 +223,7 @@ pub fn build(b: *std.Build) void {
     });
     rich_mod.addImport("kephal_content", content);
     rich_mod.addImport("unicode", unicode);
+    rich_mod.addImport("unicode_tables", modules.unicode_tables);
     if (os_tag == .macos) {
         addMacOsSdk(b, rich_mod, macos_sdk);
         rich_mod.linkFramework("ImageIO", .{});
@@ -266,6 +268,19 @@ pub fn build(b: *std.Build) void {
     platform.addImport("core", core_mod);
     platform.addImport("zui", zui);
     platform.addImport("kit_appearance", kit_appearance);
+    // Kit's modal dialog only uses Window.surface(). Pass the owning Kephal
+    // window directly, with no extra window or competing native message pump.
+    modules.kit.addImport("window/appearance.zig", kit_appearance);
+    modules.kit.addImport("appearance.zig", kit_appearance);
+    modules.kit.addImport("window.zig", platform);
+    modules.kit.addImport("loop", kit.module("loop"));
+    if (os_tag == .macos) modules.kit.addImport("objc", kit.module("objc"));
+    platform.addImport("zui_kit", modules.kit);
+    if (os_tag == .linux) {
+        modules.kit.addImport("dbus", kit.module("dbus"));
+        modules.kit.addImport("environ", kit.module("environ"));
+        platform.addImport("kit_dbus", kit.module("dbus"));
+    }
 
     if (os_tag == .windows) {
         platform.addImport("shared", shared.module("shared"));
@@ -277,7 +292,7 @@ pub fn build(b: *std.Build) void {
         });
         platform.addImport("win32", win.mod);
         for ([_][]const u8{
-            "user32", "gdi32", "dwmapi", "imm32", "shell32", "comdlg32", "ole32", "advapi32", "ws2_32",
+            "user32", "gdi32", "dwmapi", "imm32", "shell32", "ole32", "advapi32", "ws2_32",
         }) |lib_name| {
             platform.linkSystemLibrary(lib_name, .{ .use_pkg_config = .no });
         }
@@ -319,9 +334,9 @@ pub fn build(b: *std.Build) void {
     ui.addImport("gpu", gpu_mod);
     ui.addImport("zui", zui);
     ui.addImport("core", core_mod);
+    ui.addImport("zui_kit", modules.kit);
     ui.addImport("rich", rich_mod);
     ui.addImport("unicode", unicode);
-    ui.addImport("kit_appearance", kit_appearance);
 
     // Without a prefix, Linux discovers the include paths via pkg-config.
     inline for (.{ "freetype", "harfbuzz" }, .{ "freetype2", "harfbuzz" }, .{ ft_prefix, hb_prefix }) |name, lib, prefix| {
@@ -335,7 +350,12 @@ pub fn build(b: *std.Build) void {
             else
                 &.{},
         });
-        if (prefix) |dir| header.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", lib }) });
+        if (prefix) |dir| {
+            header.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ dir, "include", lib }) });
+        } else if (os_tag == .windows) {
+            // Only targets using the font headers need a Windows SDK prefix.
+            header.run.step.dependOn(&b.addFail("Supply --search-prefix or KEPHAL_FREETYPE_PREFIX for " ++ name).step);
+        }
         ui.addImport(name, header.mod);
         app_mod.addImport(name, header.mod);
     }
@@ -354,10 +374,10 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{.{ .name = "win", .module = kit_win.mod }},
         });
+        modules.kit.addImport("com", kit_com);
         platform.addImport("kit_com", kit_com);
-        app_mod.addImport("kit_com", kit_com);
         platform.linkSystemLibrary("dwrite", .{ .use_pkg_config = .no });
-        if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = import_lib });
+        if (dynamic_ft) ui.addObjectFile(.{ .cwd_relative = ft_lib orelse b.pathJoin(&.{ ft_prefix.?, "lib", "libfreetype.dll.a" }) });
         if (hb_prefix) |dir| ui.addObjectFile(.{ .cwd_relative = hb_lib orelse b.pathJoin(&.{ dir, "lib", "libharfbuzz.a" }) });
     } else {
         ui.linkSystemLibrary("freetype", .{});
@@ -368,7 +388,6 @@ pub fn build(b: *std.Build) void {
     app_mod.addImport("zui", zui);
     app_mod.addImport("ui", ui);
     app_mod.addImport("unicode", unicode);
-    app_mod.addImport("kit_appearance", kit_appearance);
 
     // ── Views (strictly platform-agnostic — no win32/OS imports) ────────────
     // Optimize workbench at hot_opt so chat timeline, markdown flow, and scrolling stay 120 FPS even in fast-build.
@@ -461,6 +480,34 @@ pub fn build(b: *std.Build) void {
         desktop_solo.setEnvironmentVariable(key, private_home);
     }
 
+    const bench_core = core_pkg.module("kephal_core");
+    const kit_bench = b.addExecutable(.{
+        .name = "kephal-kit-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/kit_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "core", .module = bench_core },
+                .{ .name = "notes", .module = b.createModule(.{
+                    .root_source_file = b.path("src/ui/static_markdown.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .imports = &.{
+                        .{ .name = "zui_kit", .module = bench_core.import_table.get("zui_kit").? },
+                        .{ .name = "rich", .module = content },
+                    },
+                }) },
+                .{ .name = "content", .module = content },
+                .{ .name = "zui_kit", .module = bench_core.import_table.get("zui_kit").? },
+            },
+        }),
+    });
+    const run_kit_bench = b.addRunArtifact(kit_bench);
+    run_kit_bench.stdio = .inherit;
+    b.step("kit-bench", "Measure list, filter, Markdown and history costs without a window").dependOn(&run_kit_bench.step);
+
     // Automated CPU + live-GPU performance benchmark suite
     const bench_mod = b.createModule(.{
         .root_source_file = b.path("src/perf_bench.zig"),
@@ -469,7 +516,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     if (os_tag == .macos) addMacOsSdk(b, bench_mod, macos_sdk);
-    inline for (.{ "core", "rich", "app", "ui", "workbench", "workspace", "unicode" }) |m| {
+    inline for (.{ "core", "rich", "app", "ui", "workbench", "workspace", "settings", "unicode" }) |m| {
         bench_mod.addImport(m, app_mod.import_table.get(m).?);
     }
     bench_mod.addImport("shared", shared.module("shared"));

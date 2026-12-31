@@ -254,8 +254,9 @@ fn projectScopes(c: *w.UiContext, r: w.Rect) !void {
     defer list.restore();
     const rows_first = c.scene.items.items.len;
     var hover_rel: ?w.Rect = null;
+    const search = try @import("core").search.Query.init(c.temp(), q);
     for (s.data.projects) |pr| {
-        if (pr.Archived or (!matches(pr.Name, q) and !matches(pr.Path, q))) continue;
+        if (pr.Archived or (!search.matches(pr.Name) and !search.matchesLiteral(pr.Path))) continue;
         const key = projectKey(pr);
         const row = list.spacedRow(42, 2);
         if (row.intersect(inner).isEmpty()) continue;

@@ -1,47 +1,64 @@
 const std = @import("std");
 
-/// A desktop consumer can supply its own ZUI module with platform bindings.
-/// Every module in the same executable must share the same ZUI types.
-pub fn addModule(
+const Modules = struct {
+    core: *std.Build.Module,
+    kit: *std.Build.Module,
+    unicode_tables: *std.Build.Module,
+};
+
+/// Share the renderer's ZUI instance so rectangles, charts and selections
+/// have a single type identity. Standalone consumers use module("kephal_core").
+pub fn withZui(
     b: *std.Build,
-    name: []const u8,
-    package: anytype, // *std.Build locally, *std.Build.Dependency in a host
+    package: *std.Build.Dependency,
     zui: *std.Build.Module,
     kit: *std.Build.Dependency,
-) *std.Build.Module {
-    const target = zui.resolved_target;
-    const optimize = zui.optimize;
+) Modules {
+    return modules(b, package.path("src/mod.zig"), zui, kit);
+}
+
+fn modules(
+    b: *std.Build,
+    root: std.Build.LazyPath,
+    zui: *std.Build.Module,
+    kit: *std.Build.Dependency,
+) Modules {
     const unicode = kit.module("unicode");
-    // Kit currently exports these helpers through the entire widget stack.
-    // Both use only Rect from units. Share the host type without the renderer.
-    const kit_selection = b.createModule(.{
-        .root_source_file = kit.path("src/interact/selection.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "unicode", .module = unicode },
-            .{ .name = "../units.zig", .module = zui },
-        },
-    });
-    const kit_popover = b.createModule(.{
-        .root_source_file = kit.path("src/overlays/popover.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "../units.zig", .module = zui },
-        },
-    });
-    return b.addModule(name, .{
-        .root_source_file = package.path("src/mod.zig"),
-        .target = target,
-        .optimize = optimize,
+    // Share the exact Cased ranges used by unicode.writeLowercase. The public
+    // Unicode module exposes the conversion but not this classification.
+    inline for (.{ "tables.zig", "class.zig" }) |name| {
+        if (!unicode.import_table.contains(name)) unicode.addAnonymousImport(name, .{
+            .root_source_file = kit.path("src/unicode/" ++ name),
+        });
+    }
+    const tables = unicode.import_table.get("tables.zig").?;
+    tables.addImport("unicode.zig", unicode);
+    tables.addImport("class.zig", unicode.import_table.get("class.zig").?);
+    // Use the kit's public Zig declarations without its native window,
+    // second graphics backend, font libraries or image decoders.
+    const toolkit = b.createModule(.{
+        .root_source_file = kit.path("src/root.zig"),
+        .target = zui.resolved_target,
+        .optimize = zui.optimize,
         .imports = &.{
             .{ .name = "zui", .module = zui },
-            .{ .name = "kit_selection", .module = kit_selection },
-            .{ .name = "kit_popover", .module = kit_popover },
+            .{ .name = "unicode", .module = unicode },
+            .{ .name = "values", .module = kit.module("values") },
+            .{ .name = "kit_options", .module = kit.module("zui_kit").import_table.get("kit_options").? },
+        },
+    });
+    const core = b.addModule("kephal_core", .{
+        .root_source_file = root,
+        .target = zui.resolved_target,
+        .optimize = zui.optimize,
+        .imports = &.{
+            .{ .name = "zui", .module = zui },
+            .{ .name = "zui_kit", .module = toolkit },
+            .{ .name = "unicode_tables", .module = tables },
             .{ .name = "unicode", .module = unicode },
         },
     });
+    return .{ .core = core, .kit = toolkit, .unicode_tables = tables };
 }
 
 pub fn build(b: *std.Build) void {
@@ -54,7 +71,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    const core = addModule(b, "kephal_core", b, zui, kit);
+    const core = modules(b, b.path("src/mod.zig"), zui, kit).core;
     const tests = b.addTest(.{ .root_module = core });
     b.step("test", "Test layout, motion, editing and virtual lists").dependOn(&b.addRunArtifact(tests).step);
 }

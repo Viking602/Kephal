@@ -7,6 +7,7 @@ pub const layout = @import("layout.zig");
 pub const virtual_list = @import("virtual_list.zig");
 pub const editor_core = @import("editor_core.zig");
 pub const motion = @import("motion.zig");
+pub const search = @import("search.zig");
 pub const selection = @import("selection.zig");
 pub const popover = @import("popover.zig");
 pub const profiler = @import("profiler.zig");
@@ -17,6 +18,7 @@ test {
     _ = virtual_list;
     _ = editor_core;
     _ = motion;
+    _ = search;
     _ = selection;
     _ = popover;
     _ = profiler;

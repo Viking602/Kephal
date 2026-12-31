@@ -21,13 +21,6 @@ fn pressed(k: c_int) bool {
     return w.GetKeyState(k) < 0;
 }
 
-const appearance = @import("kit_appearance");
-pub fn systemAppearance() appearance.Appearance {
-    return appearance.detect();
-}
-pub fn systemPrefersDark() bool {
-    return systemAppearance().dark;
-}
 pub fn now() i64 {
     var t: w.LARGE_INTEGER = undefined;
     _ = w.QueryPerformanceCounter(&t);
@@ -96,68 +89,6 @@ pub fn windowsDirectory(alloc: std.mem.Allocator) ?[]u8 {
     const len = w.GetWindowsDirectoryW(&buf, buf.len);
     if (len == 0 or len >= buf.len) return null;
     return std.unicode.utf16LeToUtf8Alloc(alloc, buf[0..len]) catch null;
-}
-pub fn selectPath(alloc: std.mem.Allocator, window: ?*Window, kind: ui.PathKind) !?[]u8 {
-    var buffer: [32768]u16 = @splat(0);
-    const hwnd = if (window) |wnd| wnd.hwnd else null;
-    if (kind == .directory) {
-        var info = w.BROWSEINFOW{ .hwndOwner = hwnd, .ulFlags = w.BIF_RETURNONLYFSDIRS | w.BIF_NEWDIALOGSTYLE };
-        const pidl = w.SHBrowseForFolderW(&info) orelse return null;
-        defer w.CoTaskMemFree(pidl);
-        if (w.SHGetPathFromIDListW(pidl, &buffer) == 0) return error.InvalidFolder;
-    } else {
-        var dialog = w.OPENFILENAMEW{
-            .lStructSize = @sizeOf(w.OPENFILENAMEW),
-            .hwndOwner = hwnd,
-            .lpstrFile = &buffer,
-            .nMaxFile = buffer.len,
-            .Flags = w.OFN_NOCHANGEDIR | w.OFN_PATHMUSTEXIST,
-        };
-        if (kind == .new_directory) {
-            dialog.lpstrTitle = wide("New project folder");
-            if (w.GetSaveFileNameW(&dialog) == 0) return null;
-        } else {
-            dialog.Flags |= w.OFN_FILEMUSTEXIST;
-            if (w.GetOpenFileNameW(&dialog) == 0) return null;
-        }
-    }
-    return try std.unicode.utf16LeToUtf8Alloc(alloc, std.mem.sliceTo(&buffer, 0));
-}
-pub fn selectFiles(alloc: std.mem.Allocator, window: ?*Window) ![][]u8 {
-    var buffer: [65536]u16 = @splat(0);
-    const hwnd = if (window) |wnd| wnd.hwnd else null;
-    var dialog = w.OPENFILENAMEW{
-        .lStructSize = @sizeOf(w.OPENFILENAMEW),
-        .hwndOwner = hwnd,
-        .lpstrFile = &buffer,
-        .nMaxFile = buffer.len,
-        .Flags = w.OFN_NOCHANGEDIR | w.OFN_PATHMUSTEXIST | w.OFN_FILEMUSTEXIST | w.OFN_ALLOWMULTISELECT | w.OFN_EXPLORER,
-    };
-    if (w.GetOpenFileNameW(&dialog) == 0) return &.{};
-    var out: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (out.items) |p| alloc.free(p);
-        out.deinit(alloc);
-    }
-    var pos: usize = 0;
-    const first_end = std.mem.indexOfScalar(u16, buffer[pos..], 0) orelse return &.{};
-    if (first_end == 0) return &.{};
-    const dir_or_file = try std.unicode.utf16LeToUtf8Alloc(alloc, buffer[0..first_end]);
-    pos = first_end + 1;
-    if (pos >= buffer.len or buffer[pos] == 0) {
-        try out.append(alloc, dir_or_file);
-        return try out.toOwnedSlice(alloc);
-    }
-    defer alloc.free(dir_or_file);
-    while (pos < buffer.len and buffer[pos] != 0) {
-        const rel = std.mem.indexOfScalar(u16, buffer[pos..], 0) orelse break;
-        if (rel == 0) break;
-        const name = try std.unicode.utf16LeToUtf8Alloc(alloc, buffer[pos .. pos + rel]);
-        defer alloc.free(name);
-        try out.append(alloc, try std.fs.path.join(alloc, &.{ dir_or_file, name }));
-        pos += rel + 1;
-    }
-    return try out.toOwnedSlice(alloc);
 }
 fn shellOpen(file: [*:0]const u16, parameters: ?[*:0]const u16) !void {
     // A worker has no message pump. Finish the shell handoff (including DDE)
