@@ -10122,6 +10122,33 @@ fn estimateSegmentContentHeight(f: *b.Frame, width: f32, seg_idx: usize, total: 
 /// Keep VirtualList heights aligned with each row's semantic key when segments
 /// or status rows are inserted/removed above queued messages, preventing
 /// 1-frame height-slot mismatches and vertical flicker.
+const RowEstimates = struct {
+    f: *b.Frame,
+    width: f32,
+    total: usize,
+    recovery_end: usize,
+    now_end: usize,
+    tail: usize,
+
+    pub fn heightAt(rows: RowEstimates, idx: usize) f32 {
+        const f = rows.f;
+        const s = &f.s.timeline;
+        // Breathing room above the floating composer, inside the scroll range.
+        if (idx == rows.tail) return 20;
+        const row_top: f32 = if (idx == 0) s.top_pad else 0;
+        if (idx == 0 and s.history_slot) return row_top + @as(f32, if (showHistoryRetry(f)) 44 else 0);
+        if (s.row_heights.get(s.row_keys.items[idx])) |known| return known + row_top;
+        const i = idx - @intFromBool(s.history_slot);
+        const est: f32 = if (i < rows.total)
+            estimateSegmentContentHeight(f, rows.width, i, rows.total)
+        else if (s.show_now and i >= rows.recovery_end and i < rows.now_end)
+            nowRowHeight(f) + 14
+        else
+            44;
+        return snapHeight(f.c.scale, est) + row_top;
+    }
+};
+
 fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.p.Run, has_recovery: bool, top_pad: f32, total: usize, approval_end: usize, async_end: usize, recovery_end: usize, now_end: usize, queue_end: usize, tail: usize) !void {
     const s = &f.s.timeline;
     const sc = f.c.scale;
@@ -10134,31 +10161,22 @@ fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.
     // scroll frames still check row zero (padding/pager) and all status/queue
     // rows, which can change independently of the timeline revision.
     const stable_end = if (!force_estimate and !s.segment_keys_dirty and @min(old_len, s.list.itemCount()) >= status_start) status_start else 0;
-    try s.list.setItemCount(tail + 1);
+    const estimates = RowEstimates{ .f = f, .width = width, .total = total, .recovery_end = recovery_end, .now_end = now_end, .tail = tail };
+    // A new timeline has no anchor to preserve between estimates. Fill its
+    // keys first and build the height index once, including the status rows.
+    const initial = old_len == 0 and s.list.itemCount() == 0;
     try s.row_keys.ensureTotalCapacity(f.s.allocator, tail + 1);
+    if (!initial) try s.list.setItemCount(tail + 1);
     var idx: usize = 0;
     while (idx <= tail) : (idx = @max(idx + 1, stable_end)) {
         const k = rowKeyFor(f, s, failed_run, has_recovery, idx, total, approval_end, async_end, recovery_end, now_end, queue_end);
         const row_top: f32 = if (idx == 0) top_pad else 0;
         const slot_changed = idx >= old_len or s.row_keys.items[idx] != k;
+        if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
+        if (initial) continue;
         const i = idx -| hist_off;
-        if (idx == tail) {
-            // Breathing room above the floating composer, inside the scroll range.
-            s.list.updateItemHeight(idx, 20);
-        } else if (s.history_slot and idx == 0) {
-            s.list.updateItemHeight(0, top_pad + @as(f32, if (showHistoryRetry(f)) 44 else 0));
-        } else if (slot_changed or force_estimate) {
-            if (s.row_heights.get(k)) |known| {
-                s.list.updateItemHeight(idx, known + row_top);
-            } else {
-                const est: f32 = if (i < total)
-                    estimateSegmentContentHeight(f, width, i, total)
-                else if (s.show_now and i >= recovery_end and i < now_end)
-                    nowRowHeight(f) + 14
-                else
-                    44;
-                s.list.updateItemHeight(idx, snapHeight(sc, est) + row_top);
-            }
+        if (idx == tail or (s.history_slot and idx == 0) or slot_changed or force_estimate) {
+            s.list.updateItemHeight(idx, estimates.heightAt(idx));
         } else if (idx == 0 and old_top_pad != top_pad) {
             if (s.row_heights.get(k)) |known| {
                 s.list.updateItemHeight(0, known + top_pad);
@@ -10186,7 +10204,10 @@ fn syncRowHeights(f: *b.Frame, width: f32, force_estimate: bool, failed_run: ?b.
                 }
             }
         }
-        if (idx < old_len) s.row_keys.items[idx] = k else s.row_keys.appendAssumeCapacity(k);
+    }
+    if (initial) {
+        errdefer s.row_keys.clearRetainingCapacity();
+        try s.list.populate(tail + 1, estimates);
     }
     s.row_keys.shrinkRetainingCapacity(tail + 1);
     s.segment_keys_dirty = false;

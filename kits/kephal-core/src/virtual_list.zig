@@ -130,6 +130,20 @@ pub const VirtualList = struct {
         return @max(0, self.totalHeight() - self.viewport_h);
     }
 
+    /// Bind an empty list to already known row heights in O(N). The source
+    /// provides heightAt(index) in logical pixels. Allocate before reading it
+    /// so an allocation failure leaves the list empty.
+    pub fn populate(self: *VirtualList, count: usize, source: anytype) !void {
+        std.debug.assert(self.itemCount() == 0);
+        try self.rows.ensureTotalCapacity(self.allocator, count);
+        for (0..count) |i| {
+            const h: f64 = source.heightAt(i);
+            self.rows.appendAssumeCapacity(.{ .measured = if (std.math.isFinite(h) and h >= 0) h else -1 });
+        }
+        self.rebuild();
+        self.adjustAfterMutation(0);
+    }
+
     /// Grow/shrink the tail. Existing measurements survive, including when a
     /// newly appended Fenwick node covers measured rows from the old prefix.
     pub fn setItemCount(self: *VirtualList, count: usize) !void {
@@ -784,6 +798,65 @@ test "clearing the list releases oversized trees and preserves short-list capaci
     try std.testing.expectEqual(0, list.itemCount());
     try list.setItemCount(1);
     try std.testing.expectEqual(list.estimated_height, list.totalHeight());
+}
+
+test "bulk heights match incremental measurements, including collapsed rows and the bottom anchor" {
+    const t = std.testing;
+    const Source = struct {
+        const heights = [_]f64{ 0, 12.125, 30, 0, -1, 104.75, std.math.nan(f64), 55.5, 0, 0, 32, 913.375 };
+        pub fn heightAt(_: @This(), i: usize) f64 {
+            return heights[i];
+        }
+    };
+    var actual = VirtualList.init(t.allocator);
+    defer actual.deinit();
+    var expected = VirtualList.init(t.allocator);
+    defer expected.deinit();
+    for ([_]*VirtualList{ &actual, &expected }) |list| {
+        list.setViewportHeight(72);
+        list.setStickToBottom(true);
+    }
+    try actual.populate(Source.heights.len, Source{});
+    try expected.setItemCount(Source.heights.len);
+    for (Source.heights, 0..) |h, i| expected.updateItemHeight(i, h);
+    for ([_]f64{ 32, 25.75 }) |estimate| {
+        actual.setEstimatedHeight(estimate);
+        expected.setEstimatedHeight(estimate);
+        try t.expectEqual(expected.scroll_y, actual.scroll_y);
+        try t.expectEqual(expected.target_y, actual.target_y);
+        try t.expectEqual(expected.visibleRange(72, 15), actual.visibleRange(72, 15));
+        for (0..Source.heights.len) |i| {
+            try t.expectEqual(expected.rowOffset(i), actual.rowOffset(i));
+            try t.expectEqual(expected.rowHeight(i), actual.rowHeight(i));
+        }
+    }
+    actual.updateItemHeight(3, 20.5);
+    expected.updateItemHeight(3, 20.5);
+    try t.expectEqual(expected.visibleRange(72, 15), actual.visibleRange(72, 15));
+}
+
+test "initial row allocation fails before measuring and can be retried" {
+    const t = std.testing;
+    const Source = struct {
+        calls: usize = 0,
+        pub fn heightAt(src: *@This(), _: usize) f64 {
+            src.calls += 1;
+            return 32;
+        }
+    };
+    var src = Source{};
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    var list = VirtualList.init(failing.allocator());
+    defer list.deinit();
+    try t.expectError(error.OutOfMemory, list.populate(100, &src));
+    try t.expectEqual(0, src.calls);
+    try t.expectEqual(0, list.itemCount());
+    try t.expectEqual(0, list.totalHeight());
+    failing.fail_index = std.math.maxInt(usize);
+    try list.populate(100, &src);
+    try t.expectEqual(100, src.calls);
+    try t.expectEqual(3200, list.totalHeight());
+    try t.expectEqual(2, list.visibleRange(64, 0).last);
 }
 
 test "100k variable-height rows: exact windows against an independent prefix array and timed queries" {
