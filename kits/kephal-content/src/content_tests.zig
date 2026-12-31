@@ -113,6 +113,28 @@ test "diff parse releases temporary alignments on every allocation failure" {
     try t.checkAllAllocationFailures(t.allocator, parsePatchWith, .{});
 }
 
+fn parseLongPair(a: std.mem.Allocator) !void {
+    const terms = "a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p+";
+    const prefix = terms ++ terms ++ terms ++ terms;
+    const raw = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-" ++ prefix ++ "猫\n-log 10\n+" ++ prefix ++ "狗\n+log 20\n";
+    var patch = try diff.parseUnifiedDiff(a, raw);
+    defer patch.deinit();
+    const rows = patch.unified_rows;
+    try t.expectEqual(5, rows.len);
+    // A long token sequence spills beyond the line workspace. Processing
+    // the next pair must keep the first pair's UTF-8 spans intact.
+    for ([_]usize{ 1, 3 }) |index| {
+        try t.expectEqualSlices(diff.Span, &.{.{ .start = prefix.len, .len = 3 }}, rows[index].changes);
+    }
+    for ([_]usize{ 2, 4 }) |index| {
+        try t.expectEqualSlices(diff.Span, &.{.{ .start = 4, .len = 1 }}, rows[index].changes);
+    }
+}
+
+test "diff spans survive scratch reuse and long-line allocation failures" {
+    try t.checkAllAllocationFailures(t.allocator, parseLongPair, .{});
+}
+
 test "bare multi-file patches distinguish header-looking hunk text" {
     const raw = "--- one\tdate\n+++ two\tdate\n@@ -1,2 +1,2 @@\n--- removed\n+++ added\n context\n" ++
         "--- three\n+++ four\n@@ -0,0 +3,2 @@\n+first\n+second";

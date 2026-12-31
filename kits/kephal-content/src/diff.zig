@@ -162,8 +162,13 @@ const Reader = struct {
             if (left != null and right != null) {
                 const old = &self.rows.items[left.?];
                 const new = &self.rows.items[right.?];
-                var changes = try intraLineDiff(self.scratch, old.text, new.text);
-                defer changes.deinit(self.scratch);
+                // Most pairs fit in one small workspace. Only the final
+                // spans escape this iteration, copied into the patch arena.
+                var buffer: [2048]u8 align(@alignOf(Word)) = undefined;
+                var local = std.heap.BufferFirstAllocator.init(&buffer, self.scratch);
+                const temp = local.allocator();
+                var changes = try intraLineDiff(temp, old.text, new.text);
+                defer changes.deinit(temp);
                 old.changes = try self.a.dupe(Span, changes.old);
                 new.changes = try self.a.dupe(Span, changes.new);
             }
