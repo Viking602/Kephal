@@ -193,12 +193,16 @@ fn utf8LenAt(src: []const u8, i: usize) usize {
     return std.unicode.utf8ByteSequenceLength(src[i]) catch 1;
 }
 
-fn decodeAt(src: []const u8, i: usize) ?struct { cp: u21, len: usize } {
+fn decodeAt(src: []const u8, i: usize) ?@TypeOf(unicode.nextScalar("")) {
     if (i >= src.len) return null;
-    const n = std.unicode.utf8ByteSequenceLength(src[i]) catch return .{ .cp = src[i], .len = 1 };
-    if (i + n > src.len) return null;
-    const cp = std.unicode.utf8Decode(src[i..][0..n]) catch return .{ .cp = src[i], .len = 1 };
-    return .{ .cp = cp, .len = n };
+    const step = unicode.nextScalar(src[i..]);
+    if (step.len == 1 and step.cp == 0xfffd) {
+        // A partial scalar may finish in the next chunk. A malformed byte
+        // still takes one pacing unit and keeps its source offset.
+        if (src.len - i < utf8LenAt(src, i)) return null;
+        return .{ .cp = src[i], .len = 1 };
+    }
+    return step;
 }
 
 fn visualCharWeight(cp: u21) f64 {
@@ -215,6 +219,16 @@ fn countVisualCharsCapped(slice: []const u8, cap: f64) f64 {
     var total: f64 = 0;
     var i: usize = 0;
     while (i < slice.len and total < cap) {
+        // Each ASCII byte costs one unit. Keep the scalar path at the
+        // budget boundary so fractional caps and CJK weights stay intact.
+        if (slice[i] < 128 and slice.len - i >= 16 and total + 16 <= cap) {
+            const block: @Vector(16, u8) = slice[i..][0..16].*;
+            if (@reduce(.Max, block) < 128) {
+                i += 16;
+                total += 16;
+                continue;
+            }
+        }
         const d = decodeAt(slice, i) orelse {
             i += 1;
             continue;
@@ -223,6 +237,31 @@ fn countVisualCharsCapped(slice: []const u8, cap: f64) f64 {
         i += d.len;
     }
     return total;
+}
+
+test "stream pacing counts ASCII runs and Kit scalars across byte and budget boundaries" {
+    const t = std.testing;
+    const sample = "0123456789abcdefghi中文🙂\xef\xbf\xbd\xff0123456789abcdefghijk";
+    for (0..sample.len + 1) |end| {
+        for ([_]f64{ 0, 1.25, 15.5, 16, 16.1, 20, 38.25, 100 }) |limit| {
+            var expected: f64 = 0;
+            var i: usize = 0;
+            while (i < end and expected < limit) {
+                const n = utf8LenAt(sample, i);
+                if (n > end - i) {
+                    i += 1;
+                    continue;
+                }
+                const cp = std.unicode.utf8Decode(sample[i..][0..n]) catch sample[i];
+                expected += visualCharWeight(cp);
+                i += n;
+            }
+            try t.expectApproxEqAbs(expected, countVisualCharsCapped(sample[0..end], limit), 1e-10);
+        }
+    }
+    try t.expect(decodeAt("\xe4\xb8", 0) == null);
+    try t.expectEqual(0xfffd, decodeAt("\xef\xbf\xbd", 0).?.cp);
+    try t.expectEqual(0xff, decodeAt("\xff", 0).?.cp);
 }
 
 fn prefixSig(slice: []const u8) u64 {
