@@ -468,7 +468,7 @@ pub fn parseTurnChanges(a: A, e: b.p.Entry) ![]const FileChange {
             const first = lines.next() orelse continue;
             var change = pathRow(first) orelse continue;
             const patch = lines.rest();
-            if (std.mem.startsWith(u8, patch, "@@") or std.mem.startsWith(u8, patch, "diff --git ") or std.mem.startsWith(u8, patch, "--- ")) {
+            if (startsUnifiedPatch(patch)) {
                 const counts = delta(patch);
                 change.diff = patch;
                 change.added = counts.add;
@@ -483,19 +483,35 @@ pub fn parseTurnChanges(a: A, e: b.p.Entry) ![]const FileChange {
     return files.items;
 }
 
+fn startsUnifiedPatch(text: []const u8) bool {
+    return std.mem.startsWith(u8, text, "@@") or std.mem.startsWith(u8, text, "diff --git ") or std.mem.startsWith(u8, text, "--- ");
+}
+
+// Only step previews discard bare paths. Avoid normalizing an entire build log
+// and allocating a FileChange for every line when none can start a patch.
+// Encoded or wrapped results can contain escaped markers anywhere.
+fn mayContainStepPatch(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    if (raw[0] == '{' or raw[0] == '[' or raw[0] == '"' or
+        std.ascii.startsWithIgnoreCase(raw, "arguments:") or std.mem.startsWith(u8, raw, "*** ")) return true;
+
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| if (startsUnifiedPatch(line)) return true;
+    return false;
+}
+
 /// Preserve file boundaries and languages even when one tool edited several files.
 pub fn stepFiles(a: A, e: b.p.Entry, fallback_path: []const u8) ![]const FileChange {
-    for ([_][]const u8{ e.Text, e.OutputTail, e.OutputHead }) |raw| {
-        if (raw.len == 0) continue;
+    for ([_][]const u8{ e.Text, e.OutputTail, e.OutputHead }) |source| {
+        const raw = t.trim(source);
+        if (!mayContainStepPatch(raw)) continue;
         const parts = try parseTurnChanges(a, .{ .Text = raw });
         var files: std.ArrayList(FileChange) = .empty;
         for (parts) |part| if (part.diff.len > 0) try files.append(a, part);
         if (files.items.len > 0) return files.items;
         const doc = try t.payload(a, raw);
         for ([_][]const u8{ t.string(doc.args, &.{ "diff", "patch", "patch_text", "unified_diff" }), doc.trailing, try t.outputText(a, raw) }) |patch| {
-            if (std.mem.startsWith(u8, patch, "@@") or std.mem.startsWith(u8, patch, "diff --git ") or
-                std.mem.startsWith(u8, patch, "--- ") or std.mem.startsWith(u8, patch, "*** Begin Patch"))
-            {
+            if (startsUnifiedPatch(patch) or std.mem.startsWith(u8, patch, "*** Begin Patch")) {
                 try files.append(a, .{ .path = fallback_path, .diff = patch });
                 return files.items;
             }
@@ -894,6 +910,49 @@ pub fn paintTurnSummary(f: *b.Frame, key: u64, r: b.R, files: []const FileChange
     try c.labelWeight(rect(view.x + 23, view.y, view.w - 26, 24), open_label, 12, .medium, c.palette.text_muted, false);
     try drawTree(f, tree.children.items);
     return height;
+}
+
+test "ordinary build logs need no step file storage and turn summaries still retain paths" {
+    const log = "running tests\r\n[ok] check diff --git and @@ markers\r\nfinished\r\n";
+    const steps = try stepFiles(std.testing.failing_allocator, .{
+        .Text = "zig build test",
+        .OutputTail = log,
+        .OutputHead = "M main.zig\nA extra.zig",
+    }, "");
+    try std.testing.expectEqual(@as(usize, 0), steps.len);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const files = try parseTurnChanges(arena.allocator(), .{ .Text = "M main.zig\r\nA extra.zig" });
+    try std.testing.expectEqual(@as(usize, 2), files.len);
+    try std.testing.expectEqualStrings("extra.zig", files[1].path);
+}
+
+test "step previews keep encoded patches, named files and hunks following CRLF paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hunk = "@@ -1 +1 @@\n-a\n+b";
+    for ([_][]const u8{
+        "  " ++ hunk,
+        "\"\\u0040\\u0040 -1 +1 @@\\n-a\\n+b\"",
+        "{\"output\":\"@@ -1 +1 @@\\n-a\\n+b\"}",
+        "[{\"path\":\"main.zig\",\"diff\":\"@@ -1 +1 @@\\n-a\\n+b\"}]",
+        "ARGUMENTS: {\"path\":\"main.zig\"}\n" ++ hunk,
+        "*** Begin Patch\n*** Update File: main.zig\n" ++ hunk ++ "\n*** End Patch",
+    }) |source| {
+        const one = try stepFiles(a, .{ .Text = "zig build", .OutputTail = "build done", .OutputHead = source }, "main.zig");
+        try std.testing.expectEqual(@as(usize, 1), one.len);
+        try std.testing.expectEqualStrings("main.zig", one[0].path);
+        try std.testing.expectEqualStrings(hunk, one[0].diff);
+    }
+
+    const multi = try stepFiles(a, .{ .OutputTail = "M one.zig\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n\r\nA two.zig\r\n--- /dev/null\r\n+++ two.zig\r\n+x" }, "");
+    try std.testing.expectEqual(@as(usize, 2), multi.len);
+    try std.testing.expectEqualStrings("one.zig", multi[0].path);
+    try std.testing.expectEqualStrings(hunk, multi[0].diff);
+    try std.testing.expectEqualStrings("two.zig", multi[1].path);
+    try std.testing.expectEqualStrings("--- /dev/null\n+++ two.zig\n+x", multi[1].diff);
 }
 
 test "diff viewport caps and serialized totals include omitted files" {
