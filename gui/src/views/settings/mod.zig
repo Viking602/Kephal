@@ -1182,6 +1182,7 @@ pub const paintCommandPalette = @import("overlays.zig").paintCommandPalette;
 pub const paintProjectPicker = @import("overlays.zig").paintProjectPicker;
 
 test {
+    _ = release_notes;
     _ = @import("extensions_tab.zig");
     _ = @import("overlays.zig");
     _ = @import("sandbox_projects.zig");

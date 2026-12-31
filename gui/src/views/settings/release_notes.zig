@@ -19,6 +19,14 @@ fn spans(p: *l.Pane, doc: *const md.Document, body: md.Text, x: f32, y: f32, wid
     defer borrowed.deinit();
     const layout = borrowed.get();
     const lh = size * leading;
+    // A single plain line already has its final glyphs and metrics.
+    if (body.runs.len == 0 and layout.lines.items.len == 1) {
+        if (y + lh > p.view.y and y < p.view.bottom()) {
+            const top = (y + lh / 2) * c.scale - (layout.metrics.ascent + layout.metrics.descent) / 2;
+            try layout.emitGlyphs(c.scene, x * c.scale, top, c.palette.text);
+        }
+        return lh;
+    }
     var si: usize = 0;
     for (layout.lines.items, 0..) |line, row| {
         const top = y + l.num(row) * lh;
@@ -33,10 +41,10 @@ fn spans(p: *l.Pane, doc: *const md.Document, body: md.Text, x: f32, y: f32, wid
             if (start >= line.to) break;
             const text = body.bytes[@max(start, line.from)..@min(sp.end, line.to)];
             if (text.len == 0) continue;
-            const link = sp.link != null;
+            const link = sp.link_id != 0;
             const code = sp.code;
             try pieces.append(c.temp(), .{ .text = text, .spec = .{ .px = size * c.scale, .weight = if (bold or sp.strong) .semibold else .regular, .italic = sp.italic, .mono = code }, .color = if (link) c.palette.accent else if (code) c.palette.inline_code_fg else c.palette.text });
-            if (sp.link) |id| try links.append(c.temp(), .{ .lo = runs_len, .hi = runs_len + text.len, .id = id });
+            if (link) try links.append(c.temp(), .{ .lo = runs_len, .hi = runs_len + text.len, .id = sp.link_id });
             if (sp.strike) try strikes.append(c.temp(), .{ .lo = runs_len, .hi = runs_len + text.len });
             runs_len += text.len;
         }
@@ -123,4 +131,37 @@ pub fn paint(p: *l.Pane, body: m.Str) !void {
         }
     }
     try pane.finish();
+}
+
+test "a cached plain line emits the same glyphs as an unstyled inline run" {
+    const t = std.testing;
+    const c = try w.UiContext.init(t.allocator, null);
+    defer c.deinit();
+    var state = m.SettingsState.init(t.allocator);
+    defer state.deinit();
+    var frame = m.Frame{ .c = c, .s = &state };
+    var scroll: m.Scroll = .{};
+    for ([_]f32{ 1, 1.25, 2 }, 0..) |scale, i| {
+        try c.beginFrame(900, 720, scale, @as(f64, @floatFromInt(i)) / 60);
+        {
+            var pane = try l.Pane.begin(&frame, c.viewport, 360, m.id("test.notes.glyphs"), &scroll);
+            defer pane.restore();
+            for ([_]m.Str{ "Open a project", "版本 1.2", "العربية 42" }, 0..) |label, index| {
+                var doc = try md.Document.init(t.allocator, c.temp(), label);
+                defer doc.deinit();
+                const body = doc.rows[0].content.text.body;
+                try t.expectEqual(0, body.runs.len);
+                const first = c.scene.items.items.len;
+                const height = try spans(&pane, &doc, body, 3.25, 20.5, 320, px, index == 1);
+                const middle = c.scene.items.items.len;
+                const run = md.Text{ .bytes = label, .runs = &.{.{ .end = label.len }} };
+                try t.expectEqual(height, try spans(&pane, &doc, run, 3.25, 20.5, 320, px, index == 1));
+                const items = c.scene.items.items;
+                try t.expect(middle > first);
+                try t.expectEqualDeep(items[first..middle], items[middle..]);
+            }
+            try pane.finish();
+        }
+        _ = try c.finishFrame(false);
+    }
 }

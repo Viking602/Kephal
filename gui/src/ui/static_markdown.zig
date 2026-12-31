@@ -10,7 +10,9 @@ const Str = []const u8;
 
 pub const Run = struct {
     end: usize,
-    link: ?u32 = null,
+    // Upstream link IDs start at 1. Keep 0 for unlinked runs so a run
+    // still fits in 16 bytes on 64-bit hosts.
+    link_id: u32 = 0,
     strong: bool = false,
     italic: bool = false,
     strike: bool = false,
@@ -32,7 +34,7 @@ pub const Text = struct {
             end += span.text.len;
             run.* = .{
                 .end = end,
-                .link = span.link_id,
+                .link_id = span.link_id orelse 0,
                 .strong = span.weight >= 600,
                 .italic = span.italic,
                 .strike = span.strikethrough,
@@ -57,6 +59,7 @@ pub const Row = struct {
 
 pub const Document = struct {
     storage: std.heap.ArenaAllocator,
+    chunk: []u8,
     source: Str,
     rows: []const Row,
     links: []const Str,
@@ -74,36 +77,47 @@ pub const Document = struct {
         const scratch = local.allocator();
         var storage = std.heap.ArenaAllocator.init(a);
         errdefer storage.deinit();
-        // Most notes retain two copies of the prose (source and display)
-        // plus a few styles. Batch the tiny allocations in one chunk.
-        const arena = storage.allocator();
-        const chunk = try arena.alloc(u8, @min(64 * 1024, source.len *| 2 +| 128));
-        var retained = std.heap.BufferFirstAllocator.init(chunk, arena);
+        var extended: ?gfm.Document = if (needsExtensions(source)) try gfm.parse(scratch, source) else null;
+        defer if (extended) |*doc| doc.deinit();
+        const blocks: []const md.Block = if (extended == null) (try md.parse(scratch, source)).blocks else &.{};
+        const count = if (extended) |doc| doc.blocks.len else blocks.len;
+        // Allow for top-level lists and tables. Nested content can grow
+        // the list in the arena without invalidating the source or runs.
+        var rows = count;
+        if (extended) |doc| {
+            for (doc.blocks) |block| rows += block.row_count -| 1;
+        } else {
+            for (blocks) |block| rows += switch (block) {
+                .list => |list| list.items.len -| 1,
+                .table => |table| table.rows.len,
+                else => 0,
+            };
+        }
+        // Reserve by block count so long paragraphs and code blocks don't
+        // also reserve a multiple of their byte length for styles.
+        const extra = @min(64 * 1024, rows *| @sizeOf(Row) +| count *| (2 * @sizeOf(Text)));
+        const chunk = try a.alloc(u8, source.len +| extra);
+        errdefer a.free(chunk);
+        var retained = std.heap.BufferFirstAllocator.init(chunk, storage.allocator());
         const keep = retained.allocator();
         const saved = try keep.dupe(u8, source);
-        var builder: Builder = .{ .a = keep, .scratch = scratch, .source = saved };
-        if (needsExtensions(source)) {
-            var parsed = try gfm.parse(scratch, source);
-            defer parsed.deinit();
-            try builder.rows.ensureTotalCapacity(scratch, parsed.blocks.len);
-            try builder.appendExtended(&parsed);
+        var builder: Builder = .{ .a = keep, .scratch = scratch, .source = source, .saved = saved };
+        try builder.rows.ensureTotalCapacityPrecise(keep, rows);
+        if (extended) |*doc| {
+            try builder.appendExtended(doc);
         } else {
-            const parsed = try md.parse(scratch, saved);
-            try builder.rows.ensureTotalCapacity(scratch, parsed.blocks.len);
-            try builder.append(parsed.blocks, .{ .depth = 0, .quote = .none, .content = undefined });
+            try builder.append(blocks, .{ .depth = 0, .quote = .none, .content = undefined });
         }
         const links = try keep.alloc(Str, builder.links.items.len);
         for (links, builder.links.items, 1..) |*url, link, id| {
             std.debug.assert(id == link.id);
             url.* = try builder.retain(link.url);
         }
-        // Allocate the final row slice at its exact size.
-        const rows = try a.dupe(Row, builder.rows.items);
-        return .{ .storage = storage, .source = saved, .rows = rows, .links = links };
+        return .{ .storage = storage, .chunk = chunk, .source = saved, .rows = builder.rows.items, .links = links };
     }
 
     pub fn deinit(doc: *Document) void {
-        doc.storage.child_allocator.free(doc.rows);
+        doc.storage.child_allocator.free(doc.chunk);
         doc.storage.deinit();
         doc.* = undefined;
     }
@@ -117,27 +131,50 @@ pub const Document = struct {
 // text. Choose one parser up front so a linked release note stays clickable.
 fn needsExtensions(source: Str) bool {
     if (std.mem.startsWith(u8, source, "---\n") or std.mem.startsWith(u8, source, "---\r\n")) return true;
-    // Search only for syntax starters. findScalarPos skips ordinary prose
-    // and non-ASCII runs in blocks.
-    inline for (.{ ']', '&', 'h', 'w' }) |ch| {
+    // Kit treats indented code and Setext underlines as paragraph text.
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const body = std.mem.trimStart(u8, line, " ");
+        if (body.len == 0) continue;
+        if (line.len - body.len >= 4 or body[0] == '\t') return true;
+        if (body[0] == '=' or body[0] == '-') {
+            const rest = std.mem.trimEnd(u8, body[1..], " \t\r");
+            if (std.mem.allEqual(u8, rest, body[0])) return true;
+        }
+    }
+    // Check punctuation instead of visiting every h and w in prose.
+    inline for (.{ ']', '&', ':', '.', '!' }) |ch| {
         var pos: usize = 0;
         while (std.mem.findScalarPos(u8, source, pos, ch)) |i| {
             pos = i + 1;
             const tail = source[i..];
             switch (ch) {
+                // Kit's image spans omit the URL associated with the alt text.
+                '!' => if (std.mem.startsWith(u8, tail, "![")) return true,
                 ']' => {
                     if (std.mem.startsWith(u8, tail, "]:")) return true;
                     if (std.mem.startsWith(u8, tail, "](")) {
                         const end = std.mem.findScalarPos(u8, source, i + 2, ')') orelse return true;
-                        if (std.mem.findAny(u8, source[i + 2 .. end], " \t\n") != null) return true;
+                        // Escaped destinations and optional titles need GFM decoding.
+                        if (std.mem.findAny(u8, source[i + 2 .. end], " \t\n\\") != null) return true;
                         pos = end + 1;
                     }
                 },
                 '&' => if (std.mem.findScalar(u8, tail[0..@min(34, tail.len)], ';') != null) return true,
-                'h', 'w' => {
-                    if (i >= 2 and std.mem.eql(u8, source[i - 2 .. i], "](")) continue;
-                    if (ch == 'w' and i > 0 and source[i - 1] == '/') continue;
-                    if (std.mem.startsWith(u8, tail, "https://") or std.mem.startsWith(u8, tail, "http://") or std.mem.startsWith(u8, tail, "www.")) return true;
+                ':', '.' => {
+                    const start = if (ch == '.') dot: {
+                        if (i < 3 or !std.mem.eql(u8, source[i - 3 .. i], "www")) continue;
+                        if (i > 3 and source[i - 4] == '/') continue;
+                        break :dot i - 3;
+                    } else url: {
+                        if (!std.mem.startsWith(u8, tail, "://")) continue;
+                        if (i >= 4 and std.mem.eql(u8, source[i - 4 .. i], "http")) break :url i - 4;
+                        if (i >= 5 and std.mem.eql(u8, source[i - 5 .. i], "https")) break :url i - 5;
+                        continue;
+                    };
+                    if (start >= 2 and std.mem.eql(u8, source[start - 2 .. start], "](")) continue;
+                    return true;
                 },
                 else => unreachable,
             }
@@ -150,11 +187,12 @@ const Builder = struct {
     a: Allocator,
     scratch: Allocator,
     source: Str,
+    saved: Str,
     rows: std.ArrayList(Row) = .empty,
     links: std.ArrayList(md.LinkTarget) = .empty,
 
-    // Kit borrows the source where possible and allocates transformed text
-    // (such as nested list bodies) in the frame. Only the latter needs a copy.
+    // Rebase borrowed slices onto the saved source. Only text transformed
+    // in the frame (such as nested list bodies) needs a separate copy.
     fn sourceOffset(self: *const Builder, bytes: Str) ?usize {
         const offset = @intFromPtr(bytes.ptr) -% @intFromPtr(self.source.ptr);
         if (offset > self.source.len or bytes.len > self.source.len - offset) return null;
@@ -162,7 +200,7 @@ const Builder = struct {
     }
 
     fn retain(self: *const Builder, bytes: Str) !Str {
-        if (self.sourceOffset(bytes) != null) return bytes;
+        if (self.sourceOffset(bytes)) |offset| return self.saved[offset..][0..bytes.len];
         return self.a.dupe(u8, bytes);
     }
 
@@ -172,9 +210,9 @@ const Builder = struct {
         if (self.sourceOffset(bytes)) |offset| {
             const end = offset + bytes.len;
             const rest = self.source[end..];
-            if (std.mem.startsWith(u8, rest, "\r\n")) return self.source[offset .. end + 2];
-            if (std.mem.startsWith(u8, rest, "\n")) return self.source[offset .. end + 1];
-            return bytes;
+            if (std.mem.startsWith(u8, rest, "\r\n")) return self.saved[offset .. end + 2];
+            if (std.mem.startsWith(u8, rest, "\n")) return self.saved[offset .. end + 1];
+            return self.saved[offset..end];
         }
         if (closed and bytes.len > 0) return std.mem.concat(self.a, u8, &.{ bytes, "\n" });
         return self.a.dupe(u8, bytes);
@@ -196,27 +234,35 @@ const Builder = struct {
             return .{ .bytes = try self.a.dupe(u8, doc.text(src[0].text)) };
         }
         const runs = try self.a.alloc(Run, src.len);
-        var bytes: std.ArrayList(u8) = .empty;
+        var len: usize = 0;
+        for (src) |span| len += switch (span.kind) {
+            .hard_break, .soft_break => 1,
+            else => doc.text(span.text).len,
+        };
+        const bytes = try self.a.alloc(u8, len);
+        var end: usize = 0;
         for (src, runs) |span, *run| {
-            try bytes.appendSlice(self.scratch, switch (span.kind) {
+            const part: Str = switch (span.kind) {
                 .hard_break => "\n",
                 .soft_break => " ",
                 else => doc.text(span.text),
-            });
+            };
+            @memcpy(bytes[end..][0..part.len], part);
+            end += part.len;
             if (span.url) |url| try self.links.append(self.scratch, .{
                 .id = @intCast(self.links.items.len + 1),
-                .url = try self.scratch.dupe(u8, doc.text(url)),
+                .url = doc.text(url),
             });
             run.* = .{
-                .end = bytes.items.len,
-                .link = if (span.url != null) @intCast(self.links.items.len) else null,
+                .end = end,
+                .link_id = if (span.url != null) @intCast(self.links.items.len) else 0,
                 .strong = span.style.strong or span.kind == .strong,
                 .italic = span.style.emphasis or span.kind == .emphasis,
                 .strike = span.style.strikethrough or span.kind == .strikethrough,
                 .code = span.kind == .code,
             };
         }
-        return .{ .bytes = try self.a.dupe(u8, bytes.items), .runs = runs };
+        return .{ .bytes = bytes, .runs = runs };
     }
 
     fn appendExtended(self: *Builder, doc: *const gfm.Document) !void {
@@ -241,7 +287,7 @@ const Builder = struct {
                             .header = i == 0,
                             .last = i + 1 == block.row_count,
                         } };
-                        try self.rows.append(self.scratch, row);
+                        try self.rows.append(self.a, row);
                     }
                     continue;
                 },
@@ -263,7 +309,7 @@ const Builder = struct {
                     }
                 },
             }
-            try self.rows.append(self.scratch, row);
+            try self.rows.append(self.a, row);
         }
     }
 
@@ -304,14 +350,14 @@ const Builder = struct {
                             .header = i == 0,
                             .last = i == table.rows.len,
                         } };
-                        try self.rows.append(self.scratch, row);
+                        try self.rows.append(self.a, row);
                         row.marker = "";
                     }
                 },
             }
             switch (block) {
                 .list, .blockquote, .table => {},
-                else => try self.rows.append(self.scratch, row),
+                else => try self.rows.append(self.a, row),
             }
             row.marker = "";
         }
@@ -331,12 +377,14 @@ fn checkDocument(a: Allocator) !void {
     _ = scratch.reset(.free_all);
     try t.expectEqualStrings(source, doc.source);
     try t.expectEqual(8, doc.rows.len);
+    try t.expectEqualStrings("Notes", doc.rows[0].content.text.body.bytes);
     try t.expectEqual(2, doc.rows[0].content.text.heading);
     const text = doc.rows[1].content.text.body;
     try t.expectEqualStrings("链接 and old", text.bytes);
+    try t.expectEqual(0, text.runs[1].link_id);
     try t.expect(text.runs[0].strong and text.runs[text.runs.len - 1].strike);
     try t.expectEqualStrings("链接", text.bytes[0..text.runs[0].end]);
-    try t.expectEqualStrings("https://example.org", doc.linkUrl(text.runs[0].link.?));
+    try t.expectEqualStrings("https://example.org", doc.linkUrl(text.runs[0].link_id));
     try t.expectEqualStrings("☑", doc.rows[2].marker);
     try t.expectEqualStrings("☐", doc.rows[3].marker);
     try t.expect(doc.rows[4].content.cells.header);
@@ -376,7 +424,7 @@ test "large notes retain transformed text and links when the frame arena is rele
     for (doc.rows) |row| {
         const body = row.content.text.body;
         try t.expectEqualStrings("Read more here.", body.bytes);
-        try t.expectEqualStrings("https://example.org", doc.linkUrl(body.runs[1].link.?));
+        try t.expectEqualStrings("https://example.org", doc.linkUrl(body.runs[1].link_id));
     }
 }
 
@@ -390,6 +438,9 @@ test "extended release notes preserve link references, autolinks, entities and t
     try t.expect(!needsExtensions("[Docs](https://example.org) and \"quoted\" text"));
     try t.expect(!needsExtensions("[Project](https://www.example.org/)"));
     try t.expect(needsExtensions("Visit www.example.org"));
+    try t.expect(needsExtensions("https://example.org"));
+    try t.expect(needsExtensions("http://example.org"));
+    try t.expect(!needsExtensions("1. hello: help. www and http. 版本 1.2"));
     try t.expect(needsExtensions("<http://example.org>"));
     try t.expect(needsExtensions("[Docs](https://example.org \"Title\")"));
     var doc = try Document.init(t.allocator, scratch.allocator(), source);
@@ -397,7 +448,7 @@ test "extended release notes preserve link references, autolinks, entities and t
     _ = scratch.reset(.free_all);
     const body = doc.rows[0].content.text.body;
     try t.expectEqualStrings("Docs & https://example.org/path.", body.bytes);
-    try t.expectEqualStrings("https://example.org/docs", doc.linkUrl(body.runs[0].link.?));
+    try t.expectEqualStrings("https://example.org/docs", doc.linkUrl(body.runs[0].link_id));
     try t.expectEqualStrings("https://example.org/path", doc.linkUrl(2));
     try t.expectEqualStrings("Docs", doc.rows[2].content.cells.items[0].bytes);
 }
@@ -415,5 +466,36 @@ test "plain headings, ordered list numbering and formatted links survive stack s
     const body = doc.rows[2].content.text.body;
     try t.expectEqualStrings("See docs", body.bytes);
     try t.expect(body.runs[0].italic);
-    try t.expectEqualStrings("https://example.org", doc.linkUrl(body.runs[0].link.?));
+    try t.expectEqualStrings("https://example.org", doc.linkUrl(body.runs[0].link_id));
+}
+
+test "release notes keep setext headings and indented code" {
+    const t = std.testing;
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    var doc = try Document.init(t.allocator, scratch.allocator(), "Fixes\n=====\n\nChanges\n-------\n\n    code\n");
+    defer doc.deinit();
+    try t.expectEqual(3, doc.rows.len);
+    try t.expectEqual(1, doc.rows[0].content.text.heading);
+    try t.expectEqual(2, doc.rows[1].content.text.heading);
+    try t.expect(doc.rows[2].content == .code);
+    try t.expectEqualStrings("code", std.mem.trimEnd(u8, doc.rows[2].content.code, "\n"));
+}
+
+test "release note destinations unescape punctuation and preserve image links" {
+    const t = std.testing;
+    for ([_]struct { source: Str, url: Str }{
+        .{ .source = "[Docs](https://example.org/a\\(b\\))", .url = "https://example.org/a(b)" },
+        .{ .source = "![diagram](https://example.org/diagram.png)", .url = "https://example.org/diagram.png" },
+    }) |item| {
+        var scratch = std.heap.ArenaAllocator.init(t.allocator);
+        defer scratch.deinit();
+        const input = try scratch.allocator().dupe(u8, item.source);
+        var doc = try Document.init(t.allocator, scratch.allocator(), input);
+        defer doc.deinit();
+        _ = scratch.reset(.free_all);
+        try t.expectEqual(1, doc.links.len);
+        try t.expectEqualStrings(item.url, doc.linkUrl(1));
+        try t.expectEqual(1, doc.rows[0].content.text.body.runs[0].link_id);
+    }
 }
