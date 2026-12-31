@@ -2894,7 +2894,8 @@ fn inspect(f: *b.Frame, key: u64, r: b.R, e: b.p.Entry, info: tools.ToolInfo, re
             try stream.paintWaitFigure(c, rect(r.x + 10, box_y + 6, 18, 18), motionAllowed(f));
             height += box_h;
         } else {
-            var layout_ref = try c.text.layoutLinesReadOnly(c.temp(), display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
+            const field_id = if (tool_live) out_key else null;
+            var layout_ref = try c.text.layoutField(c.temp(), field_id, display, spec, @max(1, (r.w - 22) * c.scale), .word, false);
             defer layout_ref.deinit();
             const layout = layout_ref.get();
             const box_h = 16 + layout.metrics.height / c.scale;

@@ -205,11 +205,15 @@ fn TextCache(comptime Entry: type, comptime sets: usize, comptime limit: usize) 
         bytes: usize = 0,
         cursor: usize = 0,
 
-        fn remove(self: *Self, slot: *?*Entry) void {
-            const entry = slot.* orelse return;
+        fn detach(self: *Self, slot: *?*Entry) ?*Entry {
+            const entry = slot.* orelse return null;
             self.bytes -= entry.cacheBytes();
             slot.* = null;
-            entry.evict();
+            return entry;
+        }
+
+        fn remove(self: *Self, slot: *?*Entry) void {
+            if (self.detach(slot)) |entry| entry.evict();
         }
 
         fn trim(self: *Self, target: usize) void {
@@ -1301,11 +1305,13 @@ pub const Engine = struct {
             i = j;
         }
     }
-    fn lookupOrInsertLayout(e: *Engine, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !*CachedLayout {
+    fn lookupOrInsertLayout(e: *Engine, field_id: ?u64, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !*CachedLayout {
         const sans, const mono = e.fontKeys();
         const key = LayoutKey{ .spec = spec, .width = max_width, .wrap = wrap, .ellipsis = ellipsis, .sans = sans, .mono = mono };
-        var digest = std.hash.Wyhash.init(0);
-        digest.update(bytes);
+        var digest = std.hash.Wyhash.init(@intFromBool(field_id != null));
+        // Route revisions of one live field to the same slot. Hashes only
+        // choose replacement candidates. A hit still requires byte equality.
+        if (field_id) |id| digest.update(std.mem.asBytes(&id)) else digest.update(bytes);
         digest.update(std.mem.asBytes(&[2]f32{ spec.px, max_width }));
         digest.update(std.mem.asBytes(&[2]u16{ key.sans, key.mono }));
         digest.update(&.{ @backingInt(spec.weight), @intFromBool(spec.mono), @intFromBool(spec.italic), @intFromBool(spec.tnum), @intFromBool(spec.liga), @backingInt(wrap), @intFromBool(ellipsis) });
@@ -1313,58 +1319,88 @@ pub const Engine = struct {
         const bucket = &e.layouts.buckets[h % e.layouts.buckets.len];
         e.layout_clock +%= 1;
         var replace = &bucket[0];
+        var spare: ?*CachedLayout = null;
         for (bucket) |*slot| {
             const entry = slot.* orelse {
                 replace = slot;
                 continue;
             };
-            if (entry.hash == h and std.meta.eql(entry.key, key) and std.mem.eql(u8, entry.text, bytes)) {
+            const matches = entry.hash == h and std.meta.eql(entry.key, key);
+            if (matches and std.mem.eql(u8, entry.text, bytes)) {
                 entry.used = e.layout_clock;
                 entry.recent = true;
                 e.layout_hits +|= 1;
                 return entry;
+            }
+            if (matches and field_id != null) {
+                replace = slot;
+                // Detach before changing capacities so a failed refresh leaves
+                // no partial layout or outstanding bytes in the cache.
+                if (entry.read_refs == 0 and entry.text.len == bytes.len) {
+                    spare = e.layouts.detach(slot);
+                    entry.canonical.clearRetainingCapacity();
+                    entry.used = e.layout_clock;
+                }
+                break;
             }
             if (replace.*) |old| if (entry.used < old.used) {
                 replace = slot;
             };
         }
         e.layout_misses +|= 1;
-        const entry = try e.a.create(CachedLayout);
-        errdefer e.a.destroy(entry);
-        const text_copy = try e.a.dupe(u8, bytes);
-        errdefer e.a.free(text_copy);
-        var canonical = try e.wrapLines(e.a, bytes, spec, max_width, wrap, ellipsis);
-        errdefer canonical.deinit();
-        entry.* = .{ .key = key, .hash = h, .text = text_copy, .used = e.layout_clock, .canonical = canonical };
+        const entry = spare orelse blk: {
+            const new = try e.a.create(CachedLayout);
+            errdefer e.a.destroy(new);
+            new.* = .{
+                .key = key,
+                .hash = h,
+                .text = try e.a.alloc(u8, bytes.len),
+                .used = e.layout_clock,
+                .canonical = Layout.empty(e.a),
+            };
+            break :blk new;
+        };
+        errdefer entry.evict();
+        @memcpy(entry.text, bytes);
+        try e.wrapInto(&entry.canonical, entry.text, spec, max_width, wrap, ellipsis);
         entry.retired = !e.layouts.insert(replace, entry);
         return entry;
     }
 
     pub fn layoutLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
         if (bytes.len > 16384) return e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis);
-        const entry = try e.lookupOrInsertLayout(bytes, spec, max_width, wrap, ellipsis);
+        const entry = try e.lookupOrInsertLayout(null, bytes, spec, max_width, wrap, ellipsis);
         return entry.take(&e.layout_pool, a);
     }
 
     /// Borrow a cached layout without copying cells, lines, or stops.
     /// Ideal for read-only painting and measurement; survives cache eviction until `deinit()`.
     pub fn layoutLinesReadOnly(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !LayoutRef {
-        if (bytes.len > 16384) {
-            return .{ .owned = try e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis) };
-        }
-        const entry = try e.lookupOrInsertLayout(bytes, spec, max_width, wrap, ellipsis);
+        return e.layoutField(a, null, bytes, spec, max_width, wrap, ellipsis);
+    }
+
+    /// A stable field ID replaces older revisions with the same layout options.
+    /// A null ID shares immutable text by content across the window.
+    pub fn layoutField(e: *Engine, a: A, field_id: ?u64, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !LayoutRef {
+        if (bytes.len > 16384) return .{ .owned = try e.wrapLines(a, bytes, spec, max_width, wrap, ellipsis) };
+        const entry = try e.lookupOrInsertLayout(field_id, bytes, spec, max_width, wrap, ellipsis);
         return entry.borrow();
     }
 
     /// Owned layout for transient content that must bypass the retained text cache.
     pub fn wrapLines(e: *Engine, a: A, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !Layout {
+        var out = Layout.empty(a);
+        errdefer out.deinit();
+        try e.wrapInto(&out, bytes, spec, max_width, wrap, ellipsis);
+        return out;
+    }
+
+    fn wrapInto(e: *Engine, out: *Layout, bytes: []const u8, spec: FontSpec, max_width: f32, wrap: Wrap, ellipsis: bool) !void {
         const view = std.unicode.Utf8View.init(bytes) catch {
             const clean = try sanitizeUtf8Alloc(e.a, bytes);
             defer e.a.free(clean);
-            return e.wrapLines(a, clean, spec, max_width, wrap, ellipsis);
+            return e.wrapInto(out, clean, spec, max_width, wrap, ellipsis);
         };
-        var out = Layout{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
-        errdefer out.deinit();
         const limit = if (max_width > 0) max_width else std.math.inf(f32);
         var start: usize = 0;
         var iter = view.iterator();
@@ -1418,7 +1454,6 @@ pub const Engine = struct {
         out.metrics.line_count = out.lines.items.len;
         out.line_height = @max(out.line_height, out.metrics.ascent + out.metrics.descent);
         out.metrics.height = out.line_height * num(out.metrics.line_count);
-        return out;
     }
 
     /// Multi-span wrapped paragraph layout with support for inline object
@@ -1515,7 +1550,7 @@ pub const Engine = struct {
         defer tmp.deinit();
         const ta = tmp.allocator();
 
-        var out = Layout{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
+        var out = Layout.empty(a);
         errdefer out.deinit();
         const limit = if (max_width > 0) max_width else std.math.inf(f32);
         var start: usize = 0;
@@ -2016,7 +2051,7 @@ const LayoutKey = struct { spec: FontSpec, width: f32, wrap: Wrap, ellipsis: boo
 const CachedLayout = struct {
     key: LayoutKey,
     hash: u64,
-    text: []const u8,
+    text: []u8,
     styles: []const Style = &.{},
     used: u64,
     recent: bool = false,
@@ -2047,7 +2082,7 @@ const CachedLayout = struct {
         if (entry.retired) {
             std.debug.assert(entry.read_refs == 0);
             const owned = entry.canonical;
-            entry.canonical = .{ .a = owned.a, .metrics = owned.metrics, .line_height = owned.line_height };
+            entry.canonical = Layout.empty(owned.a);
             entry.evict();
             return owned;
         }
@@ -2138,6 +2173,18 @@ pub const Layout = struct {
     lines: std.ArrayList(Line) = .empty,
     metrics: Metrics,
     line_height: f32,
+    fn empty(a: A) Layout {
+        return .{ .a = a, .metrics = .{ .ascent = 0, .descent = 0 }, .line_height = 0 };
+    }
+
+    fn clearRetainingCapacity(l: *Layout) void {
+        l.cells.clearRetainingCapacity();
+        l.stops.clearRetainingCapacity();
+        l.lines.clearRetainingCapacity();
+        l.metrics = .{ .ascent = 0, .descent = 0 };
+        l.line_height = 0;
+    }
+
     fn storageBytes(l: *const Layout) usize {
         return l.cells.capacity * @sizeOf(Cell) + l.stops.capacity * @sizeOf(Stop) + l.lines.capacity * @sizeOf(Line);
     }
@@ -2864,6 +2911,71 @@ test "color-only span changes share ShapeData without re-shaping" {
     try light.emit(&out, 0, 20, .{ 1, 1, 1, 1 });
     try std.testing.expect(out.items.items.len > 0);
     try std.testing.expectApproxEqAbs(blue[2], out.items.items[0].i.color[2], 0.01);
+}
+
+test "replacing a live field preserves borrowed selection and survives trim" {
+    const t = std.testing;
+    const a = t.allocator;
+    var e = try Engine.init(a);
+    defer e.deinit();
+    var old = try e.layoutField(a, 41, "abc\ndef", .{}, 800, .word, false);
+    defer old.deinit();
+    const rects = try old.get().selectionRects(a, 1, 6);
+    defer a.free(rects);
+    try t.expectEqual(2, rects.len);
+    var next = try e.layoutField(a, 41, "1234567", .{}, 800, .word, false);
+    defer next.deinit();
+    try t.expectEqual(1, next.get().lines.items.len);
+    var same = try e.layoutField(a, 41, "1234567", .{}, 800, .word, false);
+    defer same.deinit();
+    try t.expect(same.get() == next.get());
+    e.trimShapeCache();
+    try t.expectEqual(2, old.get().lines.items.len);
+    try t.expectEqual(7, next.get().caretIndexForX(0, 1000));
+    const after = try old.get().selectionRects(a, 1, 6);
+    defer a.free(after);
+    try t.expectEqualSlices(scene.Rect, rects, after);
+}
+
+test "a live field reuses warm layout buffers and retains only one revision" {
+    const t = std.testing;
+    var counter = t.FailingAllocator.init(t.allocator, .{});
+    const a = counter.allocator();
+    var e = try Engine.init(a);
+    defer e.deinit();
+    var first = try e.layoutField(a, 7, "case 001", .{}, 800, .word, false);
+    const space = e.layouts.bytes;
+    first.deinit();
+    var shaped = try e.shapeSingleLine("case 002", .{});
+    defer shaped.deinit();
+    counter.fail_index = counter.alloc_index;
+    var second = try e.layoutField(a, 7, "case 002", .{}, 800, .word, false);
+    try t.expect(!counter.has_induced_failure);
+    try t.expectEqual(space, e.layouts.bytes);
+    try t.expectEqual(shaped.width, second.get().metrics.width);
+    second.deinit();
+    counter.fail_index = std.math.maxInt(usize);
+    var larger = try e.layoutField(a, 7, "case 003\nsecond row", .{}, 800, .word, false);
+    defer larger.deinit();
+    try t.expectEqual(2, larger.get().lines.items.len);
+    try t.expectEqual(larger.entry.?.cacheBytes(), e.layouts.bytes);
+}
+
+test "failed live layout refresh drops incomplete buffers and can retry" {
+    const t = std.testing;
+    var counter = t.FailingAllocator.init(t.allocator, .{});
+    const a = counter.allocator();
+    var e = try Engine.init(a);
+    defer e.deinit();
+    var first = try e.layoutField(a, 5, "ok", .{}, 800, .word, false);
+    first.deinit();
+    counter.fail_index = counter.alloc_index;
+    try t.expectError(error.OutOfMemory, e.layoutField(a, 5, "x\xff", .{}, 800, .word, false));
+    try t.expectEqual(0, e.layouts.bytes);
+    counter.fail_index = std.math.maxInt(usize);
+    var retry = try e.layoutField(a, 5, "x\xff", .{}, 800, .word, false);
+    defer retry.deinit();
+    try t.expectEqual(2, retry.get().stops.items.len);
 }
 
 test "layoutLinesReadOnly and layoutInlineLines hit cache without allocations and survive trimShapeCache" {
