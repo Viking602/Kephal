@@ -6,7 +6,7 @@
 
 使用 Python 3.10 以上、Git、[仓库锁定的 Zig 版本](../../.zigversion) 和 Go 1.27.4。Go 仅用于在临时目录编译对照程序。准备脚本关闭 Go 模块代理，请提前在本机准备好工具链和依赖。
 
-仓库内的[基准夹具](fixtures/adapter/)包含三个 Go 对照程序输入和[旧版解码器](https://github.com/Viking602/Kephal/blob/874075f1f485d740a72412a4b5fe3b2e3aad8888/shared/src/timeline_json.zig)。`prepare.py` 统一换行后按 [corpus.json](corpus.json) 中的 SHA-256 校验四个文件，仅在工作目录中去掉 `.in` 后缀。持有旧复测包的用户也可以用 `--adapter <目录>` 指向解压后的 `adapter` 目录，其中的文件应使用原名并通过同一组校验。
+仓库内的[基准夹具](fixtures/adapter/)包含三个 Go 对照程序输入和[旧版解码器](https://github.com/Viking602/Kephal/blob/874075f1f485d740a72412a4b5fe3b2e3aad8888/shared/src/timeline_json.zig)。`prepare.py` 统一换行后按 [corpus.json](corpus.json) 中的 SHA-256 校验四个文件。脚本只在工作目录的 `original.zig` 中补充 Zig 0.18 的诊断接口，并为旧测试中的除法加括号以明确原有运算顺序。基准使用的解码逻辑和仓库内的原始夹具保持不变，实际编译文件的哈希记录在 `build.json` 中。持有旧复测包的用户也可以用 `--adapter <目录>` 指向解压后的 `adapter` 目录，其中的文件应使用原名并通过同一组校验。
 
 以下 PowerShell 示例在 Windows x64 上使用逻辑处理器 10。请按本机可用的逻辑处理器调整 `--cpu`。Linux 使用 `sched_setaffinity`。脚本要求能够设置并验证 CPU 亲和性。
 

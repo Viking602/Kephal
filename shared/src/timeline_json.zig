@@ -29,6 +29,10 @@ pub const Source = struct {
         self.scanner.deinit();
     }
 
+    pub fn enableDiagnostics(self: *Source, diagnostics: *json.Diagnostics) void {
+        self.scanner.enableDiagnostics(diagnostics);
+    }
+
     pub fn saveDiagnostics(self: *const Source) void {
         self.scanner.saveDiagnostics();
     }
@@ -57,6 +61,9 @@ pub const Source = struct {
     }
 
     pub fn nextAllocMax(self: *Source, a: Allocator, when: Scanner.AllocWhen, max_len: usize) AllocError!json.Token {
+        // The fast paths advance the cursor in bulk. Let the scanner track
+        // line starts and the exact offset of invalid escapes when requested.
+        if (self.scanner.diagnostics != null) return self.scanner.nextAllocMax(a, when, max_len);
         if (try self.stringValue()) |s| {
             if (s.len > max_len) return error.ValueTooLong;
             if (when == .alloc_if_needed and s.len == s.bytes.len) return .{ .string = s.bytes };
@@ -70,6 +77,7 @@ pub const Source = struct {
     }
 
     pub fn skipValue(self: *Source) SkipError!void {
+        if (self.scanner.diagnostics != null) return self.scanner.skipValue();
         const s = &self.scanner;
         const ty = s.peekNextTokenType() catch |err| switch (err) {
             error.BufferUnderrun => unreachable,
@@ -275,6 +283,32 @@ pub fn parseRecordLeaky(comptime T: type, arena: Allocator, bytes: []const u8, o
 test {
     _ = Pages;
     _ = @import("timeline_json/tests.zig");
+}
+
+test "std.json diagnostics follow skipped lines and malformed strings in a timeline source" {
+    const t = std.testing;
+    const Record = struct { text: []const u8 };
+    const input =
+        \\{"extra": [
+        \\  1,
+        \\  2
+        \\], "text":"bad\q"}
+    ;
+    var expected: json.Diagnostics = .{};
+    try t.expectError(error.SyntaxError, json.parseFromSlice(Record, t.allocator, input, .{
+        .ignore_unknown_fields = true,
+        .diagnostics = &expected,
+    }));
+    var source = Source.init(t.allocator, input);
+    defer source.deinit();
+    var actual: json.Diagnostics = .{};
+    try t.expectError(error.SyntaxError, json.parseFromTokenSource(Record, t.allocator, &source, .{
+        .ignore_unknown_fields = true,
+        .diagnostics = &actual,
+    }));
+    try t.expectEqual(expected.getLine(), actual.getLine());
+    try t.expectEqual(expected.getColumn(), actual.getColumn());
+    try t.expectEqual(expected.getByteOffset(), actual.getByteOffset());
 }
 
 test "fast timeline strings agree with std.json across vector edges, UTF-8 and UTF-16" {

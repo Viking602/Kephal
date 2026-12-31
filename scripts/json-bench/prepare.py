@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 
 
 def read_adapter(directory=None):
-    """Validate the exact bytes staged in scratch, including archive overrides."""
+    """Validate frozen inputs before adapting the decoder, including archive overrides."""
     root = directory if directory is not None else HERE / "fixtures" / "adapter"
     suffix = "" if directory is not None else ".in"
     files = {}
@@ -27,6 +27,23 @@ def read_adapter(directory=None):
             raise ValueError(f"adapter mismatch for {name}")
         files[name] = data
     return files
+
+
+def adapt_original(source):
+    """Keep the pinned decoder intact, adapting only its Zig 0.18 interface in scratch."""
+    return source.replace(b"n / 4 % malformed.len", b"(n / 4) % malformed.len").replace(
+        b"    pub fn next(self: *Source)",
+        b"""    pub fn enableDiagnostics(self: *Source, diagnostics: *json.Diagnostics) void {
+        self.scanner.enableDiagnostics(diagnostics);
+    }
+
+    pub fn saveDiagnostics(self: *const Source) void {
+        self.scanner.saveDiagnostics();
+    }
+
+    pub fn next(self: *Source)""",
+        1,
+    )
 
 
 def type_of(go):
@@ -156,8 +173,8 @@ def main():
     shutil.copytree(repo / "shared/src/timeline_json", "timeline_json")
     for name in ("zbench.zig", "meter.zig", "raw.zig"):
         shutil.copy(HERE / name, name)
-    for name in ("original.zig", "run.go"):
-        Path(name).write_bytes(adapter[name])
+    Path("original.zig").write_bytes(adapt_original(adapter["original.zig"]))
+    Path("run.go").write_bytes(adapter["run.go"])
     for package in ("codec", "race"):
         Path(package).mkdir()
         for source in (moego / "bench/json" / package).glob("*.go"):
